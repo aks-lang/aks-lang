@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "reflect.h"
 
 
 int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
@@ -2637,6 +2638,20 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     PUSH(res);
     ValFree(&argsval);
     ValFree(&opval);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "ReflectToJson") == 0 || strcmp(name, "ReflectToBytes") == 0 ||
+      strcmp(name, "ReflectHash") == 0 || strcmp(name, "ReflectDebugStr") == 0) {
+    if (argc != 1) return -1;
+    AKSValue v = POP();
+    AKSValue res = ValNull();
+    if (strcmp(name, "ReflectToJson") == 0) res = ReflectToJson(v);
+    else if (strcmp(name, "ReflectToBytes") == 0) res = ReflectToBytes(v);
+    else if (strcmp(name, "ReflectHash") == 0) res = ReflectHash(v);
+    else res = ReflectDebugStr(v);
+    ValFree(&v);
+    PUSH(res);
     *stacktopptr = stacktop;
     return 1;
   }

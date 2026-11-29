@@ -1,0 +1,18 @@
+struct Color {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+enum PixelFmt {
+    Rgb888 = 1,
+    Rgba8888 = 2,
+};
+
+fn MakeColor(r: u8, g: u8, b: u8): Color {
+    return Color { r: r, g: g, b: b };
+}
+
+fn AddU16(a: u16, b: u16): u16 {
+    return a + b;
+}

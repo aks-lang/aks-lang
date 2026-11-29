@@ -1,0 +1,222 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#ifndef VM_INTERNAL_H
+#define VM_INTERNAL_H
+
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+#include "aks_plat.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#if defined(__GLIBC__) || defined(__APPLE__)
+#include <execinfo.h>
+#endif
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
+#endif
+
+#ifdef _WIN32
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(s) ((NTSTATUS)(s) >= 0)
+#endif
+#define SleepMs(ms) Sleep((DWORD)(ms))
+#else
+#define SleepMs(ms) usleep((ms) * 1000)
+#endif
+
+#include "ast.h"
+#include "cross.h"
+#include "jitx64.h"
+#include "opcode.h"
+#include "parser.h"
+#include "value.h"
+#include "pkg.h"
+#include "vm.h"
+#include "vm_stdlib.h"
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct {
+    VM *vm;
+    int workerid;
+} WorkerContext;
+
+/* Dynamic VM capacity helpers */
+static inline void VMEnsureFnCountCap(VM *vm, int fnid) {
+    if (!vm || fnid < 0) return;
+    if (fnid < vm->fncallcounts_cap) return;
+    int newcap = (vm->fncallcounts_cap > 0) ? vm->fncallcounts_cap * 2 : 4096;
+    while (newcap <= fnid) newcap *= 2;
+    int *p = (int *)realloc(vm->fncallcounts, (size_t)newcap * sizeof(int));
+    if (p) {
+        memset(p + vm->fncallcounts_cap, 0, (size_t)(newcap - vm->fncallcounts_cap) * sizeof(int));
+        vm->fncallcounts = p;
+        vm->fncallcounts_cap = newcap;
+    }
+}
+
+static inline void VMEnsureTaskCap(VM *vm) {
+    if (!vm || vm->alltaskscount < vm->alltaskscap) return;
+    int newcap = (vm->alltaskscap > 0) ? vm->alltaskscap * 2 : 256;
+    VMTask **p = (VMTask **)realloc(vm->alltasks, (size_t)newcap * sizeof(VMTask *));
+    if (p) {
+        memset(p + vm->alltaskscap, 0, (size_t)(newcap - vm->alltaskscap) * sizeof(VMTask *));
+        vm->alltasks = p;
+        vm->alltaskscap = newcap;
+    }
+}
+
+static inline void VMEnsureJitLoopCap(VM *vm) {
+    if (!vm || vm->jitloopcount < vm->jitloopcap) return;
+    int newcap = (vm->jitloopcap > 0) ? vm->jitloopcap * 2 : 64;
+    VMJitLoop *p = (VMJitLoop *)realloc(vm->jitloops, (size_t)newcap * sizeof(VMJitLoop));
+    if (p) {
+        memset(p + vm->jitloopcap, 0, (size_t)(newcap - vm->jitloopcap) * sizeof(VMJitLoop));
+        vm->jitloops = p;
+        vm->jitloopcap = newcap;
+    }
+}
+
+static inline void VMEnsureNativeCap(VM *vm) {
+    if (!vm || vm->registered_natives_count < vm->registered_natives_cap) return;
+    int newcap = (vm->registered_natives_cap > 0) ? vm->registered_natives_cap * 2 : 64;
+    VMRegisteredNative *p = (VMRegisteredNative *)realloc(vm->registered_natives, (size_t)newcap * sizeof(VMRegisteredNative));
+    if (p) {
+        memset(p + vm->registered_natives_cap, 0, (size_t)(newcap - vm->registered_natives_cap) * sizeof(VMRegisteredNative));
+        vm->registered_natives = p;
+        vm->registered_natives_cap = newcap;
+    }
+}
+
+static inline void VMEnsureStructCap(VM *vm, int needed) {
+    if (!vm || needed <= vm->structcap) return;
+    int newcap = (vm->structcap > 0) ? vm->structcap * 2 : 64;
+    while (newcap < needed) newcap *= 2;
+    CompilerStruct *p = (CompilerStruct *)realloc(vm->structs, (size_t)newcap * sizeof(CompilerStruct));
+    if (p) {
+        memset(p + vm->structcap, 0, (size_t)(newcap - vm->structcap) * sizeof(CompilerStruct));
+        vm->structs = p;
+        vm->structcap = newcap;
+    }
+}
+
+/* Shared inline helpers */
+static inline uint16_t VMFindTypeMethod(VM *vm, const char *typename, const char *methodname) {
+    if (!vm || !typename || !methodname) return 65535;
+    uint32_t h = 2166136261u;
+    for (const char *p = typename; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    h ^= (uint8_t)'.'; h *= 16777619u;
+    for (const char *p = methodname; *p; p++) { h ^= (uint8_t)*p; h *= 16777619u; }
+    int idx = (int)(h & (VM_METHOD_CACHE_SIZE - 1));
+    VMMethodCacheEntry *entry = &vm->method_cache[idx];
+    if (entry->valid && strcmp(entry->typename, typename) == 0 && strcmp(entry->methodname, methodname) == 0) {
+        return entry->fnid;
+    }
+    char fullmethod[256];
+    snprintf(fullmethod, sizeof(fullmethod), "%s.%s", typename, methodname);
+    uint16_t found = 65535;
+    for (int i = 0; i < vm->fncount; i++) {
+        if (vm->fns[i] && strcmp(vm->fns[i]->name, fullmethod) == 0) {
+            found = (uint16_t)i;
+            break;
+        }
+    }
+    snprintf(entry->typename, sizeof(entry->typename), "%s", typename);
+    snprintf(entry->methodname, sizeof(entry->methodname), "%s", methodname);
+    entry->fnid = found;
+    entry->valid = 1;
+    return found;
+}
+
+static inline void VMStackEnsure(VMTask *t, int needed) {
+    if (needed >= t->stackcap) {
+        int newcap = t->stackcap ? t->stackcap * 2 : MINSTACK;
+        while (newcap <= needed) newcap *= 2;
+        if (newcap > MAXSTACK) newcap = MAXSTACK;
+        AKSValue *newstack = (AKSValue *)realloc(t->stack, (size_t)newcap * sizeof(AKSValue));
+        if (newstack) {
+            for (int i = t->stackcap; i < newcap; i++) newstack[i] = ValNull();
+            t->stack = newstack;
+            t->stackcap = newcap;
+            if (newcap > t->stack_peak) t->stack_peak = newcap;
+        }
+    }
+}
+
+static inline void VMFrameEnsure(VMTask *t, int needed) {
+    if (needed >= t->framecap) {
+        int newcap = t->framecap ? t->framecap * 2 : MINFRAMES;
+        while (newcap <= needed) newcap *= 2;
+        if (newcap > MAXFRAMES) newcap = MAXFRAMES;
+        CallFrame *newframes = (CallFrame *)realloc(t->frames, (size_t)newcap * sizeof(CallFrame));
+        if (newframes) {
+            memset(newframes + t->framecap, 0, (size_t)(newcap - t->framecap) * sizeof(CallFrame));
+            t->frames = newframes;
+            t->framecap = newcap;
+        }
+    }
+}
+
+/* Cross-module VM runtime exports (src/vm_runtime.c) */
+extern int gSandboxEnabled;
+extern int gCapMode;
+extern uint32_t gPermissions;
+extern int gCustomPermissions;
+extern int gNoBoundsCheck;
+extern int gStrictOvf;
+
+void *MutexNewNative(void);
+void  MutexFreeNative(void *m);
+void  MutexLockNative(void *m);
+void  MutexUnlockNative(void *m);
+void  VMUnEscapeStrInplace(char *s);
+int   VMTryResolveVtableField(VM *vm, AKSValue objval, AKSStruct *s, const char *fieldname, AKSValue *outval);
+int   VMTryExtractSwizzle(AKSStruct *s, const char *fieldname, AKSValue *outval);
+void  VMRemoveTimer(VM *vm, VMTask *task);
+void  VMAddTimer(VM *vm, VMTask *task, uint64_t timeout_ms);
+int   VMPollIoCompletions(VM *vm, int timeout_ms);
+void  VMLockSelectChannels(VMTask *task);
+void  VMUnlockSelectChannels(VMTask *task);
+void  VMRecordTraceStep(VMTask *task, uint8_t op, uint8_t *ip, AKSValue *stacktop, FnProto *fn);
+void  VMInjectNatives(VM *vm);
+void  VMReadStdinLine(char *buf, int cap);
+int   VMDispatchFastOrStdlib(VM *vm, VMTask *task, FnProto *callee, const char *name, int argc, AKSValue **stacktopptr);
+int   VMExecuteStdlib(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr);
+int   AksExecuteStdlibHashed(VM *vm, VMTask *task, FnProto *callee, const char *name, int argc, AKSValue **stacktopptr);
+
+/* Cross-module VM task & IR helpers (src/vm_tasks.c) */
+void  VMFreeRegIfNotNull(FnProto *fn);
+int   VMGetInstrLen(uint8_t op, uint8_t *ip);
+int   VMGetBytecodeOffset(FnProto *fn, int regidx);
+int   VMRegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst, int src1, int src2,
+                         RegInst **ipptr, AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr);
+#ifdef _WIN32
+DWORD WINAPI WorkerThreadFunc(LPVOID lpParam);
+#else
+void *WorkerThreadFunc(void *lpParam);
+#endif
+
+/* Cross-module VM interpreter exceptions & overload dispatch (src/vm.c) */
+int   VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr,
+                      CallFrame **frameptr, AKSValue **frameslotsptr, const char *opname);
+void  VMRaiseEx(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr,
+                AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr);
+void  VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val, uint8_t **ipptr,
+                            AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr);
+
+/* Cross-module VM JIT subsystem (src/vm_jit.c) */
+void  VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset);
+void  VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn, int startoffset, int targetoffset, TraceStep *trace, int stepcount);
+void  VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn);
+int   VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm);
+void  VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn, int targetoffset,
+                           AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr, uint8_t **ipptr);
+
+#endif

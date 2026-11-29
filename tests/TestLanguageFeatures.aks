@@ -1,0 +1,105 @@
+@reflect
+struct Packet {
+    id: int,
+    kind: int,
+    tag: str
+}
+
+fn pure_square(x: int) -> int effects {} {
+    return x * x;
+}
+
+@verify
+fn safe_div(a: int, b: int) -> int
+    requires b != 0
+{
+    return a / b;
+}
+
+@verify
+fn abs_nonneg(x: int) -> int
+    ensures result >= 0
+{
+    if x >= 0 {
+        return x;
+    }
+    return 0 - x;
+}
+
+@simd
+@adaptive
+fn fast_dot(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while i < n {
+        acc = acc + i * i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+@intel_cet
+@stack_protect
+fn guarded_op(x: int) -> int {
+    return x + 42;
+}
+
+effect Config {
+    fn get_port() -> int;
+}
+
+effect Scale {
+    fn mul_add(x: int, factor: int) -> int;
+}
+
+fn read_port() -> int {
+    return perform Config.get_port();
+}
+
+fn scaled_port(offset: int) -> int {
+    let base = perform Config.get_port();
+    return perform Scale.mul_add(base, offset);
+}
+
+fn test_all() -> int effects { io } {
+    let p = Packet { id: 7, kind: 2, tag: "ok" };
+    let json = @toJson(p);
+    let dbg = @debugStr(p);
+    let h = @hash(p);
+    let bytes = @toBytes(p);
+    let flds = @fields(Packet);
+    let tinfo = @typeInfo(Packet);
+    print(json);
+    print(dbg);
+    print(h);
+    print(Length(bytes));
+    print(Length(flds));
+    print(tinfo);
+
+    let arr: [int; 4] = [10, 20, 30, 40];
+    let elem = arr[2];
+    print(elem);
+
+    print(pure_square(9));
+    print(safe_div(84, 2));
+    print(abs_nonneg(-15));
+    print(fast_dot(5));
+    print(fast_dot(5));
+    print(fast_dot(5));
+    print(guarded_op(8));
+
+    let port = handle (read_port()) with {
+        Config.get_port() => resume(8080)
+    };
+    print(port);
+
+    let scaled = handle (handle (scaled_port(10)) with {
+        Config.get_port() => resume(4000)
+    }) with {
+        Scale.mul_add(x, factor) => resume(x * 2 + factor)
+    };
+    print(scaled);
+    return 0;
+}
+
+test_all();

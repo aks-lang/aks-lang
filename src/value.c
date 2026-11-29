@@ -994,6 +994,11 @@ AKSValue ValEq(AKSValue a, AKSValue b) {
     }
     ValType ta = ValKind(a);
     ValType tb = ValKind(b);
+    if ((ta == VALINT && tb == VALFLOAT) || (ta == VALFLOAT && tb == VALINT)) {
+        double fa = (ta == VALFLOAT) ? ValToFloat(a) : (double)ValToInt(a);
+        double fb = (tb == VALFLOAT) ? ValToFloat(b) : (double)ValToInt(b);
+        return ValBool(fa == fb);
+    }
     if (ta != tb) return ValBool(0);
     switch (ta) {
         case VALINT:

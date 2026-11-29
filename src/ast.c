@@ -30,10 +30,14 @@ void NodeFree(Node *n) {
     switch (n->type) {
         case NSTR: case NIDENT: free(n->sval); break;
         case NBOOL: case NINT: case NFLOAT: case NNULL: break;
-        case NBINOP: case NUNOP:
+        case NBINOP:
             free(n->binop.op);
             NodeFree(n->binop.left);
             NodeFree(n->binop.right);
+            break;
+        case NUNOP:
+            free(n->unop.op);
+            NodeFree(n->unop.operand);
             break;
         case NREF: case NMUTREF:
             NodeFree(n->refnode.expr);
@@ -323,16 +327,6 @@ void NodeFree(Node *n) {
         case NTRYPROPAGATE:
             NodeFree(n->single.expr);
             break;
-        case NSWITCH:
-            NodeFree(n->sw.expr);
-            for (int i=0;i<n->sw.casecount;i++) {
-                NodeFree(n->sw.casevals[i]);
-                NodeFree(n->sw.casebodies[i]);
-            }
-            free(n->sw.casevals);
-            free(n->sw.casebodies);
-            NodeFree(n->sw.defaultbody);
-            break;
         case NENUMDECL:
             free(n->enumdecl.name);
             for (int i=0;i<n->enumdecl.count;i++) {
@@ -498,10 +492,14 @@ Node *NodeCopyInternal(Node *n) {
                 copy->newobj.targs = NULL;
             }
             break;
-        case NBINOP: case NUNOP:
+        case NBINOP:
             copy->binop.op = n->binop.op ? strdup(n->binop.op) : NULL;
             copy->binop.left = NodeCopy(n->binop.left);
             copy->binop.right = NodeCopy(n->binop.right);
+            break;
+        case NUNOP:
+            copy->unop.op = n->unop.op ? strdup(n->unop.op) : NULL;
+            copy->unop.operand = NodeCopy(n->unop.operand);
             break;
         case NREF: case NMUTREF:
             copy->refnode.expr = NodeCopy(n->refnode.expr);
@@ -944,22 +942,6 @@ Node *NodeCopyInternal(Node *n) {
         case NTRYPROPAGATE:
             copy->single.expr = NodeCopy(n->single.expr);
             break;
-        case NSWITCH:
-            copy->sw.expr = NodeCopy(n->sw.expr);
-            copy->sw.casecount = n->sw.casecount;
-            if (n->sw.casecount > 0) {
-                copy->sw.casevals = malloc(sizeof(Node*) * n->sw.casecount);
-                copy->sw.casebodies = malloc(sizeof(Node*) * n->sw.casecount);
-                for(int i=0; i<n->sw.casecount; i++) {
-                    copy->sw.casevals[i] = NodeCopy(n->sw.casevals[i]);
-                    copy->sw.casebodies[i] = NodeCopy(n->sw.casebodies[i]);
-                }
-            } else {
-                copy->sw.casevals = NULL;
-                copy->sw.casebodies = NULL;
-            }
-            copy->sw.defaultbody = NodeCopy(n->sw.defaultbody);
-            break;
         case NENUMDECL:
             copy->enumdecl.name = n->enumdecl.name ? strdup(n->enumdecl.name) : NULL;
             copy->enumdecl.count = n->enumdecl.count;
@@ -1078,6 +1060,58 @@ Node *NodeCopyInternal(Node *n) {
             }
             copy->actordecl.visibility = n->actordecl.visibility;
             break;
+        case NEFFECTDECL:
+            copy->effectdecl.name = n->effectdecl.name ? strdup(n->effectdecl.name) : NULL;
+            copy->effectdecl.opcount = n->effectdecl.opcount;
+            if (n->effectdecl.opcount > 0) {
+                copy->effectdecl.opnames = malloc(sizeof(char*) * n->effectdecl.opcount);
+                copy->effectdecl.opparamnames = calloc(n->effectdecl.opcount, sizeof(char**));
+                copy->effectdecl.opparamtypes = calloc(n->effectdecl.opcount, sizeof(char**));
+                copy->effectdecl.opparamcounts = calloc(n->effectdecl.opcount, sizeof(int));
+                for (int i = 0; i < n->effectdecl.opcount; i++) {
+                    copy->effectdecl.opnames[i] = (n->effectdecl.opnames && n->effectdecl.opnames[i]) ? strdup(n->effectdecl.opnames[i]) : NULL;
+                    int pc = n->effectdecl.opparamcounts ? n->effectdecl.opparamcounts[i] : 0;
+                    copy->effectdecl.opparamcounts[i] = pc;
+                    if (pc > 0) {
+                        copy->effectdecl.opparamnames[i] = malloc(sizeof(char*) * pc);
+                        copy->effectdecl.opparamtypes[i] = malloc(sizeof(char*) * pc);
+                        for (int j = 0; j < pc; j++) {
+                            copy->effectdecl.opparamnames[i][j] = (n->effectdecl.opparamnames && n->effectdecl.opparamnames[i] && n->effectdecl.opparamnames[i][j]) ? strdup(n->effectdecl.opparamnames[i][j]) : NULL;
+                            copy->effectdecl.opparamtypes[i][j] = (n->effectdecl.opparamtypes && n->effectdecl.opparamtypes[i] && n->effectdecl.opparamtypes[i][j]) ? strdup(n->effectdecl.opparamtypes[i][j]) : NULL;
+                        }
+                    }
+                }
+            }
+            break;
+        case NPERFORM:
+            copy->performn.effectname = n->performn.effectname ? strdup(n->performn.effectname) : NULL;
+            copy->performn.opname = n->performn.opname ? strdup(n->performn.opname) : NULL;
+            copy->performn.argcount = n->performn.argcount;
+            if (n->performn.argcount > 0 && n->performn.args) {
+                copy->performn.args = malloc(sizeof(Node*) * n->performn.argcount);
+                for (int i = 0; i < n->performn.argcount; i++) {
+                    copy->performn.args[i] = NodeCopy(n->performn.args[i]);
+                }
+            }
+            break;
+        case NHANDLE:
+            copy->handlen.body = NodeCopy(n->handlen.body);
+            copy->handlen.count = n->handlen.count;
+            if (n->handlen.count > 0) {
+                copy->handlen.opnames = malloc(sizeof(char*) * n->handlen.count);
+                copy->handlen.handlers = malloc(sizeof(Node*) * n->handlen.count);
+                for (int i = 0; i < n->handlen.count; i++) {
+                    copy->handlen.opnames[i] = (n->handlen.opnames && n->handlen.opnames[i]) ? strdup(n->handlen.opnames[i]) : NULL;
+                    copy->handlen.handlers[i] = (n->handlen.handlers && n->handlen.handlers[i]) ? NodeCopy(n->handlen.handlers[i]) : NULL;
+                }
+            }
+            break;
+        case NRESUME:
+            copy->resumen.expr = NodeCopy(n->resumen.expr);
+            break;
+        case NATOMIC:
+            copy->atomicn.body = NodeCopy(n->atomicn.body);
+            break;
         default:
             break;
     }
@@ -1107,8 +1141,8 @@ static int NodesEqual(Node *a, Node *b) {
         case NNULL: return 1;
         case NSTR: return a->sval && b->sval && strcmp(a->sval, b->sval) == 0;
         case NUNOP:
-            return a->binop.op && b->binop.op && strcmp(a->binop.op, b->binop.op) == 0 &&
-                   NodesEqual(a->binop.left, b->binop.left);
+            return a->unop.op && b->unop.op && strcmp(a->unop.op, b->unop.op) == 0 &&
+                   NodesEqual(a->unop.operand, b->unop.operand);
         case NBINOP:
             return a->binop.op && b->binop.op && strcmp(a->binop.op, b->binop.op) == 0 &&
                    NodesEqual(a->binop.left, b->binop.left) &&
@@ -1134,7 +1168,7 @@ static int IsPureNode(const Node *n) {
             }
             return IsPureNode(n->binop.left) && IsPureNode(n->binop.right);
         case NUNOP:
-            return IsPureNode(n->binop.left);
+            return IsPureNode(n->unop.operand);
         case NTUPLE:
             for (int i = 0; i < n->tuple.count; i++) {
                 if (!IsPureNode(n->tuple.elems[i])) return 0;
@@ -1678,31 +1712,31 @@ Node *NodeOpt(Node *n) {
         }
 
         case NUNOP: {
-            n->binop.left = NodeOpt(n->binop.left);
-            if (!n->binop.left) return n;
+            n->unop.operand = NodeOpt(n->unop.operand);
+            if (!n->unop.operand) return n;
 
-            if (strcmp(n->binop.op, "!") == 0 && n->binop.left->type == NBOOL) {
-                int val = strcmp(n->binop.left->sval, "true") == 0;
+            if (strcmp(n->unop.op, "!") == 0 && n->unop.operand->type == NBOOL) {
+                int val = strcmp(n->unop.operand->sval, "true") == 0;
                 Node *res = NodeNew(NBOOL, n->line);
                 res->sval = strdup(val ? "false" : "true");
                 NodeFree(n);
                 return res;
             }
-            if (strcmp(n->binop.op, "~") == 0 && n->binop.left->type == NINT) {
+            if (strcmp(n->unop.op, "~") == 0 && n->unop.operand->type == NINT) {
                 Node *res = NodeNew(NINT, n->line);
-                res->ival = ~n->binop.left->ival;
+                res->ival = ~n->unop.operand->ival;
                 NodeFree(n);
                 return res;
             }
-            if (strcmp(n->binop.op, "-") == 0) {
-                if (n->binop.left->type == NINT && n->binop.left->ival != INT48_MIN) {
+            if (strcmp(n->unop.op, "-") == 0) {
+                if (n->unop.operand->type == NINT && n->unop.operand->ival != INT48_MIN) {
                     Node *res = NodeNew(NINT, n->line);
-                    res->ival = -n->binop.left->ival;
+                    res->ival = -n->unop.operand->ival;
                     NodeFree(n);
                     return res;
-                } else if (n->binop.left->type == NFLOAT) {
+                } else if (n->unop.operand->type == NFLOAT) {
                     Node *res = NodeNew(NFLOAT, n->line);
-                    res->fval = -n->binop.left->fval;
+                    res->fval = -n->unop.operand->fval;
                     NodeFree(n);
                     return res;
                 }
@@ -2052,14 +2086,6 @@ Node *NodeOpt(Node *n) {
             for (int i = 0; i < n->maplit.count; i++)
                 n->maplit.vals[i] = NodeOpt(n->maplit.vals[i]);
             break;
-        case NSWITCH:
-            n->sw.expr = NodeOpt(n->sw.expr);
-            for (int i = 0; i < n->sw.casecount; i++) {
-                if (n->sw.casevals[i]) n->sw.casevals[i] = NodeOpt(n->sw.casevals[i]);
-                if (n->sw.casebodies[i]) n->sw.casebodies[i] = NodeOpt(n->sw.casebodies[i]);
-            }
-            if (n->sw.defaultbody) n->sw.defaultbody = NodeOpt(n->sw.defaultbody);
-            break;
         case NMATCH:
             n->match.expr = NodeOpt(n->match.expr);
             for (int i = 0; i < n->match.count; i++) {
@@ -2145,9 +2171,12 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
         return;
     }
     switch (n->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             NodeSubstitute(&n->binop.left, varname, val);
             NodeSubstitute(&n->binop.right, varname, val);
+            break;
+        case NUNOP:
+            NodeSubstitute(&n->unop.operand, varname, val);
             break;
         case NVARDECL: case NCONSTDECL:
             NodeSubstitute(&n->decl.init, varname, val);
@@ -2281,14 +2310,6 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
             break;
         case NNEW:
             break;
-        case NSWITCH:
-            NodeSubstitute(&n->sw.expr, varname, val);
-            for (int i = 0; i < n->sw.casecount; i++) {
-                NodeSubstitute(&n->sw.casevals[i], varname, val);
-                NodeSubstitute(&n->sw.casebodies[i], varname, val);
-            }
-            if (n->sw.defaultbody) NodeSubstitute(&n->sw.defaultbody, varname, val);
-            break;
         case NYIELD:
             NodeSubstitute(&n->yieldstmt.expr, varname, val);
             break;
@@ -2313,6 +2334,23 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
                 NodeSubstitute(&n->match.bodies[i], varname, val);
             }
             break;
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                NodeSubstitute(&n->performn.args[i], varname, val);
+            }
+            break;
+        case NHANDLE:
+            NodeSubstitute(&n->handlen.body, varname, val);
+            for (int i = 0; i < n->handlen.count; i++) {
+                NodeSubstitute(&n->handlen.handlers[i], varname, val);
+            }
+            break;
+        case NRESUME:
+            NodeSubstitute(&n->resumen.expr, varname, val);
+            break;
+        case NATOMIC:
+            NodeSubstitute(&n->atomicn.body, varname, val);
+            break;
         default:
             break;
     }
@@ -2332,9 +2370,12 @@ void ASTSubstitute(Node **nodeptr, char **pnames, Node **args, int pc) {
         }
     }
     switch (n->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             ASTSubstitute(&n->binop.left, pnames, args, pc);
             ASTSubstitute(&n->binop.right, pnames, args, pc);
+            break;
+        case NUNOP:
+            ASTSubstitute(&n->unop.operand, pnames, args, pc);
             break;
         case NVARDECL: case NCONSTDECL:
             ASTSubstitute(&n->decl.init, pnames, args, pc);
@@ -2460,14 +2501,6 @@ void ASTSubstitute(Node **nodeptr, char **pnames, Node **args, int pc) {
         case NTRYPROPAGATE:
             ASTSubstitute(&n->single.expr, pnames, args, pc);
             break;
-        case NSWITCH:
-            ASTSubstitute(&n->sw.expr, pnames, args, pc);
-            for (int i = 0; i < n->sw.casecount; i++) {
-                ASTSubstitute(&n->sw.casevals[i], pnames, args, pc);
-                ASTSubstitute(&n->sw.casebodies[i], pnames, args, pc);
-            }
-            ASTSubstitute(&n->sw.defaultbody, pnames, args, pc);
-            break;
         case NYIELD:
             ASTSubstitute(&n->yieldstmt.expr, pnames, args, pc);
             break;
@@ -2484,6 +2517,23 @@ void ASTSubstitute(Node **nodeptr, char **pnames, Node **args, int pc) {
             for (int i = 0; i < n->multiret.count; i++) {
                 ASTSubstitute(&n->multiret.exprs[i], pnames, args, pc);
             }
+            break;
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                ASTSubstitute(&n->performn.args[i], pnames, args, pc);
+            }
+            break;
+        case NHANDLE:
+            ASTSubstitute(&n->handlen.body, pnames, args, pc);
+            for (int i = 0; i < n->handlen.count; i++) {
+                ASTSubstitute(&n->handlen.handlers[i], pnames, args, pc);
+            }
+            break;
+        case NRESUME:
+            ASTSubstitute(&n->resumen.expr, pnames, args, pc);
+            break;
+        case NATOMIC:
+            ASTSubstitute(&n->atomicn.body, pnames, args, pc);
             break;
         default: break;
     }
@@ -2503,9 +2553,12 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals, int co
         }
     }
     switch (n->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             ASTPropagateConsts(&n->binop.left, names, vals, count);
             ASTPropagateConsts(&n->binop.right, names, vals, count);
+            break;
+        case NUNOP:
+            ASTPropagateConsts(&n->unop.operand, names, vals, count);
             break;
         case NVARDECL: case NCONSTDECL:
             ASTPropagateConsts(&n->decl.init, names, vals, count);
@@ -2634,14 +2687,6 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals, int co
         case NTRYPROPAGATE:
             ASTPropagateConsts(&n->single.expr, names, vals, count);
             break;
-        case NSWITCH:
-            ASTPropagateConsts(&n->sw.expr, names, vals, count);
-            for (int i = 0; i < n->sw.casecount; i++) {
-                ASTPropagateConsts(&n->sw.casevals[i], names, vals, count);
-                ASTPropagateConsts(&n->sw.casebodies[i], names, vals, count);
-            }
-            ASTPropagateConsts(&n->sw.defaultbody, names, vals, count);
-            break;
         case NYIELD:
             ASTPropagateConsts(&n->yieldstmt.expr, names, vals, count);
             break;
@@ -2659,6 +2704,23 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals, int co
                 ASTPropagateConsts(&n->multiret.exprs[i], names, vals, count);
             }
             break;
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                ASTPropagateConsts(&n->performn.args[i], names, vals, count);
+            }
+            break;
+        case NHANDLE:
+            ASTPropagateConsts(&n->handlen.body, names, vals, count);
+            for (int i = 0; i < n->handlen.count; i++) {
+                ASTPropagateConsts(&n->handlen.handlers[i], names, vals, count);
+            }
+            break;
+        case NRESUME:
+            ASTPropagateConsts(&n->resumen.expr, names, vals, count);
+            break;
+        case NATOMIC:
+            ASTPropagateConsts(&n->atomicn.body, names, vals, count);
+            break;
         default: break;
     }
 }
@@ -2667,9 +2729,12 @@ static int CountNodes(Node *node) {
     if (!node) return 0;
     int count = 1;
     switch (node->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             count += CountNodes(node->binop.left);
             count += CountNodes(node->binop.right);
+            break;
+        case NUNOP:
+            count += CountNodes(node->unop.operand);
             break;
         case NVARDECL: case NCONSTDECL:
             count += CountNodes(node->decl.init);
@@ -2786,14 +2851,6 @@ static int CountNodes(Node *node) {
         case NINC: case NDEC:
             count += CountNodes(node->incdec.expr);
             break;
-        case NSWITCH:
-            count += CountNodes(node->sw.expr);
-            for (int i = 0; i < node->sw.casecount; i++) {
-                count += CountNodes(node->sw.casevals[i]);
-                count += CountNodes(node->sw.casebodies[i]);
-            }
-            if (node->sw.defaultbody) count += CountNodes(node->sw.defaultbody);
-            break;
         case NYIELD:
             count += CountNodes(node->yieldstmt.expr);
             break;
@@ -2817,6 +2874,23 @@ static int CountNodes(Node *node) {
                 count += CountNodes(node->match.patterns[i]);
                 count += CountNodes(node->match.bodies[i]);
             }
+            break;
+        case NPERFORM:
+            for (int i = 0; i < node->performn.argcount; i++) {
+                count += CountNodes(node->performn.args[i]);
+            }
+            break;
+        case NHANDLE:
+            count += CountNodes(node->handlen.body);
+            for (int i = 0; i < node->handlen.count; i++) {
+                count += CountNodes(node->handlen.handlers[i]);
+            }
+            break;
+        case NRESUME:
+            count += CountNodes(node->resumen.expr);
+            break;
+        case NATOMIC:
+            count += CountNodes(node->atomicn.body);
             break;
         default: break;
     }
@@ -2865,9 +2939,12 @@ static void InlineCallS(Node **nodeptr, InlineableFn *fns, int count) {
         }
     }
     switch (n->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             InlineCallS(&n->binop.left, fns, count);
             InlineCallS(&n->binop.right, fns, count);
+            break;
+        case NUNOP:
+            InlineCallS(&n->unop.operand, fns, count);
             break;
         case NVARDECL: case NCONSTDECL:
             InlineCallS(&n->decl.init, fns, count);
@@ -2984,14 +3061,6 @@ static void InlineCallS(Node **nodeptr, InlineableFn *fns, int count) {
         case NINC: case NDEC:
             InlineCallS(&n->incdec.expr, fns, count);
             break;
-        case NSWITCH:
-            InlineCallS(&n->sw.expr, fns, count);
-            for (int i = 0; i < n->sw.casecount; i++) {
-                InlineCallS(&n->sw.casevals[i], fns, count);
-                InlineCallS(&n->sw.casebodies[i], fns, count);
-            }
-            if (n->sw.defaultbody) InlineCallS(&n->sw.defaultbody, fns, count);
-            break;
         case NYIELD:
             InlineCallS(&n->yieldstmt.expr, fns, count);
             break;
@@ -3016,8 +3085,47 @@ static void InlineCallS(Node **nodeptr, InlineableFn *fns, int count) {
                 InlineCallS(&n->match.bodies[i], fns, count);
             }
             break;
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                InlineCallS(&n->performn.args[i], fns, count);
+            }
+            break;
+        case NHANDLE:
+            InlineCallS(&n->handlen.body, fns, count);
+            for (int i = 0; i < n->handlen.count; i++) {
+                InlineCallS(&n->handlen.handlers[i], fns, count);
+            }
+            break;
+        case NRESUME:
+            InlineCallS(&n->resumen.expr, fns, count);
+            break;
+        case NATOMIC:
+            InlineCallS(&n->atomicn.body, fns, count);
+            break;
         default: break;
     }
+}
+
+static int ContainsNonInlineable(Node *n) {
+    if (!n) return 0;
+    if (n->type == NFNDECL || n->type == NHANDLE || n->type == NPERFORM || n->type == NRESUME) return 1;
+    if (n->type == NBLOCK || n->type == NPROGRAM) {
+        for (int i = 0; i < n->block.count; i++) {
+            if (ContainsNonInlineable(n->block.stmts[i])) return 1;
+        }
+        return 0;
+    }
+    if (n->type == NRETURN || n->type == NEXPRSTMT) return ContainsNonInlineable(n->single.expr);
+    if (n->type == NBINOP) return ContainsNonInlineable(n->binop.left) || ContainsNonInlineable(n->binop.right);
+    if (n->type == NUNOP) return ContainsNonInlineable(n->unop.operand);
+    if (n->type == NTERNARY) return ContainsNonInlineable(n->ternary.cond) || ContainsNonInlineable(n->ternary.tval) || ContainsNonInlineable(n->ternary.fval);
+    if (n->type == NCALL) {
+        if (ContainsNonInlineable(n->call.callee)) return 1;
+        for (int i = 0; i < n->call.argc; i++) {
+            if (ContainsNonInlineable(n->call.args[i])) return 1;
+        }
+    }
+    return 0;
 }
 
 Node *NodeInlineOpt(Node *n) {
@@ -3031,7 +3139,8 @@ Node *NodeInlineOpt(Node *n) {
             if (stmt && stmt->type == NFNDECL) {
                 int nodes = CountNodes(stmt->fn.body);
                 int recursive = CountReferences(stmt->fn.body, stmt->fn.name) > 0;
-                if (nodes <= 15 && !recursive && !stmt->fn.isgen && !stmt->fn.isasync) {
+                if (nodes <= 15 && !recursive && !stmt->fn.isgen && !stmt->fn.isasync &&
+                    !ContainsNonInlineable(stmt->fn.body)) {
                     if (count >= cap) {
                         cap *= 2;
                         fns = realloc(fns, cap * sizeof(InlineableFn));
@@ -3075,12 +3184,6 @@ Node *NodeInlineOpt(Node *n) {
             n->trycatch.catchblock = NodeInlineOpt(n->trycatch.catchblock);
             if (n->trycatch.finallyblock) n->trycatch.finallyblock = NodeInlineOpt(n->trycatch.finallyblock);
             break;
-        case NSWITCH:
-            for (int i = 0; i < n->sw.casecount; i++) {
-                n->sw.casebodies[i] = NodeInlineOpt(n->sw.casebodies[i]);
-            }
-            if (n->sw.defaultbody) n->sw.defaultbody = NodeInlineOpt(n->sw.defaultbody);
-            break;
         case NMATCH:
             for (int i = 0; i < n->match.count; i++) {
                 n->match.bodies[i] = NodeInlineOpt(n->match.bodies[i]);
@@ -3099,9 +3202,12 @@ static int CountReferences(Node *node, const char *name) {
     }
     int count = 0;
     switch (node->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             count += CountReferences(node->binop.left, name);
             count += CountReferences(node->binop.right, name);
+            break;
+        case NUNOP:
+            count += CountReferences(node->unop.operand, name);
             break;
         case NVARDECL: case NCONSTDECL:
             count += CountReferences(node->decl.init, name);
@@ -3220,14 +3326,6 @@ static int CountReferences(Node *node, const char *name) {
         case NINC: case NDEC:
             count += CountReferences(node->incdec.expr, name);
             break;
-        case NSWITCH:
-            count += CountReferences(node->sw.expr, name);
-            for (int i = 0; i < node->sw.casecount; i++) {
-                count += CountReferences(node->sw.casevals[i], name);
-                count += CountReferences(node->sw.casebodies[i], name);
-            }
-            if (node->sw.defaultbody) count += CountReferences(node->sw.defaultbody, name);
-            break;
         case NYIELD:
             count += CountReferences(node->yieldstmt.expr, name);
             break;
@@ -3295,6 +3393,23 @@ static int CountReferences(Node *node, const char *name) {
         case NCAST:
             count += CountReferences(node->cast.expr, name);
             break;
+        case NPERFORM:
+            for (int i = 0; i < node->performn.argcount; i++) {
+                count += CountReferences(node->performn.args[i], name);
+            }
+            break;
+        case NHANDLE:
+            count += CountReferences(node->handlen.body, name);
+            for (int i = 0; i < node->handlen.count; i++) {
+                count += CountReferences(node->handlen.handlers[i], name);
+            }
+            break;
+        case NRESUME:
+            count += CountReferences(node->resumen.expr, name);
+            break;
+        case NATOMIC:
+            count += CountReferences(node->atomicn.body, name);
+            break;
         default: break;
     }
     return count;
@@ -3316,12 +3431,19 @@ static int HasSideEffects(Node *node) {
         case NDEC:
         case NASSIGN:
         case NTHROW:
+        case NPERFORM:
+        case NHANDLE:
+        case NRESUME:
+        case NATOMIC:
             return 1;
         default:
             break;
     }
-    if (node->type == NBINOP || node->type == NUNOP || node->type == NCOALESCE) {
+    if (node->type == NBINOP || node->type == NCOALESCE) {
         return HasSideEffects(node->binop.left) || HasSideEffects(node->binop.right);
+    }
+    if (node->type == NUNOP) {
+        return HasSideEffects(node->unop.operand);
     }
     if (node->type == NBLOCK || node->type == NPROGRAM) {
         for (int i = 0; i < node->block.count; i++) {
@@ -3374,13 +3496,6 @@ static int HasSideEffects(Node *node) {
         for (int i = 0; i < node->maplit.count; i++) {
             if (HasSideEffects(node->maplit.vals[i])) return 1;
         }
-    }
-    if (node->type == NSWITCH) {
-        if (HasSideEffects(node->sw.expr)) return 1;
-        for (int i = 0; i < node->sw.casecount; i++) {
-            if (HasSideEffects(node->sw.casevals[i]) || HasSideEffects(node->sw.casebodies[i])) return 1;
-        }
-        if (node->sw.defaultbody && HasSideEffects(node->sw.defaultbody)) return 1;
     }
     if (node->type == NTUPLE) {
         for (int i = 0; i < node->tuple.count; i++) {
@@ -3485,12 +3600,6 @@ Node *NodeDceOpt(Node *n) {
             n->trycatch.catchblock = NodeDceOpt(n->trycatch.catchblock);
             if (n->trycatch.finallyblock) n->trycatch.finallyblock = NodeDceOpt(n->trycatch.finallyblock);
             break;
-        case NSWITCH:
-            for (int i = 0; i < n->sw.casecount; i++) {
-                n->sw.casebodies[i] = NodeDceOpt(n->sw.casebodies[i]);
-            }
-            if (n->sw.defaultbody) n->sw.defaultbody = NodeDceOpt(n->sw.defaultbody);
-            break;
         case NMATCH:
             for (int i = 0; i < n->match.count; i++) {
                 n->match.bodies[i] = NodeDceOpt(n->match.bodies[i]);
@@ -3554,8 +3663,10 @@ static int ChecksEscape(Node *node, const char *name) {
         }
     }
     switch (node->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             return ChecksEscape(node->binop.left, name) || ChecksEscape(node->binop.right, name);
+        case NUNOP:
+            return ChecksEscape(node->unop.operand, name);
         case NVARDECL: case NCONSTDECL:
             return ChecksEscape(node->decl.init, name) || ChecksEscape(node->decl.isconst, name);
         case NFNDECL:
@@ -3650,13 +3761,6 @@ static int ChecksEscape(Node *node, const char *name) {
             break;
         case NINC: case NDEC:
             return ChecksEscape(node->incdec.expr, name);
-        case NSWITCH:
-            if (ChecksEscape(node->sw.expr, name)) return 1;
-            for (int i = 0; i < node->sw.casecount; i++) {
-                if (ChecksEscape(node->sw.casevals[i], name) || ChecksEscape(node->sw.casebodies[i], name)) return 1;
-            }
-            if (node->sw.defaultbody && ChecksEscape(node->sw.defaultbody, name)) return 1;
-            break;
         case NYIELD:
             return ChecksEscape(node->yieldstmt.expr, name);
         case NMULTIRETURN:
@@ -3677,6 +3781,21 @@ static int ChecksEscape(Node *node, const char *name) {
                 if (node->match.guards && node->match.guards[i] && ChecksEscape(node->match.guards[i], name)) return 1;
             }
             break;
+        case NPERFORM:
+            for (int i = 0; i < node->performn.argcount; i++) {
+                if (ChecksEscape(node->performn.args[i], name)) return 1;
+            }
+            break;
+        case NHANDLE:
+            if (ChecksEscape(node->handlen.body, name)) return 1;
+            for (int i = 0; i < node->handlen.count; i++) {
+                if (ChecksEscape(node->handlen.handlers[i], name)) return 1;
+            }
+            break;
+        case NRESUME:
+            return ChecksEscape(node->resumen.expr, name);
+        case NATOMIC:
+            return ChecksEscape(node->atomicn.body, name);
         default: break;
     }
     return 0;
@@ -3737,12 +3856,6 @@ static void NodeEscapeAnalysisHelper(Node *n, int in_loop) {
             NodeEscapeAnalysisHelper(n->trycatch.tryblock, in_loop);
             NodeEscapeAnalysisHelper(n->trycatch.catchblock, in_loop);
             if (n->trycatch.finallyblock) NodeEscapeAnalysisHelper(n->trycatch.finallyblock, in_loop);
-            break;
-        case NSWITCH:
-            for (int i = 0; i < n->sw.casecount; i++) {
-                NodeEscapeAnalysisHelper(n->sw.casebodies[i], in_loop);
-            }
-            if (n->sw.defaultbody) NodeEscapeAnalysisHelper(n->sw.defaultbody, in_loop);
             break;
         case NMATCH:
             for (int i = 0; i < n->match.count; i++) {

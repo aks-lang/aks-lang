@@ -117,7 +117,18 @@ struct VMTask {
     int arenatops[MAXFRAMES];
 
     AKSValue effect_handlers[32];
+    int effect_handler_frames[32];
     int effect_handler_count;
+    uint32_t effect_handler_mask;
+    struct {
+        int framecount;
+        int stacktop;
+        int handler_depth;
+        uint32_t saved_mask;
+        int resumed;
+        AKSValue resume_val;
+    } cont_stack[32];
+    int cont_depth;
 };
 
 struct VMChannel {
@@ -178,6 +189,25 @@ typedef struct {
 #define VM_METHOD_CACHE_SIZE 1024
 
 typedef struct {
+    int fnid;
+    int targetoffset;
+    void *libhandle;
+    void (*jitfn)(AKSValue *stack, int *stacktop, AKSValue *locals, void *vm);
+} VMJitLoop;
+
+typedef struct {
+    char *name;
+    void *func;
+} VMRegisteredNative;
+
+typedef struct {
+    int framecount;
+    int stacktop;
+    int handler_depth;
+    AKSValue resume_val;
+} VMContCapture;
+
+typedef struct {
     FnProto *fns[MAXFNS];
     int fncount;
 
@@ -194,14 +224,11 @@ typedef struct {
     int jitcacheenabled;
     const char *pgoprofile;
     const char *pgouse;
-    struct {
-        int fnid;
-        int targetoffset;
-        void *libhandle;
-        void (*jitfn)(AKSValue *stack, int *stacktop, AKSValue *locals, void *vm);
-    } jitloops[128];
+    VMJitLoop *jitloops;
     int jitloopcount;
-    int fncallcounts[4096];
+    int jitloopcap;
+    int *fncallcounts;
+    int fncallcounts_cap;
     int hot_loop_threshold;
     int hot_func_threshold;
 
@@ -221,8 +248,9 @@ typedef struct {
 #define PERMALL    (PERMREAD | PERMWRITE | PERMEXEC | PERMENV | PERMFFI)
 
     // tracking list of all tasks for cleanup
-    VMTask *alltasks[4096];
+    VMTask **alltasks;
     int alltaskscount;
+    int alltaskscap;
 
     // security fields
     uint32_t permissions;
@@ -261,14 +289,13 @@ typedef struct {
     int event_fd; /* Generic POSIX event loop descriptor */
 #endif
 
-    struct {
-        char *name;
-        void *func;
-    } registered_natives[512];
+    VMRegisteredNative *registered_natives;
     int registered_natives_count;
+    int registered_natives_cap;
     AKSValue panic_hook;
-    CompilerStruct structs[512];
+    CompilerStruct *structs;
     int structcount;
+    int structcap;
     int is_ctfe;
     int no_bounds_check;
     int strict_ovf;

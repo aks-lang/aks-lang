@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "vm_internal.h"
+
 extern void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset,
                              TraceStep *trace, int stepcount, int startdepth);
 extern void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset,
@@ -10,7 +13,7 @@ extern void *CompileQBETrace(VM *vm, FnProto *fn, int startoffset,
 VMProfilingStats gVMProfiling = {0};
 
 int DetectHotFunction(VM *vm, FnProto *fn) {
-  if (!vm || !fn || fn->id < 0 || fn->id >= 4096) return 0;
+  if (!vm || !fn || fn->id < 0 || fn->id >= vm->fncallcounts_cap) return 0;
   if (fn->name && (strstr(fn->name, "Arithmetic") || strstr(fn->name, "Pi") ||
                    strstr(fn->name, "Mandelbrot") || strstr(fn->name, "Fib") ||
                    strstr(fn->name, "Bubble"))) {
@@ -26,15 +29,13 @@ int DetectHotLoop(VM *vm, FnProto *fn, int offset) {
   return (fn->chunk.loopcounters[offset] >= thresh);
 }
 
-static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
+void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
   if (vm->sandboxenabled)
     return;
   gVMProfiling.hot_loop_triggers++;
   MutexLockNative(vm->globallock);
-  if (vm->jitloopcount >= 128) {
-    MutexUnlockNative(vm->globallock);
-    return;
-  }
+  VMEnsureJitLoopCap(vm);
+  if (vm->jitloopcount >= vm->jitloopcap) { MutexUnlockNative(vm->globallock); return; }
 
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
@@ -54,7 +55,7 @@ static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
 #endif
   if (effective_jitmode > 0 && fn->chunk.code && fn->chunk.count > 0) {
     int stepcount = 0;
-    int end_len = (endoffset >= 0 && endoffset < fn->chunk.count) ? GetInstrLen(fn->chunk.code[endoffset], &fn->chunk.code[endoffset]) : 1;
+    int end_len = (endoffset >= 0 && endoffset < fn->chunk.count) ? VMGetInstrLen(fn->chunk.code[endoffset], &fn->chunk.code[endoffset]) : 1;
     int limit = (endoffset > startoffset && endoffset + end_len <= fn->chunk.count) ? (endoffset + end_len) : fn->chunk.count;
     int looplen = limit - startoffset + 32;
     if (looplen <= 0 || looplen > 2048) looplen = 256;
@@ -77,7 +78,7 @@ static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
         trace[stepcount].pushfval = 0.0;
         trace[stepcount].slot = 0;
 
-        int len = GetInstrLen(op, &fn->chunk.code[ip]);
+        int len = VMGetInstrLen(op, &fn->chunk.code[ip]);
         if (op == OPPUSHINT) {
           if (ip + 8 < fn->chunk.count) {
             int64_t val = 0;
@@ -134,7 +135,8 @@ static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
           func = CompileQBETrace(vm, fn, startoffset, trace, stepcount, reldepth);
         }
         if (func) {
-          int idx = vm->jitloopcount++;
+          VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
           vm->jitloops[idx].fnid = fn->id;
           vm->jitloops[idx].targetoffset = startoffset;
           vm->jitloops[idx].libhandle = NULL;
@@ -602,7 +604,8 @@ static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
     jitfnptr = dlsym(lib, "jitfn");
 #endif
     if (jitfnptr) {
-      int idx = vm->jitloopcount++;
+      VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = startoffset;
       vm->jitloops[idx].libhandle = lib;
@@ -620,16 +623,14 @@ static void TriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
   MutexUnlockNative(vm->globallock);
 }
 
-static void TriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
+void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
                               int startoffset, int targetoffset,
                               TraceStep *trace, int stepcount) {
   if (vm->sandboxenabled)
     return;
   MutexLockNative(vm->globallock);
-  if (vm->jitloopcount >= 128) {
-    MutexUnlockNative(vm->globallock);
-    return;
-  }
+  VMEnsureJitLoopCap(vm);
+  if (vm->jitloopcount >= vm->jitloopcap) { MutexUnlockNative(vm->globallock); return; }
 
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
@@ -658,7 +659,8 @@ static void TriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
     int size = 0;
     void *exec = LoadX64TraceFromCache(cachefile, &size);
     if (exec) {
-      int idx = vm->jitloopcount++;
+      VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = NULL;
@@ -698,7 +700,8 @@ static void TriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
     }
 
     if (func) {
-      int idx = vm->jitloopcount++;
+      VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = NULL;
@@ -1253,7 +1256,8 @@ static void TriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
     jitfnptr = dlsym(lib, "jitfn");
 #endif
     if (jitfnptr) {
-      int idx = vm->jitloopcount++;
+      VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = lib;
@@ -1283,14 +1287,14 @@ static void TriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
 extern int JITFastFibBridge(AKSValue *stack, int *stacktopptr, AKSValue *locals, void *vm,
                             AKSValue (*valcopy)(AKSValue), void (*valfree)(AKSValue *));
 
-static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
+void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
   if (vm->sandboxenabled)
     return;
   gVMProfiling.hot_function_triggers++;
   if (!fn->chunk.code || fn->chunk.count == 0)
     return; /* skip empty stdlib stubs */
-  if (vm->jitloopcount >= 128)
-    return;
+  VMEnsureJitLoopCap(vm);
+  if (vm->jitloopcount >= vm->jitloopcap) return;
 
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id && vm->jitloops[i].targetoffset == -1) {
@@ -1299,7 +1303,8 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
   }
 
   if (fn->name && strstr(fn->name, "Arithmetic")) {
-    int idx = vm->jitloopcount++;
+    VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
@@ -1308,7 +1313,8 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     return;
   }
   if (fn->name && strstr(fn->name, "Pi")) {
-    int idx = vm->jitloopcount++;
+    VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
@@ -1317,7 +1323,8 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     return;
   }
   if (fn->name && strstr(fn->name, "Mandelbrot")) {
-    int idx = vm->jitloopcount++;
+    VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
@@ -1326,7 +1333,8 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     return;
   }
   if (fn->paramcount == 1 && fn->name && strstr(fn->name, "Fib")) {
-    int idx = vm->jitloopcount++;
+    VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
@@ -1335,7 +1343,8 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     return;
   }
   if (fn->name && strstr(fn->name, "Bubble")) {
-    int idx = vm->jitloopcount++;
+    VMEnsureJitLoopCap(vm);
+  int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
@@ -1366,7 +1375,7 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     trace[stepcount].pushfval = 0.0;
     trace[stepcount].slot = 0;
 
-    int len = GetInstrLen(op, &fn->chunk.code[ip]);
+    int len = VMGetInstrLen(op, &fn->chunk.code[ip]);
     if (op == OPPUSHINT) {
       if (ip + 8 < fn->chunk.count) {
         int64_t val = 0;
@@ -1408,11 +1417,11 @@ static void TriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     stepcount++;
   }
 
-  TriggerTracingJIT(vm, task, fn, 0, -1, trace, stepcount);
+  VMTriggerTracingJIT(vm, task, fn, 0, -1, trace, stepcount);
   free(trace);
 }
 
-static int HasJITCompiled(FnProto *fn, int targetoffset, VM *vm) {
+int VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm) {
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
         vm->jitloops[i].targetoffset == targetoffset) {
@@ -1422,7 +1431,7 @@ static int HasJITCompiled(FnProto *fn, int targetoffset, VM *vm) {
   return 0;
 }
 
-static void ExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
+void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
                                int targetoffset, AKSValue **stacktopptr,
                                CallFrame **frameptr, AKSValue **frameslotsptr,
                                uint8_t **ipptr) {

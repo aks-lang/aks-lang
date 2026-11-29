@@ -71,7 +71,7 @@ typedef struct {
 } Lifetime;
 
 /* Type intern table  -  canonical SType* allocation */
-#define STYPE_INTERN_BUCKETS 256
+#define STYPE_INTERN_BUCKETS 1024
 
 
 #define MAXLOCALS 2048
@@ -134,6 +134,9 @@ typedef struct {
     Local locals[MAXLOCALS];
     Chunk chunk;
     int isasync;
+    int is_simd;
+    int is_adaptive;
+    int sec_flags;
     char rettype[64];
     char paramtypes[32][64];
     void *regcode;
@@ -144,6 +147,7 @@ typedef struct {
     char file_name[256];
     int is_lazy_stub;   /* 1 = fn declared but body not yet compiled */
     int (*fast_handler)(void *vm, void *task, int argc, void *stacktopptr);
+    int (*stdlib_handler)(void *vm, void *task, const char *name, int argc, void *stacktopptr);
     struct Node *defers[64];
     int defer_depths[64];
     int defer_count;
@@ -159,6 +163,7 @@ typedef struct {
     int fc;
     char **interfaces;
     int ic;
+    int is_reflect;
 } CompilerStruct;
 
 typedef struct {
@@ -254,18 +259,24 @@ typedef struct {
     int error_count;
     int isrepl;
     int iseval;
-    MacroDecl macros[512];
+    MacroDecl *macros;
     int macrocount;
-    TemplateDecl templates[512];
+    int macrocap;
+    TemplateDecl *templates;
     int templatecount;
-    CompilerStruct structs[512];
+    int templatecap;
+    CompilerStruct *structs;
     int structcount;
-    CompilerInterface interfaces[512];
+    int structcap;
+    CompilerInterface *interfaces;
     int interfacecount;
-    CompilerEnum enums[512];
+    int interfacecap;
+    CompilerEnum *enums;
     int enumcount;
-    CompilerTypeAlias aliases[512];
+    int enumcap;
+    CompilerTypeAlias *aliases;
     int aliascount;
+    int aliascap;
     
     int loopstarts[128];
     int loopbreaks[128][128];
@@ -414,6 +425,8 @@ void CompilerParallelOptimizeBytecode(Compiler *c);
 int CompLevenshteinDistance(const char *s1, const char *s2);
 const char *CompSuggestFunction(Compiler *c, const char *name);
 const char *CompSuggestLocal(Compiler *c, const char *name);
+const char *CompInferExprType(Compiler *c, struct Node *expr);
+const char *CompCanonicalPrimitiveType(const char *t);
 
 /* Incremental Type Checking & Function Dependency Graph */
 typedef struct FunctionDependency {

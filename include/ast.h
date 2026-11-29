@@ -4,6 +4,13 @@
 
 #include <stdint.h>
 
+/* Security attribute bitmask for fn declarations */
+#define SEC_INTEL_CET     1
+#define SEC_ARM_PAC       2
+#define SEC_ENCLAVE       4
+#define SEC_TPM_SEAL      8
+#define SEC_STACK_PROTECT 16
+
 /* Visibility modifier constants */
 #define VIS_DEFAULT  0  /* unspecified: pub at top-level, private inside module */
 #define VIS_PUB      1  /* visible everywhere */
@@ -31,7 +38,6 @@ typedef enum {
     NCOALESCE, NOPTCHAIN, NRANGE,
     NSPREAD,
     NDESTRUCTARR, NDESTRUCTOBJ,
-    NSWITCH,
     NENUMDECL,
     NYIELD,
     NMULTIRETURN,
@@ -81,6 +87,9 @@ typedef struct Node Node;
 struct Node {
     NType type;
     int line;
+    int col;
+    int end_line;
+    int end_col;
     int isstack;
     int is_static_safe; /* 1 = proven exclusive non-escaping static ownership, bypass refcount & valisinvalidated checks */
     /* static type annotation  -  set by typer_infer(), NULL until then */
@@ -92,6 +101,7 @@ struct Node {
         struct { char *code; } asmstmt;
         struct { Node *expr; int is_mutable; } refnode;
         struct { char *op; Node *left; Node *right; } binop;
+        struct { char *op; Node *operand; } unop;
         struct { char *name; char *tname; Node *init; Node *isconst; int isconstflag; int visibility; } decl;
         struct {
             char  *name; char *ret;
@@ -103,6 +113,11 @@ struct Node {
             Node  *body;
             char **tparams; int tpc; // template/generic parameters
             char  *effect;
+            int    has_effects_spec;
+            int    is_simd;
+            int    is_adaptive;
+            int    is_verified;
+            int    sec_flags;
             Node **requires; int req_count;
             Node **ensures; int ens_count;
             char **lifetimes; int lifetime_count;
@@ -131,6 +146,7 @@ struct Node {
             char **constrainttypes;
             int constraintcount;
             int visibility;  /* VIS_* constant */
+            int is_reflect;
         } strct;
         struct { Node *expr; } incdec;
         struct { Node *tryblock; char *errvar; Node *catchblock; Node *finallyblock; } trycatch;
@@ -141,11 +157,6 @@ struct Node {
         struct { Node *expr; } spread;
         struct { char **names; int count; Node *value; } destructarr;
         struct { char **keys; char **aliases; int count; Node *value; } destructobj;
-        struct {
-            Node *expr;
-            Node **casevals; Node **casebodies; int casecount;
-            Node *defaultbody;
-        } sw;
         struct {
             char *name; char **members; int64_t *values; int count;
             char ***membertypes; int *membertypecounts; int isadt;

@@ -19,6 +19,13 @@ typedef struct {
     char param_types[16][32];
 } ScgFnSig;
 
+typedef struct {
+    char name[64];
+    char fnames[32][64];
+    char ftypes[32][32];
+    int  fc;
+} ScgStructDef;
+
 /* Static codegen context */
 typedef struct SCGCtx {
     Compiler  *comp;
@@ -40,6 +47,10 @@ typedef struct SCGCtx {
     /* Function signature registry for cross-call validation */
     ScgFnSig   fn_sigs[256];
     int        fn_sig_count;
+    ScgStructDef structs[64];
+    int        struct_count;
+    Node      *defer_stack[64];
+    int        defer_count;
     
     /* Loop vectorization metadata */
     int        loop_meta_id;           /* Counter for loop !meta IDs */

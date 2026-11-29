@@ -2,6 +2,7 @@
 #include "aks.h"
 #include "aks_plat.h"
 #include "vm.h"
+#include "vm_internal.h"
 #include "ast.h"
 #include "compiler.h"
 #include "parser.h"
@@ -154,7 +155,8 @@ int AKSRunSourceOneshot(const char *source) {
 
 void AKSRegisterNative(AksVmT *vm, const char *name, AksNativeFn func) {
     VM *aksVM = (VM*)vm;
-    if (aksVM->registered_natives_count < 512) {
+    VMEnsureNativeCap(aksVM);
+    if (aksVM->registered_natives_count < aksVM->registered_natives_cap) {
         char *name_copy = malloc(strlen(name) + 1);
         if (name_copy) {
             strcpy(name_copy, name);
@@ -162,8 +164,6 @@ void AKSRegisterNative(AksVmT *vm, const char *name, AksNativeFn func) {
             aksVM->registered_natives[aksVM->registered_natives_count].func = (void*)func;
             aksVM->registered_natives_count++;
         }
-    } else {
-        fprintf(stderr, "AKSRegisterNative warning: maximum registered natives capacity reached (512). Symbol '%s' not registered.\n", name ? name : "");
     }
 }
 

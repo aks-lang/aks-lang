@@ -643,7 +643,50 @@ static int RuleUnusedVariable(const char *filename, const char *source, FmtToken
     return 0;
 }
 
+// Rule: delimiter-balance (verifies balanced braces, parens, and brackets with exact opening spans)
+static int RuleDelimiterBalance(const char *filename, const char *source, FmtToken *tokens, int count, int *warns) {
+    (void)source;
+    typedef struct { char ch; int line; int col; } LDelim;
+    LDelim stack[512];
+    int depth = 0;
+
+    for (int i = 0; i < count; i++) {
+        FmtTType t = tokens[i].type;
+        if (t == FMT_LPAREN || t == FMT_LBRACE || t == FMT_LBRACKET) {
+            if (depth < 512) {
+                stack[depth].ch = (t == FMT_LPAREN) ? '(' : (t == FMT_LBRACE) ? '{' : '[';
+                stack[depth].line = tokens[i].line;
+                stack[depth].col = tokens[i].col;
+                depth++;
+            }
+        } else if (t == FMT_RPAREN || t == FMT_RBRACE || t == FMT_RBRACKET) {
+            char expected_open = (t == FMT_RPAREN) ? '(' : (t == FMT_RBRACE) ? '{' : '[';
+            char actual_close = (t == FMT_RPAREN) ? ')' : (t == FMT_RBRACE) ? '}' : ']';
+            if (depth == 0) {
+                printf("%s:%d:%d: Warning: [delimiter-balance] Unexpected closing delimiter '%c' with no matching opening delimiter.\n",
+                       filename, tokens[i].line, tokens[i].col, actual_close);
+                (*warns)++;
+            } else if (stack[depth - 1].ch != expected_open) {
+                printf("%s:%d:%d: Warning: [delimiter-balance] Mismatched closing delimiter '%c' (expected closing match for '%c' opened at line %d:%d).\n",
+                       filename, tokens[i].line, tokens[i].col, actual_close, stack[depth - 1].ch, stack[depth - 1].line, stack[depth - 1].col);
+                (*warns)++;
+                depth--;
+            } else {
+                depth--;
+            }
+        }
+    }
+    while (depth > 0) {
+        depth--;
+        printf("%s:%d:%d: Warning: [delimiter-balance] Unclosed delimiter '%c' opened here.\n",
+               filename, stack[depth].line, stack[depth].col, stack[depth].ch);
+        (*warns)++;
+    }
+    return 0;
+}
+
 static LintRule rules_registry[] = {
+    { "delimiter-balance", "Verifies balanced braces, parentheses, and brackets", 1, RuleDelimiterBalance },
     { "indent-style", "Discourages use of tab characters for indentation", 1, RuleIndentStyle },
     { "unused-import", "Warns on unused package imports", 1, RuleUnusedImport },
     { "naming-convention", "Enforces style conventions on identifiers", 1, RuleNamingConvention },

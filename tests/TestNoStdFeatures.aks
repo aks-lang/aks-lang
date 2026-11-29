@@ -1,0 +1,129 @@
+import "NoStdSubmodule.aks";
+
+const TOP_ASSET_DATA = @embedFile("test_asset.bin");
+const TOP_ASSET_SIZE = @embedFileSize("test_asset.bin");
+
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+struct Window {
+    id: u32,
+    bounds: Rect,
+    next: *mut Window,
+    is_open: bool,
+}
+
+fn TestSizedTypes(a: u8, b: u16, c: u32, d: u64): u64 {
+    let mut sum: u64 = (a as u64) + (b as u64) + (c as u64) + d;
+    return sum;
+}
+
+fn TestUnaryAndTernary(flag: bool, num: i32): i32 {
+    let mut res: i32 = 0;
+    if (!flag) {
+        res = -num;
+    } else {
+        res = ~num;
+    }
+    let adjusted: i32 = flag ? (res + 1) : (res - 1);
+    return adjusted;
+}
+
+fn TestStructsPointersAndArrays(): i32 {
+    let mut r = Rect { x: 10, y: 20, w: 100, h: 50 };
+    r.x = r.x + 5;
+    let mut w = Window {
+        id: 1 as u32,
+        bounds: r,
+        next: (0 as *mut Window),
+        is_open: true,
+    };
+    let wptr = &mut w;
+    wptr.bounds.x = wptr.bounds.x + 10;
+
+    let mut raw_val: i32 = 42;
+    let pval: *mut i32 = &mut raw_val;
+    *pval = *pval + 8;
+
+    let mut buf: [u32; 4] = [10, 20, 30, 40];
+    buf[2] = 99 as u32;
+    let nums = [1, 2, 3, 4];
+
+    let c = MakeColor(255 as u8, 128 as u8, 0 as u8);
+    let u16v = AddU16(100 as u16, 200 as u16);
+
+    let mut total: i32 = wptr.bounds.x + (*pval) + (buf[2] as i32) + (nums[1] as i32) + (c.r as i32) + (u16v as i32);
+    return total;
+}
+
+fn TestLoopsAndSwitch(fmt: i32): i32 {
+    let mut acc: i32 = 0;
+    for (let mut i: i32 = 0; i < 6; i++) {
+        if (i == 2) {
+            continue;
+        }
+        if (i == 5) {
+            break;
+        }
+        acc = acc + i;
+    }
+    let fmt_copy: i32 = fmt;
+    switch (fmt_copy) {
+        case 1: {
+            acc = acc + 24;
+        }
+        case 2: {
+            acc = acc + 32;
+        }
+        default: {
+            acc = acc + 0;
+        }
+    }
+    return acc;
+}
+
+fn TestInlineAsm(): i32 {
+    asm {
+        "nop"
+    }
+    __asm__("nop");
+    return 1;
+}
+
+fn TestDefer(early_exit: bool): i32 {
+    let mut val: i32 = 10;
+    defer {
+        val = val + 2;
+        val = val + 3;
+    }
+    if (early_exit) {
+        return val;
+    }
+    val = val * 2;
+    return val;
+}
+
+fn TestAssetEmbed(): u64 {
+    let data_ptr = @embedFile("test_asset.bin");
+    let data_size = @embedFileSize("test_asset.bin");
+    let first_byte: u8 = data_ptr[0];
+    let top_byte: u8 = TOP_ASSET_DATA[1];
+    return data_size + TOP_ASSET_SIZE + (first_byte as u64) + (top_byte as u64);
+}
+
+fn Main(): i32 {
+    let res = TestSizedTypes(1 as u8, 2 as u16, 3 as u32, 4 as u64);
+    let u = TestUnaryAndTernary(false, 42);
+    let s = TestStructsPointersAndArrays();
+    let ls = TestLoopsAndSwitch(2);
+    let ia = TestInlineAsm();
+    let d = TestDefer(true);
+    let sz = TestAssetEmbed();
+    return ((res as i32) + u + s + ls + ia + d + (sz as i32)) * 0;
+}
+
+Main();

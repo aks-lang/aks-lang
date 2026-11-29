@@ -1,0 +1,103 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#ifndef COMPILER_INTERNAL_H
+#define COMPILER_INTERNAL_H
+
+#include "compiler.h"
+#include "ast.h"
+#include "value.h"
+#include "opcode.h"
+#include "parser.h"
+#include "vm.h"
+#include "pkg.h"
+#include "bind.h"
+#include "diagnostic.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <ctype.h>
+
+static inline void CompSafeCopy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+#define COMP_ENSURE_CAP(arr, count, cap, elem_type) do { \
+    if ((count) >= (cap)) { \
+        int _new_cap = ((cap) > 0) ? ((cap) * 2) : 64; \
+        elem_type *_tmp = (elem_type *)realloc((arr), (size_t)_new_cap * sizeof(elem_type)); \
+        if (_tmp) { \
+            memset(_tmp + (cap), 0, (size_t)(_new_cap - (cap)) * sizeof(elem_type)); \
+            (arr) = _tmp; \
+            (cap) = _new_cap; \
+        } \
+    } \
+} while (0)
+
+/* Core compiler helpers (src/compiler.c) */
+void CompError(Compiler *c, int line, const char *msg);
+void CompWarning(Compiler *c, int line, const char *msg);
+int  CompAddLocal(Compiler *c, const char *name, int isconst);
+int  CompResolveLocal(Compiler *c, const char *name);
+int  CompResolveGlobal(Compiler *c, const char *name, int line);
+FnProto *CompNewFn(Compiler *c, const char *name);
+void CompEmitExpr(Compiler *c, Node *n);
+void CompEmitNode(Compiler *c, Node *n);
+void CompSubstituteVarWithConst(Node *node, const char *varname, Node *valnode);
+void CompPreregisterFns(Compiler *c, Node *n);
+void CompPreregisterTypes(Compiler *c, Node *n);
+void CompCopyProtoMeta(FnProto *dst, const FnProto *src);
+void CompAppendNs(char *dst, size_t cap, const char *sub);
+
+/* Module loader & incremental cache (src/module_loader.c) */
+char *CompReadFile(const char *path);
+int   CompIsCHeaderPath(const char *path);
+char *CompLoadImportSource(const Node *import_node, const char *finalpath);
+char *CompResolveImportSource(Compiler *c, const Node *import_node, char *out_finalpath, size_t out_sz);
+void  CompRegisterSymbol(Compiler *c, const char *name, int visibility, const char *source_file, const char *ns);
+void  CompCheckSymbolVisibility(Compiler *c, const char *name, int line);
+char *CompMangleName(Compiler *c, const char *name);
+void  CompRegisterUseAlias(Compiler *c, const char *alias, const char *target, int visibility, const char *source_file);
+void  CompRegisterAliasHelper(Compiler *c, const char *alias, const char *target, int visibility, const char *source_file);
+void  CompPreregisterAllUses(Compiler *c, Node *n);
+void  CompRegisterUseNode(Compiler *c, Node *n);
+const char *CompResolveAlias(Compiler *c, const char *name);
+void  CompLoadLazyModule(Compiler *c, const char *filepath);
+Module *CompilerFindModule(Compiler *c, const char *name);
+Module *CompilerAddModule(Compiler *c, const char *name, const char *path, Node *ast);
+
+/* Compile-time evaluation & specialization (src/ctfe.c) */
+Node *CompValToNode(AKSValue val, int line);
+void  CompRunCTFE(Compiler *c, Node *expr, int line);
+void  CompASTSpecialize(Compiler *c, Node *program, Node *n);
+
+/* Expression type inference & compatibility (src/inferexpr.c) */
+const char *CompInferExprType(Compiler *c, Node *expr);
+const char *CompCanonicalPrimitiveType(const char *t);
+int  CompIsNonPrimitiveType(const char *type);
+void CompMangleTypeName(const char *type, char *dest, size_t destsize);
+int  CompParseRefParts(const char *typename, char *basetype, char *varname, char *condstr);
+void CompEmitRefCheck(Compiler *c, const char *typename, int line, Node *valnode);
+const char *CompResolveType(Compiler *c, const char *typename);
+int  CompTypeNameMatches(const char *t1, const char *t2);
+int  CompTypesCompatible(Compiler *c, const char *expected, const char *actual);
+void CompAppendUnionDetails(char *buf, size_t bufsize, const char *expected);
+void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode);
+void CompGetNodeStr(Node *n, char *buf, size_t bufsize);
+const char *CompGetPayLoadType(Compiler *c, const char *type);
+char *CompReplAceTypeParam(const char *src, const char *param, const char *arg);
+int  ChunkEmitJump(Chunk *ch, uint8_t op, int line);
+void ChunkPatchJump(Chunk *ch, int offset);
+
+/* Borrow checker (src/borrowcheck.c) */
+int  CompIsCopyTypeName(const char *typename);
+void CompCheckBorrows(Compiler *c, Node *n, Node *root);
+void CompResetBorrowState(void);
+
+/* Bytecode optimizer (src/bytecode_opt.c) */
+void CompOptBytecode(Chunk *ch);
+
+#endif

@@ -416,8 +416,10 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
                           AKSValue **stacktopptr);
 int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
                           AKSValue **stacktopptr);
-int ExecuteStdlibOsNet(VM *vm, VMTask *task, const char *name, int argc,
-                       AKSValue **stacktopptr);
+int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc,
+                    AKSValue **stacktopptr);
+int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
+                     AKSValue **stacktopptr);
 
 /* Runtime AddressSanitizer & ThreadSanitizer hooks (src/vm_sanitizer.c) */
 extern volatile int gAksAsanActive;

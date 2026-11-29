@@ -79,7 +79,11 @@ typedef enum {
     OPASM,
     OP_STATIC_RELEASE,
     OPISERR,
-    OPUNWRAP
+    OPUNWRAP,
+    OP_EFFECT_PUSH,
+    OP_EFFECT_POP,
+    OP_EFFECT_PERFORM,
+    OP_EFFECT_RESUME
 } OpCode;
 
 #endif // Opcodeh

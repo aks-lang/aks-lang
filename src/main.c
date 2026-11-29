@@ -32,9 +32,10 @@
 #include "staticcodegen.h"
 #include "wasmcodegen.h"
 #include "nostdcodegen.h"
+#include "spirvcodegen.h"
 #include "bench.h"
 #include "direct_linker.h"
-#include "mlircodegen.inc.c"
+#include "mlircodegen.h"
 #include "version.h"
 
 #include <time.h>
@@ -3099,6 +3100,45 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: WASM codegen failed for '%s'\n", srcfile);
                 return 1;
             }
+        } else if (strcmp(command, "compile-spirv") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "Usage: %s compile-spirv <file.aks> [-o output.spv.asm]\n", argv[0]);
+                return 1;
+            }
+            const char *srcfile = argv[2];
+            const char *outfile = "output.spv.asm";
+            for (int i = 3; i < argc; i++) {
+                if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+                    outfile = argv[i + 1];
+                    i++;
+                } else if (argv[i][0] != '-') {
+                    outfile = argv[i];
+                }
+            }
+            char *rawsource = ReadFileToStr(srcfile);
+            if (!rawsource) {
+                fprintf(stderr, "Error: Could not read '%s'\n", srcfile);
+                return 1;
+            }
+            int parseError = 0;
+            Node *ast = Parse(rawsource, &parseError);
+            free(rawsource);
+            if (parseError || !ast) {
+                if (ast) NodeFree(ast);
+                fprintf(stderr, "Error: Parse failed for '%s'\n", srcfile);
+                return 1;
+            }
+            Compiler *sc = CompNew();
+            int ok = SpirvCodeGenEmit(sc, ast, outfile);
+            NodeFree(ast);
+            CompFree(sc);
+            if (ok) {
+                printf("[spirv] SPIR-V compute shader emitted to: %s\n", outfile);
+                return 0;
+            } else {
+                fprintf(stderr, "Error: SPIR-V codegen failed for '%s'\n", srcfile);
+                return 1;
+            }
         } else if (strcmp(command, "repl") == 0) {
             RunRepl();
             return 0;
@@ -3346,6 +3386,7 @@ int main(int argc, char **argv) {
                 return 1;
             }
             Compiler *sc = CompNew();
+            strncpy(sc->currentfilepath, srcfile, sizeof(sc->currentfilepath)-1);
             int ok = EmitNoStdCModule(sc, ast, outfile);
             NodeFree(ast);
             CompFree(sc);

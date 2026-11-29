@@ -1,20 +1,508 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
-// Freestanding no_std bare-metal and firmware C code generator.
+// Freestanding no_std bare-metal and firmware C code generator with full AST parity.
 #include "nostdcodegen.h"
+#include "compiler.h"
+#include "parser.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+typedef struct VarTypeEntry {
+    char name[64];
+    char type[64];
+} VarTypeEntry;
+
+typedef struct EmbedAsset {
+    char path[260];
+    char symbol_name[64];
+    size_t size;
+    uint8_t *data;
+} EmbedAsset;
+
+typedef struct StructTypeEntry {
+    char name[64];
+    char fnames[32][64];
+    char ftypes[32][64];
+    int  fc;
+} StructTypeEntry;
+
+typedef struct FnSigEntry {
+    char name[64];
+    char ret_type[64];
+} FnSigEntry;
 
 typedef struct NoStdCtx {
     Compiler *comp;
     FILE     *out;
     int       had_error;
     int       indent;
+    VarTypeEntry vars[512];
+    int          var_count;
+    Node        *defer_stack[64];
+    int          defer_count;
+    int          loop_defer_stack[32];
+    int          loop_depth;
+    EmbedAsset   embeds[128];
+    int          embed_count;
+    char         base_dir[512];
+    StructTypeEntry structs[128];
+    int          struct_count;
+    FnSigEntry   fns[256];
+    int          fn_count;
+    char         current_ret_type[64];
 } NoStdCtx;
 
 static void WriteIndent(NoStdCtx *ctx) {
     for (int i = 0; i < ctx->indent; i++) {
         fputs("    ", ctx->out);
+    }
+}
+
+/* Parse "[ElemType; N]" fixed-size array syntax. Returns 1 if fixed array, 0 otherwise. */
+static int ParseFixedArrayType(const char *tname, char *elem_buf, size_t elem_cap, char *len_buf, size_t len_cap) {
+    if (!tname) return 0;
+    while (*tname == ' ') tname++;
+    if (tname[0] != '[') return 0;
+    const char *semi = strchr(tname + 1, ';');
+    const char *rbrk = strrchr(tname + 1, ']');
+    if (!semi || !rbrk || semi >= rbrk) return 0;
+
+    size_t elen = (size_t)(semi - (tname + 1));
+    while (elen > 0 && (tname[1] == ' ')) { tname++; elen--; }
+    const char *estart = tname + 1;
+    while (elen > 0 && estart[elen - 1] == ' ') elen--;
+    if (elen >= elem_cap) elen = elem_cap - 1;
+    memcpy(elem_buf, estart, elen);
+    elem_buf[elen] = '\0';
+
+    const char *lstart = semi + 1;
+    while (*lstart == ' ') lstart++;
+    size_t llen = (size_t)(rbrk - lstart);
+    while (llen > 0 && lstart[llen - 1] == ' ') llen--;
+    if (llen >= len_cap) llen = len_cap - 1;
+    memcpy(len_buf, lstart, llen);
+    len_buf[llen] = '\0';
+    return len_buf[0] != '\0';
+}
+
+static const char *MapAksTypeToC(const char *tname, char *buf, size_t buflen) {
+    if (!tname || !tname[0]) return "int64_t";
+    while (*tname == ' ') tname++;
+
+    // Primitives
+    if (strcmp(tname, "u8") == 0) return "uint8_t";
+    if (strcmp(tname, "u16") == 0) return "uint16_t";
+    if (strcmp(tname, "u32") == 0) return "uint32_t";
+    if (strcmp(tname, "u64") == 0) return "uint64_t";
+    if (strcmp(tname, "usize") == 0) return "uintptr_t";
+    if (strcmp(tname, "i8") == 0) return "int8_t";
+    if (strcmp(tname, "i16") == 0) return "int16_t";
+    if (strcmp(tname, "i32") == 0) return "int32_t";
+    if (strcmp(tname, "i64") == 0 || strcmp(tname, "int") == 0) return "int64_t";
+    if (strcmp(tname, "isize") == 0) return "intptr_t";
+    if (strcmp(tname, "bool") == 0) return "int";
+    if (strcmp(tname, "void") == 0) return "void";
+    if (strcmp(tname, "float") == 0 || strcmp(tname, "f32") == 0) return "float";
+    if (strcmp(tname, "double") == 0 || strcmp(tname, "f64") == 0) return "double";
+    if (strcmp(tname, "str") == 0 || strcmp(tname, "string") == 0) return "const char*";
+
+    // Slice / array syntax -> pointer when passed by type name: []T, [T], or [T; N]
+    if (tname[0] == '[') {
+        char elem_aks[128], len_aks[64], inner_c[128];
+        if (ParseFixedArrayType(tname, elem_aks, sizeof(elem_aks), len_aks, sizeof(len_aks))) {
+            const char *c_base = MapAksTypeToC(elem_aks, inner_c, sizeof(inner_c));
+            snprintf(buf, buflen, "%s*", c_base);
+            return buf;
+        }
+        const char *estart = (tname[1] == ']') ? (tname + 2) : (tname + 1);
+        while (*estart == ' ') estart++;
+        char tmp_elem[128];
+        strncpy(tmp_elem, estart, sizeof(tmp_elem) - 1);
+        tmp_elem[sizeof(tmp_elem) - 1] = '\0';
+        size_t tl = strlen(tmp_elem);
+        if (tl > 0 && tmp_elem[tl - 1] == ']') tmp_elem[tl - 1] = '\0';
+        const char *c_base = MapAksTypeToC(tmp_elem, inner_c, sizeof(inner_c));
+        snprintf(buf, buflen, "%s*", c_base);
+        return buf;
+    }
+
+    // Pointers: *mut T, *const T, *T, &mut T, &T
+    if (tname[0] == '*' || tname[0] == '&') {
+        const char *inner = tname + 1;
+        while (*inner == ' ') inner++;
+        int is_const = 0;
+        if (strncmp(inner, "const", 5) == 0 && (inner[5] == ' ' || inner[5] == '\0')) {
+            is_const = 1;
+            inner += 5;
+            while (*inner == ' ') inner++;
+        } else if (strncmp(inner, "mut", 3) == 0 && (inner[3] == ' ' || inner[3] == '\0')) {
+            inner += 3;
+            while (*inner == ' ') inner++;
+        }
+        char inner_c[128];
+        const char *c_base = MapAksTypeToC(inner, inner_c, sizeof(inner_c));
+        if (is_const) {
+            snprintf(buf, buflen, "const %s*", c_base);
+        } else {
+            snprintf(buf, buflen, "%s*", c_base);
+        }
+        return buf;
+    }
+
+    return tname;
+}
+
+static void AddVarType(NoStdCtx *ctx, const char *name, const char *type) {
+    if (!name || ctx->var_count >= 512) return;
+    for (int i = ctx->var_count - 1; i >= 0; i--) {
+        if (strcmp(ctx->vars[i].name, name) == 0) {
+            strncpy(ctx->vars[i].type, type ? type : "int64_t", 63);
+            ctx->vars[i].type[63] = '\0';
+            return;
+        }
+    }
+    strncpy(ctx->vars[ctx->var_count].name, name, 63);
+    ctx->vars[ctx->var_count].name[63] = '\0';
+    strncpy(ctx->vars[ctx->var_count].type, type ? type : "int64_t", 63);
+    ctx->vars[ctx->var_count].type[63] = '\0';
+    ctx->var_count++;
+}
+
+static const char *GetVarType(NoStdCtx *ctx, const char *name) {
+    if (!name) return NULL;
+    for (int i = ctx->var_count - 1; i >= 0; i--) {
+        if (strcmp(ctx->vars[i].name, name) == 0) {
+            return ctx->vars[i].type;
+        }
+    }
+    return NULL;
+}
+
+static const StructTypeEntry *FindStructEntry(NoStdCtx *ctx, const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < ctx->struct_count; i++) {
+        if (strcmp(ctx->structs[i].name, name) == 0) return &ctx->structs[i];
+    }
+    return NULL;
+}
+
+static int IsStructType(NoStdCtx *ctx, const char *name) {
+    return FindStructEntry(ctx, name) != NULL;
+}
+
+static const char *GetFnRetType(NoStdCtx *ctx, const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < ctx->fn_count; i++) {
+        if (strcmp(ctx->fns[i].name, name) == 0) return ctx->fns[i].ret_type;
+    }
+    return NULL;
+}
+
+static void StripPtrDerefType(const char *t, char *out, size_t outcap) {
+    if (!t || !t[0]) { strncpy(out, "int64_t", outcap - 1); out[outcap - 1] = '\0'; return; }
+    strncpy(out, t, outcap - 1);
+    out[outcap - 1] = '\0';
+    size_t len = strlen(out);
+    while (len > 0 && out[len - 1] == ' ') out[--len] = '\0';
+    if (len > 0 && out[len - 1] == '*') {
+        out[--len] = '\0';
+        while (len > 0 && out[len - 1] == ' ') out[--len] = '\0';
+        /* Strip leading 'const ' if no pointer remains */
+        if (strchr(out, '*') == NULL && strncmp(out, "const ", 6) == 0) {
+            memmove(out, out + 6, strlen(out + 6) + 1);
+        }
+    }
+}
+
+static void ExtractBaseStructName(const char *t, char *out, size_t outcap) {
+    if (!t || !t[0]) { out[0] = '\0'; return; }
+    while (*t == ' ') t++;
+    if (strncmp(t, "const ", 6) == 0) t += 6;
+    if (strncmp(t, "struct ", 7) == 0) t += 7;
+    while (*t == ' ') t++;
+    strncpy(out, t, outcap - 1);
+    out[outcap - 1] = '\0';
+    size_t len = strlen(out);
+    while (len > 0 && (out[len - 1] == '*' || out[len - 1] == ' ')) out[--len] = '\0';
+}
+
+static const char *InferExprType(NoStdCtx *ctx, Node *expr, char *buf, size_t buflen) {
+    if (!expr) return NULL;
+    switch (expr->type) {
+    case NINT:
+        strncpy(buf, "int64_t", buflen - 1); buf[buflen - 1] = '\0';
+        return buf;
+    case NFLOAT:
+        strncpy(buf, "double", buflen - 1); buf[buflen - 1] = '\0';
+        return buf;
+    case NBOOL:
+        strncpy(buf, "int", buflen - 1); buf[buflen - 1] = '\0';
+        return buf;
+    case NSTR:
+        strncpy(buf, "int64_t", buflen - 1); buf[buflen - 1] = '\0';
+        return buf;
+    case NSTRUCTINIT:
+        if (expr->structinit.typename) {
+            strncpy(buf, expr->structinit.typename, buflen - 1); buf[buflen - 1] = '\0';
+            return buf;
+        }
+        return NULL;
+    case NCALL:
+        if (expr->call.callee && expr->call.callee->type == NIDENT && expr->call.callee->decl.name) {
+            const char *fn = expr->call.callee->decl.name;
+            if (strcmp(fn, "@embedFile") == 0 || strcmp(fn, "embed_file") == 0 || strcmp(fn, "EmbedFile") == 0) {
+                strncpy(buf, "const uint8_t*", buflen - 1); buf[buflen - 1] = '\0';
+                return buf;
+            }
+            if (strcmp(fn, "@embedFileSize") == 0 || strcmp(fn, "embed_file_size") == 0 || strcmp(fn, "EmbedFileSize") == 0) {
+                strncpy(buf, "uint64_t", buflen - 1); buf[buflen - 1] = '\0';
+                return buf;
+            }
+            const char *rt = GetFnRetType(ctx, fn);
+            if (rt) {
+                strncpy(buf, rt, buflen - 1); buf[buflen - 1] = '\0';
+                return buf;
+            }
+        }
+        return NULL;
+    case NIDENT:
+        if (expr->decl.name) {
+            const char *vt = GetVarType(ctx, expr->decl.name);
+            if (vt) { strncpy(buf, vt, buflen - 1); buf[buflen - 1] = '\0'; return buf; }
+        }
+        return NULL;
+    case NCAST:
+        if (expr->cast.targettype) {
+            char tmp[128];
+            const char *ct = MapAksTypeToC(expr->cast.targettype, tmp, sizeof(tmp));
+            strncpy(buf, ct, buflen - 1); buf[buflen - 1] = '\0';
+            return buf;
+        }
+        return NULL;
+    case NREF:
+    case NMUTREF: {
+        char inner[128];
+        const char *it = InferExprType(ctx, expr->refnode.expr, inner, sizeof(inner));
+        snprintf(buf, buflen, "%s*", it ? it : "int64_t");
+        return buf;
+    }
+    case NUNOP:
+        if (expr->unop.op && strcmp(expr->unop.op, "!") == 0) {
+            strncpy(buf, "int", buflen - 1); buf[buflen - 1] = '\0';
+            return buf;
+        }
+        if (expr->unop.op && strcmp(expr->unop.op, "*") == 0) {
+            char inner[128];
+            const char *it = InferExprType(ctx, expr->unop.operand, inner, sizeof(inner));
+            StripPtrDerefType(it, buf, buflen);
+            return buf;
+        }
+        return InferExprType(ctx, expr->unop.operand, buf, buflen);
+    case NINDEX: {
+        char arrt[128];
+        const char *at = InferExprType(ctx, expr->index.arr, arrt, sizeof(arrt));
+        if (at && strchr(at, '*') != NULL) {
+            StripPtrDerefType(at, buf, buflen);
+            return buf;
+        }
+        return NULL;
+    }
+    case NMEMBER: {
+        char objt[128], sname[64];
+        const char *ot = InferExprType(ctx, expr->member.obj, objt, sizeof(objt));
+        if (ot && expr->member.field) {
+            ExtractBaseStructName(ot, sname, sizeof(sname));
+            const StructTypeEntry *st = FindStructEntry(ctx, sname);
+            if (st) {
+                for (int i = 0; i < st->fc; i++) {
+                    if (strcmp(st->fnames[i], expr->member.field) == 0) {
+                        strncpy(buf, st->ftypes[i], buflen - 1); buf[buflen - 1] = '\0';
+                        return buf;
+                    }
+                }
+            }
+        }
+        return NULL;
+    }
+    case NARRLIT: {
+        char etype[128];
+        const char *et = (expr->arrlit.count > 0) ? InferExprType(ctx, expr->arrlit.elems[0], etype, sizeof(etype)) : "int64_t";
+        snprintf(buf, buflen, "%s*", et ? et : "int64_t");
+        return buf;
+    }
+    case NTERNARY:
+        return InferExprType(ctx, expr->ternary.tval, buf, buflen);
+    case NBINOP:
+        if (expr->binop.op && (!strcmp(expr->binop.op, "==") || !strcmp(expr->binop.op, "!=") ||
+            !strcmp(expr->binop.op, "<") || !strcmp(expr->binop.op, ">") ||
+            !strcmp(expr->binop.op, "<=") || !strcmp(expr->binop.op, ">=") ||
+            !strcmp(expr->binop.op, "&&") || !strcmp(expr->binop.op, "||"))) {
+            strncpy(buf, "int", buflen - 1); buf[buflen - 1] = '\0';
+            return buf;
+        }
+        return InferExprType(ctx, expr->binop.left, buf, buflen);
+    default: {
+        const char *akst = CompInferExprType(NULL, expr);
+        if (akst && strcmp(akst, "any") != 0 && strcmp(akst, "unknown") != 0) {
+            char tmp[128];
+            const char *ct = MapAksTypeToC(akst, tmp, sizeof(tmp));
+            strncpy(buf, ct, buflen - 1);
+            buf[buflen - 1] = '\0';
+            return buf;
+        }
+        return NULL;
+    }
+    }
+}
+
+static int StmtEndsWithReturn(Node *stmt) {
+    if (!stmt) return 0;
+    if (stmt->type == NRETURN) return 1;
+    if (stmt->type == NBLOCK || stmt->type == NPROGRAM) {
+        if (stmt->block.count > 0) {
+            return StmtEndsWithReturn(stmt->block.stmts[stmt->block.count - 1]);
+        }
+    }
+    return 0;
+}
+
+static int IsPointerExpr(NoStdCtx *ctx, Node *expr) {
+    if (!expr) return 0;
+    if (expr->type == NREF || expr->type == NMUTREF) return 1;
+    char tbuf[128];
+    const char *t = InferExprType(ctx, expr, tbuf, sizeof(tbuf));
+    if (t && strchr(t, '*') != NULL) return 1;
+    return 0;
+}
+
+static int RegisterEmbedAsset(NoStdCtx *ctx, const char *path) {
+    if (!path || !path[0]) return -1;
+    for (int i = 0; i < ctx->embed_count; i++) {
+        if (strcmp(ctx->embeds[i].path, path) == 0) return i;
+    }
+    if (ctx->embed_count >= 128) return -1;
+    int idx = ctx->embed_count++;
+    strncpy(ctx->embeds[idx].path, path, 259);
+    ctx->embeds[idx].path[259] = '\0';
+    snprintf(ctx->embeds[idx].symbol_name, 63, "s_embed_asset_%d", idx);
+
+    char fullpath[512];
+    if (ctx->base_dir[0] && path[0] != '/' && path[0] != '\\' && (strlen(path) < 2 || path[1] != ':')) {
+        snprintf(fullpath, sizeof(fullpath), "%s/%s", ctx->base_dir, path);
+    } else {
+        strncpy(fullpath, path, sizeof(fullpath) - 1);
+        fullpath[sizeof(fullpath) - 1] = '\0';
+    }
+    FILE *f = fopen(fullpath, "rb");
+    if (!f) {
+        f = fopen(path, "rb");
+    }
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz > 0) {
+            ctx->embeds[idx].size = (size_t)sz;
+            ctx->embeds[idx].data = (uint8_t*)malloc(sz);
+            if (ctx->embeds[idx].data) {
+                fread(ctx->embeds[idx].data, 1, sz, f);
+            }
+        }
+        fclose(f);
+    } else {
+        fprintf(stderr, "nostdcodegen error: could not open embedded asset '%s'\n", path);
+        ctx->had_error = 1;
+        ctx->embeds[idx].size = 0;
+        ctx->embeds[idx].data = NULL;
+    }
+    return idx;
+}
+
+static void PreScanEmbeds(NoStdCtx *ctx, Node *node) {
+    if (!node) return;
+    switch (node->type) {
+    case NCALL: {
+        const char *fnname = (node->call.callee && node->call.callee->type == NIDENT) ? node->call.callee->decl.name : "";
+        if ((strcmp(fnname, "@embedFile") == 0 || strcmp(fnname, "embed_file") == 0 || strcmp(fnname, "EmbedFile") == 0 ||
+             strcmp(fnname, "@embedFileSize") == 0 || strcmp(fnname, "embed_file_size") == 0 || strcmp(fnname, "EmbedFileSize") == 0) &&
+            node->call.argc >= 1 && node->call.args[0] && node->call.args[0]->type == NSTR) {
+            RegisterEmbedAsset(ctx, node->call.args[0]->sval);
+        }
+        for (int i = 0; i < node->call.argc; i++) PreScanEmbeds(ctx, node->call.args[i]);
+        break;
+    }
+    case NBINOP:
+        PreScanEmbeds(ctx, node->binop.left);
+        PreScanEmbeds(ctx, node->binop.right);
+        break;
+    case NUNOP:
+        PreScanEmbeds(ctx, node->unop.operand);
+        break;
+    case NREF:
+    case NMUTREF:
+        PreScanEmbeds(ctx, node->refnode.expr);
+        break;
+    case NVARDECL:
+    case NCONSTDECL:
+        PreScanEmbeds(ctx, node->decl.init);
+        break;
+    case NASSIGN:
+        PreScanEmbeds(ctx, node->assign.target);
+        PreScanEmbeds(ctx, node->assign.value);
+        break;
+    case NEXPRSTMT:
+    case NRETURN:
+    case NDEFER:
+    case NERRDEFER:
+    case NUNSAFE:
+    case NMODULE:
+        PreScanEmbeds(ctx, node->single.expr);
+        break;
+    case NIF:
+        PreScanEmbeds(ctx, node->ifn.cond);
+        PreScanEmbeds(ctx, node->ifn.then);
+        PreScanEmbeds(ctx, node->ifn.els);
+        break;
+    case NTERNARY:
+        PreScanEmbeds(ctx, node->ternary.cond);
+        PreScanEmbeds(ctx, node->ternary.tval);
+        PreScanEmbeds(ctx, node->ternary.fval);
+        break;
+    case NWHILE:
+        PreScanEmbeds(ctx, node->whilen.cond);
+        PreScanEmbeds(ctx, node->whilen.body);
+        break;
+    case NFOR:
+        PreScanEmbeds(ctx, node->forn.init);
+        PreScanEmbeds(ctx, node->forn.cond);
+        PreScanEmbeds(ctx, node->forn.post);
+        PreScanEmbeds(ctx, node->forn.body);
+        break;
+    case NARRLIT:
+        for (int i = 0; i < node->arrlit.count; i++) PreScanEmbeds(ctx, node->arrlit.elems[i]);
+        break;
+    case NBLOCK:
+    case NPROGRAM:
+        for (int i = 0; i < node->block.count; i++) PreScanEmbeds(ctx, node->block.stmts[i]);
+        break;
+    case NFNDECL:
+        PreScanEmbeds(ctx, node->fn.body);
+        break;
+    case NCAST:
+        PreScanEmbeds(ctx, node->cast.expr);
+        break;
+    case NINDEX:
+        PreScanEmbeds(ctx, node->index.arr);
+        PreScanEmbeds(ctx, node->index.idx);
+        break;
+    case NMEMBER:
+        PreScanEmbeds(ctx, node->member.obj);
+        break;
+    case NSTRUCTINIT:
+        for (int i = 0; i < node->structinit.fc; i++) PreScanEmbeds(ctx, node->structinit.fvals[i]);
+        break;
+    default:
+        break;
     }
 }
 
@@ -33,9 +521,27 @@ static void EmitNoStdExpr(NoStdCtx *ctx, Node *node) {
     case NBOOL:
         fprintf(ctx->out, "%d", node->ival ? 1 : 0);
         break;
+    case NNULL:
+        fprintf(ctx->out, "0");
+        break;
     case NIDENT:
         fprintf(ctx->out, "%s", node->decl.name ? node->decl.name : "v");
         break;
+    case NSTR: {
+        fprintf(ctx->out, "((int64_t)(uintptr_t)\"");
+        if (node->sval) {
+            for (const char *p = node->sval; *p; p++) {
+                if (*p == '"') fputs("\\\"", ctx->out);
+                else if (*p == '\\') fputs("\\\\", ctx->out);
+                else if (*p == '\n') fputs("\\n", ctx->out);
+                else if (*p == '\r') fputs("\\r", ctx->out);
+                else if (*p == '\t') fputs("\\t", ctx->out);
+                else fputc(*p, ctx->out);
+            }
+        }
+        fprintf(ctx->out, "\")");
+        break;
+    }
     case NBINOP:
         fprintf(ctx->out, "(");
         EmitNoStdExpr(ctx, node->binop.left);
@@ -43,9 +549,107 @@ static void EmitNoStdExpr(NoStdCtx *ctx, Node *node) {
         EmitNoStdExpr(ctx, node->binop.right);
         fprintf(ctx->out, ")");
         break;
+    case NUNOP: {
+        const char *op = node->unop.op ? node->unop.op : "";
+        fprintf(ctx->out, "(%s(", op);
+        EmitNoStdExpr(ctx, node->unop.operand);
+        fprintf(ctx->out, "))");
+        break;
+    }
+    case NINC:
+        fprintf(ctx->out, "((");
+        EmitNoStdExpr(ctx, node->incdec.expr);
+        fprintf(ctx->out, ")++)");
+        break;
+    case NDEC:
+        fprintf(ctx->out, "((");
+        EmitNoStdExpr(ctx, node->incdec.expr);
+        fprintf(ctx->out, ")--)");
+        break;
+    case NTERNARY:
+        fprintf(ctx->out, "((");
+        EmitNoStdExpr(ctx, node->ternary.cond);
+        fprintf(ctx->out, ") ? (");
+        EmitNoStdExpr(ctx, node->ternary.tval);
+        fprintf(ctx->out, ") : (");
+        EmitNoStdExpr(ctx, node->ternary.fval);
+        fprintf(ctx->out, "))");
+        break;
+    case NARRLIT: {
+        char elem_buf[128];
+        const char *etype = "int64_t";
+        if (node->arrlit.count > 0) {
+            const char *inferred = InferExprType(ctx, node->arrlit.elems[0], elem_buf, sizeof(elem_buf));
+            if (inferred) etype = inferred;
+        }
+        fprintf(ctx->out, "((%s[]){", etype);
+        for (int i = 0; i < node->arrlit.count; i++) {
+            if (i > 0) fprintf(ctx->out, ", ");
+            EmitNoStdExpr(ctx, node->arrlit.elems[i]);
+        }
+        if (node->arrlit.count == 0) fprintf(ctx->out, "0");
+        fprintf(ctx->out, "})");
+        break;
+    }
+    case NCAST: {
+        char type_buf[128], src_buf[128];
+        const char *ctype = MapAksTypeToC(node->cast.targettype, type_buf, sizeof(type_buf));
+        const char *srct = InferExprType(ctx, node->cast.expr, src_buf, sizeof(src_buf));
+        int dst_is_ptr = (strchr(ctype, '*') != NULL);
+        int src_is_ptr = (srct && strchr(srct, '*') != NULL);
+        if ((dst_is_ptr && !src_is_ptr) || (!dst_is_ptr && src_is_ptr && strcmp(ctype, "uintptr_t") != 0 && strcmp(ctype, "intptr_t") != 0)) {
+            fprintf(ctx->out, "((%s)(uintptr_t)(", ctype);
+        } else {
+            fprintf(ctx->out, "((%s)(", ctype);
+        }
+        EmitNoStdExpr(ctx, node->cast.expr);
+        fprintf(ctx->out, "))");
+        break;
+    }
+    case NINDEX:
+        fprintf(ctx->out, "(");
+        EmitNoStdExpr(ctx, node->index.arr);
+        fprintf(ctx->out, ")[");
+        EmitNoStdExpr(ctx, node->index.idx);
+        fprintf(ctx->out, "]");
+        break;
+    case NMEMBER:
+        fprintf(ctx->out, "(");
+        EmitNoStdExpr(ctx, node->member.obj);
+        if (IsPointerExpr(ctx, node->member.obj)) {
+            fprintf(ctx->out, ")->%s", node->member.field ? node->member.field : "f");
+        } else {
+            fprintf(ctx->out, ").%s", node->member.field ? node->member.field : "f");
+        }
+        break;
+    case NSTRUCTINIT: {
+        fprintf(ctx->out, "((struct %s){", node->structinit.typename ? node->structinit.typename : "");
+        for (int i = 0; i < node->structinit.fc; i++) {
+            if (i > 0) fprintf(ctx->out, ", ");
+            fprintf(ctx->out, ".%s = ", node->structinit.fnames[i]);
+            EmitNoStdExpr(ctx, node->structinit.fvals[i]);
+        }
+        fprintf(ctx->out, "})");
+        break;
+    }
+    case NREF:
+    case NMUTREF:
+        fprintf(ctx->out, "(&(");
+        EmitNoStdExpr(ctx, node->refnode.expr);
+        fprintf(ctx->out, "))");
+        break;
     case NCALL: {
         const char *fnname = (node->call.callee && node->call.callee->type == NIDENT) ? node->call.callee->decl.name : "";
-        if (strcmp(fnname, "MmioRead8") == 0 && node->call.argc >= 1) {
+        if ((strcmp(fnname, "@embedFile") == 0 || strcmp(fnname, "embed_file") == 0 || strcmp(fnname, "EmbedFile") == 0) && node->call.argc >= 1) {
+            const char *fpath = (node->call.args[0] && node->call.args[0]->type == NSTR) ? node->call.args[0]->sval : "";
+            int asset_idx = RegisterEmbedAsset(ctx, fpath);
+            fprintf(ctx->out, "s_embed_asset_%d", asset_idx >= 0 ? asset_idx : 0);
+        } else if ((strcmp(fnname, "@embedFileSize") == 0 || strcmp(fnname, "embed_file_size") == 0 || strcmp(fnname, "EmbedFileSize") == 0) && node->call.argc >= 1) {
+            const char *fpath = (node->call.args[0] && node->call.args[0]->type == NSTR) ? node->call.args[0]->sval : "";
+            int asset_idx = RegisterEmbedAsset(ctx, fpath);
+            size_t sz = (asset_idx >= 0 && asset_idx < ctx->embed_count) ? ctx->embeds[asset_idx].size : 0;
+            fprintf(ctx->out, "%lluULL", (unsigned long long)sz);
+        } else if (strcmp(fnname, "MmioRead8") == 0 && node->call.argc >= 1) {
             fprintf(ctx->out, "MMIO8(");
             EmitNoStdExpr(ctx, node->call.args[0]);
             fprintf(ctx->out, ")");
@@ -190,13 +794,91 @@ static void EmitNoStdExpr(NoStdCtx *ctx, Node *node) {
         break;
     }
     case NASSIGN:
-        if (node->assign.target && node->assign.target->type == NIDENT) {
-            fprintf(ctx->out, "%s = ", node->assign.target->decl.name);
-        }
+        EmitNoStdExpr(ctx, node->assign.target);
+        fprintf(ctx->out, " = ");
         EmitNoStdExpr(ctx, node->assign.value);
         break;
     default:
         break;
+    }
+}
+
+static void EmitNoStdDefersRange(NoStdCtx *ctx, int top_idx, int bottom_idx) {
+    for (int di = top_idx; di >= bottom_idx; di--) {
+        Node *d = ctx->defer_stack[di];
+        if (!d) continue;
+        if (d->type == NBLOCK || d->type == NPROGRAM) {
+            WriteIndent(ctx);
+            fprintf(ctx->out, "{\n");
+            ctx->indent++;
+            EmitNoStdStmt(ctx, d);
+            ctx->indent--;
+            WriteIndent(ctx);
+            fprintf(ctx->out, "}\n");
+        } else {
+            EmitNoStdStmt(ctx, d);
+        }
+    }
+}
+
+static void EmitNoStdVarDeclCore(NoStdCtx *ctx, Node *node, int is_const) {
+    char elem_aks[128], len_aks[64], type_buf[128], infer_buf[128];
+    const char *vname = node->decl.name ? node->decl.name : "temp";
+    const char *tname = node->decl.tname;
+
+    if (tname && ParseFixedArrayType(tname, elem_aks, sizeof(elem_aks), len_aks, sizeof(len_aks))) {
+        const char *ebase = MapAksTypeToC(elem_aks, type_buf, sizeof(type_buf));
+        char ptr_type[128];
+        snprintf(ptr_type, sizeof(ptr_type), "%s*", ebase);
+        AddVarType(ctx, vname, ptr_type);
+        fprintf(ctx->out, "%s%s %s[%s]", is_const ? "const " : "", ebase, vname, len_aks);
+        if (node->decl.init && node->decl.init->type == NARRLIT) {
+            fprintf(ctx->out, " = {");
+            for (int i = 0; i < node->decl.init->arrlit.count; i++) {
+                if (i > 0) fprintf(ctx->out, ", ");
+                EmitNoStdExpr(ctx, node->decl.init->arrlit.elems[i]);
+            }
+            if (node->decl.init->arrlit.count == 0) fprintf(ctx->out, "0");
+            fprintf(ctx->out, "}");
+        } else if (node->decl.init) {
+            fprintf(ctx->out, " = ");
+            EmitNoStdExpr(ctx, node->decl.init);
+        }
+        return;
+    }
+
+    if ((!tname || !tname[0]) && node->decl.init && node->decl.init->type == NARRLIT) {
+        const char *ebase = "int64_t";
+        if (node->decl.init->arrlit.count > 0) {
+            const char *inf = InferExprType(ctx, node->decl.init->arrlit.elems[0], infer_buf, sizeof(infer_buf));
+            if (inf) ebase = inf;
+        }
+        char ptr_type[128];
+        snprintf(ptr_type, sizeof(ptr_type), "%s*", ebase);
+        AddVarType(ctx, vname, ptr_type);
+        fprintf(ctx->out, "%s%s %s[] = {", is_const ? "const " : "", ebase, vname);
+        for (int i = 0; i < node->decl.init->arrlit.count; i++) {
+            if (i > 0) fprintf(ctx->out, ", ");
+            EmitNoStdExpr(ctx, node->decl.init->arrlit.elems[i]);
+        }
+        if (node->decl.init->arrlit.count == 0) fprintf(ctx->out, "0");
+        fprintf(ctx->out, "}");
+        return;
+    }
+
+    if (!tname || !tname[0]) {
+        tname = InferExprType(ctx, node->decl.init, infer_buf, sizeof(infer_buf));
+    }
+    const char *ctype = MapAksTypeToC(tname, type_buf, sizeof(type_buf));
+    AddVarType(ctx, vname, ctype);
+    if (is_const && strncmp(ctype, "const ", 6) != 0) {
+        fprintf(ctx->out, "const %s %s", ctype, vname);
+    } else {
+        fprintf(ctx->out, "%s %s", ctype, vname);
+    }
+    if (node->decl.init) {
+        fprintf(ctx->out, " = ");
+        EmitNoStdExpr(ctx, node->decl.init);
     }
 }
 
@@ -206,14 +888,16 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
     case NVARDECL:
     case NCONSTDECL:
         WriteIndent(ctx);
-        fprintf(ctx->out, "int64_t %s", node->decl.name ? node->decl.name : "temp");
-        if (node->decl.init) {
-            fprintf(ctx->out, " = ");
-            EmitNoStdExpr(ctx, node->decl.init);
-        }
+        EmitNoStdVarDeclCore(ctx, node, node->type == NCONSTDECL);
         fprintf(ctx->out, ";\n");
+        if (node->decl.name && strncmp(node->decl.name, "mut_", 4) == 0) {
+            WriteIndent(ctx);
+            fprintf(ctx->out, "(void)%s;\n", node->decl.name);
+        }
         break;
     case NASSIGN:
+    case NINC:
+    case NDEC:
         WriteIndent(ctx);
         EmitNoStdExpr(ctx, node);
         fprintf(ctx->out, ";\n");
@@ -225,17 +909,83 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
             fprintf(ctx->out, ";\n");
         }
         break;
+    case NASM:
+        WriteIndent(ctx);
+        if (node->asmstmt.code) {
+            fprintf(ctx->out, "__asm__ __volatile__(\"");
+            for (const char *p = node->asmstmt.code; *p; p++) {
+                if (*p == '"') fputs("\\\"", ctx->out);
+                else if (*p == '\\') fputs("\\\\", ctx->out);
+                else if (*p == '\n') fputs("\\n\\t", ctx->out);
+                else if (*p == '\r') continue;
+                else fputc(*p, ctx->out);
+            }
+            fprintf(ctx->out, "\" : : : \"memory\");\n");
+        }
+        break;
+    case NUNSAFE:
+        if (node->single.expr) EmitNoStdStmt(ctx, node->single.expr);
+        break;
+    case NDEFER:
+    case NERRDEFER:
+        if (ctx->defer_count < 64 && node->single.expr) {
+            ctx->defer_stack[ctx->defer_count++] = node->single.expr;
+        }
+        break;
+    case NBREAK:
+        if (ctx->loop_depth > 0 && ctx->defer_count > ctx->loop_defer_stack[ctx->loop_depth - 1]) {
+            EmitNoStdDefersRange(ctx, ctx->defer_count - 1, ctx->loop_defer_stack[ctx->loop_depth - 1]);
+        }
+        WriteIndent(ctx);
+        fprintf(ctx->out, "break;\n");
+        break;
+    case NCONTINUE:
+        if (ctx->loop_depth > 0 && ctx->defer_count > ctx->loop_defer_stack[ctx->loop_depth - 1]) {
+            EmitNoStdDefersRange(ctx, ctx->defer_count - 1, ctx->loop_defer_stack[ctx->loop_depth - 1]);
+        }
+        WriteIndent(ctx);
+        fprintf(ctx->out, "continue;\n");
+        break;
     case NRETURN:
         WriteIndent(ctx);
-        fprintf(ctx->out, "return");
-        if (node->single.expr) {
-            fprintf(ctx->out, " ");
-            EmitNoStdExpr(ctx, node->single.expr);
-        } else if (node->binop.left) {
-            fprintf(ctx->out, " ");
-            EmitNoStdExpr(ctx, node->binop.left);
+        if (ctx->defer_count > 0) {
+            Node *val_node = node->single.expr ? node->single.expr : node->binop.left;
+            const char *rt = ctx->current_ret_type[0] ? ctx->current_ret_type : "int64_t";
+            fprintf(ctx->out, "{\n");
+            ctx->indent++;
+            if (val_node && strcmp(rt, "void") != 0) {
+                WriteIndent(ctx);
+                fprintf(ctx->out, "%s __ret_tmp = ", rt);
+                EmitNoStdExpr(ctx, val_node);
+                fprintf(ctx->out, ";\n");
+                EmitNoStdDefersRange(ctx, ctx->defer_count - 1, 0);
+                WriteIndent(ctx);
+                fprintf(ctx->out, "return __ret_tmp;\n");
+            } else {
+                EmitNoStdDefersRange(ctx, ctx->defer_count - 1, 0);
+                WriteIndent(ctx);
+                if (strcmp(rt, "void") == 0) {
+                    fprintf(ctx->out, "return;\n");
+                } else if (IsStructType(ctx, rt)) {
+                    fprintf(ctx->out, "return (%s){0};\n", rt);
+                } else {
+                    fprintf(ctx->out, "return 0;\n");
+                }
+            }
+            ctx->indent--;
+            WriteIndent(ctx);
+            fprintf(ctx->out, "}\n");
+        } else {
+            fprintf(ctx->out, "return");
+            if (node->single.expr) {
+                fprintf(ctx->out, " ");
+                EmitNoStdExpr(ctx, node->single.expr);
+            } else if (node->binop.left) {
+                fprintf(ctx->out, " ");
+                EmitNoStdExpr(ctx, node->binop.left);
+            }
+            fprintf(ctx->out, ";\n");
         }
-        fprintf(ctx->out, ";\n");
         break;
     case NIF:
         WriteIndent(ctx);
@@ -255,13 +1005,94 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
         WriteIndent(ctx);
         fprintf(ctx->out, "}\n");
         break;
+    case NMATCH: {
+        /* switch/match: use C switch for integer literal patterns, else if-chain for others */
+        int all_int = 1;
+        int has_default = 0;
+        int default_idx = -1;
+        for (int i = 0; i < node->match.count; i++) {
+            Node *pat = node->match.patterns[i];
+            if (!pat) { all_int = 0; break; }
+            if (pat->type == NIDENT && pat->sval && strcmp(pat->sval, "_") == 0) {
+                has_default = 1; default_idx = i;
+                continue;
+            }
+            if (pat->type != NINT && pat->type != NFLOAT) {
+                all_int = 0;
+            }
+        }
+        if (all_int) {
+            WriteIndent(ctx);
+            fprintf(ctx->out, "switch ((int64_t)(");
+            EmitNoStdExpr(ctx, node->match.expr);
+            fprintf(ctx->out, ")) {\n");
+            for (int i = 0; i < node->match.count; i++) {
+                Node *pat = node->match.patterns[i];
+                if (!pat) continue;
+                if (pat->type == NIDENT && pat->sval && strcmp(pat->sval, "_") == 0) continue;
+                WriteIndent(ctx);
+                fprintf(ctx->out, "case ");
+                EmitNoStdExpr(ctx, pat);
+                fprintf(ctx->out, ": {\n");
+                ctx->indent++;
+                if (node->match.bodies && node->match.bodies[i])
+                    EmitNoStdStmt(ctx, node->match.bodies[i]);
+                WriteIndent(ctx);
+                fprintf(ctx->out, "break;\n");
+                ctx->indent--;
+                WriteIndent(ctx);
+                fprintf(ctx->out, "}\n");
+            }
+            if (has_default && default_idx >= 0) {
+                WriteIndent(ctx);
+                fprintf(ctx->out, "default: {\n");
+                ctx->indent++;
+                if (node->match.bodies && node->match.bodies[default_idx])
+                    EmitNoStdStmt(ctx, node->match.bodies[default_idx]);
+                WriteIndent(ctx);
+                fprintf(ctx->out, "break;\n");
+                ctx->indent--;
+                WriteIndent(ctx);
+                fprintf(ctx->out, "}\n");
+            }
+            WriteIndent(ctx);
+            fprintf(ctx->out, "}\n");
+        } else {
+            /* Emit as if-else chain */
+            for (int i = 0; i < node->match.count; i++) {
+                Node *pat = node->match.patterns[i];
+                if (!pat) continue;
+                if (pat->type == NIDENT && pat->sval && strcmp(pat->sval, "_") == 0) {
+                    WriteIndent(ctx);
+                    fprintf(ctx->out, "{\n");
+                } else {
+                    WriteIndent(ctx);
+                    if (i > 0) fprintf(ctx->out, "else if (");
+                    else fprintf(ctx->out, "if (");
+                    EmitNoStdExpr(ctx, node->match.expr);
+                    fprintf(ctx->out, " == ");
+                    EmitNoStdExpr(ctx, pat);
+                    fprintf(ctx->out, ") {\n");
+                }
+                ctx->indent++;
+                if (node->match.bodies && node->match.bodies[i])
+                    EmitNoStdStmt(ctx, node->match.bodies[i]);
+                ctx->indent--;
+                WriteIndent(ctx);
+                fprintf(ctx->out, "}\n");
+            }
+        }
+        break;
+    }
     case NWHILE:
         WriteIndent(ctx);
         fprintf(ctx->out, "while (");
         EmitNoStdExpr(ctx, node->whilen.cond);
         fprintf(ctx->out, ") {\n");
         ctx->indent++;
+        if (ctx->loop_depth < 32) ctx->loop_defer_stack[ctx->loop_depth++] = ctx->defer_count;
         EmitNoStdStmt(ctx, node->whilen.body);
+        if (ctx->loop_depth > 0) ctx->loop_depth--;
         ctx->indent--;
         WriteIndent(ctx);
         fprintf(ctx->out, "}\n");
@@ -269,9 +1100,12 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
     case NFOR:
         WriteIndent(ctx);
         fprintf(ctx->out, "for (");
-        if (node->forn.init && node->forn.init->type == NVARDECL) {
-            fprintf(ctx->out, "int64_t %s = ", node->forn.init->decl.name);
-            EmitNoStdExpr(ctx, node->forn.init->decl.init);
+        if (node->forn.init) {
+            if (node->forn.init->type == NVARDECL || node->forn.init->type == NCONSTDECL) {
+                EmitNoStdVarDeclCore(ctx, node->forn.init, node->forn.init->type == NCONSTDECL);
+            } else {
+                EmitNoStdExpr(ctx, node->forn.init);
+            }
         }
         fprintf(ctx->out, "; ");
         if (node->forn.cond) EmitNoStdExpr(ctx, node->forn.cond);
@@ -279,34 +1113,243 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
         if (node->forn.post) EmitNoStdExpr(ctx, node->forn.post);
         fprintf(ctx->out, ") {\n");
         ctx->indent++;
+        if (ctx->loop_depth < 32) ctx->loop_defer_stack[ctx->loop_depth++] = ctx->defer_count;
         EmitNoStdStmt(ctx, node->forn.body);
+        if (ctx->loop_depth > 0) ctx->loop_depth--;
         ctx->indent--;
         WriteIndent(ctx);
         fprintf(ctx->out, "}\n");
         break;
     case NBLOCK:
-    case NPROGRAM:
+    case NPROGRAM: {
+        int saved_defers = ctx->defer_count;
+        int saved_vars = ctx->var_count;
         for (int i = 0; i < node->block.count; i++) {
             EmitNoStdStmt(ctx, node->block.stmts[i]);
         }
+        if (ctx->defer_count > saved_defers) {
+            EmitNoStdDefersRange(ctx, ctx->defer_count - 1, saved_defers);
+        }
+        ctx->defer_count = saved_defers;
+        ctx->var_count = saved_vars;
         break;
-    case NFNDECL:
-        fprintf(ctx->out, "\nint64_t %s(", node->fn.name ? node->fn.name : "unnamed");
+    }
+    case NFNDECL: {
+        char ret_buf[128];
+        const char *ret_type = MapAksTypeToC(node->fn.ret, ret_buf, sizeof(ret_buf));
+        strncpy(ctx->current_ret_type, ret_type, sizeof(ctx->current_ret_type) - 1);
+        ctx->current_ret_type[sizeof(ctx->current_ret_type) - 1] = '\0';
+        if (node->fn.sec_flags & SEC_INTEL_CET) {
+            fprintf(ctx->out, "\n#if defined(__GNUC__) || defined(__clang__)\n__attribute__((cf_check))\n#endif");
+        }
+        if (node->fn.sec_flags & SEC_ARM_PAC) {
+            fprintf(ctx->out, "\n#if defined(__aarch64__)\n__attribute__((target(\"branch-protection=pac-ret\")))\n#endif");
+        }
+        if (node->fn.sec_flags & (SEC_STACK_PROTECT | SEC_ENCLAVE)) {
+            fprintf(ctx->out, "\n#if defined(__GNUC__) || defined(__clang__)\n__attribute__((stack_protect))\n#endif");
+        }
+        if (node->fn.is_simd) {
+            fprintf(ctx->out, "\n/* @simd auto-vectorized kernel */");
+        }
+        fprintf(ctx->out, "\n%s %s(", ret_type, node->fn.name ? node->fn.name : "unnamed");
         for (int i = 0; i < node->fn.pc; i++) {
             if (i > 0) fprintf(ctx->out, ", ");
-            fprintf(ctx->out, "int64_t %s", node->fn.pnames[i]);
+            char param_buf[128];
+            const char *ptype = "int64_t";
+            if (node->fn.ptypes && node->fn.ptypes[i]) {
+                ptype = MapAksTypeToC(node->fn.ptypes[i], param_buf, sizeof(param_buf));
+            }
+            AddVarType(ctx, node->fn.pnames[i], ptype);
+            fprintf(ctx->out, "%s %s", ptype, node->fn.pnames[i]);
         }
         fprintf(ctx->out, ") {\n");
         ctx->indent++;
+        ctx->defer_count = 0;
+        ctx->loop_depth = 0;
         if (node->fn.body) EmitNoStdStmt(ctx, node->fn.body);
-        WriteIndent(ctx);
-        fprintf(ctx->out, "return 0;\n");
+        if (strcmp(ret_type, "void") != 0) {
+            if (!StmtEndsWithReturn(node->fn.body)) {
+                WriteIndent(ctx);
+                if (IsStructType(ctx, ret_type)) {
+                    fprintf(ctx->out, "return (%s){0};\n", ret_type);
+                } else {
+                    fprintf(ctx->out, "return 0;\n");
+                }
+            }
+        }
         ctx->indent--;
         fprintf(ctx->out, "}\n");
+        break;
+    }
+    case NSTRUCTDECL:
+    case NENUMDECL:
         break;
     default:
         break;
     }
+}
+
+typedef struct AstCollector {
+    Node **nodes;
+    int    count;
+    int    capacity;
+    char   visited_files[128][512];
+    int    visited_count;
+    Node  *imported_asts[128];
+    int    imported_count;
+    int    had_error;
+} AstCollector;
+
+static void NormalizePath(char *p) {
+    if (!p) return;
+    for (char *q = p; *q; q++) {
+        if (*q == '\\') *q = '/';
+    }
+    /* Collapse '.' and '..' segments in-place */
+    char out[512];
+    char *segs[64];
+    int nseg = 0;
+    int abs_leading = (p[0] == '/');
+    char tmp[512];
+    strncpy(tmp, p, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    char *cur = tmp;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        char *next = cur;
+        while (*next && *next != '/') next++;
+        if (*next) *next++ = '\0';
+        if (strcmp(cur, ".") == 0) {
+            /* skip */
+        } else if (strcmp(cur, "..") == 0) {
+            if (nseg > 0 && strcmp(segs[nseg - 1], "..") != 0 &&
+                !(strlen(segs[nseg - 1]) == 2 && segs[nseg - 1][1] == ':')) {
+                nseg--;
+            } else if (!abs_leading) {
+                segs[nseg++] = cur;
+            }
+        } else if (nseg < 64) {
+            segs[nseg++] = cur;
+        }
+        cur = next;
+    }
+    size_t pos = 0;
+    if (abs_leading && pos < sizeof(out) - 1) out[pos++] = '/';
+    for (int i = 0; i < nseg; i++) {
+        if (i > 0 && pos < sizeof(out) - 1) out[pos++] = '/';
+        size_t sl = strlen(segs[i]);
+        if (pos + sl >= sizeof(out)) sl = sizeof(out) - pos - 1;
+        memcpy(out + pos, segs[i], sl);
+        pos += sl;
+    }
+    out[pos] = '\0';
+    if (pos == 0) strncpy(out, abs_leading ? "/" : ".", sizeof(out));
+    strncpy(p, out, 511);
+    p[511] = '\0';
+}
+
+static char *ReadFileContent(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return NULL; }
+    char *buf = (char*)malloc(sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    fread(buf, 1, sz, f);
+    buf[sz] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void CollectAst(AstCollector *col, Node *node, const char *cur_file_dir) {
+    if (!node) return;
+    if (node->type == NPROGRAM || node->type == NBLOCK) {
+        for (int i = 0; i < node->block.count; i++) {
+            Node *s = node->block.stmts[i];
+            if (s && s->type == NIMPORT && s->single.var) {
+                char resolved[512];
+                if (cur_file_dir && cur_file_dir[0] && s->single.var[0] != '/' && s->single.var[0] != '\\' &&
+                    (strlen(s->single.var) < 2 || s->single.var[1] != ':')) {
+                    snprintf(resolved, sizeof(resolved), "%s/%s", cur_file_dir, s->single.var);
+                } else {
+                    strncpy(resolved, s->single.var, sizeof(resolved)-1);
+                    resolved[sizeof(resolved)-1] = '\0';
+                }
+                NormalizePath(resolved);
+
+                int already_visited = 0;
+                for (int v = 0; v < col->visited_count; v++) {
+                    if (strcmp(col->visited_files[v], resolved) == 0) {
+                        already_visited = 1;
+                        break;
+                    }
+                }
+                if (!already_visited && col->visited_count < 128) {
+                    strncpy(col->visited_files[col->visited_count++], resolved, 511);
+                    char *sub_src = ReadFileContent(resolved);
+                    if (!sub_src) {
+                        fprintf(stderr, "nostdcodegen error: could not open imported module '%s'\n", resolved);
+                        col->had_error = 1;
+                    } else {
+                        char sub_dir[512] = "";
+                        char *last_slash = strrchr(resolved, '/');
+                        if (last_slash) {
+                            size_t dlen = (size_t)(last_slash - resolved);
+                            if (dlen < sizeof(sub_dir)) {
+                                strncpy(sub_dir, resolved, dlen);
+                                sub_dir[dlen] = '\0';
+                            }
+                        }
+                        int parse_err = 0;
+                        Node *sub_ast = Parse(sub_src, &parse_err);
+                        free(sub_src);
+                        if (!sub_ast || parse_err) {
+                            fprintf(stderr, "nostdcodegen error: syntax error in imported module '%s'\n", resolved);
+                            if (sub_ast) NodeFree(sub_ast);
+                            col->had_error = 1;
+                        } else {
+                            CollectAst(col, sub_ast, sub_dir);
+                            if (col->imported_count < 128) {
+                                col->imported_asts[col->imported_count++] = sub_ast;
+                            }
+                        }
+                    }
+                }
+            } else if (s && s->type == NMODULE && s->single.expr) {
+                CollectAst(col, s->single.expr, cur_file_dir);
+            } else if (s) {
+                if (col->count >= col->capacity) {
+                    col->capacity = col->capacity ? col->capacity * 2 : 64;
+                    col->nodes = (Node**)realloc(col->nodes, col->capacity * sizeof(Node*));
+                }
+                col->nodes[col->count++] = s;
+            }
+        }
+    } else {
+        if (col->count >= col->capacity) {
+            col->capacity = col->capacity ? col->capacity * 2 : 64;
+            col->nodes = (Node**)realloc(col->nodes, col->capacity * sizeof(Node*));
+        }
+        col->nodes[col->count++] = node;
+    }
+}
+
+static int IsNoStdCompileTimeConst(Node *n) {
+    if (!n) return 1;
+    if (n->type == NINT || n->type == NFLOAT || n->type == NBOOL || n->type == NSTR || n->type == NNULL) return 1;
+    if (n->type == NUNOP) return IsNoStdCompileTimeConst(n->unop.operand);
+    if (n->type == NCAST) return IsNoStdCompileTimeConst(n->cast.expr);
+    if (n->type == NCALL && n->call.callee && n->call.callee->type == NIDENT && n->call.callee->decl.name) {
+        const char *fn = n->call.callee->decl.name;
+        if (!strcmp(fn, "@embedFile") || !strcmp(fn, "embed_file") || !strcmp(fn, "EmbedFile") ||
+            !strcmp(fn, "@embedFileSize") || !strcmp(fn, "embed_file_size") || !strcmp(fn, "EmbedFileSize")) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
@@ -318,6 +1361,66 @@ int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     ctx.comp = comp;
     ctx.out = f;
     ctx.indent = 0;
+
+    AstCollector col;
+    memset(&col, 0, sizeof(col));
+
+    if (comp && comp->currentfilepath[0]) {
+        char path_copy[512];
+        strncpy(path_copy, comp->currentfilepath, sizeof(path_copy)-1);
+        path_copy[sizeof(path_copy)-1] = '\0';
+        NormalizePath(path_copy);
+        if (col.visited_count < 128) {
+            strncpy(col.visited_files[col.visited_count++], path_copy, 511);
+        }
+        char *last_slash = strrchr(path_copy, '/');
+        if (last_slash) {
+            size_t dlen = (size_t)(last_slash - path_copy);
+            if (dlen < sizeof(ctx.base_dir)) {
+                strncpy(ctx.base_dir, path_copy, dlen);
+                ctx.base_dir[dlen] = '\0';
+            }
+        }
+    }
+
+    /* Collect all AST statements, resolving any multi-file imports */
+    CollectAst(&col, ast_root, ctx.base_dir);
+    if (col.had_error) ctx.had_error = 1;
+
+    /* Pre-scan all nodes to register static embedded assets */
+    for (int i = 0; i < col.count; i++) {
+        PreScanEmbeds(&ctx, col.nodes[i]);
+    }
+
+    /* Pre-populate struct types (+ field types) and function signatures */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NSTRUCTDECL && n->strct.name) {
+            if (ctx.struct_count < 128) {
+                StructTypeEntry *se = &ctx.structs[ctx.struct_count++];
+                strncpy(se->name, n->strct.name, 63);
+                se->fc = 0;
+                for (int fi = 0; fi < n->strct.fc && fi < 32; fi++) {
+                    char ftype_buf[128];
+                    const char *fctype = "int64_t";
+                    if (n->strct.ftypes && n->strct.ftypes[fi]) {
+                        fctype = MapAksTypeToC(n->strct.ftypes[fi], ftype_buf, sizeof(ftype_buf));
+                    }
+                    strncpy(se->fnames[se->fc], n->strct.fnames[fi] ? n->strct.fnames[fi] : "f", 63);
+                    strncpy(se->ftypes[se->fc], fctype, 63);
+                    se->fc++;
+                }
+            }
+        } else if (n && n->type == NFNDECL && n->fn.name) {
+            if (ctx.fn_count < 256) {
+                char ret_buf[128];
+                const char *rt = MapAksTypeToC(n->fn.ret, ret_buf, sizeof(ret_buf));
+                strncpy(ctx.fns[ctx.fn_count].name, n->fn.name, 63);
+                strncpy(ctx.fns[ctx.fn_count].ret_type, rt, 63);
+                ctx.fn_count++;
+            }
+        }
+    }
 
     /* Freestanding header definitions */
     fprintf(f, "/* Freestanding bare metal and microcontroller firmware generated by AKS */\n");
@@ -471,47 +1574,136 @@ int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     fprintf(f, "} multiboot2_header = { 0xE85250D6, 0, 24, -(0xE85250D6 + 0 + 24), 0, 0, 8 };\n");
     fprintf(f, "#endif\n\n");
 
-    /* Forward declarations for functions */
-    if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
-        for (int i = 0; i < ast_root->block.count; i++) {
-            Node *n = ast_root->block.stmts[i];
-            if (n && n->type == NFNDECL && n->fn.name) {
-                fprintf(f, "int64_t %s(", n->fn.name);
-                for (int p = 0; p < n->fn.pc; p++) {
-                    if (p > 0) fprintf(f, ", ");
-                    fprintf(f, "int64_t %s", n->fn.pnames[p]);
-                }
-                fprintf(f, ");\n");
+    /* Static Embedded Assets */
+    for (int i = 0; i < ctx.embed_count; i++) {
+        fprintf(f, "static const uint8_t %s[%llu] = {\n", ctx.embeds[i].symbol_name, (unsigned long long)(ctx.embeds[i].size > 0 ? ctx.embeds[i].size : 1));
+        if (ctx.embeds[i].data && ctx.embeds[i].size > 0) {
+            for (size_t b = 0; b < ctx.embeds[i].size; b++) {
+                if (b % 16 == 0) fprintf(f, "    ");
+                fprintf(f, "0x%02x, ", ctx.embeds[i].data[b]);
+                if (b % 16 == 15 || b + 1 == ctx.embeds[i].size) fprintf(f, "\n");
             }
+        } else {
+            fprintf(f, "    0x00\n");
+        }
+        fprintf(f, "};\n\n");
+    }
+
+    /* Emit enum declarations */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NENUMDECL && n->enumdecl.name) {
+            fprintf(f, "typedef enum %s {\n", n->enumdecl.name);
+            for (int mi = 0; mi < n->enumdecl.count; mi++) {
+                fprintf(f, "    %s_%s", n->enumdecl.name, n->enumdecl.members[mi]);
+                if (n->enumdecl.values) {
+                    fprintf(f, " = %lld", (long long)n->enumdecl.values[mi]);
+                }
+                fprintf(f, "%s\n", (mi + 1 < n->enumdecl.count) ? "," : "");
+            }
+            fprintf(f, "} %s;\n\n", n->enumdecl.name);
+        }
+    }
+
+    /* Forward typedefs for all structs (supports mutual/self pointers) */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NSTRUCTDECL && n->strct.name) {
+            fprintf(f, "typedef struct %s %s;\n", n->strct.name, n->strct.name);
+        }
+    }
+    if (ctx.struct_count > 0) fprintf(f, "\n");
+
+    /* Emit full struct definitions */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NSTRUCTDECL && n->strct.name) {
+            fprintf(f, "struct %s {\n", n->strct.name);
+            for (int fi = 0; fi < n->strct.fc; fi++) {
+                char elem_aks[128], len_aks[64], ftype_buf[128];
+                if (n->strct.ftypes && n->strct.ftypes[fi] &&
+                    ParseFixedArrayType(n->strct.ftypes[fi], elem_aks, sizeof(elem_aks), len_aks, sizeof(len_aks))) {
+                    const char *ebase = MapAksTypeToC(elem_aks, ftype_buf, sizeof(ftype_buf));
+                    fprintf(f, "    %s %s[%s];\n", ebase, n->strct.fnames[fi], len_aks);
+                } else {
+                    const char *fctype = "int64_t";
+                    if (n->strct.ftypes && n->strct.ftypes[fi]) {
+                        fctype = MapAksTypeToC(n->strct.ftypes[fi], ftype_buf, sizeof(ftype_buf));
+                    }
+                    fprintf(f, "    %s %s;\n", fctype, n->strct.fnames[fi]);
+                }
+            }
+            fprintf(f, "};\n\n");
+        }
+    }
+
+    /* Forward declarations for functions */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NFNDECL && n->fn.name) {
+            char ret_buf[128];
+            const char *ret_type = MapAksTypeToC(n->fn.ret, ret_buf, sizeof(ret_buf));
+            fprintf(f, "%s %s(", ret_type, n->fn.name);
+            for (int p = 0; p < n->fn.pc; p++) {
+                if (p > 0) fprintf(f, ", ");
+                char param_buf[128];
+                const char *ptype = "int64_t";
+                if (n->fn.ptypes && n->fn.ptypes[p]) {
+                    ptype = MapAksTypeToC(n->fn.ptypes[p], param_buf, sizeof(param_buf));
+                }
+                fprintf(f, "%s %s", ptype, n->fn.pnames[p]);
+            }
+            fprintf(f, ");\n");
+        }
+    }
+
+    /* File-scope compile-time constants (available to all functions) */
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NCONSTDECL && IsNoStdCompileTimeConst(n->decl.init)) {
+            fprintf(f, "static ");
+            EmitNoStdVarDeclCore(&ctx, n, 1);
+            fprintf(f, ";\n");
         }
     }
 
     /* Emit functions */
     int has_main_stmts = 0;
-    if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
-        for (int i = 0; i < ast_root->block.count; i++) {
-            Node *n = ast_root->block.stmts[i];
-            if (n && n->type == NFNDECL) {
-                EmitNoStdStmt(&ctx, n);
-            } else {
-                has_main_stmts++;
-            }
+    for (int i = 0; i < col.count; i++) {
+        Node *n = col.nodes[i];
+        if (n && n->type == NFNDECL) {
+            EmitNoStdStmt(&ctx, n);
+        } else if (n && n->type != NSTRUCTDECL && n->type != NENUMDECL &&
+                   !(n->type == NCONSTDECL && IsNoStdCompileTimeConst(n->decl.init))) {
+            has_main_stmts++;
         }
     }
 
     /* Emit entrypoint */
     fprintf(f, "\nint main(void) {\n");
     ctx.indent = 1;
-    if (has_main_stmts && ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
-        for (int i = 0; i < ast_root->block.count; i++) {
-            Node *n = ast_root->block.stmts[i];
-            if (n && n->type != NFNDECL) {
+    if (has_main_stmts) {
+        for (int i = 0; i < col.count; i++) {
+            Node *n = col.nodes[i];
+            if (n && n->type != NFNDECL && n->type != NSTRUCTDECL && n->type != NENUMDECL &&
+                !(n->type == NCONSTDECL && IsNoStdCompileTimeConst(n->decl.init))) {
                 EmitNoStdStmt(&ctx, n);
             }
         }
     }
     fprintf(f, "    return 0;\n");
     fprintf(f, "}\n");
+
+    /* Free collector and imported module ASTs */
+    for (int i = 0; i < col.imported_count; i++) {
+        if (col.imported_asts[i]) NodeFree(col.imported_asts[i]);
+    }
+    if (col.nodes) free(col.nodes);
+
+    /* Free embed assets data */
+    for (int i = 0; i < ctx.embed_count; i++) {
+        if (ctx.embeds[i].data) free(ctx.embeds[i].data);
+    }
 
     fclose(f);
     return ctx.had_error ? 0 : 1;

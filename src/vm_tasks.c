@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "vm_internal.h"
+
 void FreeStackArenaWithGuard(void *ptr, size_t size) {
   if (!ptr)
     return;
@@ -10,7 +13,7 @@ void FreeStackArenaWithGuard(void *ptr, size_t size) {
 #endif
 }
 
-static inline void StackEnsure(VMTask *t, int needed) {
+static inline void VMStackEnsure_unused(VMTask *t, int needed) {
   if (needed >= t->stackcap) {
     int newcap = t->stackcap ? t->stackcap * 2 : MINSTACK;
     while (newcap <= needed) newcap *= 2;
@@ -25,7 +28,7 @@ static inline void StackEnsure(VMTask *t, int needed) {
   }
 }
 
-static inline void FrameEnsure(VMTask *t, int needed) {
+static inline void VMFrameEnsure_unused(VMTask *t, int needed) {
   if (needed >= t->framecap) {
     int newcap = t->framecap ? t->framecap * 2 : MINFRAMES;
     while (newcap <= needed) newcap *= 2;
@@ -82,7 +85,8 @@ VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
 
   MutexLockNative(vm->globallock);
   t->id = vm->nexttaskid++;
-  if (vm->alltaskscount < 4096) {
+  VMEnsureTaskCap(vm);
+  if (vm->alltaskscount < vm->alltaskscap) {
     vm->alltasks[vm->alltaskscount++] = t;
     t->refcount++;
   }
@@ -96,10 +100,17 @@ void TaskFree(VMTask *t) {
   for (int i = 0; i < t->stacktop; i++) {
     ValFree(&t->stack[i]);
   }
+  while (t->cont_depth > 0) {
+    int hd = t->cont_stack[--t->cont_depth].handler_depth;
+    if (hd > t->effect_handler_count) {
+      t->effect_handler_count = hd;
+    }
+  }
   for (int i = 0; i < t->effect_handler_count; i++) {
     ValFree(&t->effect_handlers[i]);
   }
   t->effect_handler_count = 0;
+  t->effect_handler_mask = 0;
   ValFree(&t->result);
   free(t->awaiters);
   if (t->recordedtrace)
@@ -218,16 +229,9 @@ static VMTask *WorkerSteal(VMWorker *w) {
 
 // forward decl for runtaskslice
 int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions);
-static void RaiseEx(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr,
-                    AKSValue **stacktopptr, CallFrame **frameptr,
-                    AKSValue **frameslotsptr);
 void TriggerPanic(VM *vm, VMTask *task, const char *msg,
                   uint8_t **ipptr);
-static void RaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
-                                uint8_t **ipptr, AKSValue **stacktopptr,
-                                CallFrame **frameptr, AKSValue **frameslotsptr);
-
-static int GetBytecodeOffset(FnProto *fn, int regidx) {
+int VMGetBytecodeOffset(FnProto *fn, int regidx) {
   if (!fn->offsettomap)
     return 0;
   for (int i = 0; i < fn->chunk.count; i++) {
@@ -241,7 +245,7 @@ static int GetBytecodeOffset(FnProto *fn, int regidx) {
   return 0;
 }
 
-static int RegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
+int VMRegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
                             int src1, int src2, RegInst **ipptr,
                             AKSValue **stacktopptr, CallFrame **frameptr,
                             AKSValue **frameslotsptr) {
@@ -271,7 +275,7 @@ static int RegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
   if (needed >= task->stackcap) {
     ptrdiff_t _so = *stacktopptr - task->stack;
     ptrdiff_t _fo = *frameslotsptr - task->stack;
-    StackEnsure(task, needed + 16);
+    VMStackEnsure(task, needed + 16);
     *stacktopptr = task->stack + _so;
     *frameslotsptr = task->stack + _fo;
   }
@@ -282,11 +286,11 @@ static int RegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
 
   FnProto *fn = (*frameptr)->fn;
   int regidx = (int)(*ipptr - 1 - (RegInst *)fn->regcode);
-  uint8_t *bytecodeip = fn->chunk.code + GetBytecodeOffset(fn, regidx);
+  uint8_t *bytecodeip = fn->chunk.code + VMGetBytecodeOffset(fn, regidx);
   (*frameptr)->ip = bytecodeip;
 
   int origframes = task->framecount;
-  if (ChkopOverload(vm, task, &bytecodeip, &st, frameptr, frameslotsptr,
+  if (VMChkopOverload(vm, task, &bytecodeip, &st, frameptr, frameslotsptr,
                     opname)) {
     if (task->framecount > origframes) {
       /* Overloaded function frame was pushed */
@@ -297,7 +301,7 @@ static int RegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
       int newneeded = newframe->slotsbase + newmaxreg + 1;
       if (newneeded >= task->stackcap) {
         ptrdiff_t _fo = *frameslotsptr - task->stack;
-        StackEnsure(task, newneeded + 16);
+        VMStackEnsure(task, newneeded + 16);
         *frameptr = &task->frames[task->framecount - 1];
         newframe = *frameptr;
         *frameslotsptr = task->stack + _fo;
@@ -328,7 +332,7 @@ static int RegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
   return 0;
 }
 
-static void FreeRegIfNotNull(FnProto *fn) {
+void VMFreeRegIfNotNull(FnProto *fn) {
   if (!fn)
     return;
   if (fn->regcode) {
@@ -349,7 +353,7 @@ static void FreeRegIfNotNull(FnProto *fn) {
   }
 }
 
-static int GetInstrLen(uint8_t op, uint8_t *ip) {
+int VMGetInstrLen(uint8_t op, uint8_t *ip) {
   switch (op) {
   case OPHALT:
     return 1;
@@ -476,8 +480,14 @@ static int GetInstrLen(uint8_t op, uint8_t *ip) {
     return 4 + count * 2 + (has_default ? 2 : 0);
   }
   case OPNEWTUPLE:
+  case OPPUSHREF:
+  case OPINVALIDATE:
+  case OPASM:
     return 3;
   case OPCLONESTRUCT:
+  case OPDEREF:
+  case OPISERR:
+  case OPUNWRAP:
     return 1;
   case OPSHL:
     return 1;
@@ -495,6 +505,12 @@ static int GetInstrLen(uint8_t op, uint8_t *ip) {
     return 1;
   case OPRESTARGS:
     return 2;
+  case OP_EFFECT_PUSH:
+  case OP_EFFECT_POP:
+  case OP_EFFECT_RESUME:
+    return 1;
+  case OP_EFFECT_PERFORM:
+    return 4;
   default:
     return 1;
   }
@@ -508,13 +524,15 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
     uint8_t *bytecode = fn->chunk.code;
     while (ip < fn->chunk.count) {
       uint8_t op = bytecode[ip];
-      if (op == OPSELECT || op == OPAWAIT || op == OPISERR || op == OPUNWRAP) {
+      if (op == OPSELECT || op == OPAWAIT || op == OPISERR || op == OPUNWRAP ||
+          op == OP_EFFECT_PUSH || op == OP_EFFECT_POP ||
+          op == OP_EFFECT_PERFORM || op == OP_EFFECT_RESUME) {
         fn->regcode = NULL;
         fn->regcount = 0;
         fn->maxregisters = fn->localcount;
         return;
       }
-      int len = GetInstrLen(op, &bytecode[ip]);
+      int len = VMGetInstrLen(op, &bytecode[ip]);
       if (ip + len > fn->chunk.count)
         break;
       if (op == OPLOAD || op == OPSTORE) {
@@ -527,7 +545,7 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
     }
   }
   fn->localcount = computedlocals;
-  FreeRegIfNotNull(fn);
+  VMFreeRegIfNotNull(fn);
   if (!fn->chunk.code || fn->chunk.count == 0) {
     fn->regcode = NULL;
     fn->regcount = 0;
@@ -647,7 +665,7 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
       insts[count].op = regoppushconst;
       insts[count].dst = reg;
       char *unesc = strdup(vm->strpool[sid]);
-      UnEscapeStrInplace(unesc);
+      VMUnEscapeStrInplace(unesc);
       insts[count].constval = ValStr(unesc);
       free(unesc);
       SIMSPUSH(reg);
@@ -1343,10 +1361,7 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
   free(simstack);
 }
 
-typedef struct {
-  VM *vm;
-  int workerid;
-} WorkerContext;
+// Worker context defined in vm_internal.h
 
 DWORD WINAPI WorkerThreadFunc(LPVOID lpParam) {
   WorkerContext *ctx = (WorkerContext *)lpParam;
@@ -1411,7 +1426,7 @@ DWORD WINAPI WorkerThreadFunc(LPVOID lpParam) {
         WorkerPushTail(myworker, task);
       }
     } else {
-      int events = PollIoCompletions(vm, 1);
+      int events = VMPollIoCompletions(vm, 1);
       if (events == 0) {
         SleepMs(0);
       }

@@ -200,6 +200,87 @@ static ScgFnSig *ScgLookupFnSig(SCGCtx *ctx, const char *name) {
     return NULL;
 }
 
+static void ScgRegisterStruct(SCGCtx *ctx, Node *st) {
+    if (!ctx || !st || st->type != NSTRUCTDECL || !st->strct.name || ctx->struct_count >= 64) return;
+    for (int i = 0; i < ctx->struct_count; i++) {
+        if (strcmp(ctx->structs[i].name, st->strct.name) == 0) return;
+    }
+    ScgStructDef *sd = &ctx->structs[ctx->struct_count++];
+    memset(sd, 0, sizeof(*sd));
+    strncpy(sd->name, st->strct.name, sizeof(sd->name) - 1);
+    sd->fc = st->strct.fc < 32 ? st->strct.fc : 32;
+    for (int i = 0; i < sd->fc; i++) {
+        if (st->strct.fnames && st->strct.fnames[i]) {
+            strncpy(sd->fnames[i], st->strct.fnames[i], sizeof(sd->fnames[i]) - 1);
+        }
+        const char *flt = "i64";
+        if (st->strct.ftypes && st->strct.ftypes[i]) {
+            SType *ft = TyperResolveName(ctx->comp, st->strct.ftypes[i]);
+            if (ft) flt = LLVMType(ft);
+        }
+        strncpy(sd->ftypes[i], flt, sizeof(sd->ftypes[i]) - 1);
+    }
+}
+
+static ScgStructDef *ScgLookupStruct(SCGCtx *ctx, const char *name) {
+    if (!ctx || !name) return NULL;
+    for (int i = 0; i < ctx->struct_count; i++) {
+        if (strcmp(ctx->structs[i].name, name) == 0) return &ctx->structs[i];
+    }
+    return NULL;
+}
+
+static void ScgCoerceValueLLVM(SCGCtx *ctx, const char *reg, const char *from_lt, const char *to_lt, char *out, int out_len) {
+    if (!from_lt) from_lt = "i64";
+    if (!to_lt) to_lt = "i64";
+    if (strcmp(from_lt, to_lt) == 0) {
+        snprintf(out, out_len, "%s", reg);
+        return;
+    }
+    int id = ScgTmp(ctx);
+    if (strcmp(to_lt, "double") == 0) {
+        if (strcmp(from_lt, "i1") == 0) fprintf(ctx->out, "  %%%d = uitofp i1 %s to double\n", id, reg);
+        else if (strcmp(from_lt, "float") == 0) fprintf(ctx->out, "  %%%d = fpext float %s to double\n", id, reg);
+        else fprintf(ctx->out, "  %%%d = sitofp %s %s to double\n", id, from_lt, reg);
+    } else if (strcmp(to_lt, "float") == 0) {
+        if (strcmp(from_lt, "double") == 0) fprintf(ctx->out, "  %%%d = fptrunc double %s to float\n", id, reg);
+        else fprintf(ctx->out, "  %%%d = sitofp %s %s to float\n", id, from_lt, reg);
+    } else if (strcmp(to_lt, "i1") == 0) {
+        if (strcmp(from_lt, "double") == 0 || strcmp(from_lt, "float") == 0)
+            fprintf(ctx->out, "  %%%d = fcmp une %s %s, 0.0\n", id, from_lt, reg);
+        else if (strchr(from_lt, '*') != NULL)
+            fprintf(ctx->out, "  %%%d = icmp ne %s %s, null\n", id, from_lt, reg);
+        else
+            fprintf(ctx->out, "  %%%d = icmp ne %s %s, 0\n", id, from_lt, reg);
+    } else if (strchr(to_lt, '*') != NULL) {
+        if (strchr(from_lt, '*') != NULL)
+            fprintf(ctx->out, "  %%%d = bitcast %s %s to %s\n", id, from_lt, reg, to_lt);
+        else
+            fprintf(ctx->out, "  %%%d = inttoptr %s %s to %s\n", id, from_lt, reg, to_lt);
+    } else if (strcmp(to_lt, "i32") == 0) {
+        if (strcmp(from_lt, "i64") == 0) fprintf(ctx->out, "  %%%d = trunc i64 %s to i32\n", id, reg);
+        else if (strcmp(from_lt, "i1") == 0) fprintf(ctx->out, "  %%%d = zext i1 %s to i32\n", id, reg);
+        else if (strcmp(from_lt, "double") == 0 || strcmp(from_lt, "float") == 0) fprintf(ctx->out, "  %%%d = fptosi %s %s to i32\n", id, from_lt, reg);
+        else if (strchr(from_lt, '*') != NULL) fprintf(ctx->out, "  %%%d = ptrtoint %s %s to i32\n", id, from_lt, reg);
+        else { snprintf(out, out_len, "%s", reg); return; }
+    } else {
+        /* target is i64 */
+        if (strcmp(from_lt, "double") == 0 || strcmp(from_lt, "float") == 0)
+            fprintf(ctx->out, "  %%%d = fptosi %s %s to i64\n", id, from_lt, reg);
+        else if (strcmp(from_lt, "i1") == 0)
+            fprintf(ctx->out, "  %%%d = zext i1 %s to i64\n", id, reg);
+        else if (strcmp(from_lt, "i32") == 0)
+            fprintf(ctx->out, "  %%%d = sext i32 %s to i64\n", id, reg);
+        else if (strchr(from_lt, '*') != NULL)
+            fprintf(ctx->out, "  %%%d = ptrtoint %s %s to i64\n", id, from_lt, reg);
+        else {
+            snprintf(out, out_len, "%s", reg);
+            return;
+        }
+    }
+    snprintf(out, out_len, "%%%d", id);
+}
+
 /* Expression emitter */
 
 static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg_len) {
@@ -522,9 +603,9 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
         }
         case NUNOP: {
             char va[64];
-            const char *vlt = EmitExprLLVM(ctx, n->binop.left, va, sizeof(va));
+            const char *vlt = EmitExprLLVM(ctx, n->unop.operand, va, sizeof(va));
             int id = ScgTmp(ctx);
-            const char *op = n->binop.op;
+            const char *op = n->unop.op;
             if (op && strcmp(op, "-") == 0) {
                 if (vlt && strcmp(vlt, "double") == 0)
                     fprintf(ctx->out, "  %%%d = fneg%s double %s\n", id, FpArithFlags(), va);
@@ -540,11 +621,62 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
                 }
                 snprintf(out_reg, out_reg_len, "%%%d", id);
                 return "i1";
+            } else if (op && strcmp(op, "~") == 0) {
+                char iv[64];
+                ScgCoerceValueLLVM(ctx, va, vlt, "i64", iv, sizeof(iv));
+                fprintf(ctx->out, "  %%%d = xor i64 %s, -1\n", id, iv);
+                snprintf(out_reg, out_reg_len, "%%%d", id);
+                return "i64";
+            } else if (op && strcmp(op, "*") == 0) {
+                const char *elem_lt = (lt && strchr(lt, '*') == NULL) ? lt : "i64";
+                char ptr_lt[32];
+                snprintf(ptr_lt, sizeof(ptr_lt), "%s*", elem_lt);
+                char p_reg[64];
+                ScgCoerceValueLLVM(ctx, va, vlt, ptr_lt, p_reg, sizeof(p_reg));
+                fprintf(ctx->out, "  %%%d = load %s, %s %s, align 8\n", id, elem_lt, ptr_lt, p_reg);
+                snprintf(out_reg, out_reg_len, "%%%d", id);
+                return elem_lt;
             } else {
                 fprintf(ctx->out, "  %%%d = add i64 %s, 0\n", id, va);
             }
             snprintf(out_reg, out_reg_len, "%%%d", id);
             return vlt;
+        }
+        case NCAST: {
+            char va[64];
+            const char *src_lt = EmitExprLLVM(ctx, n->cast.expr, va, sizeof(va));
+            SType *dst_st = n->cast.targettype ? TyperResolveName(ctx->comp, n->cast.targettype) : NULL;
+            const char *dst_lt = dst_st ? LLVMType(dst_st) : (lt ? lt : "i64");
+            ScgCoerceValueLLVM(ctx, va, src_lt, dst_lt, out_reg, out_reg_len);
+            return dst_lt;
+        }
+        case NTERNARY: {
+            char cond_reg[64];
+            const char *clt = EmitExprLLVM(ctx, n->ternary.cond, cond_reg, sizeof(cond_reg));
+            char cond_i1[64];
+            ScgCoerceValueLLVM(ctx, cond_reg, clt, "i1", cond_i1, sizeof(cond_i1));
+            int then_l = ScgLbl(ctx), else_l = ScgLbl(ctx), end_l = ScgLbl(ctx);
+            fprintf(ctx->out, "  br i1 %s, label %%tern_t%d, label %%tern_e%d\n", cond_i1, then_l, else_l);
+            fprintf(ctx->out, "tern_t%d:\n", then_l);
+            char tr[64], er[64];
+            const char *tlt = EmitExprLLVM(ctx, n->ternary.tval, tr, sizeof(tr));
+            int from_t = then_l;
+            (void)from_t;
+            fprintf(ctx->out, "  br label %%tern_end%d\n", end_l);
+            fprintf(ctx->out, "tern_e%d:\n", else_l);
+            const char *elt = EmitExprLLVM(ctx, n->ternary.fval, er, sizeof(er));
+            if (strcmp(tlt, elt) != 0) {
+                char coerced_er[64];
+                ScgCoerceValueLLVM(ctx, er, elt, tlt, coerced_er, sizeof(coerced_er));
+                snprintf(er, sizeof(er), "%s", coerced_er);
+            }
+            fprintf(ctx->out, "  br label %%tern_end%d\n", end_l);
+            fprintf(ctx->out, "tern_end%d:\n", end_l);
+            int phi_id = ScgTmp(ctx);
+            fprintf(ctx->out, "  %%%d = phi %s [ %s, %%tern_t%d ], [ %s, %%tern_e%d ]\n",
+                    phi_id, tlt, tr, then_l, er, else_l);
+            snprintf(out_reg, out_reg_len, "%%%d", phi_id);
+            return tlt;
         }
         case NCALL: {
             char fname_buf[128] = "unknown_fn";
@@ -777,6 +909,86 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
             snprintf(out_reg, out_reg_len, "%%%d", id);
             return "i64";
         }
+        case NSTRUCTINIT: {
+            ScgStructDef *sd = ScgLookupStruct(ctx, n->structinit.typename);
+            int fc = sd ? (sd->fc > 0 ? sd->fc : 1) : (n->structinit.fc > 0 ? n->structinit.fc : 1);
+            int alloca_id = ScgTmp(ctx);
+            fprintf(ctx->out, "  %%%d = alloca [%d x i64], align 8\n", alloca_id, fc);
+            for (int i = 0; i < n->structinit.fc; i++) {
+                char vr[64];
+                const char *vlt = EmitExprLLVM(ctx, n->structinit.fvals[i], vr, sizeof(vr));
+                int fidx = i;
+                if (sd && n->structinit.fnames[i]) {
+                    for (int k = 0; k < sd->fc; k++) {
+                        if (strcmp(sd->fnames[k], n->structinit.fnames[i]) == 0) { fidx = k; break; }
+                    }
+                }
+                char store_i64[64];
+                if (strcmp(vlt, "double") == 0) {
+                    int bc = ScgTmp(ctx);
+                    fprintf(ctx->out, "  %%%d = bitcast double %s to i64\n", bc, vr);
+                    snprintf(store_i64, sizeof(store_i64), "%%%d", bc);
+                } else {
+                    ScgCoerceValueLLVM(ctx, vr, vlt, "i64", store_i64, sizeof(store_i64));
+                }
+                int gep = ScgTmp(ctx);
+                fprintf(ctx->out, "  %%%d = getelementptr inbounds [%d x i64], [%d x i64]* %%%d, i64 0, i64 %d\n",
+                        gep, fc, fc, alloca_id, fidx);
+                fprintf(ctx->out, "  store i64 %s, i64* %%%d, align 8\n", store_i64, gep);
+            }
+            int ptr_id = ScgTmp(ctx);
+            fprintf(ctx->out, "  %%%d = bitcast [%d x i64]* %%%d to i8*\n", ptr_id, fc, alloca_id);
+            snprintf(out_reg, out_reg_len, "%%%d", ptr_id);
+            return "i8*";
+        }
+        case NMEMBER: {
+            char obj_reg[64];
+            const char *olt = EmitExprLLVM(ctx, n->member.obj, obj_reg, sizeof(obj_reg));
+            char ptr_i64[64];
+            ScgCoerceValueLLVM(ctx, obj_reg, olt, "i64*", ptr_i64, sizeof(ptr_i64));
+            int fidx = 0;
+            const char *flt = (lt && strcmp(lt, "i8*") != 0) ? lt : "i64";
+            const char *sname = (n->member.obj && n->member.obj->stype && n->member.obj->stype->name[0]) ? n->member.obj->stype->name : NULL;
+            ScgStructDef *sd = sname ? ScgLookupStruct(ctx, sname) : NULL;
+            if (!sd && n->member.field) {
+                for (int si = 0; si < ctx->struct_count; si++) {
+                    for (int k = 0; k < ctx->structs[si].fc; k++) {
+                        if (strcmp(ctx->structs[si].fnames[k], n->member.field) == 0) {
+                            sd = &ctx->structs[si]; break;
+                        }
+                    }
+                    if (sd) break;
+                }
+            }
+            if (sd && n->member.field) {
+                int matched_field = 0;
+                for (int k = 0; k < sd->fc; k++) {
+                    if (strcmp(sd->fnames[k], n->member.field) == 0) {
+                        fidx = k;
+                        if (sd->ftypes[k][0]) flt = sd->ftypes[k];
+                        matched_field = 1;
+                        break;
+                    }
+                }
+                if (!matched_field) {
+                    fprintf(stderr, "StaticCodegen warning: field '%s' not found on struct '%s'\n",
+                            n->member.field, sd->name);
+                }
+            }
+            int gep = ScgTmp(ctx), raw_id = ScgTmp(ctx);
+            fprintf(ctx->out, "  %%%d = getelementptr inbounds i64, i64* %s, i64 %d\n", gep, ptr_i64, fidx);
+            fprintf(ctx->out, "  %%%d = load i64, i64* %%%d, align 8\n", raw_id, gep);
+            char raw_reg[64];
+            snprintf(raw_reg, sizeof(raw_reg), "%%%d", raw_id);
+            if (strcmp(flt, "double") == 0) {
+                int bc = ScgTmp(ctx);
+                fprintf(ctx->out, "  %%%d = bitcast i64 %s to double\n", bc, raw_reg);
+                snprintf(out_reg, out_reg_len, "%%%d", bc);
+            } else {
+                ScgCoerceValueLLVM(ctx, raw_reg, "i64", flt, out_reg, out_reg_len);
+            }
+            return flt;
+        }
         case NSPAWN: {
             int id = ScgTmp(ctx);
             if (n->spawnn.expr) {
@@ -884,11 +1096,59 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                 fprintf(ctx->out, "  %%%d = getelementptr inbounds %s, %s* %s, i64 %s\n",
                         gep_id, elem_lt, elem_lt, arr_reg, idx_reg);
                 fprintf(ctx->out, "  store %s %s, %s* %%%d, align 8\n", elem_lt, val_reg, elem_lt, gep_id);
+            } else if (n->assign.target->type == NMEMBER) {
+                char obj_reg[64];
+                const char *olt = EmitExprLLVM(ctx, n->assign.target->member.obj, obj_reg, sizeof(obj_reg));
+                char ptr_i64[64];
+                ScgCoerceValueLLVM(ctx, obj_reg, olt, "i64*", ptr_i64, sizeof(ptr_i64));
+                int fidx = 0;
+                const char *sname = (n->assign.target->member.obj && n->assign.target->member.obj->stype && n->assign.target->member.obj->stype->name[0]) ? n->assign.target->member.obj->stype->name : NULL;
+                ScgStructDef *sd = sname ? ScgLookupStruct(ctx, sname) : NULL;
+                const char *fld = n->assign.target->member.field;
+                if (!sd && fld) {
+                    for (int si = 0; si < ctx->struct_count; si++) {
+                        for (int k = 0; k < ctx->structs[si].fc; k++) {
+                            if (strcmp(ctx->structs[si].fnames[k], fld) == 0) { sd = &ctx->structs[si]; break; }
+                        }
+                        if (sd) break;
+                    }
+                }
+                if (sd && fld) {
+                    for (int k = 0; k < sd->fc; k++) {
+                        if (strcmp(sd->fnames[k], fld) == 0) { fidx = k; break; }
+                    }
+                }
+                char store_i64[64];
+                if (strcmp(vlt, "double") == 0) {
+                    int bc = ScgTmp(ctx);
+                    fprintf(ctx->out, "  %%%d = bitcast double %s to i64\n", bc, val_reg);
+                    snprintf(store_i64, sizeof(store_i64), "%%%d", bc);
+                } else {
+                    ScgCoerceValueLLVM(ctx, val_reg, vlt, "i64", store_i64, sizeof(store_i64));
+                }
+                int gep = ScgTmp(ctx);
+                fprintf(ctx->out, "  %%%d = getelementptr inbounds i64, i64* %s, i64 %d\n", gep, ptr_i64, fidx);
+                fprintf(ctx->out, "  store i64 %s, i64* %%%d, align 8\n", store_i64, gep);
+            }
+            break;
+        }
+        case NDEFER:
+        case NERRDEFER: {
+            if (ctx->defer_count < 64 && n->single.expr) {
+                ctx->defer_stack[ctx->defer_count++] = n->single.expr;
             }
             break;
         }
         case NBLOCK: {
+            int saved_defers = ctx->defer_count;
             for (int i = 0; i < n->block.count; i++) EmitStmt(ctx, n->block.stmts[i]);
+            int ends_ret = (n->block.count > 0 && n->block.stmts[n->block.count - 1] && n->block.stmts[n->block.count - 1]->type == NRETURN);
+            if (!ends_ret) {
+                for (int di = ctx->defer_count - 1; di >= saved_defers; di--) {
+                    EmitStmt(ctx, ctx->defer_stack[di]);
+                }
+            }
+            ctx->defer_count = saved_defers;
             break;
         }
         case NIF: {
@@ -1096,20 +1356,17 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             if (n->single.expr) {
                 char val[64];
                 const char *vlt = EmitExprLLVM(ctx, n->single.expr, val, sizeof(val));
-                if (ctx->cur_fn_ret_lt && strcmp(ctx->cur_fn_ret_lt, "double") == 0 && strcmp(vlt, "i64") == 0) {
-                    int cvt = ScgTmp(ctx);
-                    fprintf(ctx->out, "  %%%d = sitofp i64 %s to double\n", cvt, val);
-                    snprintf(val, sizeof(val), "%%%d", cvt);
-                    vlt = "double";
-                } else if (ctx->cur_fn_ret_lt && strcmp(ctx->cur_fn_ret_lt, "i64") == 0 && strcmp(vlt, "double") == 0) {
-                    int cvt = ScgTmp(ctx);
-                    fprintf(ctx->out, "  %%%d = fptosi double %s to i64\n", cvt, val);
-                    snprintf(val, sizeof(val), "%%%d", cvt);
-                    vlt = "i64";
+                for (int di = ctx->defer_count - 1; di >= 0; di--) {
+                    EmitStmt(ctx, ctx->defer_stack[di]);
                 }
                 const char *final_ret_lt = ctx->cur_fn_ret_lt ? ctx->cur_fn_ret_lt : vlt;
-                fprintf(ctx->out, "  ret %s %s\n", final_ret_lt, val);
+                char ret_val[64];
+                ScgCoerceValueLLVM(ctx, val, vlt, final_ret_lt, ret_val, sizeof(ret_val));
+                fprintf(ctx->out, "  ret %s %s\n", final_ret_lt, ret_val);
             } else {
+                for (int di = ctx->defer_count - 1; di >= 0; di--) {
+                    EmitStmt(ctx, ctx->defer_stack[di]);
+                }
                 fprintf(ctx->out, "  ret void\n");
             }
             int dead = ScgLbl(ctx); fprintf(ctx->out, "dead%d:\n", dead);
@@ -1236,7 +1493,7 @@ static int FnIsPureScan(Node *n) {
         case NRETURN:  return FnIsPureScan(n->single.expr);
         case NBINOP:   return FnIsPureScan(n->binop.left) &&
                               FnIsPureScan(n->binop.right);
-        case NUNOP:    return FnIsPureScan(n->binop.left);
+        case NUNOP:    return FnIsPureScan(n->unop.operand);
         case NVARDECL: return FnIsPureScan(n->decl.init);
         default:       return 1; /* literals, identifiers: pure */
     }
@@ -1254,6 +1511,7 @@ static void EmitFn(SCGCtx *ctx, Node *fn) {
     ctx->fn_has_global_write = 0;
     ctx->loop_meta_count     = 0;
     ctx->loop_meta_id        = 0;
+    ctx->defer_count         = 0;
     memset(ctx->is_direct,      0, sizeof(ctx->is_direct));
     memset(ctx->direct_argidx,  0, sizeof(ctx->direct_argidx));
 
@@ -1299,6 +1557,13 @@ static void EmitFn(SCGCtx *ctx, Node *fn) {
 
     /* Emit function signature */
     const char *cc = (!gDebugBuild && strcmp(fname, "main") != 0) ? "fastcc " : "";
+    if (fn->fn.sec_flags || fn->fn.is_simd) {
+        fprintf(ctx->out, "\n; attrs: %s%s%s%s",
+                (fn->fn.sec_flags & SEC_INTEL_CET) ? "cet " : "",
+                (fn->fn.sec_flags & SEC_ARM_PAC) ? "pac " : "",
+                (fn->fn.sec_flags & SEC_ENCLAVE) ? "enclave " : "",
+                fn->fn.is_simd ? "simd " : "");
+    }
     fprintf(ctx->out, "\ndefine %s%s @%s(", cc, ret_lt, fname);
     for (int i = 0; i < fn->fn.pc; i++) {
         if (i > 0) fprintf(ctx->out, ", ");
@@ -1727,11 +1992,13 @@ typedef struct {
 } ScgModuleState;
 
 static void ScgEmitProgramWithImports(SCGCtx *ctx, Node *program, ScgModuleState *st) {
-    if (!program || program->type != NPROGRAM) return;
+    if (!program || (program->type != NPROGRAM && program->type != NBLOCK)) return;
     for (int i = 0; i < program->block.count; i++) {
         Node *stmt = program->block.stmts[i];
         if (stmt && stmt->type == NFNDECL) {
             ScgRegisterFnSig(ctx, stmt);
+        } else if (stmt && stmt->type == NSTRUCTDECL) {
+            ScgRegisterStruct(ctx, stmt);
         }
     }
     for (int i = 0; i < program->block.count; i++) {
@@ -1779,6 +2046,10 @@ static void ScgEmitProgramWithImports(SCGCtx *ctx, Node *program, ScgModuleState
         } else if (stmt->type == NFNDECL) {
             if (stmt->fn.name && strcmp(stmt->fn.name, "main") == 0) st->has_user_main = 1;
             EmitFn(ctx, stmt);
+        } else if (stmt->type == NSTRUCTDECL || stmt->type == NENUMDECL) {
+            /* Type declarations already registered in pass 1 */
+        } else if (stmt->type == NMODULE && stmt->single.expr) {
+            ScgEmitProgramWithImports(ctx, stmt->single.expr, st);
         } else {
             if (st->top_count < 512) st->top_stmts[st->top_count++] = stmt;
         }

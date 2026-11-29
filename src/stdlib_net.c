@@ -1,0 +1,2070 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "vm_stdlib.h"
+
+int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
+                     AKSValue **stacktopptr) {
+  AKSValue *stacktop = *stacktopptr;
+  AKSValue *stacklimit = task->stack + (task->stackcap > 0 ? task->stackcap : MAXSTACK);
+#define PUSH(val) AKS_STDLIB_PUSH(val)
+#define POP() AKS_STDLIB_POP()
+
+  if (strcmp(name, "SocketListenSync") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: SocketListenSync() expects 1 argument (port)\n");
+      return -1;
+    }
+    AKSValue port_val = POP();
+    int port = (int)ValToInt(port_val);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+      int opt = 1;
+      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_addr.s_addr = INADDR_ANY;
+      sin.sin_port = htons((u_short)port);
+      if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        listen(s, 16);
+      } else {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close((int)s);
+#endif
+        s = INVALID_SOCKET;
+      }
+    }
+    ValFree(&port_val);
+    PUSH(ValInt((int64_t)s));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketAcceptSync") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: SocketAcceptSync() expects 1 argument "
+                      "(server_sock)\n");
+      return -1;
+    }
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    SOCKET client = accept(s, NULL, NULL);
+    ValFree(&s_val);
+    PUSH(ValInt((int64_t)client));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketConnectSync") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: SocketConnectSync() expects 2 arguments "
+                      "(host, port)\n");
+      return -1;
+    }
+    AKSValue port_val = POP();
+    AKSValue host_val = POP();
+    int port = (int)ValToInt(port_val);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET && ValKind(host_val) == VALSTR) {
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons((u_short)port);
+      sin.sin_addr.s_addr = inet_addr(ValToStrPtr(host_val)->data);
+      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close((int)s);
+#endif
+        s = INVALID_SOCKET;
+      }
+    }
+    ValFree(&host_val);
+    ValFree(&port_val);
+    PUSH(ValInt((int64_t)s));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketSendSync") == 0) {
+    if (argc != 2) {
+      fprintf(
+          stderr,
+          "Runtime error: SocketSendSync() expects 2 arguments (sock, data)\n");
+      return -1;
+    }
+    AKSValue data_val = POP();
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    int sent = 0;
+    if (s != INVALID_SOCKET && ValKind(data_val) == VALSTR) {
+      const char *data = ValToStrPtr(data_val)->data;
+      int len = ValToStrPtr(data_val)->len;
+      sent = send(s, data, len, 0);
+    }
+    ValFree(&data_val);
+    ValFree(&s_val);
+    PUSH(ValInt(sent));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketRecvSync") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: SocketRecvSync() expects 2 arguments "
+                      "(sock, max_bytes)\n");
+      return -1;
+    }
+    AKSValue max_val = POP();
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    int max_bytes = (int)ValToInt(max_val);
+    if (max_bytes <= 0)
+      max_bytes = 4096;
+    if (max_bytes > 1048576)
+      max_bytes = 1048576;
+
+    char *buf = malloc((size_t)max_bytes + 1);
+    int recvd = 0;
+    if (s != INVALID_SOCKET) {
+      recvd = recv(s, buf, max_bytes, 0);
+      if (recvd < 0)
+        recvd = 0;
+    }
+    buf[recvd] = '\0';
+    AKSValue str_res = ValStrLen(buf, recvd);
+    free(buf);
+    ValFree(&max_val);
+    ValFree(&s_val);
+    PUSH(str_res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketClose") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: SocketClose() expects 1 argument (sock)\n");
+      return -1;
+    }
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    if (s != INVALID_SOCKET) {
+#ifdef _WIN32
+      closesocket(s);
+#else
+      close((int)s);
+#endif
+    }
+    ValFree(&s_val);
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocketBind") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: UdpSocketBind() expects 1 argument (port)\n");
+      return -1;
+    }
+    AKSValue port_val = POP();
+    int port = (int)ValToInt(port_val);
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s != INVALID_SOCKET) {
+      int opt = 1;
+      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+      struct sockaddr_in sin;
+      memset(&sin, 0, sizeof(sin));
+      sin.sin_family = AF_INET;
+      sin.sin_addr.s_addr = INADDR_ANY;
+      sin.sin_port = htons((u_short)port);
+      if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close((int)s);
+#endif
+        s = INVALID_SOCKET;
+      }
+    }
+    ValFree(&port_val);
+    PUSH(ValInt((int64_t)s));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocketNew") == 0) {
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    PUSH(ValInt((int64_t)s));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocketSendTo") == 0) {
+    if (argc != 4) {
+      fprintf(stderr, "Runtime error: UdpSocketSendTo() expects 4 arguments "
+                      "(sock, host, port, data)\n");
+      return -1;
+    }
+    AKSValue data_val = POP();
+    AKSValue port_val = POP();
+    AKSValue host_val = POP();
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    int sent = 0;
+    if (s != INVALID_SOCKET && ValKind(host_val) == VALSTR &&
+        ValKind(data_val) == VALSTR) {
+      struct sockaddr_in dest;
+      memset(&dest, 0, sizeof(dest));
+      dest.sin_family = AF_INET;
+      dest.sin_port = htons((u_short)ValToInt(port_val));
+      dest.sin_addr.s_addr = inet_addr(ValToStrPtr(host_val)->data);
+      sent = sendto(s, ValToStrPtr(data_val)->data, ValToStrPtr(data_val)->len,
+                    0, (struct sockaddr *)&dest, sizeof(dest));
+    }
+    ValFree(&data_val);
+    ValFree(&port_val);
+    ValFree(&host_val);
+    ValFree(&s_val);
+    PUSH(ValInt(sent));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocketRecvFrom") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: UdpSocketRecvFrom() expects 2 arguments "
+                      "(sock, max_bytes)\n");
+      return -1;
+    }
+    AKSValue max_val = POP();
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    int max_bytes = (int)ValToInt(max_val);
+    if (max_bytes <= 0)
+      max_bytes = 4096;
+    if (max_bytes > 65536)
+      max_bytes = 65536;
+    char *buf = (char *)malloc((size_t)max_bytes + 1);
+    struct sockaddr_in from;
+#ifdef _WIN32
+    int fromlen = sizeof(from);
+#else
+    socklen_t fromlen = sizeof(from);
+#endif
+    int recvd = 0;
+    if (s != INVALID_SOCKET) {
+      recvd =
+          recvfrom(s, buf, max_bytes, 0, (struct sockaddr *)&from, &fromlen);
+      if (recvd < 0)
+        recvd = 0;
+    }
+    buf[recvd] = '\0';
+    AKSValue str_res = ValStrLen(buf, recvd);
+    free(buf);
+    ValFree(&max_val);
+    ValFree(&s_val);
+    PUSH(str_res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocketClose") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: UdpSocketClose() expects 1 argument (sock)\n");
+      return -1;
+    }
+    AKSValue s_val = POP();
+    SOCKET s = (SOCKET)ValToInt(s_val);
+    if (s != INVALID_SOCKET) {
+#ifdef _WIN32
+      closesocket(s);
+#else
+      close((int)s);
+#endif
+    }
+    ValFree(&s_val);
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "NamedPipeCreateServer") == 0) {
+    if (argc != 1) {
+      fprintf(
+          stderr,
+          "Runtime error: NamedPipeCreateServer() expects 1 argument (name)\n");
+      return -1;
+    }
+    AKSValue name_val = POP();
+    int64_t handleId = 0;
+    if (ValKind(name_val) == VALSTR) {
+#ifdef _WIN32
+      const char *pName = ValToStrPtr(name_val)->data;
+      HANDLE hPipe = CreateNamedPipeA(pName, PIPE_ACCESS_DUPLEX,
+                                      PIPE_TYPE_MESSAGE |
+                                          PIPE_READMODE_MESSAGE | PIPE_NOWAIT,
+                                      1, 4096, 4096, 0, NULL);
+      if (hPipe != INVALID_HANDLE_VALUE) {
+        handleId = (int64_t)(uintptr_t)hPipe;
+      }
+#endif
+    }
+    ValFree(&name_val);
+    PUSH(ValInt(handleId));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "NamedPipeCall") == 0) {
+    if (argc != 2) {
+      fprintf(
+          stderr,
+          "Runtime error: NamedPipeCall() expects 2 arguments (name, msg)\n");
+      return -1;
+    }
+    AKSValue msg_val = POP();
+    AKSValue name_val = POP();
+    AKSValue res = ValNull();
+    if (ValKind(name_val) == VALSTR && ValKind(msg_val) == VALSTR) {
+#ifdef _WIN32
+      const char *pName = ValToStrPtr(name_val)->data;
+      AKSString *msgStr = ValToStrPtr(msg_val);
+      char readBuf[4096];
+      DWORD bytesRead = 0;
+      BOOL ok = CallNamedPipeA(pName, (LPVOID)msgStr->data, (DWORD)msgStr->len,
+                               readBuf, sizeof(readBuf) - 1, &bytesRead, 500);
+      if (ok && bytesRead > 0) {
+        readBuf[bytesRead] = '\0';
+        res = ValStrLen(readBuf, (int)bytesRead);
+      }
+#endif
+    }
+    ValFree(&msg_val);
+    ValFree(&name_val);
+    PUSH(res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "NamedPipeClose") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: NamedPipeClose() expects 1 argument (handle)\n");
+      return -1;
+    }
+    AKSValue h_val = POP();
+    int ok = 0;
+#ifdef _WIN32
+    HANDLE hPipe = (HANDLE)(uintptr_t)ValToInt(h_val);
+    if (hPipe != NULL && hPipe != INVALID_HANDLE_VALUE) {
+      ok = CloseHandle(hPipe) ? 1 : 0;
+    }
+#endif
+    ValFree(&h_val);
+    PUSH(ValBool(ok));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "RawDnsResolveC") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: RawDnsResolveC() expects 2 arguments "
+                      "(domain, type_str)\n");
+      return -1;
+    }
+    AKSValue TypeVal = POP(), DomainVal = POP();
+    AKSValue ResultArr = ValArr(0);
+    AKSArray *Arr = ValToArr(ResultArr);
+
+    if (ValKind(DomainVal) == VALSTR && ValKind(TypeVal) == VALSTR) {
+      AKSString *Domain = ValToStrPtr(DomainVal);
+      AKSString *TypeStr = ValToStrPtr(TypeVal);
+#ifdef _WIN32
+      WORD wType = DNS_TYPE_A;
+      if (strcmp(TypeStr->data, "AAAA") == 0)
+        wType = DNS_TYPE_AAAA;
+      else if (strcmp(TypeStr->data, "MX") == 0)
+        wType = DNS_TYPE_MX;
+      else if (strcmp(TypeStr->data, "TXT") == 0)
+        wType = DNS_TYPE_TEXT;
+
+      PDNS_RECORD pDnsRecord = NULL;
+      DNS_STATUS status = DnsQuery_A(Domain->data, wType, DNS_QUERY_STANDARD,
+                                     NULL, &pDnsRecord, NULL);
+      if (status == ERROR_SUCCESS && pDnsRecord != NULL) {
+        PDNS_RECORD cur = pDnsRecord;
+        while (cur != NULL) {
+          if (cur->wType == wType) {
+            char rec_buf[256] = {0};
+            if (cur->wType == DNS_TYPE_A) {
+              IN_ADDR ip;
+              ip.S_un.S_addr = cur->Data.A.IpAddress;
+              snprintf(rec_buf, sizeof(rec_buf), "%u.%u.%u.%u",
+                       ip.S_un.S_un_b.s_b1, ip.S_un.S_un_b.s_b2,
+                       ip.S_un.S_un_b.s_b3, ip.S_un.S_un_b.s_b4);
+            } else if (cur->wType == DNS_TYPE_AAAA) {
+              IP6_ADDRESS ip6 = cur->Data.AAAA.Ip6Address;
+              snprintf(
+                  rec_buf, sizeof(rec_buf), "%x:%x:%x:%x:%x:%x:%x:%x",
+                  ntohs(((uint16_t *)&ip6)[0]), ntohs(((uint16_t *)&ip6)[1]),
+                  ntohs(((uint16_t *)&ip6)[2]), ntohs(((uint16_t *)&ip6)[3]),
+                  ntohs(((uint16_t *)&ip6)[4]), ntohs(((uint16_t *)&ip6)[5]),
+                  ntohs(((uint16_t *)&ip6)[6]), ntohs(((uint16_t *)&ip6)[7]));
+            } else if (cur->wType == DNS_TYPE_MX) {
+              snprintf(rec_buf, sizeof(rec_buf), "%u %s",
+                       cur->Data.MX.wPreference, cur->Data.MX.pNameExchange);
+            } else if (cur->wType == DNS_TYPE_TEXT) {
+              if (cur->Data.TXT.dwStringCount > 0 &&
+                  cur->Data.TXT.pStringArray[0]) {
+                snprintf(rec_buf, sizeof(rec_buf), "%s",
+                         cur->Data.TXT.pStringArray[0]);
+              }
+            }
+            if (rec_buf[0] != '\0') {
+              AksArrPush(Arr, ValStr(rec_buf));
+            }
+          }
+          cur = cur->pNext;
+        }
+        DnsRecordListFree(pDnsRecord, DnsFreeRecordList);
+      }
+#else
+      if (strcmp(TypeStr->data, "A") == 0 || strcmp(TypeStr->data, "AAAA") == 0) {
+        struct addrinfo hints, *res = NULL, *p = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = (strcmp(TypeStr->data, "AAAA") == 0) ? AF_INET6 : AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(Domain->data, NULL, &hints, &res) == 0 && res) {
+          for (p = res; p != NULL; p = p->ai_next) {
+            char ipstr[INET6_ADDRSTRLEN] = {0};
+            const void *addr_ptr = NULL;
+            if (p->ai_family == AF_INET)
+              addr_ptr = &((struct sockaddr_in *)p->ai_addr)->sin_addr;
+            else if (p->ai_family == AF_INET6)
+              addr_ptr = &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr;
+            if (addr_ptr && inet_ntop(p->ai_family, addr_ptr, ipstr, sizeof(ipstr))) {
+              int dup = 0;
+              for (int k = 0; k < Arr->count; k++) {
+                if (ValKind(Arr->items[k]) == VALSTR &&
+                    strcmp(ValToStrPtr(Arr->items[k])->data, ipstr) == 0) {
+                  dup = 1;
+                  break;
+                }
+              }
+              if (!dup)
+                AksArrPush(Arr, ValStr(ipstr));
+            }
+          }
+          freeaddrinfo(res);
+        }
+      }
+#endif
+    }
+    ValFree(&DomainVal);
+    ValFree(&TypeVal);
+    PUSH(ResultArr);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "WebSocketFrameEncodeC") == 0) {
+    if (argc != 4) {
+      fprintf(stderr, "Runtime error: WebSocketFrameEncodeC() expects 4 "
+                      "arguments (payload, opcode, is_masked, mask_key)\n");
+      return -1;
+    }
+    AKSValue MaskKeyV = POP(), MaskedV = POP(), OpcodeV = POP(),
+             PayloadV = POP();
+    char *OutHex = NULL;
+    static const char hexchars[] = "0123456789abcdef";
+
+    if (ValKind(PayloadV) == VALSTR) {
+      AKSString *Payload = ValToStrPtr(PayloadV);
+      int opcode = (int)ValToInt(OpcodeV) & 0x0F;
+      int is_masked = ValIsTruthy(MaskedV);
+      uint32_t mask_key = (uint32_t)ValToInt(MaskKeyV);
+
+      size_t payload_len = Payload->len;
+      size_t header_len = 2;
+      if (payload_len <= 125) {
+        header_len = 2;
+      } else if (payload_len <= 65535) {
+        header_len = 4;
+      } else {
+        header_len = 10;
+      }
+      if (is_masked)
+        header_len += 4;
+
+      size_t total_frame_len = header_len + payload_len;
+      uint8_t *frame = malloc(total_frame_len > 0 ? total_frame_len : 1);
+      if (frame) {
+        frame[0] = 0x80 | (uint8_t)opcode;
+        size_t idx = 1;
+        uint8_t mask_bit = is_masked ? 0x80 : 0x00;
+
+        if (payload_len <= 125) {
+          frame[idx++] = mask_bit | (uint8_t)payload_len;
+        } else if (payload_len <= 65535) {
+          frame[idx++] = mask_bit | 126;
+          frame[idx++] = (uint8_t)(payload_len >> 8);
+          frame[idx++] = (uint8_t)(payload_len & 0xFF);
+        } else {
+          frame[idx++] = mask_bit | 127;
+          for (int i = 7; i >= 0; i--) {
+            frame[idx++] = (uint8_t)((payload_len >> (i * 8)) & 0xFF);
+          }
+        }
+
+        uint8_t mask_bytes[4];
+        if (is_masked) {
+          mask_bytes[0] = (uint8_t)(mask_key >> 24);
+          mask_bytes[1] = (uint8_t)(mask_key >> 16);
+          mask_bytes[2] = (uint8_t)(mask_key >> 8);
+          mask_bytes[3] = (uint8_t)(mask_key & 0xFF);
+          memcpy(frame + idx, mask_bytes, 4);
+          idx += 4;
+        }
+
+        for (size_t i = 0; i < payload_len; i++) {
+          uint8_t b = (uint8_t)Payload->data[i];
+          if (is_masked) {
+            b ^= mask_bytes[i % 4];
+          }
+          frame[idx + i] = b;
+        }
+
+        OutHex = malloc(total_frame_len * 2 + 1);
+        for (size_t i = 0; i < total_frame_len; i++) {
+          OutHex[i * 2] = hexchars[(frame[i] >> 4) & 0x0F];
+          OutHex[i * 2 + 1] = hexchars[frame[i] & 0x0F];
+        }
+        OutHex[total_frame_len * 2] = '\0';
+        free(frame);
+      }
+    }
+
+    ValFree(&PayloadV);
+    ValFree(&OpcodeV);
+    ValFree(&MaskedV);
+    ValFree(&MaskKeyV);
+
+    PUSH(ValStr(OutHex ? OutHex : ""));
+    if (OutHex)
+      free(OutHex);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "WebSocketFrameDecodeC") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: WebSocketFrameDecodeC() expects 1 "
+                      "argument (frame_hex)\n");
+      return -1;
+    }
+    AKSValue HexVal = POP();
+    int fin = 0, opcode = 0, is_masked = 0;
+    char *PayloadStr = NULL;
+    int payload_len = 0;
+
+    if (ValKind(HexVal) == VALSTR) {
+      AKSString *H = ValToStrPtr(HexVal);
+      size_t frame_len = H->len / 2;
+      if (frame_len >= 2) {
+        uint8_t *frame = malloc(frame_len);
+        for (size_t i = 0; i < frame_len; i++) {
+          char c1 = H->data[i * 2], c2 = H->data[i * 2 + 1];
+          uint8_t b1 =
+              (c1 >= '0' && c1 <= '9')
+                  ? (c1 - '0')
+                  : ((c1 >= 'a' && c1 <= 'f')
+                         ? (c1 - 'a' + 10)
+                         : ((c1 >= 'A' && c1 <= 'F') ? (c1 - 'A' + 10) : 0));
+          uint8_t b2 =
+              (c2 >= '0' && c2 <= '9')
+                  ? (c2 - '0')
+                  : ((c2 >= 'a' && c2 <= 'f')
+                         ? (c2 - 'a' + 10)
+                         : ((c2 >= 'A' && c2 <= 'F') ? (c2 - 'A' + 10) : 0));
+          frame[i] = (b1 << 4) | b2;
+        }
+
+        fin = (frame[0] & 0x80) ? 1 : 0;
+        opcode = frame[0] & 0x0F;
+        is_masked = (frame[1] & 0x80) ? 1 : 0;
+        uint64_t len_field = frame[1] & 0x7F;
+        size_t idx = 2;
+
+        if (len_field == 126 && frame_len >= idx + 2) {
+          len_field = (((uint64_t)frame[idx]) << 8) | frame[idx + 1];
+          idx += 2;
+        } else if (len_field == 127 && frame_len >= idx + 8) {
+          len_field = 0;
+          for (int i = 0; i < 8; i++)
+            len_field = (len_field << 8) | frame[idx + i];
+          idx += 8;
+        }
+
+        uint8_t mask_bytes[4] = {0};
+        if (is_masked && frame_len >= idx + 4) {
+          memcpy(mask_bytes, frame + idx, 4);
+          idx += 4;
+        }
+
+        payload_len = (int)len_field;
+        if (frame_len >= idx + len_field) {
+          PayloadStr = malloc((size_t)len_field + 1);
+          for (size_t i = 0; i < len_field; i++) {
+            uint8_t b = frame[idx + i];
+            if (is_masked)
+              b ^= mask_bytes[i % 4];
+            PayloadStr[i] = (char)b;
+          }
+          PayloadStr[len_field] = '\0';
+        }
+        free(frame);
+      }
+    }
+    ValFree(&HexVal);
+
+    AKSValue Res = ValStruct("WebSocketFrame");
+    AKSStruct *S = ValToObj(Res);
+    S->fieldcount = 5;
+    S->fieldnames = malloc(5 * sizeof(char *));
+    S->fieldvals = malloc(5 * sizeof(AKSValue));
+    S->fieldnames[0] = strdup("fin");
+    S->fieldvals[0] = ValBool(fin);
+    S->fieldnames[1] = strdup("opcode");
+    S->fieldvals[1] = ValInt(opcode);
+    S->fieldnames[2] = strdup("masked");
+    S->fieldvals[2] = ValBool(is_masked);
+    S->fieldnames[3] = strdup("payload");
+    S->fieldvals[3] = ValStr(PayloadStr ? PayloadStr : "");
+    S->fieldnames[4] = strdup("payload_len");
+    S->fieldvals[4] = ValInt(payload_len);
+    if (PayloadStr)
+      free(PayloadStr);
+
+    PUSH(Res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "IcmpPingEchoC") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: IcmpPingEchoC() expects 2 arguments "
+                      "(host, timeout_ms)\n");
+      return -1;
+    }
+    AKSValue TimeoutV = POP(), HostV = POP();
+    int success = 0, rtt_ms = 0, status_code = -1, bytes = 0, ttl = 0;
+
+    if (ValKind(HostV) == VALSTR) {
+#ifdef _WIN32
+      AKSString *Host = ValToStrPtr(HostV);
+      DWORD timeout = (DWORD)ValToInt(TimeoutV);
+      if (timeout <= 0)
+        timeout = 1000;
+      HANDLE hIcmp = IcmpCreateFile();
+      if (hIcmp != INVALID_HANDLE_VALUE) {
+        unsigned long ipaddr = inet_addr(Host->data);
+        if (ipaddr == INADDR_NONE) {
+          struct hostent *he = gethostbyname(Host->data);
+          if (he && he->h_addr_list && he->h_addr_list[0]) {
+            ipaddr = *(unsigned long *)he->h_addr_list[0];
+          }
+        }
+
+        if (ipaddr != INADDR_NONE) {
+          char sendData[32] = "AKS Echo Ping Payload Test 1234";
+          DWORD replySize = sizeof(ICMP_ECHO_REPLY) + sizeof(sendData) + 8;
+          LPVOID replyBuffer = malloc(replySize);
+          if (replyBuffer) {
+            DWORD dwReplies =
+                IcmpSendEcho(hIcmp, ipaddr, sendData, sizeof(sendData), NULL,
+                             replyBuffer, replySize, timeout);
+            if (dwReplies != 0) {
+              PICMP_ECHO_REPLY pEchoReply = (PICMP_ECHO_REPLY)replyBuffer;
+              success = (pEchoReply->Status == IP_SUCCESS);
+              status_code = (int)pEchoReply->Status;
+              rtt_ms = (int)pEchoReply->RoundTripTime;
+              bytes = (int)pEchoReply->DataSize;
+              ttl = (int)pEchoReply->Options.Ttl;
+            }
+            free(replyBuffer);
+          }
+        }
+        IcmpCloseHandle(hIcmp);
+      }
+#endif
+    }
+
+    ValFree(&HostV);
+    ValFree(&TimeoutV);
+
+    AKSValue Res = ValStruct("IcmpPingResult");
+    AKSStruct *S = ValToObj(Res);
+    S->fieldcount = 5;
+    S->fieldnames = malloc(5 * sizeof(char *));
+    S->fieldvals = malloc(5 * sizeof(AKSValue));
+    S->fieldnames[0] = strdup("success");
+    S->fieldvals[0] = ValBool(success);
+    S->fieldnames[1] = strdup("rtt_ms");
+    S->fieldvals[1] = ValInt(rtt_ms);
+    S->fieldnames[2] = strdup("status");
+    S->fieldvals[2] = ValInt(status_code);
+    S->fieldnames[3] = strdup("bytes");
+    S->fieldvals[3] = ValInt(bytes);
+    S->fieldnames[4] = strdup("ttl");
+    S->fieldvals[4] = ValInt(ttl);
+
+    PUSH(Res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "Http11ParseRequestC") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: Http11ParseRequestC() expects 1 argument "
+                      "(raw_request)\n");
+      return -1;
+    }
+    AKSValue ReqVal = POP();
+    char method[32] = {0}, path[1024] = {0}, version[32] = {0};
+    const char *body_start = "";
+
+    AKSValue HeadersStruct = ValStruct("HttpHeaders");
+    AKSStruct *Hdr = ValToObj(HeadersStruct);
+    int hdr_cap = 16, hdr_count = 0;
+    Hdr->fieldnames = malloc(hdr_cap * sizeof(char *));
+    Hdr->fieldvals = malloc(hdr_cap * sizeof(AKSValue));
+    Hdr->fieldcount = 0;
+
+    if (ValKind(ReqVal) == VALSTR) {
+      AKSString *R = ValToStrPtr(ReqVal);
+      const char *p = R->data;
+      const char *line_end = strstr(p, "\r\n");
+      if (!line_end)
+        line_end = strchr(p, '\n');
+      if (line_end) {
+        sscanf(p, "%31s %1023s %31s", method, path, version);
+        p = (*line_end == '\r') ? line_end + 2 : line_end + 1;
+
+        while (p && *p) {
+          if (*p == '\r' && *(p + 1) == '\n') {
+            body_start = p + 2;
+            break;
+          }
+          if (*p == '\n') {
+            body_start = p + 1;
+            break;
+          }
+          const char *hdr_end = strstr(p, "\r\n");
+          if (!hdr_end)
+            hdr_end = strchr(p, '\n');
+          if (!hdr_end)
+            hdr_end = p + strlen(p);
+
+          const char *colon = memchr(p, ':', hdr_end - p);
+          if (colon) {
+            size_t klen = colon - p;
+            char *key = malloc(klen + 1);
+            memcpy(key, p, klen);
+            key[klen] = '\0';
+
+            const char *vstart = colon + 1;
+            while (vstart < hdr_end && (*vstart == ' ' || *vstart == '\t'))
+              vstart++;
+            size_t vlen = hdr_end - vstart;
+            char *val = malloc(vlen + 1);
+            memcpy(val, vstart, vlen);
+            val[vlen] = '\0';
+
+            if (hdr_count >= hdr_cap) {
+              hdr_cap *= 2;
+              Hdr->fieldnames =
+                  realloc(Hdr->fieldnames, hdr_cap * sizeof(char *));
+              Hdr->fieldvals =
+                  realloc(Hdr->fieldvals, hdr_cap * sizeof(AKSValue));
+            }
+            Hdr->fieldnames[hdr_count] = key;
+            Hdr->fieldvals[hdr_count] = ValStr(val);
+            hdr_count++;
+            Hdr->fieldcount = hdr_count;
+            free(val);
+          }
+          p = (*hdr_end == '\r') ? hdr_end + 2 : hdr_end + 1;
+        }
+      }
+    }
+    ValFree(&ReqVal);
+
+    AKSValue Res = ValStruct("Http11Request");
+    AKSStruct *S = ValToObj(Res);
+    S->fieldcount = 5;
+    S->fieldnames = malloc(5 * sizeof(char *));
+    S->fieldvals = malloc(5 * sizeof(AKSValue));
+    S->fieldnames[0] = strdup("method");
+    S->fieldvals[0] = ValStr(method);
+    S->fieldnames[1] = strdup("path");
+    S->fieldvals[1] = ValStr(path);
+    S->fieldnames[2] = strdup("version");
+    S->fieldvals[2] = ValStr(version);
+    S->fieldnames[3] = strdup("headers");
+    S->fieldvals[3] = HeadersStruct;
+    S->fieldnames[4] = strdup("body");
+    S->fieldvals[4] = ValStr(body_start ? body_start : "");
+
+    PUSH(Res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "Http11ParseResponseC") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: Http11ParseResponseC() expects 1 "
+                      "argument (raw_response)\n");
+      return -1;
+    }
+    AKSValue RespVal = POP();
+    char version[32] = {0}, status_text[128] = {0};
+    int status_code = 0;
+    const char *body_start = "";
+
+    AKSValue HeadersStruct = ValStruct("HttpHeaders");
+    AKSStruct *Hdr = ValToObj(HeadersStruct);
+    int hdr_cap = 16, hdr_count = 0;
+    Hdr->fieldnames = malloc(hdr_cap * sizeof(char *));
+    Hdr->fieldvals = malloc(hdr_cap * sizeof(AKSValue));
+    Hdr->fieldcount = 0;
+
+    if (ValKind(RespVal) == VALSTR) {
+      AKSString *R = ValToStrPtr(RespVal);
+      const char *p = R->data;
+      const char *line_end = strstr(p, "\r\n");
+      if (!line_end)
+        line_end = strchr(p, '\n');
+      if (line_end) {
+        sscanf(p, "%31s %d %127[^\r\n]", version, &status_code, status_text);
+        p = (*line_end == '\r') ? line_end + 2 : line_end + 1;
+
+        while (p && *p) {
+          if (*p == '\r' && *(p + 1) == '\n') {
+            body_start = p + 2;
+            break;
+          }
+          if (*p == '\n') {
+            body_start = p + 1;
+            break;
+          }
+          const char *hdr_end = strstr(p, "\r\n");
+          if (!hdr_end)
+            hdr_end = strchr(p, '\n');
+          if (!hdr_end)
+            hdr_end = p + strlen(p);
+
+          const char *colon = memchr(p, ':', hdr_end - p);
+          if (colon) {
+            size_t klen = colon - p;
+            char *key = malloc(klen + 1);
+            memcpy(key, p, klen);
+            key[klen] = '\0';
+
+            const char *vstart = colon + 1;
+            while (vstart < hdr_end && (*vstart == ' ' || *vstart == '\t'))
+              vstart++;
+            size_t vlen = hdr_end - vstart;
+            char *val = malloc(vlen + 1);
+            memcpy(val, vstart, vlen);
+            val[vlen] = '\0';
+
+            if (hdr_count >= hdr_cap) {
+              hdr_cap *= 2;
+              Hdr->fieldnames =
+                  realloc(Hdr->fieldnames, hdr_cap * sizeof(char *));
+              Hdr->fieldvals =
+                  realloc(Hdr->fieldvals, hdr_cap * sizeof(AKSValue));
+            }
+            Hdr->fieldnames[hdr_count] = key;
+            Hdr->fieldvals[hdr_count] = ValStr(val);
+            hdr_count++;
+            Hdr->fieldcount = hdr_count;
+            free(val);
+          }
+          p = (*hdr_end == '\r') ? hdr_end + 2 : hdr_end + 1;
+        }
+      }
+    }
+    ValFree(&RespVal);
+
+    AKSValue Res = ValStruct("Http11Response");
+    AKSStruct *S = ValToObj(Res);
+    S->fieldcount = 5;
+    S->fieldnames = malloc(5 * sizeof(char *));
+    S->fieldvals = malloc(5 * sizeof(AKSValue));
+    S->fieldnames[0] = strdup("status_code");
+    S->fieldvals[0] = ValInt(status_code);
+    S->fieldnames[1] = strdup("status_text");
+    S->fieldvals[1] = ValStr(status_text);
+    S->fieldnames[2] = strdup("version");
+    S->fieldvals[2] = ValStr(version);
+    S->fieldnames[3] = strdup("headers");
+    S->fieldvals[3] = HeadersStruct;
+    S->fieldnames[4] = strdup("body");
+    S->fieldvals[4] = ValStr(body_start ? body_start : "");
+
+    PUSH(Res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpMulticastJoinC") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: UdpMulticastJoinC() expects 2 args "
+                      "(group_ip, port)\n");
+      return -1;
+    }
+    AKSValue PrV = POP(), GV = POP();
+    int mc_port = (int)ValToInt(PrV);
+    const char *mc_grp =
+        (ValKind(GV) == VALSTR) ? ValToStrPtr(GV)->data : "224.0.0.1";
+    WSADATA mc_wsa;
+    WSAStartup(MAKEWORD(2, 2), &mc_wsa);
+    SOCKET mc_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int mc_ok = 0;
+    if (mc_sock != INVALID_SOCKET) {
+      struct sockaddr_in mc_addr;
+      memset(&mc_addr, 0, sizeof(mc_addr));
+      mc_addr.sin_family = AF_INET;
+      mc_addr.sin_port = htons((u_short)mc_port);
+      mc_addr.sin_addr.s_addr = INADDR_ANY;
+      int mc_reuse = 1;
+      setsockopt(mc_sock, SOL_SOCKET, SO_REUSEADDR, (char *)&mc_reuse,
+                 sizeof(mc_reuse));
+      if (bind(mc_sock, (struct sockaddr *)&mc_addr, sizeof(mc_addr)) == 0) {
+        struct ip_mreq mc_mreq;
+        mc_mreq.imr_multiaddr.s_addr = inet_addr(mc_grp);
+        mc_mreq.imr_interface.s_addr = INADDR_ANY;
+        mc_ok = setsockopt(mc_sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                           (char *)&mc_mreq, sizeof(mc_mreq)) == 0;
+      }
+      closesocket(mc_sock);
+    }
+    ValFree(&PrV);
+    ValFree(&GV);
+    PUSH(ValBool(mc_ok));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "WinHttpGetC") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: WinHttpGetC() expects 1 arg (url)\n");
+      return -1;
+    }
+    AKSValue UV = POP();
+    AKSValue wh_res = ValNull();
+#ifdef _WIN32
+    const char *wh_url = (ValKind(UV) == VALSTR) ? ValToStrPtr(UV)->data : "";
+    wchar_t wh_wurl[2048];
+    MultiByteToWideChar(CP_UTF8, 0, wh_url, -1, wh_wurl, 2048);
+    URL_COMPONENTSW wh_uc;
+    memset(&wh_uc, 0, sizeof(wh_uc));
+    wh_uc.dwStructSize = sizeof(wh_uc);
+    wchar_t wh_host[512] = {0};
+    wchar_t wh_path2[1024] = {0};
+    wh_uc.lpszHostName = wh_host;
+    wh_uc.dwHostNameLength = 511;
+    wh_uc.lpszUrlPath = wh_path2;
+    wh_uc.dwUrlPathLength = 1023;
+    WinHttpCrackUrl(wh_wurl, 0, 0, &wh_uc);
+    HINTERNET wh_sess =
+        WinHttpOpen(L"AksVM/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (wh_sess) {
+      BOOL wh_https = wh_uc.nScheme == INTERNET_SCHEME_HTTPS;
+      HINTERNET wh_conn =
+          WinHttpConnect(wh_sess, wh_host,
+                         wh_uc.nPort ? wh_uc.nPort : (wh_https ? 443 : 80), 0);
+      if (wh_conn) {
+        HINTERNET wh_req = WinHttpOpenRequest(
+            wh_conn, L"GET", wh_path2[0] ? wh_path2 : L"/", NULL,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            wh_https ? WINHTTP_FLAG_SECURE : 0);
+        if (wh_req) {
+          if (WinHttpSendRequest(wh_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+            WinHttpReceiveResponse(wh_req, NULL);
+            char *wh_body = NULL;
+            size_t wh_blen = 0;
+            DWORD wh_avail = 0, wh_rd = 0;
+            while (WinHttpQueryDataAvailable(wh_req, &wh_avail) &&
+                   wh_avail > 0) {
+              wh_body = realloc(wh_body, wh_blen + wh_avail + 1);
+              WinHttpReadData(wh_req, wh_body + wh_blen, wh_avail, &wh_rd);
+              wh_blen += wh_rd;
+            }
+            if (wh_body) {
+              wh_body[wh_blen] = 0;
+              wh_res = ValStrLen(wh_body, (int)wh_blen);
+              free(wh_body);
+            }
+          }
+          WinHttpCloseHandle(wh_req);
+        }
+        WinHttpCloseHandle(wh_conn);
+      }
+      WinHttpCloseHandle(wh_sess);
+    }
+#endif
+    ValFree(&UV);
+    PUSH(wh_res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "WinHttpPostC") == 0) {
+    if (argc != 3) {
+      fprintf(stderr, "Runtime error: WinHttpPostC() expects 3 args (url, "
+                      "content_type, body)\n");
+      return -1;
+    }
+    AKSValue bv2 = POP(), ctv = POP(), uv2 = POP();
+    AKSValue wp_res = ValNull();
+#ifdef _WIN32
+    const char *wp_url = (ValKind(uv2) == VALSTR) ? ValToStrPtr(uv2)->data : "";
+    const char *wp_ct =
+        (ValKind(ctv) == VALSTR) ? ValToStrPtr(ctv)->data : "application/json";
+    const char *wp_body2 =
+        (ValKind(bv2) == VALSTR) ? ValToStrPtr(bv2)->data : "";
+    int wp_blen = (ValKind(bv2) == VALSTR) ? ValToStrPtr(bv2)->len : 0;
+    wchar_t wp_wurl[2048];
+    MultiByteToWideChar(CP_UTF8, 0, wp_url, -1, wp_wurl, 2048);
+    wchar_t wp_wct[256];
+    MultiByteToWideChar(CP_UTF8, 0, wp_ct, -1, wp_wct, 256);
+    URL_COMPONENTSW wp_uc;
+    memset(&wp_uc, 0, sizeof(wp_uc));
+    wp_uc.dwStructSize = sizeof(wp_uc);
+    wchar_t wp_host[512] = {0};
+    wchar_t wp_path3[1024] = {0};
+    wp_uc.lpszHostName = wp_host;
+    wp_uc.dwHostNameLength = 511;
+    wp_uc.lpszUrlPath = wp_path3;
+    wp_uc.dwUrlPathLength = 1023;
+    WinHttpCrackUrl(wp_wurl, 0, 0, &wp_uc);
+    HINTERNET wp_sess =
+        WinHttpOpen(L"AksVM/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (wp_sess) {
+      BOOL wp_https = wp_uc.nScheme == INTERNET_SCHEME_HTTPS;
+      HINTERNET wp_conn =
+          WinHttpConnect(wp_sess, wp_host,
+                         wp_uc.nPort ? wp_uc.nPort : (wp_https ? 443 : 80), 0);
+      if (wp_conn) {
+        HINTERNET wp_req = WinHttpOpenRequest(
+            wp_conn, L"POST", wp_path3[0] ? wp_path3 : L"/", NULL,
+            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            wp_https ? WINHTTP_FLAG_SECURE : 0);
+        if (wp_req) {
+          wchar_t wp_hdrs[512];
+          swprintf(wp_hdrs, 512, L"Content-Type: %s\r\n", wp_wct);
+          if (WinHttpSendRequest(wp_req, wp_hdrs, (DWORD)-1L, (LPVOID)wp_body2,
+                                 (DWORD)wp_blen, (DWORD)wp_blen, 0)) {
+            WinHttpReceiveResponse(wp_req, NULL);
+            char *wp_rbody = NULL;
+            size_t wp_rblen = 0;
+            DWORD wp_avail2 = 0, wp_rd2 = 0;
+            while (WinHttpQueryDataAvailable(wp_req, &wp_avail2) &&
+                   wp_avail2 > 0) {
+              wp_rbody = realloc(wp_rbody, wp_rblen + wp_avail2 + 1);
+              WinHttpReadData(wp_req, wp_rbody + wp_rblen, wp_avail2, &wp_rd2);
+              wp_rblen += wp_rd2;
+            }
+            if (wp_rbody) {
+              wp_rbody[wp_rblen] = 0;
+              wp_res = ValStrLen(wp_rbody, (int)wp_rblen);
+              free(wp_rbody);
+            }
+          }
+          WinHttpCloseHandle(wp_req);
+        }
+        WinHttpCloseHandle(wp_conn);
+      }
+      WinHttpCloseHandle(wp_sess);
+    }
+#endif
+    ValFree(&bv2);
+    ValFree(&ctv);
+    ValFree(&uv2);
+    PUSH(wp_res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "DnsResolve") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: DnsResolve() expects 1 argument, got %d\n", argc);
+      return -1;
+    }
+    AKSValue hostnameval = POP();
+    if (ValKind(hostnameval) != VALSTR) {
+      fprintf(stderr,
+              "Runtime error: DnsResolve() argument must be a string\n");
+      ValFree(&hostnameval);
+      return -1;
+    }
+    const char *hostname = ValToStrPtr(hostnameval)->data;
+    struct addrinfo hints, *res;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int err = getaddrinfo(hostname, NULL, &hints, &res);
+    if (err != 0 || res == NULL) {
+      PUSH(ValNull());
+    } else {
+      struct sockaddr_in *ipv4 = (struct sockaddr_in *)res->ai_addr;
+      char ipstr[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &(ipv4->sin_addr), ipstr, sizeof(ipstr));
+      PUSH(ValStr(ipstr));
+      freeaddrinfo(res);
+    }
+    ValFree(&hostnameval);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "TlsHandshake") == 0) {
+    if (argc != 3) {
+      fprintf(stderr,
+              "Runtime error: TlsHandshake() expects 3 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue is_server_val = POP();
+    AKSValue hostname_val = POP();
+    AKSValue sock_val = POP();
+
+    int sock = (int)ValToInt(sock_val);
+    const char *hostname = ValToStrPtr(hostname_val)->data;
+    int is_server = ValToBool(is_server_val);
+
+    int tls_id = CreateTLSContext((SOCKET)sock, is_server);
+    if (tls_id < 0) {
+      PUSH(ValInt(-1));
+    } else {
+      int hs_res = PerformTLSHandshake(tls_id, hostname);
+      if (hs_res < 0) {
+        TLSCloseContext(tls_id);
+        PUSH(ValInt(-1));
+      } else {
+        PUSH(ValInt(tls_id));
+      }
+    }
+    ValFree(&is_server_val);
+    ValFree(&hostname_val);
+    ValFree(&sock_val);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "TlsSend") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: TlsSend() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue dataval = POP();
+    AKSValue tls_id_val = POP();
+    int tls_id = (int)ValToInt(tls_id_val);
+    const char *data = ValToStrPtr(dataval)->data;
+    int len = ValToStrPtr(dataval)->len;
+
+    int sent = TLSSendData(tls_id, data, len);
+    PUSH(ValInt(sent));
+    ValFree(&dataval);
+    ValFree(&tls_id_val);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "TlsReceive") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: TlsReceive() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue maxval = POP();
+    AKSValue tls_id_val = POP();
+    int tls_id = (int)ValToInt(tls_id_val);
+    int max_len = (int)ValToInt(maxval);
+
+    char *buf = malloc(max_len + 1);
+    int recvd = TLSRecvData(tls_id, buf, max_len);
+    if (recvd <= 0) {
+      PUSH(ValStr(""));
+    } else {
+      buf[recvd] = '\0';
+      AKSValue strval = ValStr(buf);
+      ValToStrPtr(strval)->len = recvd;
+      PUSH(strval);
+    }
+    free(buf);
+    ValFree(&maxval);
+    ValFree(&tls_id_val);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "TlsClose") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: TlsClose() expects 1 argument, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue tls_id_val = POP();
+    int tls_id = (int)ValToInt(tls_id_val);
+    TLSCloseContext(tls_id);
+    ValFree(&tls_id_val);
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketListen") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: SocketListen() expects 1 argument, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue portval = POP();
+    int port = (int)ValToInt(portval);
+    ValFree(&portval);
+
+#ifdef _WIN32
+    SOCKET s = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
+                         WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    int opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+      closesocket(s);
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    if (listen(s, SOMAXCONN) == SOCKET_ERROR) {
+      closesocket(s);
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    CreateIoCompletionPort((HANDLE)s, vm->iocp, (ULONG_PTR)s, 0);
+    PUSH(ValInt((int64_t)s));
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) {
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    int opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(s, 128) < 0) {
+      close(s);
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    PUSH(ValInt(s));
+#endif
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketAccept") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: SocketAccept() expects 1 argument, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue sockval = POP();
+    int64_t listen_s = ValToInt(sockval);
+    ValFree(&sockval);
+
+    VMTask *t = CreateAsyncPendingTask(vm);
+
+    if (listen_s < 0) {
+      t->result = ValInt(-1);
+      t->state = 3; // completed
+      PUSH(ValTask(t));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+
+#ifdef _WIN32
+    SOCKET client_s = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
+                                WSA_FLAG_OVERLAPPED);
+
+    GUID GuidAcceptEx = WSAID_ACCEPTEX;
+    LPFN_ACCEPTEX lpfnAcceptEx = NULL;
+    DWORD dwBytes = 0;
+    int ioctl_res =
+        WSAIoctl((SOCKET)listen_s, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                 &GuidAcceptEx, sizeof(GuidAcceptEx), &lpfnAcceptEx,
+                 sizeof(lpfnAcceptEx), &dwBytes, NULL, NULL);
+
+    if (ioctl_res != 0 || !lpfnAcceptEx) {
+      if (client_s != INVALID_SOCKET)
+        closesocket(client_s);
+      t->result = ValInt(-1);
+      t->state = 3;
+      PUSH(ValTask(t));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)listen_s;
+    ctx->buffer = malloc(1024); // buffer for addresses
+    ctx->op_type = 4;           // accept
+    ctx->extra = (void *)(uintptr_t)client_s;
+
+    BOOL res = lpfnAcceptEx((SOCKET)listen_s, client_s, ctx->buffer, 0,
+                            sizeof(struct sockaddr_in) + 16,
+                            sizeof(struct sockaddr_in) + 16, &dwBytes,
+                            &ctx->overlapped);
+    if (!res && GetLastError() != ERROR_IO_PENDING) {
+      closesocket(client_s);
+      free(ctx->buffer);
+      free(ctx);
+      t->result = ValInt(-1);
+      t->state = 3;
+    }
+#else
+#ifdef AKS_USE_IO_URING
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)listen_s;
+    ctx->op_type = 4;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&vm->ring);
+    io_uring_prep_accept(sqe, (int)listen_s, NULL, NULL, 0);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_submit(&vm->ring);
+#else
+    int client_fd = accept((int)listen_s, NULL, NULL);
+    if (client_fd >= 0) {
+      t->result = ValInt(client_fd);
+    } else {
+      t->result = ValInt(-1);
+    }
+    t->state = 3;
+#endif
+#endif
+
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketConnect") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: SocketConnect() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue portval = POP();
+    AKSValue hostval = POP();
+    int port = (int)ValToInt(portval);
+    const char *host =
+        (ValKind(hostval) == VALSTR) ? ValToStrPtr(hostval)->data : "127.0.0.1";
+    VMTask *t = CreateAsyncPendingTask(vm);
+
+#ifdef _WIN32
+    SOCKET s = WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
+                         WSA_FLAG_OVERLAPPED);
+    if (s != INVALID_SOCKET) {
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons((u_short)port);
+      sin.sin_addr.s_addr = inet_addr(host);
+      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        CreateIoCompletionPort((HANDLE)s, vm->iocp, (ULONG_PTR)s, 0);
+        t->result = ValInt((int64_t)s);
+      } else {
+        closesocket(s);
+        t->result = ValInt(-1);
+      }
+    } else {
+      t->result = ValInt(-1);
+    }
+    t->state = 3;
+#else
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons((u_short)port);
+      sin.sin_addr.s_addr = inet_addr(host);
+      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        t->result = ValInt((int64_t)s);
+      } else {
+        close((int)s);
+        t->result = ValInt(-1);
+      }
+    } else {
+      t->result = ValInt(-1);
+    }
+    t->state = 3;
+#endif
+
+    ValFree(&hostval);
+    ValFree(&portval);
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketReceive") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: SocketReceive() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue maxval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    int max_bytes = (int)ValToInt(maxval);
+    ValFree(&maxval);
+    ValFree(&sockval);
+
+    VMTask *t = CreateAsyncPendingTask(vm);
+    char *buf = malloc(max_bytes + 1);
+
+#ifdef _WIN32
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 2; // recv
+
+    WSABUF wsabuf;
+    wsabuf.buf = buf;
+    wsabuf.len = max_bytes;
+    DWORD flags = 0;
+    int res =
+        WSARecv((SOCKET)sock, &wsabuf, 1, NULL, &flags, &ctx->overlapped, NULL);
+    if (res == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+      free(buf);
+      free(ctx);
+      t->result = ValStr("");
+      t->state = 3;
+    }
+#else
+#ifdef AKS_USE_IO_URING
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 2;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&vm->ring);
+    io_uring_prep_recv(sqe, (int)sock, buf, max_bytes, 0);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_submit(&vm->ring);
+#else
+    int bytes_recv = recv((int)sock, buf, max_bytes, 0);
+    if (bytes_recv >= 0) {
+      buf[bytes_recv] = '\0';
+      t->result = ValStrLen(buf, bytes_recv);
+    } else {
+      t->result = ValStr("");
+    }
+    t->state = 3;
+    free(buf);
+#endif
+#endif
+
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketSend") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: SocketSend() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue strval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    const char *str = ValToStrPtr(strval)->data;
+    int len = ValToStrPtr(strval)->len;
+
+    VMTask *t = CreateAsyncPendingTask(vm);
+    char *buf = malloc(len + 1);
+    memcpy(buf, str, len);
+    buf[len] = '\0';
+
+#ifdef _WIN32
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 3; // send
+
+    WSABUF wsabuf;
+    wsabuf.buf = buf;
+    wsabuf.len = len;
+    int res =
+        WSASend((SOCKET)sock, &wsabuf, 1, NULL, 0, &ctx->overlapped, NULL);
+    if (res == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+      free(buf);
+      free(ctx);
+      t->result = ValInt(0);
+      t->state = 3;
+    }
+#else
+#ifdef AKS_USE_IO_URING
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 3;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&vm->ring);
+    io_uring_prep_send(sqe, (int)sock, buf, len, 0);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_submit(&vm->ring);
+#else
+    int bytes_sent = send((int)sock, buf, len, 0);
+    if (bytes_sent >= 0) {
+      t->result = ValInt(bytes_sent);
+    } else {
+      t->result = ValInt(0);
+    }
+    t->state = 3;
+    free(buf);
+#endif
+#endif
+
+    ValFree(&strval);
+    ValFree(&sockval);
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketAcceptSync") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: SocketAcceptSync() expects 1 argument\n");
+      return -1;
+    }
+    AKSValue sockval = POP();
+    int64_t listen_s = ValToInt(sockval);
+    ValFree(&sockval);
+    if (listen_s < 0) {
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+#ifdef _WIN32
+    SOCKET client_s = accept((SOCKET)listen_s, NULL, NULL);
+    PUSH(ValInt((client_s != INVALID_SOCKET) ? (int64_t)client_s : -1));
+#else
+    int client_s = accept((int)listen_s, NULL, NULL);
+    PUSH(ValInt(client_s));
+#endif
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketConnectSync") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: SocketConnectSync() expects 2 arguments\n");
+      return -1;
+    }
+    AKSValue portval = POP();
+    AKSValue hostval = POP();
+    const char *host =
+        (ValKind(hostval) == VALSTR) ? ValToStrPtr(hostval)->data : "127.0.0.1";
+    int port = (int)ValToInt(portval);
+#ifdef _WIN32
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s != INVALID_SOCKET) {
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons((u_short)port);
+      sin.sin_addr.s_addr = inet_addr(host);
+      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        PUSH(ValInt((int64_t)s));
+      } else {
+        closesocket(s);
+        PUSH(ValInt(-1));
+      }
+    } else {
+      PUSH(ValInt(-1));
+    }
+#else
+    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s >= 0) {
+      struct sockaddr_in sin;
+      sin.sin_family = AF_INET;
+      sin.sin_port = htons((u_short)port);
+      sin.sin_addr.s_addr = inet_addr(host);
+      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+        PUSH(ValInt(s));
+      } else {
+        close(s);
+        PUSH(ValInt(-1));
+      }
+    } else {
+      PUSH(ValInt(-1));
+    }
+#endif
+    ValFree(&hostval);
+    ValFree(&portval);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketSendSync") == 0) {
+    if (argc != 2) {
+      fprintf(stderr, "Runtime error: SocketSendSync() expects 2 arguments\n");
+      return -1;
+    }
+    AKSValue strval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    const char *str =
+        (ValKind(strval) == VALSTR) ? ValToStrPtr(strval)->data : "";
+    int len = (ValKind(strval) == VALSTR) ? ValToStrPtr(strval)->len : 0;
+#ifdef _WIN32
+    int res = send((SOCKET)sock, str, len, 0);
+    PUSH(ValInt(res >= 0 ? res : 0));
+#else
+    int res = send((int)sock, str, len, 0);
+    PUSH(ValInt(res >= 0 ? res : 0));
+#endif
+    ValFree(&strval);
+    ValFree(&sockval);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketReceiveSync") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: SocketReceiveSync() expects 2 arguments\n");
+      return -1;
+    }
+    AKSValue maxval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    int max_bytes = (int)ValToInt(maxval);
+    ValFree(&maxval);
+    ValFree(&sockval);
+    if (max_bytes <= 0)
+      max_bytes = 4096;
+    char *buf = malloc(max_bytes + 1);
+#ifdef _WIN32
+    int res = recv((SOCKET)sock, buf, max_bytes, 0);
+#else
+    int res = recv((int)sock, buf, max_bytes, 0);
+#endif
+    if (res > 0) {
+      buf[res] = '\0';
+      PUSH(ValStrLen(buf, res));
+    } else {
+      PUSH(ValStr(""));
+    }
+    free(buf);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "SocketClose") == 0) {
+    if (argc != 1) {
+      fprintf(stderr,
+              "Runtime error: SocketClose() expects 1 argument, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    ValFree(&sockval);
+
+#ifdef _WIN32
+    closesocket((SOCKET)sock);
+#else
+    close((int)sock);
+#endif
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSocket") == 0) {
+    if (argc != 1) {
+      fprintf(stderr, "Runtime error: UdpSocket() expects 1 argument, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue portval = POP();
+    int port = (int)ValToInt(portval);
+    ValFree(&portval);
+
+#ifdef _WIN32
+    SOCKET s = WSASocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0,
+                         WSA_FLAG_OVERLAPPED);
+    if (s == INVALID_SOCKET) {
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+      closesocket(s);
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    CreateIoCompletionPort((HANDLE)s, vm->iocp, (ULONG_PTR)s, 0);
+    PUSH(ValInt((int64_t)s));
+#else
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) {
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    struct sockaddr_in addr;
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+      close(s);
+      PUSH(ValInt(-1));
+      *stacktopptr = stacktop;
+      return 1;
+    }
+    PUSH(ValInt(s));
+#endif
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpSendTo") == 0) {
+    if (argc != 4) {
+      fprintf(stderr,
+              "Runtime error: UdpSendTo() expects 4 arguments, got %d\n", argc);
+      return -1;
+    }
+    AKSValue strval = POP();
+    AKSValue portval = POP();
+    AKSValue hostval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    const char *host = ValToStrPtr(hostval)->data;
+    int port = (int)ValToInt(portval);
+    const char *str = ValToStrPtr(strval)->data;
+    int len = ValToStrPtr(strval)->len;
+
+    VMTask *t = CreateAsyncPendingTask(vm);
+    char *buf = malloc(len + 1);
+    memcpy(buf, str, len);
+    buf[len] = '\0';
+
+    struct sockaddr_in *target_addr = malloc(sizeof(struct sockaddr_in));
+    memset(target_addr, 0, sizeof(struct sockaddr_in));
+    target_addr->sin_family = AF_INET;
+    target_addr->sin_port = htons(port);
+    inet_pton(AF_INET, host, &target_addr->sin_addr);
+
+#ifdef _WIN32
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 3; // send
+    ctx->extra = target_addr;
+
+    WSABUF wsabuf;
+    wsabuf.buf = buf;
+    wsabuf.len = len;
+    int res = WSASendTo((SOCKET)sock, &wsabuf, 1, NULL, 0,
+                        (struct sockaddr *)target_addr,
+                        sizeof(struct sockaddr_in), &ctx->overlapped, NULL);
+    if (res == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+      free(buf);
+      free(target_addr);
+      free(ctx);
+      t->result = ValInt(0);
+      t->state = 3;
+    }
+#else
+#ifdef AKS_USE_IO_URING
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 3;
+    ctx->extra = target_addr;
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&vm->ring);
+    io_uring_prep_sendto(sqe, (int)sock, buf, len, 0,
+                         (struct sockaddr *)target_addr,
+                         sizeof(struct sockaddr_in));
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_submit(&vm->ring);
+#else
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 3;
+    ctx->extra = target_addr;
+    ctx->io_len = len;
+    ctx->is_udp = 1;
+    if (!PosixRegisterAsyncIo(vm, (int)sock, ctx, 1)) {
+      int sent = (int)sendto((int)sock, buf, len, 0,
+                             (struct sockaddr *)target_addr,
+                             sizeof(struct sockaddr_in));
+      t->result = ValInt(sent >= 0 ? sent : 0);
+      t->state = 3;
+      free(buf);
+      free(target_addr);
+      free(ctx);
+    }
+#endif
+#endif
+
+    ValFree(&strval);
+    ValFree(&portval);
+    ValFree(&hostval);
+    ValFree(&sockval);
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "UdpReceiveFrom") == 0) {
+    if (argc != 2) {
+      fprintf(stderr,
+              "Runtime error: UdpReceiveFrom() expects 2 arguments, got %d\n",
+              argc);
+      return -1;
+    }
+    AKSValue maxval = POP();
+    AKSValue sockval = POP();
+    int64_t sock = ValToInt(sockval);
+    int max_bytes = (int)ValToInt(maxval);
+    ValFree(&maxval);
+    ValFree(&sockval);
+
+    VMTask *t = CreateAsyncPendingTask(vm);
+    char *buf = malloc(max_bytes + 1);
+
+    struct sockaddr_in *src_addr = malloc(sizeof(struct sockaddr_in));
+    memset(src_addr, 0, sizeof(struct sockaddr_in));
+    int *addr_len = malloc(sizeof(int));
+    *addr_len = sizeof(struct sockaddr_in);
+
+#ifdef _WIN32
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 2; // recv
+    ctx->extra = src_addr;
+
+    WSABUF wsabuf;
+    wsabuf.buf = buf;
+    wsabuf.len = max_bytes;
+    DWORD flags = 0;
+    int res = WSARecvFrom((SOCKET)sock, &wsabuf, 1, NULL, &flags,
+                          (struct sockaddr *)src_addr, addr_len,
+                          &ctx->overlapped, NULL);
+    if (res == SOCKET_ERROR && WSAGetLastError() != WSA_IO_PENDING) {
+      free(buf);
+      free(src_addr);
+      free(addr_len);
+      free(ctx);
+      t->result = ValStr("");
+      t->state = 3;
+    }
+#else
+#ifdef AKS_USE_IO_URING
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 2;
+    ctx->extra = src_addr;
+    ctx->io_len = max_bytes;
+    ctx->is_udp = 1;
+    free(addr_len);
+
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&vm->ring);
+    io_uring_prep_recv(sqe, (int)sock, buf, max_bytes, 0);
+    io_uring_sqe_set_data(sqe, ctx);
+    io_uring_submit(&vm->ring);
+#else
+    AsyncIOContext *ctx = calloc(1, sizeof(AsyncIOContext));
+    ctx->task = t;
+    ctx->handle = (HANDLE)(uintptr_t)sock;
+    ctx->buffer = buf;
+    ctx->op_type = 2;
+    ctx->extra = src_addr;
+    ctx->io_len = max_bytes;
+    ctx->is_udp = 1;
+    free(addr_len);
+    if (!PosixRegisterAsyncIo(vm, (int)sock, ctx, 0)) {
+      socklen_t sl = sizeof(struct sockaddr_in);
+      int recvd = (int)recvfrom((int)sock, buf, max_bytes, 0,
+                                (struct sockaddr *)src_addr, &sl);
+      if (recvd >= 0) {
+        buf[recvd] = '\0';
+        t->result = ValStrLen(buf, recvd);
+      } else {
+        t->result = ValStr("");
+      }
+      t->state = 3;
+      free(buf);
+      free(src_addr);
+      free(ctx);
+    }
+#endif
+#endif
+
+    PUSH(ValTask(t));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "HttpFetch") == 0) {
+    if (argc < 2) {
+      fprintf(stderr, "Runtime error: HttpFetch() expects at least 2 arguments "
+                      "(method, url)\n");
+      return -1;
+    }
+    AKSValue bodyval = (argc >= 4) ? POP() : ValStr("");
+    AKSValue hdrval = (argc >= 3) ? POP() : ValStr("");
+    AKSValue urlval = POP();
+    AKSValue methodval = POP();
+    int status_code = 0;
+    char *resp_body = NULL;
+    int resp_len = 0;
+    if (ValKind(urlval) == VALSTR && ValToStrPtr(urlval) &&
+        ValKind(methodval) == VALSTR && ValToStrPtr(methodval)) {
+#ifdef _WIN32
+      const char *url_str = ValToStrPtr(urlval)->data;
+      const char *method_str = ValToStrPtr(methodval)->data;
+      WCHAR wurl[2048];
+      MultiByteToWideChar(CP_UTF8, 0, url_str, -1, wurl, 2048);
+      URL_COMPONENTS urlComp;
+      ZeroMemory(&urlComp, sizeof(urlComp));
+      urlComp.dwStructSize = sizeof(urlComp);
+      WCHAR hostName[512] = {0};
+      WCHAR urlPath[1024] = {0};
+      urlComp.lpszHostName = hostName;
+      urlComp.dwHostNameLength = 512;
+      urlComp.lpszUrlPath = urlPath;
+      urlComp.dwUrlPathLength = 1024;
+      if (WinHttpCrackUrl(wurl, (DWORD)wcslen(wurl), 0, &urlComp)) {
+        HINTERNET hSession = WinHttpOpen(
+            L"AKS-HttpClient/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (hSession) {
+          HINTERNET hConnect =
+              WinHttpConnect(hSession, hostName, urlComp.nPort, 0);
+          if (hConnect) {
+            DWORD flags = (urlComp.nScheme == INTERNET_SCHEME_HTTPS)
+                              ? WINHTTP_FLAG_SECURE
+                              : 0;
+            WCHAR wmethod[32];
+            MultiByteToWideChar(CP_UTF8, 0, method_str, -1, wmethod, 32);
+            HINTERNET hRequest = WinHttpOpenRequest(
+                hConnect, wmethod, urlPath, NULL, WINHTTP_NO_REFERER,
+                WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+            if (hRequest) {
+              LPCWSTR req_hdrs = WINHTTP_NO_ADDITIONAL_HEADERS;
+              DWORD req_hdrs_len = 0;
+              WCHAR whdrs[2048];
+              if (ValKind(hdrval) == VALSTR && ValToStrPtr(hdrval) &&
+                  ValToStrPtr(hdrval)->len > 0) {
+                MultiByteToWideChar(CP_UTF8, 0, ValToStrPtr(hdrval)->data, -1,
+                                    whdrs, 2048);
+                req_hdrs = whdrs;
+                req_hdrs_len = (DWORD)wcslen(whdrs);
+              }
+              LPVOID pdata = WINHTTP_NO_REQUEST_DATA;
+              DWORD data_len = 0;
+              if (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval)) {
+                pdata = (LPVOID)ValToStrPtr(bodyval)->data;
+                data_len = (DWORD)ValToStrPtr(bodyval)->len;
+              }
+              if (WinHttpSendRequest(hRequest, req_hdrs, req_hdrs_len, pdata,
+                                     data_len, data_len, 0)) {
+                if (WinHttpReceiveResponse(hRequest, NULL)) {
+                  DWORD status = 0;
+                  DWORD statusSize = sizeof(status);
+                  if (WinHttpQueryHeaders(
+                          hRequest,
+                          WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                          WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
+                          WINHTTP_NO_HEADER_INDEX)) {
+                    status_code = (int)status;
+                  }
+                  DWORD dwSize = 0;
+                  DWORD dwDownloaded = 0;
+                  resp_body = (char *)malloc(1);
+                  if (resp_body) {
+                    resp_body[0] = '\0';
+                    resp_len = 0;
+                    do {
+                      dwSize = 0;
+                      if (!WinHttpQueryDataAvailable(hRequest, &dwSize))
+                        break;
+                      if (dwSize == 0)
+                        break;
+                      char *buf = (char *)malloc(dwSize);
+                      if (buf) {
+                        if (WinHttpReadData(hRequest, buf, dwSize,
+                                            &dwDownloaded)) {
+                          char *new_body = (char *)realloc(
+                              resp_body, resp_len + dwDownloaded + 1);
+                          if (new_body) {
+                            resp_body = new_body;
+                            memcpy(resp_body + resp_len, buf, dwDownloaded);
+                            resp_len += dwDownloaded;
+                            resp_body[resp_len] = '\0';
+                          }
+                        }
+                        free(buf);
+                      }
+                    } while (dwSize > 0);
+                  }
+                }
+              }
+              WinHttpCloseHandle(hRequest);
+            }
+            WinHttpCloseHandle(hConnect);
+          }
+          WinHttpCloseHandle(hSession);
+        }
+      }
+#endif
+    }
+    ValFree(&bodyval);
+    ValFree(&hdrval);
+    ValFree(&urlval);
+    ValFree(&methodval);
+    AKSValue res_obj = ValStruct("HttpResponse");
+    StructSetFieldNative(ValToObj(res_obj), "status", ValInt(status_code));
+    AKSValue body_val = resp_body ? ValStrLen(resp_body, resp_len) : ValStr("");
+    StructSetFieldNative(ValToObj(res_obj), "body", body_val);
+    ValFree(&body_val);
+    StructSetFieldNative(ValToObj(res_obj), "ok",
+                         ValBool(status_code >= 200 && status_code < 300));
+    if (resp_body)
+      free(resp_body);
+    PUSH(res_obj);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+
+#undef PUSH
+#undef POP
+  return 0;
+}

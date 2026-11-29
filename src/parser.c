@@ -1,12 +1,21 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "ast.h"
+#include "diagnostic.h"
 #include "lexer.h"
 #include "value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+extern char g_current_file[512];
+
 #define PARSER_MAX_RECURSION_DEPTH 512
+
+typedef struct {
+  int line;
+  int col;
+  char type;
+} DelimSpan;
 
 typedef struct {
   Lexer lex;
@@ -15,6 +24,8 @@ typedef struct {
   int suppresserrors;
   int recursion_depth;
   int error_count;
+  DelimSpan delim_stack[512];
+  int delim_depth;
 } Parser;
 
 static Node *ParseStmt(Parser *p);
@@ -25,12 +36,62 @@ static Node *ParseDecoratedStmt(Parser *p);
 
 static Token Consume(Parser *p) {
   Token old = p->cur;
+  if (old.type == TLBRACE) {
+    if (p->delim_depth < 512) {
+      p->delim_stack[p->delim_depth].line = old.line;
+      p->delim_stack[p->delim_depth].col = old.col;
+      p->delim_stack[p->delim_depth].type = '{';
+      p->delim_depth++;
+    }
+  } else if (old.type == TLPAREN) {
+    if (p->delim_depth < 512) {
+      p->delim_stack[p->delim_depth].line = old.line;
+      p->delim_stack[p->delim_depth].col = old.col;
+      p->delim_stack[p->delim_depth].type = '(';
+      p->delim_depth++;
+    }
+  } else if (old.type == TLBRACKET) {
+    if (p->delim_depth < 512) {
+      p->delim_stack[p->delim_depth].line = old.line;
+      p->delim_stack[p->delim_depth].col = old.col;
+      p->delim_stack[p->delim_depth].type = '[';
+      p->delim_depth++;
+    }
+  } else if (old.type == TRBRACE) {
+    if (p->delim_depth > 0 && p->delim_stack[p->delim_depth - 1].type == '{') {
+      p->delim_depth--;
+    }
+  } else if (old.type == TRPAREN) {
+    if (p->delim_depth > 0 && p->delim_stack[p->delim_depth - 1].type == '(') {
+      p->delim_depth--;
+    }
+  } else if (old.type == TRBRACKET) {
+    if (p->delim_depth > 0 && p->delim_stack[p->delim_depth - 1].type == '[') {
+      p->delim_depth--;
+    }
+  }
   p->cur = p->peek;
   p->peek = LexNext(&p->lex);
   return old;
 }
 static int Check(Parser *p, TType t) { return p->cur.type == t; }
 static int Check2(Parser *p, TType t) { return p->peek.type == t; }
+static void EmitUnclosedDelimiterDiagnostic(const Parser *p) {
+  if (!p || p->delim_depth <= 0) return;
+  DelimSpan top = p->delim_stack[p->delim_depth - 1];
+  if (g_current_file[0] != '\0' && top.line > 0) {
+    Diagnostic d;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "unclosed delimiter '%c'", top.type);
+    DiagnosticInit(&d, DIAG_ERROR, "E0001", msg);
+    DiagnosticAddSpan(&d, g_current_file, top.line, top.col > 0 ? top.col : 1, 1,
+                      "unclosed block or group opened here", 1);
+    DiagnosticEmit(&d);
+  }
+  fprintf(stderr, "  --> Note: Unclosed delimiter '%c' opened on line %d, column %d\n",
+          top.type, top.line, top.col);
+}
+
 static Token Expect(Parser *p, TType t) {
   if (t == TIDENT && p->cur.type == TINPUT) {
     return Consume(p);
@@ -43,6 +104,9 @@ static Token Expect(Parser *p, TType t) {
             "Syntax error on line %d: expected '%s' (%d) but found '%s' (%d)\n",
             p->cur.line, ToktypeName(t), t, ToktypeName(p->cur.type),
             p->cur.type);
+        if (p->delim_depth > 0 && (t == TRBRACE || t == TRPAREN || t == TRBRACKET || p->cur.type == TEOF)) {
+          EmitUnclosedDelimiterDiagnostic(p);
+        }
       } else if (p->error_count == 50) {
         fprintf(stderr, "... (further syntax errors suppressed)\n");
       }
@@ -119,6 +183,22 @@ static void TypeStrFree(TypeStr *ts) { free(ts->buf); }
 static void ParseUnionType(Parser *p, TypeStr *ts);
 
 static void ParseBaseType(Parser *p, TypeStr *ts) {
+  if (Check(p, TSTAR)) {
+    Token star = Consume(p);
+    TokFree(&star);
+    TypeStrAppend(ts, "*");
+    if (Check(p, TMUT)) {
+      Token mt = Consume(p);
+      TypeStrAppend(ts, "mut ");
+      TokFree(&mt);
+    } else if (Check(p, TCONST)) {
+      Token ct = Consume(p);
+      TypeStrAppend(ts, "const ");
+      TokFree(&ct);
+    }
+    ParseUnionType(p, ts);
+    return;
+  }
   if (Check(p, TAMPERSAND)) {
     Token amp = Consume(p);
     TokFree(&amp);
@@ -775,15 +855,42 @@ static Node *ParseFnBody(Parser *p, int line, char *fname) {
   Token rp = Expect(p, TRPAREN);
   TokFree(&rp);
   char *ret = NULL;
-  if (Match(p, TARROW))
+  if (Match(p, TARROW) || Match(p, TCOLON))
     ret = ParseType(p);
   char *effect = NULL;
+  int has_effects_spec = 0;
   if (Check(p, TNOT)) {
     Token nt = Consume(p);
     TokFree(&nt);
     Token eff = Expect(p, TIDENT);
     effect = strdup(eff.val);
+    has_effects_spec = 1;
     TokFree(&eff);
+  } else if (Check(p, TIDENT) && strcmp(p->cur.val, "effects") == 0) {
+    Token ekw = Consume(p);
+    TokFree(&ekw);
+    Token lb = Expect(p, TLBRACE);
+    TokFree(&lb);
+    char effbuf[512] = "";
+    while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
+      Token en = Expect(p, TIDENT);
+      if (effbuf[0] != '\0' && strlen(effbuf) + 2 < sizeof(effbuf)) strcat(effbuf, ",");
+      strncat(effbuf, en.val, sizeof(effbuf) - strlen(effbuf) - 1);
+      TokFree(&en);
+      if (Check(p, TCOLONCOLON)) {
+        Token cc = Consume(p); TokFree(&cc);
+        Token sub = Expect(p, TIDENT);
+        strncat(effbuf, "::", sizeof(effbuf) - strlen(effbuf) - 1);
+        strncat(effbuf, sub.val, sizeof(effbuf) - strlen(effbuf) - 1);
+        TokFree(&sub);
+      }
+      if (Check(p, TCOMMA)) { Token cm = Consume(p); TokFree(&cm); }
+      else break;
+    }
+    Token rb = Expect(p, TRBRACE);
+    TokFree(&rb);
+    effect = strdup(effbuf);
+    has_effects_spec = 1;
   }
   Node **requires = NULL;
   int req_count = 0;
@@ -816,26 +923,40 @@ static Node *ParseFnBody(Parser *p, int line, char *fname) {
   if (Check(p, TWHERE) || (Check(p, TIDENT) && strcmp(p->cur.val, "where") == 0)) {
     Token wh = Consume(p);
     TokFree(&wh);
-    while ((Check(p, TIDENT) || Check(p, TLIFETIME)) && !Check(p, TLBRACE) && !Check(p, TEOF)) {
-      Token param = Consume(p);
-      TokFree(&param);
-      if (Check(p, TCOLON)) {
-        Token col = Consume(p);
-        TokFree(&col);
-        char *btype = ParseType(p);
-        free(btype);
-        while (Check(p, TPLUS)) {
-          Token pl = Consume(p);
-          TokFree(&pl);
-          char *b2 = ParseType(p);
-          free(b2);
+    if ((Check(p, TIDENT) || Check(p, TLIFETIME)) && Check2(p, TCOLON)) {
+      while ((Check(p, TIDENT) || Check(p, TLIFETIME)) && !Check(p, TLBRACE) && !Check(p, TEOF)) {
+        Token param = Consume(p);
+        TokFree(&param);
+        if (Check(p, TCOLON)) {
+          Token col = Consume(p);
+          TokFree(&col);
+          char *btype = ParseType(p);
+          free(btype);
+          while (Check(p, TPLUS)) {
+            Token pl = Consume(p);
+            TokFree(&pl);
+            char *b2 = ParseType(p);
+            free(b2);
+          }
+        }
+        if (Check(p, TCOMMA)) {
+          Token cm = Consume(p);
+          TokFree(&cm);
+        } else {
+          break;
         }
       }
-      if (Check(p, TCOMMA)) {
-        Token cm = Consume(p);
-        TokFree(&cm);
-      } else {
-        break;
+    } else {
+      while (!Check(p, TLBRACE) && !Check(p, TFATARROW) && !Check(p, TEOF)) {
+        Node *wexpr = ParserExpr(p);
+        requires = realloc(requires, (req_count + 1) * sizeof(Node *));
+        requires[req_count++] = wexpr;
+        if (Check(p, TCOMMA)) {
+          Token cm = Consume(p);
+          TokFree(&cm);
+        } else {
+          break;
+        }
       }
     }
   }
@@ -900,6 +1021,7 @@ static Node *ParseFnBody(Parser *p, int line, char *fname) {
   n->fn.ens_count = ens_count;
   n->fn.body = body;
   n->fn.effect = effect;
+  n->fn.has_effects_spec = has_effects_spec;
   return n;
 }
 
@@ -1666,7 +1788,13 @@ static Node *ParseHandle(Parser *p) {
     if (Check(p, TLBRACE)) {
       hbody = ParseBlock(p);
     } else {
-      hbody = ParserExpr(p);
+      Node *hexpr = ParserExpr(p);
+      if (hexpr && hexpr->type != NRETURN && hexpr->type != NRESUME && hexpr->type != NBLOCK) {
+        hbody = NodeNew(NRETURN, line);
+        hbody->single.expr = hexpr;
+      } else {
+        hbody = hexpr;
+      }
     }
     static int anonHCount = 0;
     char anonHName[64];
@@ -2602,6 +2730,44 @@ static Node *ParseDecoratedStmt(Parser *p) {
   if (!decl || !declname) {
     for (int i = 0; i < dcount; i++)
       NodeFree(decos[i]);
+    free(decos);
+    return decl;
+  }
+
+  /* Filter out compile-time compiler attributes and attach directly to AST */
+  int runtime_dcount = 0;
+  for (int i = 0; i < dcount; i++) {
+    Node *d = decos[i];
+    const char *attr = NULL;
+    if (d && d->type == NIDENT) attr = d->sval;
+    else if (d && d->type == NCALL && d->call.callee && d->call.callee->type == NIDENT) attr = d->call.callee->sval;
+    if (attr) {
+      if (decl->type == NSTRUCTDECL && strcmp(attr, "reflect") == 0) {
+        decl->strct.is_reflect = 1;
+        NodeFree(d);
+        continue;
+      }
+      if (isfn && decl->type == NFNDECL) {
+        int handled = 1;
+        if (strcmp(attr, "simd") == 0) decl->fn.is_simd = 1;
+        else if (strcmp(attr, "adaptive") == 0) decl->fn.is_adaptive = 1;
+        else if (strcmp(attr, "verify") == 0) decl->fn.is_verified = 1;
+        else if (strcmp(attr, "intel_cet") == 0) decl->fn.sec_flags |= SEC_INTEL_CET;
+        else if (strcmp(attr, "arm_pac") == 0) decl->fn.sec_flags |= SEC_ARM_PAC;
+        else if (strcmp(attr, "enclave") == 0) decl->fn.sec_flags |= SEC_ENCLAVE;
+        else if (strcmp(attr, "tpm_seal") == 0) decl->fn.sec_flags |= SEC_TPM_SEAL;
+        else if (strcmp(attr, "stack_protect") == 0) decl->fn.sec_flags |= SEC_STACK_PROTECT;
+        else handled = 0;
+        if (handled) {
+          NodeFree(d);
+          continue;
+        }
+      }
+    }
+    decos[runtime_dcount++] = d;
+  }
+  dcount = runtime_dcount;
+  if (dcount == 0) {
     free(decos);
     return decl;
   }
@@ -3974,16 +4140,15 @@ static Node *ParseUnary(Parser *p) {
     n->refnode.is_mutable = is_mut;
     return n;
   }
-  if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE)) {
+  if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE) || Check(p, TSTAR)) {
     int line = p->cur.line;
     Token op = Consume(p);
     char *ops = strdup(op.val);
     TokFree(&op);
     Node *operand = ParseUnary(p);
     Node *n = NodeNew(NUNOP, line);
-    n->binop.op = ops;
-    n->binop.left = operand;
-    n->binop.right = NULL;
+    n->unop.op = ops;
+    n->unop.operand = operand;
     return n;
   }
   if (Check(p, TAWAIT)) {
@@ -4546,6 +4711,47 @@ static Node *ParsePostfix(Parser *p) {
 
 static Node *ParsePrimary(Parser *p) {
   int line = p->cur.line;
+  if (Check(p, TAT) && (Check2(p, TIDENT) && (!strcmp(p->peek.val, "toJson") || !strcmp(p->peek.val, "toBytes") || !strcmp(p->peek.val, "hash") || !strcmp(p->peek.val, "debugStr") || !strcmp(p->peek.val, "typeInfo") || !strcmp(p->peek.val, "fields")))) {
+    Token at = Consume(p); TokFree(&at);
+    Token id = Consume(p);
+    Token lp = Expect(p, TLPAREN); TokFree(&lp);
+    Node *arg = ParserExpr(p);
+    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Node *n = NodeNew(NCALL, line);
+    Node *callee = NodeNew(NIDENT, line);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "@%s", id.val);
+    callee->sval = strdup(buf);
+    n->call.callee = callee;
+    n->call.argc = 1;
+    n->call.args = malloc(sizeof(Node*));
+    n->call.isspread = calloc(1, sizeof(int));
+    n->call.args[0] = arg;
+    TokFree(&id);
+    return n;
+  }
+  if (Check(p, TAT) && (Check2(p, TIDENT) && (!strcmp(p->peek.val, "embedFile") || !strcmp(p->peek.val, "embed_file") || !strcmp(p->peek.val, "embedFileSize") || !strcmp(p->peek.val, "embed_file_size")))) {
+    Token at = Consume(p); TokFree(&at);
+    Token id = Consume(p);
+    Token lp = Expect(p, TLPAREN); TokFree(&lp);
+    Token str = (Check(p, TRAWSTRLIT) ? Consume(p) : Expect(p, TSTRLIT));
+    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Node *n = NodeNew(NCALL, line);
+    Node *callee = NodeNew(NIDENT, line);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "@%s", id.val);
+    callee->sval = strdup(buf);
+    n->call.callee = callee;
+    n->call.argc = 1;
+    n->call.args = malloc(sizeof(Node*));
+    n->call.isspread = calloc(1, sizeof(int));
+    Node *arg = NodeNew(NSTR, line);
+    arg->sval = strdup(str.val);
+    n->call.args[0] = arg;
+    TokFree(&id);
+    TokFree(&str);
+    return n;
+  }
   if (Check(p, TINT) || Check(p, TINTLIT)) {
     Token t = Consume(p);
     Node *n = NodeNew(NINT, line);
@@ -5044,11 +5250,13 @@ static Node *ParsePrimary(Parser *p) {
 
 Node *Parse(const char *source, int *haderror) {
   Parser p;
+  memset(&p, 0, sizeof(Parser));
   p.lex = LexNew(source);
   p.err = 0;
   p.suppresserrors = 0;
   p.recursion_depth = 0;
   p.error_count = 0;
+  p.delim_depth = 0;
   p.cur = LexNext(&p.lex);
   p.peek = LexNext(&p.lex);
 
@@ -5068,6 +5276,13 @@ Node *Parse(const char *source, int *haderror) {
     }
     prog->block.stmts[prog->block.count++] = s;
   }
+  if (p.delim_depth > 0 && !p.suppresserrors) {
+    if (!p.err) {
+      fprintf(stderr, "Syntax error: unexpected EOF with %d unclosed delimiter(s)\n", p.delim_depth);
+      EmitUnclosedDelimiterDiagnostic(&p);
+    }
+    p.err = 1;
+  }
   TokFree(&p.cur);
   TokFree(&p.peek);
   if (haderror)
@@ -5077,11 +5292,13 @@ Node *Parse(const char *source, int *haderror) {
 
 Node *ParseExpr(const char *source, int *haderror) {
   Parser p;
+  memset(&p, 0, sizeof(Parser));
   p.lex = LexNew(source);
   p.err = 0;
   p.suppresserrors = 0;
   p.recursion_depth = 0;
   p.error_count = 0;
+  p.delim_depth = 0;
   p.cur = LexNext(&p.lex);
   p.peek = LexNext(&p.lex);
   Node *expr = ParserExpr(&p);
@@ -5169,9 +5386,12 @@ static void FindAndRenameLocals(Node *node, char **pnames, int pc, char ***old_n
     }
 
     switch (node->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             FindAndRenameLocals(node->binop.left, pnames, pc, old_names, new_names, count, cap);
             FindAndRenameLocals(node->binop.right, pnames, pc, old_names, new_names, count, cap);
+            break;
+        case NUNOP:
+            FindAndRenameLocals(node->unop.operand, pnames, pc, old_names, new_names, count, cap);
             break;
         case NVARDECL: case NCONSTDECL:
             FindAndRenameLocals(node->decl.init, pnames, pc, old_names, new_names, count, cap);
@@ -5325,9 +5545,12 @@ static void SubstituteHygIdents(Node *node, char **old_names, char **new_names, 
     }
     
     switch (node->type) {
-        case NBINOP: case NUNOP:
+        case NBINOP:
             SubstituteHygIdents(node->binop.left, old_names, new_names, count);
             SubstituteHygIdents(node->binop.right, old_names, new_names, count);
+            break;
+        case NUNOP:
+            SubstituteHygIdents(node->unop.operand, old_names, new_names, count);
             break;
         case NREF: case NMUTREF:
             SubstituteHygIdents(node->refnode.expr, old_names, new_names, count);

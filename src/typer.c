@@ -10,6 +10,7 @@
 //  - Const folding: const fn with literal arguments are evaluated at compile time.
 //
 #include "typer.h"
+#include "compiler_internal.h"
 #include "compiler.h"
 #include "ast.h"
 #include "parser.h"
@@ -92,8 +93,8 @@ uint64_t TyperComputeNodeHash(Node *n) {
         h ^= TyperComputeNodeHash(n->binop.right);
         h *= 0x100000001b3ULL;
     } else if (n->type == NUNOP) {
-        HASH_STR(n->binop.op);
-        h ^= TyperComputeNodeHash(n->binop.left);
+        HASH_STR(n->unop.op);
+        h ^= TyperComputeNodeHash(n->unop.operand);
         h *= 0x100000001b3ULL;
     } else if (n->type == NVARDECL || n->type == NCONSTDECL) {
         HASH_STR(n->decl.name);
@@ -304,6 +305,14 @@ SType *StypeMakeRef(Compiler *c, SType *inner, int is_mut) {
     return t;
 }
 
+static SType *StypeMakePtr(Compiler *c, SType *inner, int is_mut) {
+    SType *t = StypeAlloc(c, STYPE_PTR);
+    t->inner = inner;
+    char iname[64]; StypeName(inner, iname, sizeof(iname));
+    snprintf(t->name, sizeof(t->name), is_mut ? "*mut %s" : "*const %s", iname);
+    return t;
+}
+
 SType *StypeMakeFn(Compiler *c, SType **params, int pc, SType *ret) {
     SType *t = StypeAlloc(c, STYPE_FN);
     t->params = (SType**)malloc(pc * sizeof(SType*));
@@ -356,6 +365,8 @@ int StypeEquals(SType *a, SType *b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
     if (a->kind != b->kind) return 0;
+    if (a->kind == STYPE_INT || a->kind == STYPE_FLOAT || a->kind == STYPE_BOOL ||
+        a->kind == STYPE_STR || a->kind == STYPE_VOID) return 1;
     if (strcmp(a->name, b->name) != 0) return 0;
     return 1;
 }
@@ -593,17 +604,37 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
     }
     if (strcmp(clean, "any") == 0 || strcmp(clean, "unknown") == 0)
         return StypeInternGet(c, STYPE_UNKNOWN, "any");
-    if (strcmp(clean, "int") == 0 || strcmp(clean, "i64") == 0 || strcmp(clean, "i32") == 0)
-        return StypeInternGet(c, STYPE_INT, "int");
+    if (strcmp(clean, "int") == 0 || strcmp(clean, "i64") == 0 || strcmp(clean, "i32") == 0 ||
+        strcmp(clean, "i16") == 0 || strcmp(clean, "i8") == 0 || strcmp(clean, "isize") == 0 ||
+        strcmp(clean, "u64") == 0 || strcmp(clean, "u32") == 0 || strcmp(clean, "u16") == 0 ||
+        strcmp(clean, "u8") == 0 || strcmp(clean, "usize") == 0)
+        return StypeInternGet(c, STYPE_INT, clean);
     if (strcmp(clean, "float") == 0 || strcmp(clean, "double") == 0 || strcmp(clean, "f64") == 0 || strcmp(clean, "f32") == 0)
-        return StypeInternGet(c, STYPE_FLOAT, "float");
+        return StypeInternGet(c, STYPE_FLOAT, clean);
     if (strcmp(clean, "bool") == 0)
         return StypeInternGet(c, STYPE_BOOL, "bool");
     if (strcmp(clean, "str") == 0 || strcmp(clean, "string") == 0)
         return StypeInternGet(c, STYPE_STR, "str");
     if (strcmp(clean, "void") == 0)
         return StypeInternGet(c, STYPE_VOID, "void");
-    if (clean[0] == '!') return StypeInternGet(c, STYPE_NEVER, "!");
+    if (clean[0] == '!' && clean[1] == '\0') return StypeInternGet(c, STYPE_NEVER, "!");
+
+    /* Pointer types *T, *mut T, *const T and reference types &T, &mut T (use tp to preserve spaces before type name) */
+    if (tp[0] == '*') {
+        const char *rest = tp + 1;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        int is_mut = 0;
+        if (strncmp(rest, "mut", 3) == 0 && (rest[3] == ' ' || rest[3] == '\t')) { is_mut = 1; rest += 3; }
+        else if (strncmp(rest, "const", 5) == 0 && (rest[5] == ' ' || rest[5] == '\t')) { rest += 5; }
+        return StypeMakePtr(c, TyperResolveName(c, rest), is_mut);
+    }
+    if (tp[0] == '&') {
+        const char *rest = tp + 1;
+        while (*rest == ' ' || *rest == '\t') rest++;
+        int is_mut = 0;
+        if (strncmp(rest, "mut", 3) == 0 && (rest[3] == ' ' || rest[3] == '\t')) { is_mut = 1; rest += 3; }
+        return StypeMakeRef(c, TyperResolveName(c, rest), is_mut);
+    }
 
     /* Function type fn(T1, T2) -> R */
     if (strncmp(clean, "fn(", 3) == 0) {
@@ -961,19 +992,27 @@ int TyperConstFold(Compiler *c, Node *n) {
                 else if (strcmp(op, ">=") == 0) bres = (a >= b);
                 else { folded = 0; }
                 if (folded) {
+                    free(n->binop.op);
+                    NodeFree(L);
+                    NodeFree(R);
+                    n->binop.op = NULL; n->binop.left = NULL; n->binop.right = NULL;
                     n->type = NBOOL; n->ival = bres;
                     n->stype = StypeInternGet(c, STYPE_BOOL, "bool");
                     return 1;
                 }
             }
             if (folded) {
+                free(n->binop.op);
+                NodeFree(L);
+                NodeFree(R);
+                n->binop.op = NULL; n->binop.left = NULL; n->binop.right = NULL;
                 n->type = NINT; n->ival = res;
                 n->stype = StypeInternGet(c, STYPE_INT, "int");
                 return 1;
             }
         }
 
-        /* Float × Float constant folding */
+        /* Float x Float constant folding */
         if (L->type == NFLOAT && R->type == NFLOAT) {
             double a = L->fval, b = R->fval, res = 0.0;
             int folded = 1;
@@ -991,12 +1030,20 @@ int TyperConstFold(Compiler *c, Node *n) {
                 else if (strcmp(op, ">=") == 0) bres = (a >= b);
                 else { folded = 0; }
                 if (folded) {
+                    free(n->binop.op);
+                    NodeFree(L);
+                    NodeFree(R);
+                    n->binop.op = NULL; n->binop.left = NULL; n->binop.right = NULL;
                     n->type = NBOOL; n->ival = bres;
                     n->stype = StypeInternGet(c, STYPE_BOOL, "bool");
                     return 1;
                 }
             }
             if (folded) {
+                free(n->binop.op);
+                NodeFree(L);
+                NodeFree(R);
+                n->binop.op = NULL; n->binop.left = NULL; n->binop.right = NULL;
                 n->type = NFLOAT; n->fval = res;
                 n->stype = StypeInternGet(c, STYPE_FLOAT, "float");
                 return 1;
@@ -1007,6 +1054,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* x + 0 -> x */
         if (strcmp(op, "+") == 0 && R->type == NINT && R->ival == 0) {
             Node *old_L = L;
+            free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
             free(old_L);
@@ -1015,6 +1063,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* 0 + x -> x */
         if (strcmp(op, "+") == 0 && L->type == NINT && L->ival == 0) {
             Node *old_R = R;
+            free(n->binop.op);
             NodeFree(L);
             *n = *old_R;
             free(old_R);
@@ -1023,6 +1072,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* x - 0 -> x */
         if (strcmp(op, "-") == 0 && R->type == NINT && R->ival == 0) {
             Node *old_L = L;
+            free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
             free(old_L);
@@ -1031,6 +1081,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* x * 1 -> x */
         if (strcmp(op, "*") == 0 && R->type == NINT && R->ival == 1) {
             Node *old_L = L;
+            free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
             free(old_L);
@@ -1039,6 +1090,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* 1 * x -> x */
         if (strcmp(op, "*") == 0 && L->type == NINT && L->ival == 1) {
             Node *old_R = R;
+            free(n->binop.op);
             NodeFree(L);
             *n = *old_R;
             free(old_R);
@@ -1047,18 +1099,22 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* x * 0 or 0 * x -> 0 (only if pure operand) */
         if (strcmp(op, "*") == 0) {
             if (R->type == NINT && R->ival == 0 && (L->type == NINT || L->type == NFLOAT || L->type == NIDENT || L->type == NSTR)) {
+                int saved_line = n->line;
+                free(n->binop.op);
                 NodeFree(L);
                 NodeFree(R);
                 memset(n, 0, sizeof(Node));
-                n->type = NINT; n->ival = 0;
+                n->type = NINT; n->line = saved_line; n->ival = 0;
                 n->stype = StypeInternGet(c, STYPE_INT, "int");
                 return 1;
             }
             if (L->type == NINT && L->ival == 0 && (R->type == NINT || R->type == NFLOAT || R->type == NIDENT || R->type == NSTR)) {
+                int saved_line = n->line;
+                free(n->binop.op);
                 NodeFree(L);
                 NodeFree(R);
                 memset(n, 0, sizeof(Node));
-                n->type = NINT; n->ival = 0;
+                n->type = NINT; n->line = saved_line; n->ival = 0;
                 n->stype = StypeInternGet(c, STYPE_INT, "int");
                 return 1;
             }
@@ -1066,6 +1122,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         /* x / 1 -> x */
         if (strcmp(op, "/") == 0 && R->type == NINT && R->ival == 1) {
             Node *old_L = L;
+            free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
             free(old_L);
@@ -1078,7 +1135,8 @@ int TyperConstFold(Compiler *c, Node *n) {
                 int shift = 0;
                 while (v > 1) { v >>= 1; shift++; }
                 R->ival = shift;
-                n->binop.op = "<<";
+                free(n->binop.op);
+                n->binop.op = strdup("<<");
                 return 1;
             }
         }
@@ -1089,7 +1147,8 @@ int TyperConstFold(Compiler *c, Node *n) {
                 int shift = 0;
                 while (v > 1) { v >>= 1; shift++; }
                 R->ival = shift;
-                n->binop.op = ">>";
+                free(n->binop.op);
+                n->binop.op = strdup(">>");
                 return 1;
             }
         }
@@ -1100,21 +1159,33 @@ int TyperConstFold(Compiler *c, Node *n) {
     }
 
     /* Unary const fold */
-    if (n->type == NUNOP && n->binop.left) {
-        Node *operand = n->binop.left;
-        const char *op = n->binop.op;
+    if (n->type == NUNOP && n->unop.operand) {
+        Node *operand = n->unop.operand;
+        const char *op = n->unop.op;
         if (op && strcmp(op, "-") == 0) {
             if (operand->type == NINT) {
-                n->type = NINT; n->ival = -operand->ival;
+                int64_t val = -operand->ival;
+                free(n->unop.op);
+                NodeFree(operand);
+                n->unop.op = NULL; n->unop.operand = NULL;
+                n->type = NINT; n->ival = val;
                 n->stype = StypeInternGet(c, STYPE_INT, "int"); return 1;
             }
             if (operand->type == NFLOAT) {
-                n->type = NFLOAT; n->fval = -operand->fval;
+                double val = -operand->fval;
+                free(n->unop.op);
+                NodeFree(operand);
+                n->unop.op = NULL; n->unop.operand = NULL;
+                n->type = NFLOAT; n->fval = val;
                 n->stype = StypeInternGet(c, STYPE_FLOAT, "float"); return 1;
             }
         }
         if (op && strcmp(op, "!") == 0 && operand->type == NBOOL) {
-            n->type = NBOOL; n->ival = !operand->ival;
+            int val = !operand->ival;
+            free(n->unop.op);
+            NodeFree(operand);
+            n->unop.op = NULL; n->unop.operand = NULL;
+            n->type = NBOOL; n->ival = val;
             n->stype = StypeInternGet(c, STYPE_BOOL, "bool"); return 1;
         }
     }
@@ -1409,12 +1480,22 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
         }
 
         case NUNOP: {
-            SType *it = InferNode(ctx, env, n->binop.left);
-            const char *op = n->binop.op;
+            SType *it = InferNode(ctx, env, n->unop.operand);
+            const char *op = n->unop.op;
             if (op && strcmp(op, "!") == 0)
                 result = StypeInternGet(c, STYPE_BOOL, "bool");
+            else if (op && strcmp(op, "*") == 0 && it && (it->kind == STYPE_PTR || it->kind == STYPE_REF || it->kind == STYPE_MUTREF) && it->inner)
+                result = it->inner;
             else
                 result = it;
+            break;
+        }
+        case NTERNARY: {
+            InferNode(ctx, env, n->ternary.cond);
+            SType *tt = InferNode(ctx, env, n->ternary.tval);
+            SType *ft = InferNode(ctx, env, n->ternary.fval);
+            result = TyperUnify(c, tt, ft, n->line);
+            if (!result) result = tt ? tt : StypeInternGet(c, STYPE_INT, "int");
             break;
         }
 
@@ -1576,7 +1657,22 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             if (n->call.callee && n->call.callee->type == NIDENT) {
                 const char *fname = n->call.callee->sval;
                 int found = 0;
-                TypeEnvEntry *fn_en = EnvGetEntry(env, fname);
+                if (fname && fname[0] == '@') {
+                    if (strcmp(fname, "@toJson") == 0 || strcmp(fname, "@debugStr") == 0 || strcmp(fname, "@typeInfo") == 0) {
+                        result = StypeInternGet(c, STYPE_STR, "str");
+                        found = 1;
+                    } else if (strcmp(fname, "@hash") == 0) {
+                        result = StypeInternGet(c, STYPE_INT, "int");
+                        found = 1;
+                    } else if (strcmp(fname, "@fields") == 0) {
+                        result = StypeMakeArray(c, StypeInternGet(c, STYPE_STR, "str"), -1);
+                        found = 1;
+                    } else if (strcmp(fname, "@toBytes") == 0) {
+                        result = StypeMakeArray(c, StypeInternGet(c, STYPE_INT, "int"), -1);
+                        found = 1;
+                    }
+                }
+                TypeEnvEntry *fn_en = !found ? EnvGetEntry(env, fname) : NULL;
                 if (fn_en && fn_en->stype) {
                     if (fn_en->stype->kind == STYPE_FN) {
                         callee_fn_t = fn_en->stype;
@@ -2104,6 +2200,24 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             break;
         }
 
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                InferNode(ctx, env, n->performn.args[i]);
+            }
+            result = StypeInternGet(c, STYPE_UNKNOWN, "");
+            break;
+
+        case NHANDLE:
+            result = n->handlen.body ? InferNode(ctx, env, n->handlen.body) : StypeInternGet(c, STYPE_UNKNOWN, "");
+            for (int i = 0; i < n->handlen.count; i++) {
+                if (n->handlen.handlers[i]) InferNode(ctx, env, n->handlen.handlers[i]);
+            }
+            break;
+
+        case NRESUME:
+            result = n->resumen.expr ? InferNode(ctx, env, n->resumen.expr) : StypeInternGet(c, STYPE_VOID, "void");
+            break;
+
         default:
             /* For all other node types, recursively infer children */
             result = StypeInternGet(c, STYPE_VOID, "void");
@@ -2207,7 +2321,8 @@ static void TyperPreregister(TyperCtx *ctx, TypeEnv *env, Node *program) {
             for (int k = 0; k < c->interfacecount; k++) {
                 if (strcmp(c->interfaces[k].name, n->interfacedecl.name) == 0) { found = 1; break; }
             }
-            if (!found && c->interfacecount < 512) {
+            if (!found) {
+                COMP_ENSURE_CAP(c->interfaces, c->interfacecount, c->interfacecap, CompilerInterface);
                 CompilerInterface *inf = &c->interfaces[c->interfacecount++];
                 memset(inf, 0, sizeof(*inf));
                 snprintf(inf->name, sizeof(inf->name), "%s", n->interfacedecl.name);
@@ -2242,7 +2357,8 @@ static void TyperPreregister(TyperCtx *ctx, TypeEnv *env, Node *program) {
             for (int k = 0; k < c->structcount; k++) {
                 if (strcmp(c->structs[k].name, n->strct.name) == 0) { found = 1; break; }
             }
-            if (!found && c->structcount < 512) {
+            if (!found) {
+                COMP_ENSURE_CAP(c->structs, c->structcount, c->structcap, CompilerStruct);
                 CompilerStruct *s = &c->structs[c->structcount++];
                 memset(s, 0, sizeof(*s));
                 snprintf(s->name, sizeof(s->name), "%s", n->strct.name);
@@ -2268,7 +2384,8 @@ static void TyperPreregister(TyperCtx *ctx, TypeEnv *env, Node *program) {
             for (int k = 0; k < c->enumcount; k++) {
                 if (strcmp(c->enums[k].name, n->enumdecl.name) == 0) { found = 1; break; }
             }
-            if (!found && c->enumcount < 512) {
+            if (!found) {
+                COMP_ENSURE_CAP(c->enums, c->enumcount, c->enumcap, CompilerEnum);
                 CompilerEnum *en = &c->enums[c->enumcount++];
                 memset(en, 0, sizeof(*en));
                 snprintf(en->name, sizeof(en->name), "%s", n->enumdecl.name);
