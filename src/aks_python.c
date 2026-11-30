@@ -18,7 +18,7 @@
 #endif
 
 extern const char *gProgramName;
-extern const char *AKSPRELUDE;
+#include "prelude.h"
 
 extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;

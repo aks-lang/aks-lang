@@ -86,8 +86,36 @@ static int GetLLVMOpLen(uint8_t op) {
 }
 
 extern void *GetJITCompiledFn(VM *vm, FnProto *fn, int targetoffset);
+extern void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth);
+extern void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth);
+
+static int g_llvm_clang_checked = 0;
+static int g_llvm_clang_avail = 0;
+
+static int HasClangForLLVMJit(void) {
+    if (!g_llvm_clang_checked) {
+        g_llvm_clang_checked = 1;
+#ifdef _WIN32
+        g_llvm_clang_avail = (system("where clang >nul 2>nul") == 0) ? 1 : 0;
+#else
+        g_llvm_clang_avail = (system("command -v clang >/dev/null 2>&1") == 0) ? 1 : 0;
+#endif
+    }
+    return g_llvm_clang_avail;
+}
+
+static void *FallbackNativeTraceLLVM(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return CompileArm64Trace(vm, fn, startoffset, trace, stepcount, startdepth);
+#else
+    return CompileX64Trace(vm, fn, startoffset, trace, stepcount, startdepth);
+#endif
+}
 
 void *CompileLLVMTrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth) {
+    if (!HasClangForLLVMJit()) {
+        return FallbackNativeTraceLLVM(vm, fn, startoffset, trace, stepcount, startdepth);
+    }
     char dllfile[512];
     char compilecmd[1024];
 #ifdef _WIN32
@@ -100,11 +128,19 @@ void *CompileLLVMTrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, i
             tempdir[tlen - 1] = '\0';
     }
     snprintf(dllfile, sizeof(dllfile), "%s\\aks_jittrace_%lu_%d_%d.dll", tempdir, (unsigned long)GetCurrentProcessId(), fn->id, startoffset);
+    if (vm && vm->jitcacheenabled && GetFileAttributesA(dllfile) != INVALID_FILE_ATTRIBUTES) {
+        HMODULE h = LoadLibraryA(dllfile);
+        if (h) return (void *)GetProcAddress(h, "jitfn");
+    }
     snprintf(compilecmd, sizeof(compilecmd), "clang -x ir -shared -o \"%s\" - 2>nul", dllfile);
 #else
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = "/tmp";
     snprintf(dllfile, sizeof(dllfile), "%s/aks_jittrace_%d_%d_%d.so", tmp, (int)getpid(), fn->id, startoffset);
+    if (vm && vm->jitcacheenabled) {
+        void *h = dlopen(dllfile, RTLD_NOW | RTLD_LOCAL);
+        if (h) return dlsym(h, "jitfn");
+    }
     snprintf(compilecmd, sizeof(compilecmd), "clang -x ir -shared -fPIC -o \"%s\" - 2>/dev/null", dllfile);
 #endif
 

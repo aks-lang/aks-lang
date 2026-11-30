@@ -4,11 +4,22 @@ project(aks LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
+set(AKS_BUILD_DIR "${CMAKE_SOURCE_DIR}/build")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}")
+foreach(OUTPUTCONFIG ${CMAKE_CONFIGURATION_TYPES})
+  string(TOUPPER "${OUTPUTCONFIG}" OUTPUTCONFIG_UPPER)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${OUTPUTCONFIG_UPPER} "${AKS_BUILD_DIR}")
+  set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_${OUTPUTCONFIG_UPPER} "${AKS_BUILD_DIR}")
+  set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_${OUTPUTCONFIG_UPPER} "${AKS_BUILD_DIR}")
+endforeach()
+
 include(CheckCCompilerFlag)
 
 add_compile_definitions(AKS_RELEASE_BUILD NDEBUG)
 if(NOT MSVC)
-  add_compile_options(-O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function)
+  add_compile_options(-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     check_c_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
     if(COMPILER_SUPPORTS_AVX2)
@@ -21,11 +32,30 @@ endif()
 
 set(AKS_COMMON_SRCS
   src/prelude.c
+  src/prelude_core.c
+  src/prelude_collections.c
+  src/prelude_math.c
+  src/prelude_os.c
   src/bind.c
   src/dap.c
   src/aot.c
   src/ast.c
+  src/aksmir.c
   src/compiler.c
+  src/compiler_expr.c
+  src/compiler_driver.c
+  src/ctfe.c
+  src/module_loader.c
+  src/inferexpr.c
+  src/bytecode_opt.c
+  src/borrowcheck.c
+  src/typecheck.c
+  src/shapes.c
+  src/effects.c
+  src/verifier.c
+  src/reflect.c
+  src/spirvcodegen.c
+  src/mlircodegen.c
   src/cross.c
   src/crypto_custom.c
   src/jitllvm.c
@@ -38,13 +68,22 @@ set(AKS_COMMON_SRCS
   src/pkg.c
   src/value.c
   src/vm.c
+  src/vm_reg.c
+  src/vm_runtime.c
+  src/vm_loader.c
+  src/vm_tasks.c
+  src/vm_jit.c
   src/vm_sanitizer.c
   src/stdlib_core.c
   src/stdlib_collections.c
   src/stdlib_math_simd.c
   src/stdlib_crypto_db.c
   src/stdlib_autodiff.c
-  src/stdlib_os_net.c
+  src/stdlib_os.c
+  src/stdlib_os_sys.c
+  src/stdlib_os_ext.c
+  src/stdlib_net.c
+  src/stdlib_dispatch.c
   src/typer.c
   src/staticcodegen.c
   src/wasmcodegen.c
@@ -74,7 +113,7 @@ else()
   endif()
 endif()
 
-add_executable(aks src/main.c $<TARGET_OBJECTS:aks_common>)
+add_executable(aks src/main.c src/cli_commands.c $<TARGET_OBJECTS:aks_common>)
 target_include_directories(aks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(aks PRIVATE ${AKS_SYS_LIBS})
 
@@ -99,7 +138,11 @@ target_link_libraries(aks_shared PRIVATE ${AKS_SYS_LIBS})
 add_executable(TestProtocols tests/TestProtocols.c)
 target_include_directories(TestProtocols PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(TestProtocols PRIVATE ${AKS_SYS_LIBS})
-set_target_properties(TestProtocols PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+set_target_properties(TestProtocols PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}/tests"
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${AKS_BUILD_DIR}/tests"
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AKS_BUILD_DIR}/tests"
+)
 
 enable_testing()
 add_test(NAME TestGenerics COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestGenerics.aks")

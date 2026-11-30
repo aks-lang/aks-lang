@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "spirvcodegen.h"
+#include "aksmir.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -416,6 +417,13 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
             fprintf(out, "%%%d = OpVariable %%%d StorageBuffer\n", ctx.buf_var_id, ctx.t_ptr_storage_buf);
         }
         int lbl = SpvId(&ctx);
+        MIRModule *mir = MIRLowerProgram(program, NULL);
+        MIRPromoteMemToReg(mir);
+        MIRStrengthReduce(mir);
+        MIRConstFoldAndDCE(mir);
+        MIRVerify(mir, stderr);
+        fprintf(out, "; aksmir SSA pre-pass: %d function(s)\n", mir ? mir->func_count : 0);
+        MIRFreeModule(mir);
         fprintf(out, "%%%d = OpFunction %%%d None %%%d\n", entry_id, ctx.t_void, ctx.t_fn_void);
         fprintf(out, "%%%d = OpLabel\n", lbl);
         EmitSpvStmt(&ctx, (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.body : program);

@@ -1,4 +1,5 @@
 # Build outputs & executables
+/build/
 *.obj
 *.o
 src/*.obj

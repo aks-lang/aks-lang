@@ -20,7 +20,7 @@ if [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
     fi
 fi
 
-CFLAGS="-O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $ARCH_FLAGS -fPIC"
+CFLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $ARCH_FLAGS -fPIC"
 LIBS="-lm -lpthread -ldl"
 if [ "$UNAME_S" = "Linux" ]; then
     if $CC -x c -E - -include liburing.h </dev/null >/dev/null 2>&1; then
@@ -35,15 +35,34 @@ if [ "$UNAME_S" = "Darwin" ]; then
 fi
 
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-mkdir -p obj tests
+mkdir -p build/obj build/tests
 
 COMMON_SRCS=(
     src/prelude.c
+    src/prelude_core.c
+    src/prelude_collections.c
+    src/prelude_math.c
+    src/prelude_os.c
     src/bind.c
     src/dap.c
     src/aot.c
     src/ast.c
+    src/aksmir.c
     src/compiler.c
+    src/compiler_expr.c
+    src/compiler_driver.c
+    src/ctfe.c
+    src/module_loader.c
+    src/inferexpr.c
+    src/bytecode_opt.c
+    src/borrowcheck.c
+    src/typecheck.c
+    src/shapes.c
+    src/effects.c
+    src/verifier.c
+    src/reflect.c
+    src/spirvcodegen.c
+    src/mlircodegen.c
     src/cross.c
     src/crypto_custom.c
     src/jitllvm.c
@@ -56,13 +75,22 @@ COMMON_SRCS=(
     src/pkg.c
     src/value.c
     src/vm.c
+    src/vm_reg.c
+    src/vm_runtime.c
+    src/vm_loader.c
+    src/vm_tasks.c
+    src/vm_jit.c
     src/vm_sanitizer.c
     src/stdlib_core.c
     src/stdlib_collections.c
     src/stdlib_math_simd.c
     src/stdlib_crypto_db.c
     src/stdlib_autodiff.c
-    src/stdlib_os_net.c
+    src/stdlib_os.c
+    src/stdlib_os_sys.c
+    src/stdlib_os_ext.c
+    src/stdlib_net.c
+    src/stdlib_dispatch.c
     src/typer.c
     src/staticcodegen.c
     src/wasmcodegen.c
@@ -77,7 +105,7 @@ PIDS=()
 echo "Compiling shared runtime objects ($CC, $UNAME_S/$UNAME_M, -j$JOBS)..."
 for src in "${COMMON_SRCS[@]}"; do
     base="$(basename "$src" .c)"
-    obj="obj/${base}.o"
+    obj="build/obj/${base}.o"
     $CC $CFLAGS -c "$src" -o "$obj" &
     PIDS+=($!)
     COMMON_OBJS+=("$obj")
@@ -92,23 +120,23 @@ for pid in "${PIDS[@]}"; do
     wait "$pid"
 done
 
-echo "Linking aks..."
-$CC $CFLAGS src/main.c "${COMMON_OBJS[@]}" $LIBS -o aks
+echo "Linking build/aks..."
+$CC $CFLAGS src/main.c src/cli_commands.c "${COMMON_OBJS[@]}" $LIBS -o build/aks
 
-echo "Linking aksls..."
-$CC $CFLAGS src/lsp.c "${COMMON_OBJS[@]}" $LIBS -o aksls
+echo "Linking build/aksls..."
+$CC $CFLAGS src/lsp.c "${COMMON_OBJS[@]}" $LIBS -o build/aksls
 
-echo "Building aksfmt..."
-$CC $CFLAGS src/aksfmt.c $LIBS -o aksfmt
+echo "Building build/aksfmt..."
+$CC $CFLAGS src/aksfmt.c $LIBS -o build/aksfmt
 
-echo "Building akslint..."
-$CC $CFLAGS src/akslint.c $LIBS -o akslint
+echo "Building build/akslint..."
+$CC $CFLAGS src/akslint.c $LIBS -o build/akslint
 
-echo "Linking libaks.${SHLIB_EXT}..."
-$CC $CFLAGS $SHLIB_FLAG -DAKS_BUILD_DLL src/aks.c "${COMMON_OBJS[@]}" $LIBS -o "libaks.${SHLIB_EXT}"
+echo "Linking build/libaks.${SHLIB_EXT}..."
+$CC $CFLAGS $SHLIB_FLAG -DAKS_BUILD_DLL src/aks.c "${COMMON_OBJS[@]}" $LIBS -o "build/libaks.${SHLIB_EXT}"
 
 echo "Building test helpers..."
-$CC $CFLAGS tests/TestProtocols.c $LIBS -o tests/TestProtocols
+$CC $CFLAGS tests/TestProtocols.c $LIBS -o build/tests/TestProtocols
 
 echo "POSIX build completed successfully."
 

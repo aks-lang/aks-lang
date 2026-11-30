@@ -5,7 +5,7 @@
 #include "compiler.h"
 #include "vm.h"
 #include "opcode.h"
-extern const char *AKSPRELUDE;
+#include "prelude.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

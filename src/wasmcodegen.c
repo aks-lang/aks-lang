@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 // WebAssembly (WAT/WASM) code generator implementation.
 #include "wasmcodegen.h"
+#include "aksmir.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -696,6 +697,94 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     return 1;
 }
 
+static const MIRFunc *WasmFindMIRFunc(const MIRModule *mir, const char *name) {
+    if (!mir || !name) return NULL;
+    for (int i = 0; i < mir->func_count; i++) {
+        if (mir->funcs[i].name && strcmp(mir->funcs[i].name, name) == 0) {
+            return &mir->funcs[i];
+        }
+    }
+    return NULL;
+}
+
+static int WasmCanEmitMIRFunc(const MIRFunc *fn) {
+    if (!fn || fn->block_count != 1 || fn->ret_ty.kind != MIR_TY_I64) return 0;
+    const MIRBlock *bb = &fn->blocks[0];
+    for (int p = 0; p < fn->param_count && p < fn->local_count; p++) {
+        if (fn->locals[p].ty.kind != MIR_TY_I64) return 0;
+    }
+    for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        switch (in->op) {
+            case MIR_NOP: case MIR_CONST_INT: case MIR_CONST_BOOL:
+            case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+            case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+            case MIR_NEG: case MIR_RET:
+                if (in->ty.kind != MIR_TY_VOID && in->ty.kind != MIR_TY_I64 && in->ty.kind != MIR_TY_I1) return 0;
+                break;
+            default:
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
+    const MIRBlock *bb = &fn->blocks[0];
+    fprintf(f, "  ;; aksmir-lowered function\n");
+    fprintf(f, "  (func $%s (export \"%s\")", fn->name, fn->name);
+    for (int p = 0; p < fn->param_count && p < fn->local_count; p++) {
+        fprintf(f, " (param $p%d i64)", p);
+    }
+    fprintf(f, " (result i64)\n");
+    for (int v = 0; v < fn->next_vreg; v++) {
+        fprintf(f, "    (local $v%d i64)\n", v);
+    }
+    int param_idx = 0;
+    for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        if (in->op == MIR_NOP) continue;
+        switch (in->op) {
+            case MIR_CONST_INT:
+            case MIR_CONST_BOOL:
+                fprintf(f, "    i64.const %lld\n    local.set $v%d\n", (long long)in->ival, in->dst);
+                break;
+            case MIR_ALLOCA:
+                if (param_idx < fn->param_count) {
+                    fprintf(f, "    local.get $p%d\n    local.set $v%d\n", param_idx, in->dst);
+                    param_idx++;
+                }
+                break;
+            case MIR_LOAD:
+                fprintf(f, "    local.get $v%d\n    local.set $v%d\n", in->lhs, in->dst);
+                break;
+            case MIR_STORE:
+                fprintf(f, "    local.get $v%d\n    local.set $v%d\n", in->rhs, in->lhs);
+                break;
+            case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD: {
+                const char *wop = (in->op == MIR_ADD) ? "i64.add" :
+                                  (in->op == MIR_SUB) ? "i64.sub" :
+                                  (in->op == MIR_MUL) ? "i64.mul" :
+                                  (in->op == MIR_DIV) ? "i64.div_s" : "i64.rem_s";
+                fprintf(f, "    local.get $v%d\n    local.get $v%d\n    %s\n    local.set $v%d\n",
+                        in->lhs, in->rhs, wop, in->dst);
+                break;
+            }
+            case MIR_NEG:
+                fprintf(f, "    i64.const 0\n    local.get $v%d\n    i64.sub\n    local.set $v%d\n",
+                        in->lhs, in->dst);
+                break;
+            case MIR_RET:
+                if (in->lhs >= 0) fprintf(f, "    local.get $v%d\n    return\n", in->lhs);
+                else fprintf(f, "    i64.const 0\n    return\n");
+                break;
+            default:
+                break;
+        }
+    }
+    fprintf(f, "    i64.const 0\n  )\n");
+}
+
 int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     if (!out_filepath) return 0;
     size_t outlen = strlen(out_filepath);
@@ -711,7 +800,16 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     ctx.comp = comp;
     ctx.out = f;
 
+    MIRModule *mir = MIRLowerProgram(ast_root, NULL);
+    MIRInlineSmallLeafFuncs(mir);
+    MIRPromoteMemToReg(mir);
+    MIRLoopInvariantHoist(mir);
+    MIRGvn(mir);
+    MIRStrengthReduce(mir);
+    MIRConstFoldAndDCE(mir);
+    MIRVerify(mir, stderr);
     fprintf(f, ";; WebAssembly Text Format (WAT) emitted by AKS WebAssembly Backend\n");
+    fprintf(f, ";; aksmir SSA pre-pass: %d function(s)\n", mir ? mir->func_count : 0);
     fprintf(f, "(module\n");
     fprintf(f, "  (memory (export \"memory\") 1)\n");
 
@@ -780,7 +878,12 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
                         continue;
                     }
                 }
-                EmitWasmNode(&ctx, fn);
+                const MIRFunc *mfn = WasmFindMIRFunc(mir, fn->fn.name);
+                if (WasmCanEmitMIRFunc(mfn)) {
+                    EmitWasmMIRFunc(f, mfn);
+                } else {
+                    EmitWasmNode(&ctx, fn);
+                }
             }
         }
     }
@@ -802,6 +905,7 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     }
 
     fprintf(f, ")\n");
+    MIRFreeModule(mir);
     fclose(f);
     return ctx.had_error ? 0 : 1;
 }

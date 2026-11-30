@@ -4,19 +4,30 @@
 #include <string.h>
 #include <stdio.h>
 
+static int EffEqNoCase(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        char ca = *a >= 'A' && *a <= 'Z' ? (char)(*a + ('a' - 'A')) : *a;
+        char cb = *b >= 'A' && *b <= 'Z' ? (char)(*b + ('a' - 'A')) : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
 static uint32_t EffectBitForName(const char *name) {
     if (!name || !name[0]) return EFF_NONE;
-    if (strcmp(name, "io") == 0 || strcmp(name, "io::read") == 0 || strcmp(name, "io::write") == 0)
+    if (EffEqNoCase(name, "io") || EffEqNoCase(name, "io::read") || EffEqNoCase(name, "io::write"))
         return EFF_IO;
-    if (strcmp(name, "may_fail") == 0 || strcmp(name, "throw") == 0 || strcmp(name, "panic") == 0)
+    if (EffEqNoCase(name, "may_fail") || EffEqNoCase(name, "throw") || EffEqNoCase(name, "panic"))
         return EFF_MAY_FAIL;
-    if (strcmp(name, "alloc") == 0 || strcmp(name, "heap") == 0)
+    if (EffEqNoCase(name, "alloc") || EffEqNoCase(name, "heap"))
         return EFF_ALLOC;
-    if (strcmp(name, "fs") == 0 || strcmp(name, "file") == 0)
+    if (EffEqNoCase(name, "fs") || EffEqNoCase(name, "file"))
         return EFF_FS | EFF_IO | EFF_MAY_FAIL;
-    if (strcmp(name, "net") == 0 || strcmp(name, "network") == 0)
+    if (EffEqNoCase(name, "net") || EffEqNoCase(name, "network"))
         return EFF_NET | EFF_IO | EFF_MAY_FAIL;
-    if (strcmp(name, "unsafe") == 0)
+    if (EffEqNoCase(name, "unsafe"))
         return EFF_UNSAFE;
     return EFF_NONE;
 }
@@ -182,6 +193,9 @@ static void CheckNodeEffects(Compiler *c, Node *n, int has_spec, uint32_t allowe
         CheckNodeEffects(c, n->assign.value, has_spec, allowed_mask, allowed_custom, fn_name);
         break;
     case NBINOP:
+        CheckNodeEffects(c, n->binop.left, has_spec, allowed_mask, allowed_custom, fn_name);
+        CheckNodeEffects(c, n->binop.right, has_spec, allowed_mask, allowed_custom, fn_name);
+        break;
     case NUNOP:
         CheckNodeEffects(c, n->unop.operand, has_spec, allowed_mask, allowed_custom, fn_name);
         break;

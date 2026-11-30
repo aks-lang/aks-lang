@@ -96,17 +96,17 @@ main() {
             printf "${YELLOW}Pre-built binary asset not reached. Compiling directly from local workspace...${RESET}\n"
             if [ -f "./build.sh" ]; then
                 bash ./build.sh
-                if [ -f "./aks" ]; then
-                    cp ./aks "$TARGET_EXE"
-                    [ -f "./aksls" ] && cp ./aksls "$BIN_DIR/aksls" && chmod +x "$BIN_DIR/aksls"
-                    [ -f "./aksfmt" ] && cp ./aksfmt "$BIN_DIR/aksfmt" && chmod +x "$BIN_DIR/aksfmt"
-                    [ -f "./akslint" ] && cp ./akslint "$BIN_DIR/akslint" && chmod +x "$BIN_DIR/akslint"
+                if [ -f "./build/aks" ]; then
+                    cp ./build/aks "$TARGET_EXE"
+                    [ -f "./build/aksls" ] && cp ./build/aksls "$BIN_DIR/aksls" && chmod +x "$BIN_DIR/aksls"
+                    [ -f "./build/aksfmt" ] && cp ./build/aksfmt "$BIN_DIR/aksfmt" && chmod +x "$BIN_DIR/aksfmt"
+                    [ -f "./build/akslint" ] && cp ./build/akslint "$BIN_DIR/akslint" && chmod +x "$BIN_DIR/akslint"
                     DOWNLOAD_SUCCESS=1
                 fi
             elif [ -f "./Makefile" ] && command -v make >/dev/null 2>&1; then
-                make -j aks
-                if [ -f "./aks" ]; then
-                    cp ./aks "$TARGET_EXE"
+                make -j build/aks
+                if [ -f "./build/aks" ]; then
+                    cp ./build/aks "$TARGET_EXE"
                     DOWNLOAD_SUCCESS=1
                 fi
             fi

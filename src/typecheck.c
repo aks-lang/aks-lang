@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "compiler_internal.h"
+#include "typer.h"
 
 typedef struct {
     char name[128];
+    SType *stype;
     char typename[128];
     int isconst;
     int ismoved;
@@ -16,9 +18,21 @@ typedef struct SymbolEnv {
 } SymbolEnv;
 
 typedef struct {
-    char *subs[512];
+    SType *subs[512];
     int nextvar;
 } TypeContext;
+
+static SType *GetEnvSType(SymbolEnv *env, const char *name) {
+    if (!name) return NULL;
+    for (SymbolEnv *e = env; e != NULL; e = e->parent) {
+        for (int i = 0; i < e->count; i++) {
+            if (e->bindings[i].name[0] && strcmp(e->bindings[i].name, name) == 0) {
+                return e->bindings[i].stype;
+            }
+        }
+    }
+    return NULL;
+}
 
 static const char *GetEnvType(SymbolEnv *env, const char *name) {
     if (!name) return NULL;
@@ -32,12 +46,16 @@ static const char *GetEnvType(SymbolEnv *env, const char *name) {
     return NULL;
 }
 
-static void SetEnvType(SymbolEnv *env, const char *name, const char *type) {
+static void SetEnvSType(Compiler *c, SymbolEnv *env, const char *name, SType *stype, const char *raw_type) {
     if (!name) return;
-    if (!type) type = "any";
+    char buf[128];
+    if (!stype) stype = raw_type ? StypeResolve(c, raw_type) : StypeInternGet(c, STYPE_UNKNOWN, "any");
+    const char *tstr = (raw_type && raw_type[0]) ? raw_type : StypeName(stype, buf, sizeof(buf));
+    if (stype && stype->kind == STYPE_STR && (!raw_type || !raw_type[0])) tstr = "string";
     for (int i = 0; i < env->count; i++) {
         if (env->bindings[i].name[0] && strcmp(env->bindings[i].name, name) == 0) {
-            CompSafeCopy(env->bindings[i].typename, sizeof(env->bindings[i].typename), type);
+            env->bindings[i].stype = stype;
+            CompSafeCopy(env->bindings[i].typename, sizeof(env->bindings[i].typename), tstr);
             return;
         }
     }
@@ -46,10 +64,16 @@ static void SetEnvType(SymbolEnv *env, const char *name, const char *type) {
         env->bindings = realloc(env->bindings, env->cap * sizeof(TypeBinding));
     }
     CompSafeCopy(env->bindings[env->count].name, sizeof(env->bindings[env->count].name), name);
-    CompSafeCopy(env->bindings[env->count].typename, sizeof(env->bindings[env->count].typename), type);
+    env->bindings[env->count].stype = stype;
+    CompSafeCopy(env->bindings[env->count].typename, sizeof(env->bindings[env->count].typename), tstr);
     env->bindings[env->count].isconst = 0;
     env->bindings[env->count].ismoved = 0;
     env->count++;
+}
+
+static void SetEnvType(Compiler *c, SymbolEnv *env, const char *name, const char *type) {
+    if (!type) type = "any";
+    SetEnvSType(c, env, name, StypeResolve(c, type), type);
 }
 
 static int GetEnvConst(SymbolEnv *env, const char *name) {
@@ -64,7 +88,7 @@ static int GetEnvConst(SymbolEnv *env, const char *name) {
     return 0;
 }
 
-static void SetEnvConst(SymbolEnv *env, const char *name, int isconst) {
+static void SetEnvConst(Compiler *c, SymbolEnv *env, const char *name, int isconst) {
     if (!name) return;
     for (int i = 0; i < env->count; i++) {
         if (env->bindings[i].name[0] && strcmp(env->bindings[i].name, name) == 0) {
@@ -72,7 +96,7 @@ static void SetEnvConst(SymbolEnv *env, const char *name, int isconst) {
             return;
         }
     }
-    SetEnvType(env, name, "any");
+    SetEnvType(c, env, name, "any");
     env->bindings[env->count - 1].isconst = isconst;
 }
 
@@ -88,7 +112,7 @@ static int GetEnvMoved(SymbolEnv *env, const char *name) {
     return 0;
 }
 
-static void SetEnvMoved(SymbolEnv *env, const char *name, int ismoved) {
+static void SetEnvMoved(Compiler *c, SymbolEnv *env, const char *name, int ismoved) {
     if (!name) return;
     for (int i = 0; i < env->count; i++) {
         if (env->bindings[i].name[0] && strcmp(env->bindings[i].name, name) == 0) {
@@ -96,7 +120,7 @@ static void SetEnvMoved(SymbolEnv *env, const char *name, int ismoved) {
             return;
         }
     }
-    SetEnvType(env, name, "any");
+    SetEnvType(c, env, name, "any");
     env->bindings[env->count - 1].ismoved = ismoved;
 }
 
@@ -119,27 +143,14 @@ static void FreeEnv(SymbolEnv *env) {
     }
 }
 
-static void MakeUnion(char *dest, const char *t1, const char *t2, size_t destsize) {
-    if (!t1) t1 = "any";
-    if (!t2) t2 = "any";
-    if (strcmp(t1, t2) == 0) {
-        snprintf(dest, destsize, "%s", t1);
-    } else if (strcmp(t1, "any") == 0 || strcmp(t2, "any") == 0) {
-        snprintf(dest, destsize, "any");
-    } else {
-        snprintf(dest, destsize, "%s|%s", t1, t2);
-    }
-}
-
-static void MergeEnvType(SymbolEnv *dest, SymbolEnv *e1, SymbolEnv *e2) {
+static void MergeEnvType(Compiler *c, SymbolEnv *dest, SymbolEnv *e1, SymbolEnv *e2) {
     for (int i = 0; i < e1->count; i++) {
         const char *name = e1->bindings[i].name;
-        const char *t1 = e1->bindings[i].typename;
-        const char *t2 = GetEnvType(e2, name);
-        if (t2) {
-            char u[128];
-            MakeUnion(u, t1, t2, sizeof(u));
-            SetEnvType(dest, name, u);
+        SType *st1 = e1->bindings[i].stype;
+        SType *st2 = GetEnvSType(e2, name);
+        if (st2) {
+            SType *joined = StypeJoin(c, st1, st2);
+            SetEnvSType(c, dest, name, joined, NULL);
             int binding_idx = dest->count - 1;
             dest->bindings[binding_idx].isconst = e1->bindings[i].isconst;
             int e2_idx = -1;
@@ -152,7 +163,7 @@ static void MergeEnvType(SymbolEnv *dest, SymbolEnv *e1, SymbolEnv *e2) {
                 dest->bindings[binding_idx].ismoved = e1->bindings[i].ismoved;
             }
         } else {
-            SetEnvType(dest, name, t1);
+            SetEnvSType(c, dest, name, st1, e1->bindings[i].typename);
             int binding_idx = dest->count - 1;
             dest->bindings[binding_idx].isconst = e1->bindings[i].isconst;
             dest->bindings[binding_idx].ismoved = e1->bindings[i].ismoved;
@@ -160,8 +171,8 @@ static void MergeEnvType(SymbolEnv *dest, SymbolEnv *e1, SymbolEnv *e2) {
     }
     for (int i = 0; i < e2->count; i++) {
         const char *name = e2->bindings[i].name;
-        if (!GetEnvType(e1, name)) {
-            SetEnvType(dest, name, e2->bindings[i].typename);
+        if (!GetEnvSType(e1, name)) {
+            SetEnvSType(c, dest, name, e2->bindings[i].stype, e2->bindings[i].typename);
             int binding_idx = dest->count - 1;
             dest->bindings[binding_idx].isconst = e2->bindings[i].isconst;
             dest->bindings[binding_idx].ismoved = e2->bindings[i].ismoved;
@@ -169,62 +180,57 @@ static void MergeEnvType(SymbolEnv *dest, SymbolEnv *e1, SymbolEnv *e2) {
     }
 }
 
-static void NewTypevar(TypeContext *ctx, char *buf, size_t size) {
-    snprintf(buf, size, "$T%d", ctx->nextvar++);
+static SType *NewTypevarSType(Compiler *c, TypeContext *ctx, char *buf, size_t size) {
+    char tmp[32];
+    int id = (ctx->nextvar < 512) ? ctx->nextvar++ : 511;
+    snprintf(tmp, sizeof(tmp), "$T%d", id);
+    if (buf && size > 0) CompSafeCopy(buf, size, tmp);
+    return StypeInternGet(c, STYPE_GENERIC, tmp);
 }
 
-static const char *Resolve(TypeContext *ctx, const char *type) {
-    while (type && type[0] == '$') {
-        int id = atoi(type + 2);
-        if (id >= 0 && id < ctx->nextvar && ctx->subs[id]) {
-            type = ctx->subs[id];
+static SType *ResolveSTypeVar(TypeContext *ctx, SType *t) {
+    while (t && t->kind == STYPE_GENERIC && t->name[0] == '$' && t->name[1] == 'T') {
+        int id = atoi(t->name + 2);
+        if (id >= 0 && id < ctx->nextvar && ctx->subs[id] && ctx->subs[id] != t) {
+            t = ctx->subs[id];
         } else {
             break;
         }
     }
-    return type;
+    return t;
+}
+
+static int UnifySTypes(Compiler *c, TypeContext *ctx, SType *s1, SType *s2, const char *raw1, const char *raw2) {
+    if (c && raw1 && raw2) {
+        const char *r1 = CompResolveType(c, raw1);
+        const char *r2 = CompResolveType(c, raw2);
+        if ((r1 && strchr(r1, '{')) || (r2 && strchr(r2, '{'))) {
+            return CompTypesCompatible(c, raw1, raw2);
+        }
+    }
+    s1 = ResolveSTypeVar(ctx, s1 ? s1 : StypeResolve(c, raw1));
+    s2 = ResolveSTypeVar(ctx, s2 ? s2 : StypeResolve(c, raw2));
+    if (s1 && s2 && s1->kind == STYPE_ARRAY && s2->kind == STYPE_ARRAY) {
+        return StypeIsCompatible(c, s1, s2);
+    }
+    if (StypeEquals(s1, s2)) return 1;
+    if (s1 && s1->kind == STYPE_GENERIC && s1->name[0] == '$' && s1->name[1] == 'T') {
+        int id = atoi(s1->name + 2);
+        if (id >= 0 && id < 512) ctx->subs[id] = s2;
+        return 1;
+    }
+    if (s2 && s2->kind == STYPE_GENERIC && s2->name[0] == '$' && s2->name[1] == 'T') {
+        int id = atoi(s2->name + 2);
+        if (id >= 0 && id < 512) ctx->subs[id] = s1;
+        return 1;
+    }
+    if (StypeIsCompatible(c, s1, s2) || StypeIsCompatible(c, s2, s1)) return 1;
+    if (raw1 && raw2 && (CompTypesCompatible(c, raw1, raw2) || CompTypesCompatible(c, raw2, raw1))) return 1;
+    return 0;
 }
 
 static int Unify(Compiler *c, TypeContext *ctx, const char *t1, const char *t2) {
-    t1 = Resolve(ctx, t1);
-    t2 = Resolve(ctx, t2);
-    if (strcmp(t1, t2) == 0) return 1;
-    
-    if (t1[0] == '$') {
-        int id = atoi(t1 + 2);
-        ctx->subs[id] = strdup(t2);
-        return 1;
-    }
-    if (t2[0] == '$') {
-        int id = atoi(t2 + 2);
-        ctx->subs[id] = strdup(t1);
-        return 1;
-    }
-    
-    if (strcmp(t1, "any") == 0 || strcmp(t2, "any") == 0) return 1;
-    if (strcmp(t1, "null") == 0 || strcmp(t2, "null") == 0) return 1;
-    /* Sized integer/float aliases are compatible with each other */
-    if (strcmp(CompCanonicalPrimitiveType(t1), CompCanonicalPrimitiveType(t2)) == 0) return 1;
-
-    if ((!strcmp(t1, "f32x4") || !strcmp(t1, "f64x2") || !strcmp(t1, "i32x8") || !strcmp(t1, "i64x4") || !strcmp(t1, "v128")) &&
-        (!strcmp(t2, "array") || t2[0] == '[' || !strncmp(t2, "Array", 5))) return 1;
-    if ((!strcmp(t2, "f32x4") || !strcmp(t2, "f64x2") || !strcmp(t2, "i32x8") || !strcmp(t2, "i64x4") || !strcmp(t2, "v128")) &&
-        (!strcmp(t1, "array") || t1[0] == '[' || !strncmp(t1, "Array", 5))) return 1;
-
-    if ((t1[0] == '[' || !strncmp(t1, "Array<", 6) || !strncmp(t1, "Array <", 7) || !strcmp(t1, "array")) &&
-        (t2[0] == '[' || !strncmp(t2, "Array<", 6) || !strncmp(t2, "Array <", 7) || !strcmp(t2, "array"))) {
-        int s1 = -1, s2 = -1;
-        const char *c1 = strchr(t1, ','); if (!c1) c1 = strchr(t1, ';');
-        if (c1) s1 = atoi(c1 + 1);
-        const char *c2 = strchr(t2, ','); if (!c2) c2 = strchr(t2, ';');
-        if (c2) s2 = atoi(c2 + 1);
-        if (s1 > 0 && s2 > 0 && s1 != s2) return 0;
-        return 1;
-    }
-    
-    if (CompTypesCompatible(c, t1, t2) || CompTypesCompatible(c, t2, t1)) return 1;
-    
-    return 0;
+    return UnifySTypes(c, ctx, StypeResolve(c, t1), StypeResolve(c, t2), t1, t2);
 }
 
 static void ApplyNarrowing(Compiler *c, Node *cond, SymbolEnv *env, int istrue) {
@@ -236,33 +242,23 @@ static void ApplyNarrowing(Compiler *c, Node *cond, SymbolEnv *env, int istrue) 
         
         if ((strcmp(op, "!=") == 0 && istrue) || (strcmp(op, "==") == 0 && !istrue)) {
             if (left->type == NIDENT && right->type == NNULL) {
-                const char *curr = GetEnvType(env, left->sval);
-                if (curr) {
-                    char narrow[128];
-                    if (strcmp(curr, "any") == 0) {
-                        // keep any
-                    } else {
-                        const char *p = strstr(curr, "|null");
-                        if (p) {
-                            int len = (int)(p - curr);
-                            strncpy(narrow, curr, len);
-                            narrow[len] = '\0';
-                            SetEnvType(env, left->sval, narrow);
-                        }
-                    }
+                SType *curr = GetEnvSType(env, left->sval);
+                if (curr && !(curr->kind == STYPE_UNKNOWN && strcmp(curr->name, "any") == 0)) {
+                    SType *narrowed = StypeNarrowNotNull(c, curr);
+                    SetEnvSType(c, env, left->sval, narrowed, NULL);
                 }
             }
         }
         if ((strcmp(op, "==") == 0 && istrue) || (strcmp(op, "!=") == 0 && !istrue)) {
             if (left->type == NIDENT && right->type == NNULL) {
-                SetEnvType(env, left->sval, "null");
+                SetEnvSType(c, env, left->sval, StypeResolve(c, "null"), "null");
             }
         }
         if (strcmp(op, "==") == 0 && istrue) {
             if (left->type == NCALL && left->call.callee->type == NIDENT &&
                 strcmp(left->call.callee->sval, "type") == 0 && left->call.argc == 1 &&
                 left->call.args[0]->type == NIDENT && right->type == NSTR) {
-                SetEnvType(env, left->call.args[0]->sval, right->sval);
+                SetEnvType(c, env, left->call.args[0]->sval, right->sval);
             }
         }
     }
@@ -281,10 +277,8 @@ static void CollectReTurnTypes(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv
             strncpy(outtype, ValKind, outsize - 1);
             outtype[outsize - 1] = '\0';
         } else {
-            char merged[256];
-            MakeUnion(merged, outtype, ValKind, sizeof(merged));
-            strncpy(outtype, merged, outsize - 1);
-            outtype[outsize - 1] = '\0';
+            SType *joined = StypeJoin(c, StypeResolve(c, outtype), StypeResolve(c, ValKind));
+            StypeName(joined, outtype, (int)outsize);
         }
         return;
     }
@@ -297,9 +291,9 @@ static void CollectReTurnTypes(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv
             }
             const char *decltype = n->decl.tname;
             if (decltype && decltype[0] != '\0' && strcmp(decltype, "any") != 0) {
-                SetEnvType(env, n->decl.name, decltype);
+                SetEnvType(c, env, n->decl.name, decltype);
             } else {
-                SetEnvType(env, n->decl.name, ValKind);
+                SetEnvType(c, env, n->decl.name, ValKind);
             }
             break;
         }
@@ -408,7 +402,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 NodeCheck(c, ctx, n->decl.init, env, ValKind, sizeof(ValKind));
                 if (gBorrowCheckerEnabled && n->decl.init->type == NIDENT) {
                     if (CompIsNonPrimitiveType(ValKind) && !CompIsCopyTypeName(ValKind)) {
-                        SetEnvMoved(env, n->decl.init->sval, 1);
+                        SetEnvMoved(c, env, n->decl.init->sval, 1);
                     }
                 }
             }
@@ -418,16 +412,21 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             }
             const char *decltype = n->decl.tname;
             if (decltype && decltype[0] != '\0' && strcmp(decltype, "any") != 0) {
-                if (!Unify(c, ctx, decltype, ValKind)) {
+                SType *dst = StypeResolve(c, decltype);
+                SType *vst = (n->decl.init && n->decl.init->stype) ? n->decl.init->stype : StypeResolve(c, ValKind);
+                if (!UnifySTypes(c, ctx, dst, vst, decltype, ValKind)) {
                     char msg[512];
                     snprintf(msg, sizeof(msg), "TypeError: declared type '%s' not compatible with value type '%s'", decltype, ValKind);
                     CompError(c, n->line, msg);
                 }
-                SetEnvType(env, n->decl.name, decltype);
+                SetEnvSType(c, env, n->decl.name, dst, decltype);
+                n->stype = dst;
             } else {
-                SetEnvType(env, n->decl.name, ValKind);
+                SType *vst = (n->decl.init && n->decl.init->stype) ? n->decl.init->stype : StypeResolve(c, ValKind);
+                SetEnvSType(c, env, n->decl.name, vst, ValKind);
+                n->stype = vst;
             }
-            SetEnvConst(env, n->decl.name, isconst);
+            SetEnvConst(c, env, n->decl.name, isconst);
             if (decltype && strchr(decltype, '{')) {
                 CompChkRefConst(c, decltype, n->line, n->decl.init);
             }
@@ -447,7 +446,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 if (i < elemcount) {
                     strcpy(etype, elements[i]);
                 }
-                SetEnvType(env, n->destructarr.names[i], etype);
+                SetEnvType(c, env, n->destructarr.names[i], etype);
             }
             break;
         }
@@ -473,17 +472,19 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                         break;
                     }
                 }
-                SetEnvType(env, n->destructobj.aliases[i], etype);
+                SetEnvType(c, env, n->destructobj.aliases[i], etype);
             }
             break;
         }
         case NFNDECL: {
             SymbolEnv fnenv;
             memset(&fnenv, 0, sizeof(fnenv));
+            SType *p_stypes[32];
             for (int i = 0; i < n->fn.pc; i++) {
                 const char *ptype = n->fn.ptypes[i];
                 if (!ptype || ptype[0] == '\0') ptype = "any";
-                SetEnvType(&fnenv, n->fn.pnames[i], ptype);
+                SetEnvType(c, &fnenv, n->fn.pnames[i], ptype);
+                if (i < 32) p_stypes[i] = StypeResolve(c, ptype);
             }
             
             FnProto *parent = c->current;
@@ -503,6 +504,9 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                     CompSafeCopy(c->fns[fnid]->rettype, sizeof(c->fns[fnid]->rettype), inferredret);
                 }
             }
+            SType *ret_st = (n->fn.ret && n->fn.ret[0] && strcmp(n->fn.ret, "any") != 0)
+                            ? StypeResolve(c, n->fn.ret) : StypeResolve(c, inferredret);
+            if (n->fn.pc <= 32) n->stype = StypeMakeFn(c, p_stypes, n->fn.pc, ret_st);
             
             TypeCheckStmt(c, ctx, n->fn.body, &fnenv);
             FreeEnv(&fnenv);
@@ -520,9 +524,9 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             TypeCheckStmt(c, ctx, n->ifn.then, &thenenv);
             if (n->ifn.els) {
                 TypeCheckStmt(c, ctx, n->ifn.els, &elseenv);
-                MergeEnvType(env, &thenenv, &elseenv);
+                MergeEnvType(c, env, &thenenv, &elseenv);
             } else {
-                MergeEnvType(env, &thenenv, env);
+                MergeEnvType(c, env, &thenenv, env);
             }
             FreeEnv(&thenenv);
             FreeEnv(&elseenv);
@@ -533,7 +537,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             CopyEnvType(&loopenv, env);
             ApplyNarrowing(c, n->whilen.cond, &loopenv, 1);
             TypeCheckStmt(c, ctx, n->whilen.body, &loopenv);
-            MergeEnvType(env, &loopenv, env);
+            MergeEnvType(c, env, &loopenv, env);
             FreeEnv(&loopenv);
             break;
         }
@@ -544,7 +548,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             if (n->forn.cond) ApplyNarrowing(c, n->forn.cond, &forenv, 1);
             TypeCheckStmt(c, ctx, n->forn.body, &forenv);
             if (n->forn.post) TypeCheckStmt(c, ctx, n->forn.post, &forenv);
-            MergeEnvType(env, &forenv, env);
+            MergeEnvType(c, env, &forenv, env);
             FreeEnv(&forenv);
             break;
         }
@@ -555,7 +559,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             if (n->trycatch.catchblock) {
                 SymbolEnv catchenv;
                 CopyEnvType(&catchenv, env);
-                SetEnvType(&catchenv, n->trycatch.errvar, "string");
+                SetEnvType(c, &catchenv, n->trycatch.errvar, "string");
                 TypeCheckStmt(c, ctx, n->trycatch.catchblock, &catchenv);
                 FreeEnv(&catchenv);
             }
@@ -594,15 +598,15 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 }
                 if (gBorrowCheckerEnabled && n->assign.value->type == NIDENT) {
                     if (CompIsNonPrimitiveType(ValKind) && !CompIsCopyTypeName(ValKind)) {
-                        SetEnvMoved(env, n->assign.value->sval, 1);
+                        SetEnvMoved(c, env, n->assign.value->sval, 1);
                     }
                 }
-                SetEnvMoved(env, n->assign.target->sval, 0);
+                SetEnvMoved(c, env, n->assign.target->sval, 0);
                 const char *expectedtype = GetEnvType(env, n->assign.target->sval);
                 if (expectedtype && strchr(expectedtype, '{')) {
                     CompChkRefConst(c, expectedtype, n->line, n->assign.value);
                 }
-                SetEnvType(env, n->assign.target->sval, ValKind);
+                SetEnvSType(c, env, n->assign.target->sval, n->assign.value ? n->assign.value->stype : StypeResolve(c, ValKind), ValKind);
             } else if (n->assign.target->type == NMEMBER) {
                 char objtype[128] = "any";
                 NodeCheck(c, ctx, n->assign.target->member.obj, env, objtype, sizeof(objtype));
@@ -672,22 +676,26 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
         return;
     }
     switch (n->type) {
-        case NINT: strncpy(outtype, "int", outsize); break;
-        case NFLOAT: strncpy(outtype, "float", outsize); break;
-        case NSTR: strncpy(outtype, "string", outsize); break;
-        case NBOOL: strncpy(outtype, "bool", outsize); break;
-        case NNULL: strncpy(outtype, "null", outsize); break;
+        case NINT:   n->stype = StypeInternGet(c, STYPE_INT, "int");     strncpy(outtype, "int", outsize); break;
+        case NFLOAT: n->stype = StypeInternGet(c, STYPE_FLOAT, "float"); strncpy(outtype, "float", outsize); break;
+        case NSTR:   n->stype = StypeInternGet(c, STYPE_STR, "str");     strncpy(outtype, "string", outsize); break;
+        case NBOOL:  n->stype = StypeInternGet(c, STYPE_BOOL, "bool");   strncpy(outtype, "bool", outsize); break;
+        case NNULL:  n->stype = StypeInternGet(c, STYPE_UNKNOWN, "null"); strncpy(outtype, "null", outsize); break;
         case NARRLIT: {
             char elemtype[128] = "any";
+            SType *est = StypeInternGet(c, STYPE_UNKNOWN, "any");
             if (n->arrlit.count > 0) {
                 NodeCheck(c, ctx, n->arrlit.elems[0], env, elemtype, sizeof(elemtype));
+                if (n->arrlit.elems[0]->stype) est = n->arrlit.elems[0]->stype;
             }
+            n->stype = StypeMakeArray(c, est, n->arrlit.count);
             snprintf(outtype, outsize, "Array<%s,%d>", elemtype, n->arrlit.count);
             break;
         }
         case NTUPLE: {
             char buf[512] = "(";
             int len = 1;
+            SType *elems[32];
             for (int i = 0; i < n->tuple.count; i++) {
                 if (i > 0) {
                     if (len + 1 < (int)sizeof(buf)) {
@@ -697,6 +705,7 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                 }
                 char etype[128] = "";
                 NodeCheck(c, ctx, n->tuple.elems[i], env, etype, sizeof(etype));
+                if (i < 32) elems[i] = n->tuple.elems[i]->stype ? n->tuple.elems[i]->stype : StypeResolve(c, etype);
                 if (len < (int)sizeof(buf) - 1) {
                     strncat(buf, etype, sizeof(buf) - len - 1);
                     len = (int)strlen(buf);
@@ -705,12 +714,14 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             if (len + 1 < (int)sizeof(buf)) {
                 strcat(buf, ")");
             }
+            if (n->tuple.count <= 32) n->stype = StypeMakeTuple(c, elems, n->tuple.count);
             CompSafeCopy(outtype, outsize, buf);
             break;
         }
-        case NMAPLIT: strncpy(outtype, "Object", outsize); break;
+        case NMAPLIT: n->stype = StypeResolve(c, "Object"); strncpy(outtype, "Object", outsize); break;
         case NIDENT: {
             if (!n->sval) {
+                n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
                 strncpy(outtype, "any", outsize);
                 break;
             }
@@ -733,21 +744,26 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                     CompError(c, n->line, buf);
                 }
             }
+            SType *st = GetEnvSType(env, n->sval);
             const char *t = GetEnvType(env, n->sval);
             if (t) {
+                n->stype = st ? st : StypeResolve(c, t);
                 strncpy(outtype, t, outsize);
             } else {
                 int slot = CompResolveLocal(c, n->sval);
                 if (slot >= 0 && c->current && slot < c->current->localcount) {
                     const char *tname = c->current->locals[slot].typename;
+                    n->stype = StypeResolve(c, tname ? tname : "any");
                     strncpy(outtype, tname ? tname : "any", outsize);
                 } else {
                     int fnid = CompResolveGlobal(c, n->sval, n->line);
                     if (fnid >= 0) {
+                        n->stype = StypeResolve(c, "fn");
                         strncpy(outtype, "fn", outsize);
                     } else {
-                        NewTypevar(ctx, outtype, outsize);
-                        SetEnvType(env, n->sval, outtype);
+                        SType *tv = NewTypevarSType(c, ctx, outtype, outsize);
+                        SetEnvSType(c, env, n->sval, tv, outtype);
+                        n->stype = tv;
                     }
                 }
             }
@@ -757,22 +773,29 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             char lt[128] = "", rt[128] = "";
             NodeCheck(c, ctx, n->binop.left, env, lt, sizeof(lt));
             NodeCheck(c, ctx, n->binop.right, env, rt, sizeof(rt));
+            SType *lst = n->binop.left ? n->binop.left->stype : StypeResolve(c, lt);
+            SType *rst = n->binop.right ? n->binop.right->stype : StypeResolve(c, rt);
             
             const char *op = n->binop.op ? n->binop.op : "+";
             if (strcmp(op, "as") == 0) {
                 const char *astarget = (n->binop.right && n->binop.right->sval) ? n->binop.right->sval : "any";
+                n->stype = StypeResolve(c, astarget);
                 strncpy(outtype, astarget, outsize);
             } else if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
                 strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
                 strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+                n->stype = StypeInternGet(c, STYPE_BOOL, "bool");
                 strncpy(outtype, "bool", outsize);
             } else {
-                Unify(c, ctx, lt, rt);
-                if (strcmp(op, "+") == 0 && (strcmp(lt, "string") == 0 || strcmp(rt, "string") == 0)) {
+                UnifySTypes(c, ctx, lst, rst, lt, rt);
+                if (strcmp(op, "+") == 0 && ((lst && lst->kind == STYPE_STR) || (rst && rst->kind == STYPE_STR))) {
+                    n->stype = StypeInternGet(c, STYPE_STR, "str");
                     strncpy(outtype, "string", outsize);
-                } else if (strcmp(lt, "float") == 0 || strcmp(rt, "float") == 0) {
+                } else if ((lst && lst->kind == STYPE_FLOAT) || (rst && rst->kind == STYPE_FLOAT)) {
+                    n->stype = StypeInternGet(c, STYPE_FLOAT, "float");
                     strncpy(outtype, "float", outsize);
                 } else {
+                    n->stype = StypeInternGet(c, STYPE_INT, "int");
                     strncpy(outtype, "int", outsize);
                 }
             }
@@ -780,6 +803,7 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
         }
         case NUNOP: {
             NodeCheck(c, ctx, n->unop.operand, env, outtype, outsize);
+            n->stype = n->unop.operand ? n->unop.operand->stype : StypeResolve(c, outtype);
             break;
         }
         case NCALL: {
@@ -800,13 +824,16 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                         }
                     }
                     if (fn->rettype[0] != '\0') {
+                        n->stype = StypeResolve(c, fn->rettype);
                         strncpy(outtype, fn->rettype, outsize);
                     } else {
+                        n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
                         strncpy(outtype, "any", outsize);
                     }
                     break;
                 }
             }
+            n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
             strncpy(outtype, "any", outsize);
             break;
         }
@@ -825,23 +852,27 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                     for (int j = 0; j < c->structs[i].fc; j++) {
                         if (c->structs[i].fnames && c->structs[i].fnames[j] && strcmp(c->structs[i].fnames[j], field) == 0) {
                             const char *ft = (c->structs[i].ftypes && c->structs[i].ftypes[j]) ? c->structs[i].ftypes[j] : "any";
+                            n->stype = StypeResolve(c, ft);
                             CompSafeCopy(outtype, outsize, ft);
                             return;
                         }
                     }
                 }
             }
+            n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
             strncpy(outtype, "any", outsize);
             break;
         }
         case NNEW: {
             const char *objname = n->newobj.name ? n->newobj.name : "Object";
+            n->stype = StypeResolve(c, objname);
             strncpy(outtype, objname, outsize);
             break;
         }
         case NPRINT: {
             char dummy[128];
             NodeCheck(c, ctx, n->single.expr, env, dummy, sizeof(dummy));
+            n->stype = StypeInternGet(c, STYPE_VOID, "void");
             strncpy(outtype, "void", outsize);
             break;
         }
@@ -850,7 +881,14 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             char idxtype[128] = "";
             NodeCheck(c, ctx, n->index.arr, env, arrtype, sizeof(arrtype));
             NodeCheck(c, ctx, n->index.idx, env, idxtype, sizeof(idxtype));
-            strncpy(outtype, "any", outsize);
+            SType *ast = n->index.arr ? n->index.arr->stype : NULL;
+            if (ast && ast->kind == STYPE_ARRAY && ast->inner) {
+                n->stype = ast->inner;
+                StypeName(n->stype, outtype, (int)outsize);
+            } else {
+                n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
+                strncpy(outtype, "any", outsize);
+            }
             break;
         }
         case NTERNARY: {
@@ -859,10 +897,12 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             NodeCheck(c, ctx, n->ternary.tval, env, tt, sizeof(tt));
             NodeCheck(c, ctx, n->ternary.fval, env, ft, sizeof(ft));
             Unify(c, ctx, tt, ft);
-            strncpy(outtype, tt, outsize);
+            n->stype = StypeJoin(c, n->ternary.tval->stype, n->ternary.fval->stype);
+            StypeName(n->stype, outtype, (int)outsize);
             break;
         }
         default:
+            n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
             strncpy(outtype, "any", outsize);
             break;
     }
@@ -875,9 +915,6 @@ void NodeFlowTypeCheck(Compiler *c, Node *program) {
     SymbolEnv env;
     memset(&env, 0, sizeof(env));
     TypeCheckStmt(c, &ctx, program, &env);
-    for (int i = 0; i < ctx.nextvar; i++) {
-        if (ctx.subs[i]) free(ctx.subs[i]);
-    }
     FreeEnv(&env);
     c->is_type_checking_pass = 0;
 }

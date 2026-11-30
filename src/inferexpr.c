@@ -1,56 +1,62 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "compiler_internal.h"
+#include "typer.h"
 
-const char *CompInferExprType(Compiler *c, Node *expr) {
-    if (!expr) return "void";
-    if (c && expr->stype && expr->stype->kind != STYPE_UNKNOWN && expr->stype->kind != STYPE_GENERIC) {
-        char stbuf[128];
-        const char *stn = StypeName(expr->stype, stbuf, sizeof(stbuf));
-        if (stn && stn[0] && strcmp(stn, "unknown") != 0 && strcmp(stn, "?") != 0) {
-            int sid = AddStr(c, stn);
-            return c->strpool[sid];
+static const char *LegacyTypeNameFromSType(Compiler *c, SType *t) {
+    if (!t) return "any";
+    switch (t->kind) {
+        case STYPE_INT:   return "int";
+        case STYPE_FLOAT: return "float";
+        case STYPE_STR:   return "string";
+        case STYPE_BOOL:  return "bool";
+        case STYPE_VOID:  return "void";
+        case STYPE_NEVER: return "!";
+        case STYPE_UNKNOWN:
+            return (t->name[0] ? t->name : "any");
+        default: {
+            char buf[256];
+            const char *nm = StypeName(t, buf, sizeof(buf));
+            if (c) {
+                int sid = AddStr(c, nm);
+                return c->strpool[sid];
+            }
+            return t->name[0] ? t->name : "any";
         }
     }
+}
+
+SType *CompInferExprSType(Compiler *c, Node *expr) {
+    if (!expr) return c ? StypeInternGet(c, STYPE_VOID, "void") : NULL;
+    if (!c) return expr->stype;
+    if (expr->stype && expr->stype->kind != STYPE_UNKNOWN && expr->stype->kind != STYPE_GENERIC) {
+        return expr->stype;
+    }
+    SType *res = NULL;
     switch (expr->type) {
-        case NINT: return "int";
-        case NFLOAT: return "float";
-        case NSTR: return "string";
-        case NBOOL: return "bool";
-        case NNULL: return "null";
+        case NINT:   res = StypeInternGet(c, STYPE_INT, "int"); break;
+        case NFLOAT: res = StypeInternGet(c, STYPE_FLOAT, "float"); break;
+        case NSTR:   res = StypeInternGet(c, STYPE_STR, "str"); break;
+        case NBOOL:  res = StypeInternGet(c, STYPE_BOOL, "bool"); break;
+        case NNULL:  res = StypeInternGet(c, STYPE_UNKNOWN, "null"); break;
         case NARRLIT: {
-            const char *elemtype = "any";
-            if (expr->arrlit.count > 0) {
-                elemtype = CompInferExprType(c, expr->arrlit.elems[0]);
+            SType *elem = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            if (expr->arrlit.count > 0 && expr->arrlit.elems[0]) {
+                elem = CompInferExprSType(c, expr->arrlit.elems[0]);
             }
-            char buf[128];
-            snprintf(buf, sizeof(buf), "Array<%s, %d>", elemtype, expr->arrlit.count);
-            int sid = AddStr(c, buf);
-            return c->strpool[sid];
+            res = StypeMakeArray(c, elem, expr->arrlit.count);
+            break;
         }
         case NTUPLE: {
-            char buf[512] = "(";
-            int len = 1;
-            for (int i = 0; i < expr->tuple.count; i++) {
-                if (i > 0) {
-                    if (len + 1 < (int)sizeof(buf)) {
-                        strcat(buf, ",");
-                        len++;
-                    }
-                }
-                const char *etype = CompInferExprType(c, expr->tuple.elems[i]);
-                if (len < (int)sizeof(buf) - 1) {
-                    strncat(buf, etype, sizeof(buf) - len - 1);
-                    len = (int)strlen(buf);
-                }
+            SType *elems[32];
+            int cnt = expr->tuple.count < 32 ? expr->tuple.count : 32;
+            for (int i = 0; i < cnt; i++) {
+                elems[i] = CompInferExprSType(c, expr->tuple.elems[i]);
             }
-            if (len + 1 < (int)sizeof(buf)) {
-                strcat(buf, ")");
-            }
-            int sid = AddStr(c, buf);
-            return c->strpool[sid];
+            res = StypeMakeTuple(c, elems, cnt);
+            break;
         }
         case NNEW: {
-            if (expr->newobj.tc > 0) {
+            if (expr->newobj.tc > 0 && expr->newobj.name) {
                 char mangled[256];
                 int len = snprintf(mangled, sizeof(mangled), "%s", expr->newobj.name);
                 for (int i = 0; i < expr->newobj.tc; i++) {
@@ -58,30 +64,28 @@ const char *CompInferExprType(Compiler *c, Node *expr) {
                     CompMangleTypeName(expr->newobj.targs[i], argmangled, sizeof(argmangled));
                     len += snprintf(mangled + len, sizeof(mangled) - len, "_%s", argmangled);
                 }
-                int sid = AddStr(c, mangled);
-                return c->strpool[sid];
+                res = StypeResolve(c, mangled);
+            } else {
+                res = StypeResolve(c, expr->newobj.name ? expr->newobj.name : "Object");
             }
-            return expr->newobj.name;
+            break;
         }
-        case NSTRUCTINIT: {
-            if (expr->structinit.typename) {
-                return expr->structinit.typename;
-            }
-            if (expr->structinit.spread) {
-                return CompInferExprType(c, expr->structinit.spread);
-            }
-            return "Object";
-        }
-        case NCHAINEDCMP: {
-            return "bool";
-        }
+        case NSTRUCTINIT:
+            if (expr->structinit.typename) res = StypeResolve(c, expr->structinit.typename);
+            else if (expr->structinit.spread) res = CompInferExprSType(c, expr->structinit.spread);
+            else res = StypeResolve(c, "Object");
+            break;
+        case NCHAINEDCMP:
+            res = StypeInternGet(c, STYPE_BOOL, "bool");
+            break;
         case NIDENT: {
             int slot = CompResolveLocal(c, expr->sval);
             if (slot >= 0) {
-                return c->current->locals[slot].typename;
+                res = StypeResolve(c, c->current->locals[slot].typename);
+                break;
             }
-            const char *sep = strstr(expr->sval, "::");
-            if (!sep) sep = strchr(expr->sval, '.');
+            const char *sep = expr->sval ? strstr(expr->sval, "::") : NULL;
+            if (!sep && expr->sval) sep = strchr(expr->sval, '.');
             if (sep) {
                 char pre[128];
                 size_t plen = (size_t)(sep - expr->sval);
@@ -90,153 +94,199 @@ const char *CompInferExprType(Compiler *c, Node *expr) {
                 pre[plen] = '\0';
                 for (int i = 0; i < c->enumcount; i++) {
                     if (strcmp(c->enums[i].name, pre) == 0) {
-                        return c->enums[i].name;
+                        res = StypeInternGet(c, STYPE_ENUM, c->enums[i].name);
+                        break;
                     }
                 }
-            } else if (strcmp(expr->sval, "None") == 0) {
-                return "Option";
-            } else {
-                for (int i = 0; i < c->enumcount; i++) {
+            } else if (expr->sval && strcmp(expr->sval, "None") == 0) {
+                res = StypeResolve(c, "Option");
+            } else if (expr->sval) {
+                for (int i = 0; i < c->enumcount && !res; i++) {
                     for (int m = 0; m < c->enums[i].count; m++) {
                         if (strcmp(c->enums[i].members[m], expr->sval) == 0) {
-                            return c->enums[i].name;
+                            res = StypeInternGet(c, STYPE_ENUM, c->enums[i].name);
+                            break;
                         }
                     }
                 }
             }
-            return "any";
+            if (!res) res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            break;
         }
-        case NCAST: {
-            if (expr->cast.targettype) return expr->cast.targettype;
-            return "any";
-        }
+        case NCAST:
+            res = StypeResolve(c, expr->cast.targettype ? expr->cast.targettype : "any");
+            break;
         case NBINOP: {
-            const char *op = expr->binop.op;
-            if (strcmp(op, "as") == 0) {
-                return expr->binop.right->sval;
+            const char *op = expr->binop.op ? expr->binop.op : "+";
+            if (strcmp(op, "as") == 0 && expr->binop.right && expr->binop.right->sval) {
+                res = StypeResolve(c, expr->binop.right->sval);
+            } else if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
+                       strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
+                       strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
+                res = StypeInternGet(c, STYPE_BOOL, "bool");
+            } else {
+                SType *lt = CompInferExprSType(c, expr->binop.left);
+                SType *rt = CompInferExprSType(c, expr->binop.right);
+                if (strcmp(op, "+") == 0 && ((lt && lt->kind == STYPE_STR) || (rt && rt->kind == STYPE_STR))) {
+                    res = StypeInternGet(c, STYPE_STR, "str");
+                } else if ((lt && lt->kind == STYPE_FLOAT) || (rt && rt->kind == STYPE_FLOAT)) {
+                    res = StypeInternGet(c, STYPE_FLOAT, "float");
+                } else if ((lt && lt->kind == STYPE_INT) && (rt && rt->kind == STYPE_INT)) {
+                    res = StypeInternGet(c, STYPE_INT, "int");
+                } else {
+                    res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+                }
             }
-            if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
-                strcmp(op, ">") == 0 || strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
-                strcmp(op, "&&") == 0 || strcmp(op, "||") == 0) {
-                return "bool";
-            }
-            const char *lt = CompInferExprType(c, expr->binop.left);
-            const char *rt = CompInferExprType(c, expr->binop.right);
-            if (strcmp(op, "+") == 0 && (strcmp(lt, "string") == 0 || strcmp(rt, "string") == 0)) return "string";
-            if (strcmp(lt, "float") == 0 || strcmp(rt, "float") == 0) return "float";
-            if (strcmp(lt, "int") == 0 && strcmp(rt, "int") == 0) return "int";
-            return "any";
+            break;
         }
         case NTRYPROPAGATE: {
-            const char *type = CompInferExprType(c, expr->single.expr);
-            return CompGetPayLoadType(c, type);
+            const char *tname = LegacyTypeNameFromSType(c, CompInferExprSType(c, expr->single.expr));
+            res = StypeResolve(c, CompGetPayLoadType(c, tname));
+            break;
         }
         case NUNOP: {
-            if (expr->unop.op && strcmp(expr->unop.op, "!") == 0) return "bool";
-            const char *lt = CompInferExprType(c, expr->unop.operand);
-            if (expr->unop.op && strcmp(expr->unop.op, "*") == 0 && lt && lt[0] == '*') {
-                const char *inner = lt + 1;
-                while (*inner == ' ') inner++;
-                if (strncmp(inner, "mut", 3) == 0 && inner[3] == ' ') inner += 4;
-                else if (strncmp(inner, "const", 5) == 0 && inner[5] == ' ') inner += 6;
-                while (*inner == ' ') inner++;
-                return inner[0] ? inner : "any";
+            if (expr->unop.op && strcmp(expr->unop.op, "!") == 0) {
+                res = StypeInternGet(c, STYPE_BOOL, "bool");
+            } else {
+                SType *lt = CompInferExprSType(c, expr->unop.operand);
+                if (expr->unop.op && strcmp(expr->unop.op, "*") == 0 && lt && lt->inner) {
+                    res = lt->inner;
+                } else {
+                    res = lt;
+                }
             }
-            return lt;
+            break;
         }
         case NCALL: {
-            if (expr->call.callee->type == NIDENT) {
+            if (expr->call.callee && expr->call.callee->type == NIDENT && expr->call.callee->sval) {
                 const char *csval = expr->call.callee->sval;
                 if (strcmp(csval, "@embedFile") == 0 || strcmp(csval, "embed_file") == 0 || strcmp(csval, "EmbedFile") == 0) {
-                    return "array";
+                    res = StypeResolve(c, "array");
+                } else if (strcmp(csval, "@embedFileSize") == 0 || strcmp(csval, "embed_file_size") == 0 || strcmp(csval, "EmbedFileSize") == 0) {
+                    res = StypeInternGet(c, STYPE_INT, "int");
+                } else if (strcmp(csval, "Some") == 0) {
+                    res = StypeResolve(c, "Option");
+                } else if (strcmp(csval, "Ok") == 0 || strcmp(csval, "Err") == 0) {
+                    res = StypeResolve(c, "Result");
+                } else {
+                    const char *sep = strstr(csval, "::");
+                    if (!sep) sep = strchr(csval, '.');
+                    if (sep) {
+                        char pre[128];
+                        size_t plen = (size_t)(sep - csval);
+                        if (plen >= sizeof(pre)) plen = sizeof(pre) - 1;
+                        strncpy(pre, csval, plen);
+                        pre[plen] = '\0';
+                        const char *post = (*sep == ':') ? (sep + 2) : (sep + 1);
+                        for (int i = 0; i < c->enumcount && !res; i++) {
+                            if (strcmp(c->enums[i].name, pre) == 0) {
+                                for (int m = 0; m < c->enums[i].count; m++) {
+                                    if (strcmp(c->enums[i].members[m], post) == 0) {
+                                        res = StypeInternGet(c, STYPE_ENUM, c->enums[i].name);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!res) {
+                        int fnid = CompResolveGlobal(c, csval, 0);
+                        if (fnid >= 0) res = StypeResolve(c, c->fns[fnid]->rettype);
+                    }
                 }
-                if (strcmp(csval, "@embedFileSize") == 0 || strcmp(csval, "embed_file_size") == 0 || strcmp(csval, "EmbedFileSize") == 0) {
-                    return "int";
+            } else if (expr->call.callee && expr->call.callee->type == NMEMBER &&
+                       expr->call.callee->member.obj && expr->call.callee->member.obj->type == NIDENT) {
+                for (int i = 0; i < c->enumcount && !res; i++) {
+                    if (strcmp(c->enums[i].name, expr->call.callee->member.obj->sval) == 0) {
+                        for (int m = 0; m < c->enums[i].count; m++) {
+                            if (strcmp(c->enums[i].members[m], expr->call.callee->member.field) == 0) {
+                                res = StypeInternGet(c, STYPE_ENUM, c->enums[i].name);
+                                break;
+                            }
+                        }
+                    }
                 }
-                const char *sep = strstr(csval, "::");
-                if (!sep) sep = strchr(csval, '.');
-                if (sep) {
-                    char pre[128];
-                    size_t plen = (size_t)(sep - csval);
-                    if (plen >= sizeof(pre)) plen = sizeof(pre) - 1;
-                    strncpy(pre, csval, plen);
-                    pre[plen] = '\0';
-                    const char *post = (*sep == ':') ? (sep + 2) : (sep + 1);
-                    for (int i = 0; i < c->enumcount; i++) {
-                        if (strcmp(c->enums[i].name, pre) == 0) {
-                            for (int m = 0; m < c->enums[i].count; m++) {
-                                if (strcmp(c->enums[i].members[m], post) == 0) {
-                                    return c->enums[i].name;
+                if (!res) {
+                    char fullname[256];
+                    snprintf(fullname, sizeof(fullname), "%s.%s", expr->call.callee->member.obj->sval, expr->call.callee->member.field);
+                    int fnid = CompResolveGlobal(c, fullname, 0);
+                    if (fnid >= 0) res = StypeResolve(c, c->fns[fnid]->rettype);
+                }
+            }
+            if (!res) res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            break;
+        }
+        case NMEMBER: {
+            if (expr->member.obj && expr->member.obj->type == NIDENT) {
+                for (int i = 0; i < c->enumcount && !res; i++) {
+                    if (strcmp(c->enums[i].name, expr->member.obj->sval) == 0) {
+                        for (int m = 0; m < c->enums[i].count; m++) {
+                            if (strcmp(c->enums[i].members[m], expr->member.field) == 0) {
+                                res = StypeInternGet(c, STYPE_ENUM, c->enums[i].name);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!res) {
+                const char *objtype = LegacyTypeNameFromSType(c, CompInferExprSType(c, expr->member.obj));
+                if (objtype) {
+                    char cleantype[128];
+                    strncpy(cleantype, objtype, sizeof(cleantype) - 1);
+                    cleantype[sizeof(cleantype) - 1] = '\0';
+                    char *brace = strchr(cleantype, '{');
+                    if (brace) *brace = '\0';
+                    for (int i = 0; i < c->structcount && !res; i++) {
+                        if (strcmp(c->structs[i].name, cleantype) == 0) {
+                            for (int j = 0; j < c->structs[i].fc; j++) {
+                                if (strcmp(c->structs[i].fnames[j], expr->member.field) == 0) {
+                                    res = StypeResolve(c, c->structs[i].ftypes[j]);
+                                    break;
                                 }
                             }
                         }
                     }
                 }
-                if (strcmp(csval, "Some") == 0) {
-                    return "Option";
-                }
-                if (strcmp(csval, "Ok") == 0 || strcmp(csval, "Err") == 0) {
-                    return "Result";
-                }
-                int fnid = CompResolveGlobal(c, expr->call.callee->sval, 0);
-                if (fnid >= 0) {
-                    return c->fns[fnid]->rettype;
-                }
-            } else if (expr->call.callee->type == NMEMBER && expr->call.callee->member.obj->type == NIDENT) {
-                for (int i = 0; i < c->enumcount; i++) {
-                    if (strcmp(c->enums[i].name, expr->call.callee->member.obj->sval) == 0) {
-                        for (int m = 0; m < c->enums[i].count; m++) {
-                            if (strcmp(c->enums[i].members[m], expr->call.callee->member.field) == 0) {
-                                return c->enums[i].name;
-                            }
-                        }
-                    }
-                }
-                char fullname[256];
-                snprintf(fullname, sizeof(fullname), "%s.%s", expr->call.callee->member.obj->sval, expr->call.callee->member.field);
-                int fnid = CompResolveGlobal(c, fullname, 0);
-                if (fnid >= 0) {
-                    return c->fns[fnid]->rettype;
-                }
             }
-            return "any";
+            if (!res) res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            break;
         }
-        case NMEMBER: {
-            if (expr->member.obj->type == NIDENT) {
-                for (int i = 0; i < c->enumcount; i++) {
-                    if (strcmp(c->enums[i].name, expr->member.obj->sval) == 0) {
-                        for (int m = 0; m < c->enums[i].count; m++) {
-                            if (strcmp(c->enums[i].members[m], expr->member.field) == 0) {
-                                return c->enums[i].name;
-                            }
-                        }
-                    }
-                }
-            }
-            const char *objtype = CompInferExprType(c, expr->member.obj);
-            if (objtype) {
-                char cleantype[128];
-                strncpy(cleantype, objtype, sizeof(cleantype) - 1);
-                cleantype[sizeof(cleantype) - 1] = '\0';
-                char *brace = strchr(cleantype, '{');
-                if (brace) *brace = '\0';
-                
-                for (int i = 0; i < c->structcount; i++) {
-                    if (strcmp(c->structs[i].name, cleantype) == 0) {
-                        for (int j = 0; j < c->structs[i].fc; j++) {
-                            if (strcmp(c->structs[i].fnames[j], expr->member.field) == 0) {
-                                return c->structs[i].ftypes[j];
-                            }
-                        }
-                    }
-                }
-            }
-            return "any";
+        case NINDEX: {
+            SType *arrst = CompInferExprSType(c, expr->index.arr);
+            if (arrst && arrst->kind == STYPE_ARRAY && arrst->inner) res = arrst->inner;
+            else res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            break;
         }
-        case NINDEX:
-            return "any";
-        default: return "any";
+        default:
+            res = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            break;
     }
+    expr->stype = res;
+    return res;
+}
+
+const char *CompInferExprType(Compiler *c, Node *expr) {
+    if (!expr) return "void";
+    if (c) {
+        const char *raw_t = NULL;
+        if (expr->type == NIDENT && expr->sval) {
+            int slot = CompResolveLocal(c, expr->sval);
+            if (slot >= 0 && c->current->locals[slot].typename[0]) {
+                raw_t = c->current->locals[slot].typename;
+            }
+        } else if (expr->type == NCAST && expr->cast.targettype) {
+            raw_t = expr->cast.targettype;
+        }
+        if (raw_t) {
+            const char *resolved = CompResolveType(c, raw_t);
+            if (resolved && strchr(resolved, '{')) {
+                int sid = AddStr(c, resolved);
+                return c->strpool[sid];
+            }
+        }
+    }
+    return LegacyTypeNameFromSType(c, CompInferExprSType(c, expr));
 }
 
 const char *CompCanonicalPrimitiveType(const char *t) {
@@ -1110,7 +1160,21 @@ static int TypesCompatibleInternal(Compiler *c, const char *expected, const char
     return strcmp(expmangled, actmangled) == 0;
 }
 
+int CompTypesCompatibleSType(Compiler *c, SType *expected, SType *actual) {
+    return StypeIsCompatible(c, expected, actual);
+}
+
 int CompTypesCompatible(Compiler *c, const char *expected, const char *actual) {
+    expected = CompResolveType(c, expected);
+    actual = CompResolveType(c, actual);
+    if (expected && actual && !strchr(expected, '{') && !strchr(actual, '{')) {
+        SType *est = StypeResolve(c, expected);
+        SType *ast = StypeResolve(c, actual);
+        if (est && ast && est->kind == STYPE_ARRAY && ast->kind == STYPE_ARRAY) {
+            return StypeIsCompatible(c, est, ast);
+        }
+        if (StypeIsCompatible(c, est, ast)) return 1;
+    }
     return TypesCompatibleInternal(c, expected, actual);
 }
 

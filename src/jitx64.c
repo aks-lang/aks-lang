@@ -767,8 +767,8 @@ static int GetJITOpLen(uint8_t op) {
 static void JITEmitStoreAbsoluteVtop(JITBuffer *buf, int vtop) {
     // mov rax, r13
     JITEmitBytes(buf, (const uint8_t[]){0x49, 0x8B, 0xC5}, 3);
-    // sub rax, r12
-    JITEmitBytes(buf, (const uint8_t[]){0x4C, 0x29, 0xE0}, 3);
+    // sub rax, [rbp - 64] (saved stack pointer)
+    JITEmitBytes(buf, (const uint8_t[]){0x48, 0x2B, 0x45, 0xC0}, 4);
     // sar rax, 3
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0xC1, 0xF8, 0x03}, 4);
     // add rax, vtop
@@ -1656,6 +1656,119 @@ static int IsX64SupportedOp(uint8_t op) {
     }
 }
 
+static int GetPinnedHotIndex(const int hot_slots[3], int slot) {
+    for (int k = 0; k < 3; k++) {
+        if (hot_slots[k] >= 0 && hot_slots[k] == slot) return k;
+    }
+    return -1;
+}
+
+static void JITEmitLoadPinnedToReg(JITBuffer *buf, int pin_idx, int dst_is_rdx) {
+    if (pin_idx == 0) {
+        JITEmitBytes(buf, dst_is_rdx ? (const uint8_t[]){0x48, 0x89, 0xDA} : (const uint8_t[]){0x48, 0x89, 0xD8}, 3);
+    } else if (pin_idx == 1) {
+        JITEmitBytes(buf, dst_is_rdx ? (const uint8_t[]){0x4C, 0x89, 0xF2} : (const uint8_t[]){0x4C, 0x89, 0xF0}, 3);
+    } else {
+        JITEmitBytes(buf, dst_is_rdx ? (const uint8_t[]){0x4C, 0x89, 0xE2} : (const uint8_t[]){0x4C, 0x89, 0xE0}, 3);
+    }
+}
+
+static void JITEmitStoreRaxToPinned(JITBuffer *buf, int pin_idx) {
+    if (pin_idx == 0) {
+        JITEmitBytes(buf, (const uint8_t[]){0x48, 0x89, 0xC3}, 3);
+    } else if (pin_idx == 1) {
+        JITEmitBytes(buf, (const uint8_t[]){0x49, 0x89, 0xC6}, 3);
+    } else {
+        JITEmitBytes(buf, (const uint8_t[]){0x49, 0x89, 0xC4}, 3);
+    }
+}
+
+static void JITEmitMemToPinned(JITBuffer *buf, int pin_idx, int slot) {
+    if (pin_idx == 0) {
+        JITEmitBytes(buf, (const uint8_t[]){0x49, 0x8B, 0x9D}, 3); // mov rbx, [r13 + disp32]
+    } else if (pin_idx == 1) {
+        JITEmitBytes(buf, (const uint8_t[]){0x4D, 0x8B, 0xB5}, 3); // mov r14, [r13 + disp32]
+    } else {
+        JITEmitBytes(buf, (const uint8_t[]){0x4D, 0x8B, 0xA5}, 3); // mov r12, [r13 + disp32]
+    }
+    JITEmitDword(buf, (uint32_t)(slot * 8));
+}
+
+static void JITEmitPinnedToMem(JITBuffer *buf, int pin_idx, int slot) {
+    if (pin_idx == 0) {
+        JITEmitBytes(buf, (const uint8_t[]){0x49, 0x89, 0x9D}, 3); // mov [r13 + disp32], rbx
+    } else if (pin_idx == 1) {
+        JITEmitBytes(buf, (const uint8_t[]){0x4D, 0x89, 0xB5}, 3); // mov [r13 + disp32], r14
+    } else {
+        JITEmitBytes(buf, (const uint8_t[]){0x4D, 0x89, 0xA5}, 3); // mov [r13 + disp32], r12
+    }
+    JITEmitDword(buf, (uint32_t)(slot * 8));
+}
+
+static void JITEmitPinnedToStackVreg(JITBuffer *buf, int pin_idx, int vreg) {
+    JITEmitPinnedToMem(buf, pin_idx, vreg);
+}
+
+static void JITEmitStackVregToPinned(JITBuffer *buf, int pin_idx, int vreg) {
+    JITEmitMemToPinned(buf, pin_idx, vreg);
+}
+
+/* Compute loop-back-edge weighted slot priorities across inner and outer loops */
+static void ComputeLoopBackEdgeHotSlots(const TraceStep *trace, int stepcount, int startoffset, int *hot_slots, int max_pinned) {
+    for (int k = 0; k < max_pinned; k++) hot_slots[k] = -1;
+    int slot_weight[256];
+    int in_backedge[256];
+    memset(slot_weight, 0, sizeof(slot_weight));
+    memset(in_backedge, 0, sizeof(in_backedge));
+
+    int *loop_depth = (int *)calloc((size_t)(stepcount > 0 ? stepcount : 1), sizeof(int));
+    if (loop_depth) {
+        for (int j = 0; j < stepcount; j++) {
+            if (trace[j].op == OPJUMP || trace[j].op == OPJUMPIFFALSE) {
+                int len = GetJITOpLen(trace[j].op);
+                int target = trace[j].ipoffset + len + trace[j].jumpoffset;
+                if (trace[j].jumpoffset < 0 && target <= trace[j].ipoffset) {
+                    int hdr = (target == startoffset) ? 0 : -1;
+                    if (hdr < 0) {
+                        for (int k = 0; k <= j; k++) {
+                            if (trace[k].ipoffset == target) { hdr = k; break; }
+                        }
+                    }
+                    if (hdr < 0) hdr = 0;
+                    for (int s = hdr; s <= j; s++) loop_depth[s]++;
+                }
+            }
+        }
+        for (int i = 0; i < stepcount; i++) {
+            if ((trace[i].op == OPLOAD || trace[i].op == OPSTORE) && trace[i].slot < 256) {
+                int s = trace[i].slot;
+                slot_weight[s] += 1 + 16 * loop_depth[i];
+                if (loop_depth[i] > 0 && !in_backedge[s]) {
+                    in_backedge[s] = 1;
+                    slot_weight[s] += 32;
+                }
+            }
+        }
+        free(loop_depth);
+    }
+
+    for (int k = 0; k < max_pinned; k++) {
+        int best_s = -1;
+        int best_w = 1;
+        for (int s = 0; s < 256; s++) {
+            int already = 0;
+            for (int prev = 0; prev < k; prev++) {
+                if (hot_slots[prev] == s) { already = 1; break; }
+            }
+            if (!already && slot_weight[s] > best_w) {
+                best_w = slot_weight[s];
+                best_s = s;
+            }
+        }
+        hot_slots[k] = best_s;
+    }
+}
+
 void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth) {
     if (!trace || stepcount <= 0) return NULL;
     for (int i = 0; i < stepcount; i++) {
@@ -1678,15 +1791,15 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
     JITEmitBytes(&buf, (const uint8_t[]){0x41, 0x55}, 2); // push r13
     JITEmitBytes(&buf, (const uint8_t[]){0x41, 0x56}, 2); // push r14
     JITEmitBytes(&buf, (const uint8_t[]){0x41, 0x57}, 2); // push r15
-    // shadow space
-    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x83, 0xEC, 0x28}, 4);
+    // shadow space (32 bytes) + 16-byte aligned local spill area (rbp - 64 holds stack ptr)
+    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x83, 0xEC, 0x38}, 4);
 
-    // Map ABI registers to preserved registers:
-    // r12: stack (first arg)
+    // Save stack (first arg) to [rbp - 64] so r12 is free as a preserved hot-slot register
 #ifdef _WIN32
-    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xCF}, 3); // mov rdi, rcx
+    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0x4D, 0xC0}, 4); // mov [rbp - 64], rcx
+#else
+    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0x7D, 0xC0}, 4); // mov [rbp - 64], rdi
 #endif
-    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x89, 0xFC}, 3); // mov r12, rdi (stack)
 
     // r15: stacktopptr (second arg)
 #ifdef _WIN32
@@ -1711,39 +1824,13 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
     int vtop = startdepth;
 
-    // Linear scan register allocation:
-    // Determine the top 2 hottest local slots accessed across the trace
-    int slot_freq[256];
-    memset(slot_freq, 0, sizeof(slot_freq));
-    for (int i = 0; i < stepcount; i++) {
-        if ((trace[i].op == OPLOAD || trace[i].op == OPSTORE) && trace[i].slot < 256) {
-            slot_freq[trace[i].slot]++;
+    // Loop-back-edge weighted register allocation across up to 3 callee-saved registers (rbx, r14, r12)
+    int hot_slots[3] = { -1, -1, -1 };
+    ComputeLoopBackEdgeHotSlots(trace, stepcount, startoffset, hot_slots, 3);
+    for (int k = 0; k < 3; k++) {
+        if (hot_slots[k] >= 0) {
+            JITEmitMemToPinned(&buf, k, hot_slots[k]);
         }
-    }
-    int hot_slots[2] = { -1, -1 };
-    int max_freq0 = 1;
-    for (int s = 0; s < 256; s++) {
-        if (slot_freq[s] > max_freq0) {
-            max_freq0 = slot_freq[s];
-            hot_slots[0] = s;
-        }
-    }
-    int max_freq1 = 1;
-    for (int s = 0; s < 256; s++) {
-        if (s != hot_slots[0] && slot_freq[s] > max_freq1) {
-            max_freq1 = slot_freq[s];
-            hot_slots[1] = s;
-        }
-    }
-    if (hot_slots[0] >= 0) {
-        // Pre-load primary hot slot into rbx: mov rbx, [r13 + hot_slots[0] * 8]
-        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0x9D}, 3);
-        JITEmitDword(&buf, (uint32_t)(hot_slots[0] * 8));
-    }
-    if (hot_slots[1] >= 0) {
-        // Pre-load secondary hot slot into r14: mov r14, [r13 + hot_slots[1] * 8]
-        JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x8B, 0xB5}, 3);
-        JITEmitDword(&buf, (uint32_t)(hot_slots[1] * 8));
     }
     int loop_body_start = buf.size;
     
@@ -1760,7 +1847,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
         }
         TraceStep *step = &trace[i];
 
-        // Fused loop guard with register slot: OPLOAD + OPLOAD/OPPUSHINT + Relational CMP + OPJUMPIFFALSE
+        // Fused loop guard with pinned register slot: OPLOAD + OPLOAD/OPPUSHINT + Relational CMP + OPJUMPIFFALSE
         if (i + 3 < stepcount &&
             trace[i].op == OPLOAD &&
             (trace[i + 1].op == OPLOAD || trace[i + 1].op == OPPUSHINT) &&
@@ -1769,109 +1856,85 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             trace[i + 3].op == OPJUMPIFFALSE) {
 
             int slotA = trace[i].slot;
-            uint8_t cmp_op = trace[i + 2].op;
-            TraceStep *jump_step = &trace[i + 3];
+            int pinA = GetPinnedHotIndex(hot_slots, slotA);
+            if (pinA >= 0) {
+                uint8_t cmp_op = trace[i + 2].op;
+                TraceStep *jump_step = &trace[i + 3];
 
-            if (slotA == hot_slots[0]) {
+                JITEmitLoadPinnedToReg(&buf, pinA, 0); // rax = slotA
                 if (trace[i + 1].op == OPLOAD) {
                     int slotB = trace[i + 1].slot;
-                    if (slotB == hot_slots[1]) {
-                        // Compare rbx with r14
-                        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x39, 0xF3}, 3);
+                    int pinB = GetPinnedHotIndex(hot_slots, slotB);
+                    if (pinB >= 0) {
+                        JITEmitLoadPinnedToReg(&buf, pinB, 1); // rdx = slotB
                     } else {
-                        // Compare rbx with local slot memory
-                        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x3B, 0x9D}, 3);
+                        // mov rdx, [r13 + slotB * 8]
+                        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0x95}, 3);
                         JITEmitDword(&buf, (uint32_t)(slotB * 8));
                     }
                 } else {
-                    // Compare rbx with tagged constant in rax
-                    uint64_t tagged_val = ValInt(trace[i + 1].pushival);
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB8}, 2);
-                    JITEmitQword(&buf, tagged_val);
-                    // cmp rbx, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x39, 0xC3}, 3);
+                    // mov rdx, ValInt(imm)
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xBA}, 2);
+                    JITEmitQword(&buf, ValInt(trace[i + 1].pushival));
                 }
 
-                // Branch to continue the loop body when the relational condition holds
-                uint8_t stay_cc = 0x82; // jb
+                // Store temporarily to [r13 + vtop*8] / [r13 + (vtop+1)*8] ONLY needed in fallback path?
+                // Verify both operands have int tag 0xFFF1 so signed 48-bit comparisons are exact for negatives & floats fall back safely
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb1 = buf.size; JITEmitDword(&buf, 0);
+
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xD1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb2 = buf.size; JITEmitDword(&buf, 0);
+
+                // Sign-extend both 48-bit ints and perform signed comparison (handles negative numbers safely)
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10,
+                                                     0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10,
+                                                     0x48, 0x39, 0xD0}, 19); // cmp rax, rdx
+                uint8_t stay_cc = 0x8C;
                 switch (cmp_op) {
-                    case OPLT:  stay_cc = 0x82; break; // jb
-                    case OPLTE: stay_cc = 0x86; break; // jbe
-                    case OPGT:  stay_cc = 0x87; break; // ja
-                    case OPGTE: stay_cc = 0x83; break; // jae
+                    case OPLT:  stay_cc = 0x8C; break; // jl
+                    case OPLTE: stay_cc = 0x8E; break; // jle
+                    case OPGT:  stay_cc = 0x8F; break; // jg
+                    case OPGTE: stay_cc = 0x8D; break; // jge
                     case OPEQ:  stay_cc = 0x84; break; // je
                     case OPNEQ: stay_cc = 0x85; break; // jne
                 }
                 JITEmitByte(&buf, 0x0F);
                 JITEmitByte(&buf, stay_cc);
-                int patch_stay = buf.size;
-                JITEmitDword(&buf, 0);
+                int patch_stay_int = buf.size; JITEmitDword(&buf, 0);
 
-                // Bailout or internal jump path when loop condition fails
-                int targetoffset = jump_step->jumpoffset < 0 ? (jump_step->ipoffset + 5 + jump_step->jumpoffset) : (jump_step->ipoffset + 5 + jump_step->jumpoffset);
+                int targetoffset = jump_step->ipoffset + 5 + jump_step->jumpoffset;
                 int internal_step = -1;
                 for (int k = 0; k < stepcount; k++) {
-                    if (trace[k].ipoffset == targetoffset) {
-                        internal_step = k;
-                        break;
-                    }
+                    if (trace[k].ipoffset == targetoffset) { internal_step = k; break; }
                 }
                 JITEmitBranchOrBailout(&buf, targetoffset, internal_step, vtop, patches, &patchcount, step_buf_offsets, fixups, &fixup_count);
 
-                int stay_target = buf.size;
-                *(int*)(buf.code + patch_stay) = stay_target - patch_stay - 4;
-
-                i += 3;
-                continue;
-            } else if (slotA == hot_slots[1]) {
+                // Non-integer fallback (e.g. floats): reload rax/rdx, push to virtual stack slots, reuse JITEmitFusedCmpBranch helper fallback style
+                int fb_pos = buf.size;
+                *(int*)(buf.code + patch_fb1) = fb_pos - patch_fb1 - 4;
+                *(int*)(buf.code + patch_fb2) = fb_pos - patch_fb2 - 4;
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitSaveRax(&buf, vtop);
                 if (trace[i + 1].op == OPLOAD) {
                     int slotB = trace[i + 1].slot;
-                    if (slotB == hot_slots[0]) {
-                        // Compare r14 with rbx: cmp r14, rbx
-                        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x39, 0xDE}, 3);
+                    int pinB = GetPinnedHotIndex(hot_slots, slotB);
+                    if (pinB >= 0) {
+                        JITEmitLoadPinnedToReg(&buf, pinB, 0);
+                        JITEmitSaveRax(&buf, vtop + 1);
                     } else {
-                        // Compare r14 with local slot memory: cmp r14, [r13 + slotB * 8]
-                        JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x3B, 0xB5}, 3);
-                        JITEmitDword(&buf, (uint32_t)(slotB * 8));
+                        JITEmitLoadLocal(&buf, slotB, vtop + 1);
                     }
                 } else {
-                    // Compare r14 with tagged constant in rax
-                    uint64_t tagged_val = ValInt(trace[i + 1].pushival);
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB8}, 2);
-                    JITEmitQword(&buf, tagged_val);
-                    // cmp r14, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x39, 0xC6}, 3);
+                    JITEmitPushConst(&buf, ValInt(trace[i + 1].pushival), vtop + 1);
                 }
-
-                // Branch to continue the loop body when the relational condition holds
-                uint8_t stay_cc = 0x82; // jb
-                switch (cmp_op) {
-                    case OPLT:  stay_cc = 0x82; break; // jb
-                    case OPLTE: stay_cc = 0x86; break; // jbe
-                    case OPGT:  stay_cc = 0x87; break; // ja
-                    case OPGTE: stay_cc = 0x83; break; // jae
-                    case OPEQ:  stay_cc = 0x84; break; // je
-                    case OPNEQ: stay_cc = 0x85; break; // jne
-                }
-                JITEmitByte(&buf, 0x0F);
-                JITEmitByte(&buf, stay_cc);
-                int patch_stay = buf.size;
-                JITEmitDword(&buf, 0);
-
-                // Bailout or internal jump path when loop condition fails
-                int targetoffset = jump_step->jumpoffset < 0 ? (jump_step->ipoffset + 5 + jump_step->jumpoffset) : (jump_step->ipoffset + 5 + jump_step->jumpoffset);
-                int internal_step = -1;
-                for (int k = 0; k < stepcount; k++) {
-                    if (trace[k].ipoffset == targetoffset) {
-                        internal_step = k;
-                        break;
-                    }
-                }
-                JITEmitBranchOrBailout(&buf, targetoffset, internal_step, vtop, patches, &patchcount, step_buf_offsets, fixups, &fixup_count);
+                JITEmitFusedCmpBranch(&buf, cmp_op, jump_step, vtop, vtop + 1, patches, &patchcount, vtop,
+                                      trace, stepcount, step_buf_offsets, fixups, &fixup_count);
 
                 int stay_target = buf.size;
-                *(int*)(buf.code + patch_stay) = stay_target - patch_stay - 4;
-
+                *(int*)(buf.code + patch_stay_int) = stay_target - patch_stay_int - 4;
                 i += 3;
                 continue;
             }
@@ -1917,10 +1980,9 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             JITEmitBytes(&buf, (const uint8_t[]){0x66, 0x48, 0x0F, 0x6E, 0xC8}, 5);
 
             // Load i to r8:
-            if (idxSlot == hot_slots[0]) {
-                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xD8}, 3); // mov rax, rbx
-            } else if (idxSlot == hot_slots[1]) {
-                JITEmitBytes(&buf, (const uint8_t[]){0x4C, 0x89, 0xF0}, 3); // mov rax, r14
+            int pinIdx = GetPinnedHotIndex(hot_slots, idxSlot);
+            if (pinIdx >= 0) {
+                JITEmitLoadPinnedToReg(&buf, pinIdx, 0);
             } else {
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0x85}, 3);
                 JITEmitDword(&buf, (uint32_t)(idxSlot * 8));
@@ -1943,10 +2005,8 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             uint64_t tagged_bound = ValInt(boundConst);
             JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB8}, 2);
             JITEmitQword(&buf, tagged_bound);
-            if (idxSlot == hot_slots[0]) {
-                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC3}, 3); // mov rbx, rax
-            } else if (idxSlot == hot_slots[1]) {
-                JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x89, 0xC6}, 3); // mov r14, rax
+            if (pinIdx >= 0) {
+                JITEmitStoreRaxToPinned(&buf, pinIdx);
             }
             JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x89, 0x85}, 3);
             JITEmitDword(&buf, (uint32_t)(idxSlot * 8));
@@ -2156,29 +2216,55 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             int slotA = trace[i].slot;
             int slotB = trace[i + 1].slot;
             uint8_t arith_op = trace[i + 2].op;
+            int pinA = GetPinnedHotIndex(hot_slots, slotA);
+            int pinB = GetPinnedHotIndex(hot_slots, slotB);
 
-            if (slotA == hot_slots[1] && slotB == hot_slots[0]) {
-                // Sign-extend 48-bit integer from rbx into rax
-                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xD8, 0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 11);
-                if (arith_op == OPADD) {
-                    // add r14, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x01, 0xC6}, 3);
+            if (pinA >= 0) {
+                JITEmitLoadPinnedToReg(&buf, pinA, 0); // rax = slotA
+                if (pinB >= 0) {
+                    JITEmitLoadPinnedToReg(&buf, pinB, 1); // rdx = slotB
                 } else {
-                    // sub r14, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x29, 0xC6}, 3);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0x95}, 3);
+                    JITEmitDword(&buf, (uint32_t)(slotB * 8));
                 }
-                i += 3;
-                continue;
-            } else if (slotA == hot_slots[0] && slotB == hot_slots[1]) {
-                // Sign-extend 48-bit integer from r14 into rax
-                JITEmitBytes(&buf, (const uint8_t[]){0x4C, 0x89, 0xF0, 0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 11);
-                if (arith_op == OPADD) {
-                    // add rbx, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x01, 0xC3}, 3);
+
+                // Guard both tags == 0xFFF1
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb1 = buf.size; JITEmitDword(&buf, 0);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xD1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb2 = buf.size; JITEmitDword(&buf, 0);
+
+                // Sign-extend 48-bit ints, add/sub, mask & re-tag 0xFFF1
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10,
+                                                     0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10}, 16);
+                JITEmitBytes(&buf, arith_op == OPADD ? (const uint8_t[]){0x48, 0x01, 0xD0} : (const uint8_t[]){0x48, 0x29, 0xD0}, 3);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0x0000FFFFFFFFFFFFULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x21, 0xC8}, 3);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0xFFF1000000000000ULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x09, 0xC8}, 3);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+                JITEmitByte(&buf, 0xE9);
+                int patch_done = buf.size; JITEmitDword(&buf, 0);
+
+                int fb = buf.size;
+                *(int*)(buf.code + patch_fb1) = fb - patch_fb1 - 4;
+                *(int*)(buf.code + patch_fb2) = fb - patch_fb2 - 4;
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitSaveRax(&buf, vtop);
+                if (pinB >= 0) {
+                    JITEmitLoadPinnedToReg(&buf, pinB, 0);
+                    JITEmitSaveRax(&buf, vtop + 1);
                 } else {
-                    // sub rbx, rax
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x29, 0xC3}, 3);
+                    JITEmitLoadLocal(&buf, slotB, vtop + 1);
                 }
+                JITEmitLoadArg(&buf, vtop, 0);
+                JITEmitLoadArg(&buf, vtop + 1, 1);
+                JITEmitCall(&buf, arith_op == OPADD ? (void*)JITHelperAdd : (void*)JITHelperSub);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+
+                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
                 i += 3;
                 continue;
             }
@@ -2191,27 +2277,32 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             trace[i + 2].op == OPSTORE &&
             trace[i + 2].slot == trace[i].slot) {
 
-            int slotA = trace[i].slot;
+            int pinA = GetPinnedHotIndex(hot_slots, trace[i].slot);
             uint8_t inc_op = trace[i + 1].op;
+            if (pinA >= 0) {
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb = buf.size; JITEmitDword(&buf, 0);
 
-            if (slotA == hot_slots[0]) {
-                if (inc_op == OPINC) {
-                    // Direct 1-cycle integer increment on register rbx
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xFF, 0xC3}, 3);
-                } else {
-                    // Direct 1-cycle integer decrement on register rbx
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xFF, 0xCB}, 3);
-                }
-                i += 2;
-                continue;
-            } else if (slotA == hot_slots[1]) {
-                if (inc_op == OPINC) {
-                    // Direct 1-cycle integer increment on register r14
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0xFF, 0xC6}, 3);
-                } else {
-                    // Direct 1-cycle integer decrement on register r14
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0xFF, 0xCE}, 3);
-                }
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 8);
+                JITEmitBytes(&buf, inc_op == OPINC ? (const uint8_t[]){0x48, 0xFF, 0xC0} : (const uint8_t[]){0x48, 0xFF, 0xC8}, 3);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0x0000FFFFFFFFFFFFULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x21, 0xC8}, 3);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0xFFF1000000000000ULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x09, 0xC8}, 3);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+                JITEmitByte(&buf, 0xE9);
+                int patch_done = buf.size; JITEmitDword(&buf, 0);
+
+                *(int*)(buf.code + patch_fb) = buf.size - patch_fb - 4;
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitSaveRax(&buf, vtop);
+                JITEmitLoadArg(&buf, vtop, 0);
+                JITEmitCall(&buf, inc_op == OPINC ? (void*)JITHelperInc : (void*)JITHelperDec);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+
+                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
                 i += 2;
                 continue;
             }
@@ -2225,50 +2316,38 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             trace[i + 3].op == OPSTORE &&
             trace[i + 3].slot == trace[i].slot) {
 
-            int slotA = trace[i].slot;
+            int pinA = GetPinnedHotIndex(hot_slots, trace[i].slot);
             int64_t kval = trace[i + 1].pushival;
             uint8_t arith_op = trace[i + 2].op;
+            if (pinA >= 0 && kval >= -0x7FFFFFFFLL && kval <= 0x7FFFFFFFLL) {
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC1, 0x48, 0xC1, 0xE9, 0x30, 0x66, 0x81, 0xF9, 0xF1, 0xFF}, 12);
+                JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                int patch_fb = buf.size; JITEmitDword(&buf, 0);
 
-            if (slotA == hot_slots[0]) {
-                if (arith_op == OPADD && kval == 1) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xFF, 0xC3}, 3); // inc rbx
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPSUB && kval == 1) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xFF, 0xCB}, 3); // dec rbx
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPADD && kval > 0 && kval <= 0x7FFFFFFF) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x81, 0xC3}, 3); // add rbx, imm32
-                    JITEmitDword(&buf, (uint32_t)kval);
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPSUB && kval > 0 && kval <= 0x7FFFFFFF) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x81, 0xEB}, 3); // sub rbx, imm32
-                    JITEmitDword(&buf, (uint32_t)kval);
-                    i += 3;
-                    continue;
-                }
-            } else if (slotA == hot_slots[1]) {
-                if (arith_op == OPADD && kval == 1) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0xFF, 0xC6}, 3); // inc r14
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPSUB && kval == 1) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0xFF, 0xCE}, 3); // dec r14
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPADD && kval > 0 && kval <= 0x7FFFFFFF) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x81, 0xC6}, 3); // add r14, imm32
-                    JITEmitDword(&buf, (uint32_t)kval);
-                    i += 3;
-                    continue;
-                } else if (arith_op == OPSUB && kval > 0 && kval <= 0x7FFFFFFF) {
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x81, 0xEE}, 3); // sub r14, imm32
-                    JITEmitDword(&buf, (uint32_t)kval);
-                    i += 3;
-                    continue;
-                }
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 8);
+                JITEmitBytes(&buf, arith_op == OPADD ? (const uint8_t[]){0x48, 0x05} : (const uint8_t[]){0x48, 0x2D}, 2);
+                JITEmitDword(&buf, (uint32_t)(int32_t)kval);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0x0000FFFFFFFFFFFFULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x21, 0xC8}, 3);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xB9}, 2); JITEmitQword(&buf, 0xFFF1000000000000ULL);
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x09, 0xC8}, 3);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+                JITEmitByte(&buf, 0xE9);
+                int patch_done = buf.size; JITEmitDword(&buf, 0);
+
+                *(int*)(buf.code + patch_fb) = buf.size - patch_fb - 4;
+                JITEmitLoadPinnedToReg(&buf, pinA, 0);
+                JITEmitSaveRax(&buf, vtop);
+                JITEmitPushConst(&buf, ValInt(kval), vtop + 1);
+                JITEmitLoadArg(&buf, vtop, 0);
+                JITEmitLoadArg(&buf, vtop + 1, 1);
+                JITEmitCall(&buf, arith_op == OPADD ? (void*)JITHelperAdd : (void*)JITHelperSub);
+                JITEmitStoreRaxToPinned(&buf, pinA);
+
+                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
+                i += 3;
+                continue;
             }
         }
 
@@ -2300,34 +2379,26 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitPushConst(&buf, ValNull(), vtop);
                 vtop++;
                 break;
-            case OPLOAD:
-                if (step->slot == hot_slots[0]) {
-                    // mov [r13 + vtop * 8], rbx
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x89, 0x9D}, 3);
-                    JITEmitDword(&buf, (uint32_t)(vtop * 8));
-                } else if (step->slot == hot_slots[1]) {
-                    // mov [r13 + vtop * 8], r14
-                    JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x89, 0xB5}, 3);
-                    JITEmitDword(&buf, (uint32_t)(vtop * 8));
+            case OPLOAD: {
+                int pin = GetPinnedHotIndex(hot_slots, step->slot);
+                if (pin >= 0) {
+                    JITEmitPinnedToStackVreg(&buf, pin, vtop);
                 } else {
                     JITEmitLoadLocal(&buf, step->slot, vtop);
                 }
                 vtop++;
                 break;
-            case OPSTORE:
+            }
+            case OPSTORE: {
                 vtop--;
-                if (step->slot == hot_slots[0]) {
-                    // mov rbx, [r13 + vtop * 8]
-                    JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0x9D}, 3);
-                    JITEmitDword(&buf, (uint32_t)(vtop * 8));
-                } else if (step->slot == hot_slots[1]) {
-                    // mov r14, [r13 + vtop * 8]
-                    JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x8B, 0xB5}, 3);
-                    JITEmitDword(&buf, (uint32_t)(vtop * 8));
+                int pin = GetPinnedHotIndex(hot_slots, step->slot);
+                if (pin >= 0) {
+                    JITEmitStackVregToPinned(&buf, pin, vtop);
                 } else {
                     JITEmitStoreLocal(&buf, step->slot, vtop);
                 }
                 break;
+            }
             case OPADD:
                 vtop--;
                 JITEmitInlineAdd(&buf, vtop - 1, vtop);
@@ -2529,18 +2600,18 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 // mov [rcx], rax
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0x01}, 3);
 
-                // Call JITCleanupFrame(stack=r12, locals=r13, vtop=vtop)
+                // Call JITCleanupFrame(stack=[rbp-64], locals=r13, vtop=vtop)
 #ifdef _WIN32
-                // mov rcx, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xCC}, 3);
+                // mov rcx, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x4D, 0xC0}, 4);
                 // mov rdx, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xD5}, 3);
                 // mov r8, vtop
                 JITEmitBytes(&buf, (const uint8_t[]){0x41, 0xB8}, 2);
                 JITEmitDword(&buf, (uint32_t)vtop);
 #else
-                // mov rdi, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xFC}, 3);
+                // mov rdi, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x7D, 0xC0}, 4);
                 // mov rsi, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xF5}, 3);
                 // mov rdx, vtop
@@ -2552,8 +2623,8 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 // Set top index to slotsbase
                 // mov rax, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xC5}, 3);
-                // sub rax, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x4C, 0x29, 0xE0}, 3);
+                // sub rax, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x2B, 0x45, 0xC0}, 4);
                 // sar rax, 3
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xF8, 0x03}, 4);
                 // mov [r15], eax
@@ -2578,18 +2649,18 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 // mov [rcx], rax
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0x01}, 3);
 
-                // Call JITCleanupFrame(stack=r12, locals=r13, vtop=vtop)
+                // Call JITCleanupFrame(stack=[rbp-64], locals=r13, vtop=vtop)
 #ifdef _WIN32
-                // mov rcx, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xCC}, 3);
+                // mov rcx, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x4D, 0xC0}, 4);
                 // mov rdx, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xD5}, 3);
                 // mov r8, vtop
                 JITEmitBytes(&buf, (const uint8_t[]){0x41, 0xB8}, 2);
                 JITEmitDword(&buf, (uint32_t)vtop);
 #else
-                // mov rdi, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xFC}, 3);
+                // mov rdi, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x7D, 0xC0}, 4);
                 // mov rsi, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xF5}, 3);
                 // mov rdx, vtop
@@ -2601,8 +2672,8 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 // Set top index to slotsbase
                 // mov rax, r13
                 JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x8B, 0xC5}, 3);
-                // sub rax, r12
-                JITEmitBytes(&buf, (const uint8_t[]){0x4C, 0x29, 0xE0}, 3);
+                // sub rax, [rbp - 64]
+                JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x2B, 0x45, 0xC0}, 4);
                 // sar rax, 3
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xF8, 0x03}, 4);
                 // mov [r15], eax
@@ -2631,18 +2702,13 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
     // Epilogue label/block
     int epilogueoffset = buf.size;
-    if (hot_slots[0] >= 0) {
-        // Flush rbx back to memory slot: mov [r13 + hot_slots[0] * 8], rbx
-        JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x89, 0x9D}, 3);
-        JITEmitDword(&buf, (uint32_t)(hot_slots[0] * 8));
+    for (int k = 0; k < 3; k++) {
+        if (hot_slots[k] >= 0) {
+            JITEmitPinnedToMem(&buf, k, hot_slots[k]);
+        }
     }
-    if (hot_slots[1] >= 0) {
-        // Flush r14 back to memory slot: mov [r13 + hot_slots[1] * 8], r14
-        JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x89, 0xB5}, 3);
-        JITEmitDword(&buf, (uint32_t)(hot_slots[1] * 8));
-    }
-    // add rsp, 40
-    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x83, 0xC4, 0x28}, 4);
+    // add rsp, 0x38
+    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x83, 0xC4, 0x38}, 4);
     // pop registers
     JITEmitBytes(&buf, (const uint8_t[]){0x41, 0x5F}, 2); // pop r15
     JITEmitBytes(&buf, (const uint8_t[]){0x41, 0x5E}, 2); // pop r14

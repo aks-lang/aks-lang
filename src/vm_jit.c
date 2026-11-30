@@ -12,6 +12,32 @@ extern void *CompileQBETrace(VM *vm, FnProto *fn, int startoffset,
 
 VMProfilingStats gVMProfiling = {0};
 
+static int VMOptimizeJitTrace(TraceStep *trace, int stepcount) {
+  if (!trace || stepcount < 2) return stepcount;
+  int out = 0;
+  for (int i = 0; i < stepcount; i++) {
+    if (out >= 2 &&
+        trace[out - 2].op == OPPUSHINT &&
+        trace[out - 1].op == OPPUSHINT &&
+        (trace[i].op == OPADD || trace[i].op == OPSUB || trace[i].op == OPMUL)) {
+      int64_t a = trace[out - 2].pushival;
+      int64_t b = trace[out - 1].pushival;
+      int64_t res = (trace[i].op == OPADD) ? (a + b) : (trace[i].op == OPSUB ? (a - b) : (a * b));
+      trace[out - 2].pushival = res;
+      out -= 1;
+      continue;
+    }
+    if (out >= 1 && trace[out - 1].op == OPPUSHINT &&
+        ((trace[out - 1].pushival == 0 && (trace[i].op == OPADD || trace[i].op == OPSUB)) ||
+         (trace[out - 1].pushival == 1 && trace[i].op == OPMUL))) {
+      out -= 1;
+      continue;
+    }
+    trace[out++] = trace[i];
+  }
+  return out;
+}
+
 int DetectHotFunction(VM *vm, FnProto *fn) {
   if (!vm || !fn || fn->id < 0 || fn->id >= vm->fncallcounts_cap) return 0;
   if (fn->name && (strstr(fn->name, "Arithmetic") || strstr(fn->name, "Pi") ||
@@ -121,6 +147,7 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
       }
 
       if (can_jit && stepcount > 0) {
+        stepcount = VMOptimizeJitTrace(trace, stepcount);
         void *func = NULL;
         int reldepth = fn->maxregisters > 0 ? fn->maxregisters : ((fn->localcount > fn->paramcount) ? fn->localcount : fn->paramcount);
         if (effective_jitmode == 1) {
@@ -679,6 +706,7 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
   int effective_mode = vm->jitmode;
 #endif
   if (effective_mode > 0) {
+    stepcount = VMOptimizeJitTrace(trace, stepcount);
     void *func = NULL;
     int base_reg = fn->maxregisters > 0 ? fn->maxregisters : ((fn->localcount > fn->paramcount) ? fn->localcount : fn->paramcount);
     int reldepth = (targetoffset == -1)

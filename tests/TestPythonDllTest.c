@@ -5,7 +5,8 @@ typedef int (*run_source_t)(const char*);
 
 int main() {
     printf("Starting test program...\n"); fflush(stdout);
-    HMODULE h = LoadLibraryA("aks.dll");
+    HMODULE h = LoadLibraryA("build\\aks.dll");
+    if (!h) h = LoadLibraryA("aks.dll");
     if (!h) {
         printf("Failed to load aks.dll. Error code: %lu\n", GetLastError()); fflush(stdout);
         return 1;

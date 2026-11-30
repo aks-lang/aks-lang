@@ -10,7 +10,7 @@ ifeq ($(filter x86_64 amd64,$(UNAME_M)),$(UNAME_M))
   endif
 endif
 
-CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $(ARCH_FLAGS) -fPIC
+CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $(ARCH_FLAGS) -fPIC
 DEPFLAGS = -MMD -MP
 LIBS = -lm -lpthread -ldl
 ifeq ($(UNAME_S),Linux)
@@ -30,11 +30,30 @@ endif
 
 COMMON_SRCS := \
 	src/prelude.c \
+	src/prelude_core.c \
+	src/prelude_collections.c \
+	src/prelude_math.c \
+	src/prelude_os.c \
 	src/bind.c \
 	src/dap.c \
 	src/aot.c \
 	src/ast.c \
+	src/aksmir.c \
 	src/compiler.c \
+	src/compiler_expr.c \
+	src/compiler_driver.c \
+	src/ctfe.c \
+	src/module_loader.c \
+	src/inferexpr.c \
+	src/bytecode_opt.c \
+	src/borrowcheck.c \
+	src/typecheck.c \
+	src/shapes.c \
+	src/effects.c \
+	src/verifier.c \
+	src/reflect.c \
+	src/spirvcodegen.c \
+	src/mlircodegen.c \
 	src/cross.c \
 	src/crypto_custom.c \
 	src/jitllvm.c \
@@ -47,13 +66,22 @@ COMMON_SRCS := \
 	src/pkg.c \
 	src/value.c \
 	src/vm.c \
+	src/vm_reg.c \
+	src/vm_runtime.c \
+	src/vm_loader.c \
+	src/vm_tasks.c \
+	src/vm_jit.c \
 	src/vm_sanitizer.c \
 	src/stdlib_core.c \
 	src/stdlib_collections.c \
 	src/stdlib_math_simd.c \
 	src/stdlib_crypto_db.c \
 	src/stdlib_autodiff.c \
-	src/stdlib_os_net.c \
+	src/stdlib_os.c \
+	src/stdlib_os_sys.c \
+	src/stdlib_os_ext.c \
+	src/stdlib_net.c \
+	src/stdlib_dispatch.c \
 	src/typer.c \
 	src/staticcodegen.c \
 	src/wasmcodegen.c \
@@ -62,7 +90,10 @@ COMMON_SRCS := \
 	src/direct_linker.c \
 	src/diagnostic.c
 
-COMMON_OBJS := $(patsubst src/%.c,obj/%.o,$(COMMON_SRCS))
+BUILD_DIR := build
+OBJ_DIR := $(BUILD_DIR)/obj
+TEST_BIN_DIR := $(BUILD_DIR)/tests
+COMMON_OBJS := $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(COMMON_SRCS))
 DEPS := $(COMMON_OBJS:.o=.d)
 
 PREFIX ?= /usr/local
@@ -71,29 +102,34 @@ LIBDIR = $(PREFIX)/lib
 
 .PHONY: all clean test install
 
-all: aks aksls aksfmt akslint libaks.$(SHLIB_EXT) tests/TestProtocols
+all: $(BUILD_DIR)/aks $(BUILD_DIR)/aksls $(BUILD_DIR)/aksfmt $(BUILD_DIR)/akslint $(BUILD_DIR)/libaks.$(SHLIB_EXT) $(TEST_BIN_DIR)/TestProtocols
 
-obj/%.o: src/%.c
-	@mkdir -p obj tests
+$(OBJ_DIR)/%.o: src/%.c
+	@mkdir -p $(OBJ_DIR) $(TEST_BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-aks: src/main.c $(COMMON_OBJS)
-	$(CC) $(CFLAGS) src/main.c $(COMMON_OBJS) $(LIBS) -o $@
+$(BUILD_DIR)/aks: src/main.c src/cli_commands.c $(COMMON_OBJS)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) src/main.c src/cli_commands.c $(COMMON_OBJS) $(LIBS) -o $@
 
-aksls: src/lsp.c $(COMMON_OBJS)
+$(BUILD_DIR)/aksls: src/lsp.c $(COMMON_OBJS)
+	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) src/lsp.c $(COMMON_OBJS) $(LIBS) -o $@
 
-aksfmt: src/aksfmt.c
+$(BUILD_DIR)/aksfmt: src/aksfmt.c
+	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIBS) -o $@
 
-akslint: src/akslint.c
+$(BUILD_DIR)/akslint: src/akslint.c
+	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< $(LIBS) -o $@
 
-libaks.$(SHLIB_EXT): src/aks.c $(COMMON_OBJS)
+$(BUILD_DIR)/libaks.$(SHLIB_EXT): src/aks.c $(COMMON_OBJS)
+	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(SHLIB_FLAG) -DAKS_BUILD_DLL src/aks.c $(COMMON_OBJS) $(LIBS) -o $@
 
-tests/TestProtocols: tests/TestProtocols.c
-	@mkdir -p tests
+$(TEST_BIN_DIR)/TestProtocols: tests/TestProtocols.c
+	@mkdir -p $(TEST_BIN_DIR)
 	$(CC) $(CFLAGS) $< $(LIBS) -o $@
 
 test: all
@@ -101,11 +137,11 @@ test: all
 
 install: all
 	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR)
-	install -m 755 aks aksls aksfmt akslint $(DESTDIR)$(BINDIR)/
-	install -m 755 libaks.$(SHLIB_EXT) $(DESTDIR)$(LIBDIR)/
+	install -m 755 $(BUILD_DIR)/aks $(BUILD_DIR)/aksls $(BUILD_DIR)/aksfmt $(BUILD_DIR)/akslint $(DESTDIR)$(BINDIR)/
+	install -m 755 $(BUILD_DIR)/libaks.$(SHLIB_EXT) $(DESTDIR)$(LIBDIR)/
 
 clean:
-	rm -rf obj aks aksls aksfmt akslint libaks.so libaks.dylib tests/TestProtocols
+	rm -rf $(BUILD_DIR) obj aks aksls aksfmt akslint libaks.so libaks.dylib tests/TestProtocols
 
 -include $(DEPS)
 

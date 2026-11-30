@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "value.h"
 #include "compiler.h"
+#include "aksmir.h"
 #include "opcode.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -687,6 +688,263 @@ static const char *aot_stdlib_benchmarks =
 "        PUSH(valint(chk));\n"
 "        *stacktopptr = stacktop; return 1;\n"
 "    }\n";
+
+static int AotIsExplicitScalarName(const char *t, int allow_void) {
+    if (!t || !t[0]) return 0;
+    if (strcmp(t, "void") == 0) return allow_void;
+    return strcmp(t, "int") == 0 || strcmp(t, "i64") == 0 || strcmp(t, "i32") == 0 ||
+           strcmp(t, "float") == 0 || strcmp(t, "f64") == 0 || strcmp(t, "double") == 0 ||
+           strcmp(t, "bool") == 0;
+}
+
+static const char *AotCTypeFromMIR(MIRTypeKind k) {
+    switch (k) {
+        case MIR_TY_VOID: return "void";
+        case MIR_TY_I1:   return "int";
+        case MIR_TY_I32:  return "int32_t";
+        case MIR_TY_F64:  return "double";
+        default:          return "int64_t";
+    }
+}
+
+static int AotIsScalarMIRTy(MIRTypeKind k, int allow_void) {
+    if (k == MIR_TY_VOID) return allow_void;
+    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_F64;
+}
+
+static const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name) {
+    if (!mir || !name) return NULL;
+    for (int i = 0; i < mir->func_count; i++) {
+        if (mir->funcs[i].name && strcmp(mir->funcs[i].name, name) == 0) {
+            return &mir->funcs[i];
+        }
+    }
+    return NULL;
+}
+
+static int AotFindFnIndex(Compiler *c, const char *name) {
+    if (!c || !name) return -1;
+    for (int i = 0; i < c->fncount; i++) {
+        if (c->fns[i] && c->fns[i]->name[0] && strcmp(c->fns[i]->name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
+    if (!fn || !mfn || fn->id == 0 || mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
+    if (!AotIsExplicitScalarName(fn->rettype, 1)) return 0;
+    if (!AotIsScalarMIRTy(mfn->ret_ty.kind, 1)) return 0;
+    if (fn->paramcount != mfn->param_count) return 0;
+    for (int p = 0; p < fn->paramcount && p < mfn->local_count; p++) {
+        if (!AotIsExplicitScalarName(fn->paramtypes[p], 0)) return 0;
+        if (!AotIsScalarMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
+    }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (!AotIsScalarMIRTy(in->ty.kind, 1)) return 0;
+            switch (in->op) {
+                case MIR_NOP:
+                case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
+                case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
+                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR:
+                case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
+                case MIR_CALL: case MIR_UNREACHABLE:
+                    break;
+                default:
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void AotEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb, int to_bb) {
+    if (!mfn || to_bb < 0 || to_bb >= mfn->block_count) return;
+    const MIRBlock *tbb = &mfn->blocks[to_bb];
+    int pred_idx = -1;
+    for (int p = 0; p < tbb->pred_count; p++) {
+        if (tbb->preds[p] == from_bb) { pred_idx = p; break; }
+    }
+    for (int i = 0; i < tbb->inst_count; i++) {
+        const MIRInst *in = &tbb->insts[i];
+        if (in->op == MIR_NOP) continue;
+        if (in->op != MIR_PHI) break;
+        if (in->dst >= 0 && in->argc > 0) {
+            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
+            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(in->ty.kind), arg_v);
+        }
+    }
+}
+
+static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn) {
+    const char *ret_ct = AotCTypeFromMIR(mfn->ret_ty.kind);
+    fprintf(f, "// aksmir-lowered native function for %s\n", fn->name);
+    fprintf(f, "static %s aot_mir_%d(", ret_ct, fn->id);
+    for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        if (p > 0) fprintf(f, ", ");
+        fprintf(f, "%s p%d", AotCTypeFromMIR(mfn->locals[p].ty.kind), p);
+    }
+    if (mfn->param_count == 0) fprintf(f, "void");
+    fprintf(f, ") {\n");
+
+    int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
+    MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op != MIR_NOP && in->dst >= 0 && in->dst < nv) {
+                MIRTypeKind k = (in->ty.kind == MIR_TY_VOID) ? MIR_TY_I64 : in->ty.kind;
+                vty[in->dst] = k;
+                if (in->op == MIR_ALLOCA) alloc_ty[in->dst] = k;
+            }
+        }
+    }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->dst < 0 || in->dst >= nv) continue;
+            if (in->op == MIR_ALLOCA) fprintf(f, "    %s m%d = 0;\n", AotCTypeFromMIR(alloc_ty[in->dst]), in->dst);
+            else fprintf(f, "    %s v%d = 0;\n", AotCTypeFromMIR(vty[in->dst]), in->dst);
+        }
+    }
+
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        fprintf(f, "bb%d:\n", bb->id);
+        int param_idx = 0;
+        int has_term = 0;
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->op == MIR_PHI) continue;
+            switch (in->op) {
+                case MIR_CONST_INT:
+                    fprintf(f, "    v%d = (%s)%lldLL;\n", in->dst, AotCTypeFromMIR(vty[in->dst]), (long long)in->ival);
+                    break;
+                case MIR_CONST_FLOAT:
+                    fprintf(f, "    v%d = %.17g;\n", in->dst, in->fval);
+                    break;
+                case MIR_CONST_BOOL:
+                    fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
+                    break;
+                case MIR_ALLOCA:
+                    if (b == 0 && param_idx < mfn->param_count) {
+                        fprintf(f, "    m%d = p%d;\n", in->dst, param_idx++);
+                    }
+                    break;
+                case MIR_LOAD:
+                    fprintf(f, "    v%d = m%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_STORE:
+                    fprintf(f, "    m%d = (%s)v%d;\n", in->lhs, AotCTypeFromMIR(alloc_ty[in->lhs]), in->rhs);
+                    break;
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_EQ:  case MIR_NEQ: case MIR_LT:  case MIR_GT:  case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR: {
+                    const char *op = "+";
+                    switch (in->op) {
+                        case MIR_ADD: op = "+"; break; case MIR_SUB: op = "-"; break;
+                        case MIR_MUL: op = "*"; break; case MIR_DIV: op = "/"; break;
+                        case MIR_MOD: op = "%"; break; case MIR_SHL: op = "<<"; break;
+                        case MIR_SHR: op = ">>"; break; case MIR_AND: op = "&"; break;
+                        case MIR_OR:  op = "|"; break; case MIR_XOR: op = "^"; break;
+                        case MIR_EQ:  op = "=="; break; case MIR_NEQ: op = "!="; break;
+                        case MIR_LT:  op = "<"; break; case MIR_GT:  op = ">"; break;
+                        case MIR_LTE: op = "<="; break; case MIR_GTE: op = ">="; break;
+                        case MIR_LOG_AND: op = "&&"; break; case MIR_LOG_OR: op = "||"; break;
+                        default: break;
+                    }
+                    fprintf(f, "    v%d = (v%d %s v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    break;
+                }
+                case MIR_NEG:    fprintf(f, "    v%d = -v%d;\n", in->dst, in->lhs); break;
+                case MIR_NOT:    fprintf(f, "    v%d = !v%d;\n", in->dst, in->lhs); break;
+                case MIR_BITNOT: fprintf(f, "    v%d = ~v%d;\n", in->dst, in->lhs); break;
+                case MIR_CAST:
+                    fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs);
+                    break;
+                case MIR_CALL: {
+                    int tid = AotFindFnIndex(c, in->sval);
+                    int tid_id = (tid >= 0 && c->fns[tid]) ? c->fns[tid]->id : -1;
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        fprintf(f, "    v%d = (%s)aot_mir_%d(", in->dst, AotCTypeFromMIR(vty[in->dst]), tid_id);
+                    } else {
+                        fprintf(f, "    aot_mir_%d(", tid_id);
+                    }
+                    for (int a = 0; a < in->argc; a++) fprintf(f, "%sv%d", a ? ", " : "", in->args[a]);
+                    fprintf(f, ");\n");
+                    break;
+                }
+                case MIR_BR:
+                    AotEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "    goto bb%d;\n", in->target_bb);
+                    has_term = 1;
+                    break;
+                case MIR_CONDBR:
+                    fprintf(f, "    if (v%d) {\n", in->cond);
+                    AotEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "        goto bb%d;\n    } else {\n", in->target_bb);
+                    AotEmitMIRPhiCopies(f, mfn, b, in->else_bb);
+                    fprintf(f, "        goto bb%d;\n    }\n", in->else_bb);
+                    has_term = 1;
+                    break;
+                case MIR_RET:
+                    if (mfn->ret_ty.kind == MIR_TY_VOID || in->lhs < 0) {
+                        fprintf(f, "    return%s;\n", mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
+                    } else {
+                        fprintf(f, "    return (%s)v%d;\n", ret_ct, in->lhs);
+                    }
+                    has_term = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!has_term) fprintf(f, "    return%s;\n", mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
+    }
+    free(vty);
+    free(alloc_ty);
+    fprintf(f, "}\n\n");
+
+    fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
+    for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        MIRTypeKind pk = mfn->locals[p].ty.kind;
+        if (pk == MIR_TY_F64) {
+            fprintf(f, "    double a%d = (%d < argc) ? ((valtype(args[%d]) == VALFLOAT) ? valtofloat(args[%d]) : (double)valtoint(args[%d])) : 0.0;\n",
+                    p, p, p, p, p);
+        } else if (pk == MIR_TY_I1) {
+            fprintf(f, "    int a%d = (%d < argc) ? (valtoint(args[%d]) != 0) : 0;\n", p, p, p);
+        } else {
+            fprintf(f, "    %s a%d = (%d < argc) ? (%s)valtoint(args[%d]) : 0;\n",
+                    AotCTypeFromMIR(pk), p, p, AotCTypeFromMIR(pk), p);
+        }
+    }
+    if (mfn->ret_ty.kind == MIR_TY_VOID) {
+        fprintf(f, "    aot_mir_%d(", fn->id);
+        for (int p = 0; p < mfn->param_count; p++) fprintf(f, "%sa%d", p ? ", " : "", p);
+        fprintf(f, ");\n    return valnull();\n");
+    } else {
+        fprintf(f, "    %s r = aot_mir_%d(", ret_ct, fn->id);
+        for (int p = 0; p < mfn->param_count; p++) fprintf(f, "%sa%d", p ? ", " : "", p);
+        fprintf(f, ");\n");
+        if (mfn->ret_ty.kind == MIR_TY_F64) fprintf(f, "    return valfloat(r);\n");
+        else if (mfn->ret_ty.kind == MIR_TY_I1) fprintf(f, "    return valbool(r != 0);\n");
+        else fprintf(f, "    return valint((int64_t)r);\n");
+    }
+    fprintf(f, "}\n\n");
+}
 
 int CompAot(Compiler *c, const char *outputpath) {
     FILE *f = fopen(outputpath, "w");
@@ -3119,7 +3377,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     fprintf(f, "            fclose(feval);\n");
     fprintf(f, "        }\n");
     fprintf(f, "        free(code);\n");
-    fprintf(f, "        system(\"aks.exe run tempeval.aks > tempevalout.txt 2>nul\");\n");
+    fprintf(f, "        { FILE *fp_aks = fopen(\"build/aks.exe\", \"rb\"); if (fp_aks) { fclose(fp_aks); system(\"build\\\\aks.exe run tempeval.aks > tempevalout.txt 2>nul\"); } else { system(\"aks.exe run tempeval.aks > tempevalout.txt 2>nul\"); } }\n");
     fprintf(f, "        char resbuf[4096]; resbuf[0] = '\\0';\n");
     fprintf(f, "        FILE *fout = fopen(\"tempevalout.txt\", \"r\");\n");
     fprintf(f, "        if (fout) {\n");
@@ -3281,6 +3539,52 @@ int CompAot(Compiler *c, const char *outputpath) {
     for (int i = 0; i < c->fncount; i++) {
         fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc);\n", i);
     }
+    MIRModule *mir = (MIRModule *)c->mir_mod;
+    int *mir_eligible = c->fncount > 0 ? (int *)calloc((size_t)c->fncount, sizeof(int)) : NULL;
+    const MIRFunc **mir_funcs = c->fncount > 0 ? (const MIRFunc **)calloc((size_t)c->fncount, sizeof(const MIRFunc *)) : NULL;
+    if (mir && mir_eligible && mir_funcs) {
+        for (int i = 0; i < c->fncount; i++) {
+            FnProto *fn = c->fns[i];
+            if (!fn) continue;
+            const MIRFunc *mfn = AotFindMIRFunc(mir, fn->name);
+            if (AotCanLowerFuncScalarMIR(fn, mfn)) {
+                mir_eligible[i] = 1;
+                mir_funcs[i] = mfn;
+            }
+        }
+        int changed_elig = 1;
+        while (changed_elig) {
+            changed_elig = 0;
+            for (int i = 0; i < c->fncount; i++) {
+                if (!mir_eligible[i]) continue;
+                const MIRFunc *mfn = mir_funcs[i];
+                for (int b = 0; b < mfn->block_count && mir_eligible[i]; b++) {
+                    const MIRBlock *bb = &mfn->blocks[b];
+                    for (int k = 0; k < bb->inst_count; k++) {
+                        const MIRInst *in = &bb->insts[k];
+                        if (in->op == MIR_CALL) {
+                            int tid = AotFindFnIndex(c, in->sval);
+                            if (tid < 0 || !mir_eligible[tid] || !mir_funcs[tid] || mir_funcs[tid]->param_count != in->argc) {
+                                mir_eligible[i] = 0;
+                                changed_elig = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < c->fncount; i++) {
+            if (!mir_eligible[i]) continue;
+            const MIRFunc *mfn = mir_funcs[i];
+            fprintf(f, "static %s aot_mir_%d(", AotCTypeFromMIR(mfn->ret_ty.kind), c->fns[i]->id);
+            for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+                fprintf(f, "%s%s", p ? ", " : "", AotCTypeFromMIR(mfn->locals[p].ty.kind));
+            }
+            if (mfn->param_count == 0) fprintf(f, "void");
+            fprintf(f, ");\n");
+        }
+    }
     fprintf(f, "\n");
 
     // dynamic call helper
@@ -3364,6 +3668,10 @@ int CompAot(Compiler *c, const char *outputpath) {
     for (int fidx = 0; fidx < c->fncount; fidx++) {
         FnProto *fn = c->fns[fidx];
         fprintf(f, "// Function: %s\n", fn->name);
+        if (mir_eligible && mir_eligible[fidx] && mir_funcs && mir_funcs[fidx]) {
+            AotEmitMIRFuncPair(f, c, fn, mir_funcs[fidx]);
+            continue;
+        }
         if (fn->id != 0 && fn->chunk.count == 0) {
             fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
             fprintf(f, "    return callstdlib(\"%s\", args, argc);\n", fn->name);
@@ -4134,6 +4442,8 @@ int CompAot(Compiler *c, const char *outputpath) {
         fclose(map);
     }
 
+    free(mir_eligible);
+    free(mir_funcs);
     fclose(f);
     return 1;
 }

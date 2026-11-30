@@ -245,6 +245,17 @@ typedef struct StrPoolEntry {
 } StrPoolEntry;
 
 typedef struct {
+    int start;
+    int scope;
+    int *breaks;
+    int breakcount;
+    int breakcap;
+    int *continues;
+    int continuecount;
+    int continuecap;
+} CompLoopFrame;
+
+typedef struct {
     char **strpool;
     int strcount;
     int strcap;
@@ -252,8 +263,9 @@ typedef struct {
     Module *modules;
     int module_count;
     int module_cap;
-    FnProto *fns[MAXFNS];
+    FnProto **fns;
     int fncount;
+    int fncap;
     FnProto *current;
     int haderror;
     int error_count;
@@ -278,13 +290,9 @@ typedef struct {
     int aliascount;
     int aliascap;
     
-    int loopstarts[128];
-    int loopbreaks[128][128];
-    int loopbreakcounts[128];
-    int loopcontinues[128][128];
-    int loopcontinuecounts[128];
-    int loopscopes[128];
+    CompLoopFrame *loops;
     int loopdepth;
+    int loopcap;
     int trydepth;
     int is_type_checking_pass;
     char currentfilepath[512];
@@ -333,6 +341,7 @@ typedef struct {
     int mono_cache_count;
     /* Current function's return SType for static codegen */
     SType *current_ret_stype;
+    void  *mir_mod; /* Optional MIRModule* retained for AOT/LLVM/C lowering */
 
     /* Instance-level compilation flags (for safe multi-threaded reentrancy) */
     int no_bounds_check;
@@ -362,6 +371,7 @@ Compiler *CompNew(void);
 void CompFree(Compiler *c);
 int AddStr(Compiler *c, const char *s);
 int CompCompile(Compiler *c, struct Node *program);
+int CompCloneFns(Compiler *dst, FnProto **src_fns, int src_fncount);
 int CompAot(Compiler *c, const char *outputpath);
 int CompWrt(Compiler *c, const char *path);
 
@@ -398,6 +408,10 @@ SType *StypeMakeOption(Compiler *c, SType *inner);
 SType *StypeMakeResult(Compiler *c, SType *ok, SType *err);
 int    StypeIsCopy(SType *t);
 int    StypeEquals(SType *a, SType *b);
+int    StypeIsCompatible(Compiler *c, SType *expected, SType *actual);
+SType *StypeJoin(Compiler *c, SType *a, SType *b);
+SType *StypeNarrowNotNull(Compiler *c, SType *t);
+SType *StypeResolve(Compiler *c, const char *tname);
 const char *StypeName(SType *t, char *buf, int buflen);
 void   StypeFreeAll(Compiler *c);
 
@@ -405,6 +419,7 @@ void   StypeFreeAll(Compiler *c);
 int  TyperRun(Compiler *c, struct Node *program);
 SType *TyperInfer(Compiler *c, struct Node *n);
 SType *TyperLookupVar(Compiler *c, const char *name);
+SType *CompInferExprSType(Compiler *c, struct Node *expr);
 
 /* Static Codegen  */
 int StaticCodeGenEmit(Compiler *c, struct Node *program, const char *outpath);

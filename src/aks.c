@@ -12,7 +12,7 @@
 
 const char *gProgramName = "aks_lib";
 
-extern const char *AKSPRELUDE;
+#include "prelude.h"
 
 extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;

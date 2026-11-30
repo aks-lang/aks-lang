@@ -13,63 +13,70 @@ if %errorlevel% neq 0 (
         echo Warning: cl.exe not found in PATH and Visual Studio 2022/18 was not found in default locations.
     )
 )
-set CFLAGS=/O2 /Oi /Ot /Ob3 /W3 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /DAKS_RELEASE_BUILD /DNDEBUG /arch:AVX2 /fp:fast /GS- /Iinclude /MP /utf-8
+set CFLAGS=/O2 /Oi /Ot /Ob3 /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /DAKS_RELEASE_BUILD /DNDEBUG /arch:AVX2 /fp:fast /GS- /Iinclude /Fdbuild\vc140.pdb /MP /utf-8
 set LIBS=user32.lib gdi32.lib shell32.lib ws2_32.lib bcrypt.lib crypt32.lib dbghelp.lib cabinet.lib psapi.lib rpcrt4.lib advapi32.lib iphlpapi.lib winmm.lib dnsapi.lib pdh.lib winhttp.lib
-set COMMON_SRCS=src\prelude.c src\bind.c src\dap.c src\aot.c src\ast.c src\compiler.c src\ctfe.c src\module_loader.c src\inferexpr.c src\bytecode_opt.c src\borrowcheck.c src\typecheck.c src\shapes.c src\effects.c src\verifier.c src\reflect.c src\spirvcodegen.c src\mlircodegen.c src\cross.c src\crypto_custom.c src\jitllvm.c src\jitqbe.c src\jitx64.c src\jitarm64.c src\learning.c src\lexer.c src\parser.c src\pkg.c src\value.c src\vm.c src\vm_runtime.c src\vm_tasks.c src\vm_jit.c src\vm_sanitizer.c src\stdlib_core.c src\stdlib_collections.c src\stdlib_math_simd.c src\stdlib_crypto_db.c src\stdlib_autodiff.c src\stdlib_os.c src\stdlib_net.c src\stdlib_dispatch.c src\typer.c src\staticcodegen.c src\wasmcodegen.c src\nostdcodegen.c src\bench.c src\direct_linker.c src\diagnostic.c
-set COMMON_OBJS=src\prelude.obj src\bind.obj src\dap.obj src\aot.obj src\ast.obj src\compiler.obj src\ctfe.obj src\module_loader.obj src\inferexpr.obj src\bytecode_opt.obj src\borrowcheck.obj src\typecheck.obj src\shapes.obj src\effects.obj src\verifier.obj src\reflect.obj src\spirvcodegen.obj src\mlircodegen.obj src\cross.obj src\crypto_custom.obj src\jitllvm.obj src\jitqbe.obj src\jitx64.obj src\jitarm64.obj src\learning.obj src\lexer.obj src\parser.obj src\pkg.obj src\value.obj src\vm.obj src\vm_runtime.obj src\vm_tasks.obj src\vm_jit.obj src\vm_sanitizer.obj src\stdlib_core.obj src\stdlib_collections.obj src\stdlib_math_simd.obj src\stdlib_crypto_db.obj src\stdlib_autodiff.obj src\stdlib_os.obj src\stdlib_net.obj src\stdlib_dispatch.obj src\typer.obj src\staticcodegen.obj src\wasmcodegen.obj src\nostdcodegen.obj src\bench.obj src\direct_linker.obj src\diagnostic.obj
+set COMMON_SRCS=src\prelude.c src\prelude_core.c src\prelude_collections.c src\prelude_math.c src\prelude_os.c src\bind.c src\dap.c src\aot.c src\ast.c src\aksmir.c src\compiler.c src\compiler_expr.c src\compiler_driver.c
+set COMMON_SRCS=%COMMON_SRCS% src\ctfe.c src\module_loader.c src\inferexpr.c src\bytecode_opt.c src\borrowcheck.c src\typecheck.c src\shapes.c src\effects.c src\verifier.c src\reflect.c src\spirvcodegen.c src\mlircodegen.c src\cross.c src\crypto_custom.c src\jitllvm.c src\jitqbe.c src\jitx64.c src\jitarm64.c src\learning.c src\lexer.c src\parser.c src\pkg.c src\value.c src\vm.c src\vm_reg.c src\vm_runtime.c src\vm_loader.c src\vm_tasks.c src\vm_jit.c src\vm_sanitizer.c src\stdlib_core.c src\stdlib_collections.c src\stdlib_math_simd.c src\stdlib_crypto_db.c src\stdlib_autodiff.c src\stdlib_os.c src\stdlib_os_sys.c src\stdlib_os_ext.c src\stdlib_net.c src\stdlib_dispatch.c src\typer.c src\staticcodegen.c src\wasmcodegen.c src\nostdcodegen.c src\bench.c src\direct_linker.c src\diagnostic.c
+set COMMON_OBJS=build\obj\prelude.obj build\obj\prelude_core.obj build\obj\prelude_collections.obj build\obj\prelude_math.obj build\obj\prelude_os.obj build\obj\bind.obj build\obj\dap.obj build\obj\aot.obj build\obj\ast.obj build\obj\aksmir.obj build\obj\compiler.obj build\obj\compiler_expr.obj build\obj\compiler_driver.obj
+set COMMON_OBJS=%COMMON_OBJS% build\obj\ctfe.obj build\obj\module_loader.obj build\obj\inferexpr.obj build\obj\bytecode_opt.obj build\obj\borrowcheck.obj build\obj\typecheck.obj build\obj\shapes.obj build\obj\effects.obj build\obj\verifier.obj build\obj\reflect.obj build\obj\spirvcodegen.obj build\obj\mlircodegen.obj build\obj\cross.obj build\obj\crypto_custom.obj build\obj\jitllvm.obj build\obj\jitqbe.obj build\obj\jitx64.obj build\obj\jitarm64.obj build\obj\learning.obj build\obj\lexer.obj build\obj\parser.obj build\obj\pkg.obj build\obj\value.obj build\obj\vm.obj build\obj\vm_reg.obj build\obj\vm_runtime.obj build\obj\vm_loader.obj build\obj\vm_tasks.obj build\obj\vm_jit.obj build\obj\vm_sanitizer.obj build\obj\stdlib_core.obj build\obj\stdlib_collections.obj build\obj\stdlib_math_simd.obj build\obj\stdlib_crypto_db.obj build\obj\stdlib_autodiff.obj build\obj\stdlib_os.obj build\obj\stdlib_os_sys.obj build\obj\stdlib_os_ext.obj build\obj\stdlib_net.obj build\obj\stdlib_dispatch.obj build\obj\typer.obj build\obj\staticcodegen.obj build\obj\wasmcodegen.obj build\obj\nostdcodegen.obj build\obj\bench.obj build\obj\direct_linker.obj build\obj\diagnostic.obj
+
+if not exist build mkdir build
+if not exist build\obj mkdir build\obj
+if not exist build\tests mkdir build\tests
 
 echo Compiling shared runtime objects...
-cl.exe %CFLAGS% /c /Fosrc\ %COMMON_SRCS%
+cl.exe %CFLAGS% /c /Fobuild\obj\ %COMMON_SRCS%
 if errorlevel 1 exit /b 1
 
-echo Linking aks.exe...
-cl.exe %CFLAGS% /Zi /Fosrc\ /Fe:aks.exe src\main.c %COMMON_OBJS% %LIBS% /link /DEBUG /STACK:16777216
+echo Linking build\aks.exe...
+cl.exe %CFLAGS% /Zi /Fobuild\obj\ /Fe:build\aks.exe src\main.c src\cli_commands.c %COMMON_OBJS% %LIBS% /link /DEBUG /PDB:build\aks.pdb /STACK:16777216
 if errorlevel 1 exit /b 1
 
-echo Linking aksls.exe...
-cl.exe %CFLAGS% /Fosrc\ /Fe:aksls.exe src\lsp.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+echo Linking build\aksls.exe...
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\aksls.exe src\lsp.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
 
-echo Building aksfmt.exe...
-cl.exe %CFLAGS% /Fosrc\ /Fe:aksfmt.exe src\aksfmt.c
+echo Building build\aksfmt.exe...
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\aksfmt.exe src\aksfmt.c
 if errorlevel 1 exit /b 1
 
-echo Building akslint.exe...
-cl.exe %CFLAGS% /Fosrc\ /Fe:akslint.exe src\akslint.c
+echo Building build\akslint.exe...
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\akslint.exe src\akslint.c
 if errorlevel 1 exit /b 1
 
-echo Linking aks.dll...
-cl.exe %CFLAGS% /DAKS_BUILD_DLL /Fosrc\ /Fe:aks.dll /LD src\aks.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+echo Linking build\aks.dll...
+cl.exe %CFLAGS% /DAKS_BUILD_DLL /Fobuild\obj\ /Fe:build\aks.dll /LD src\aks.c %COMMON_OBJS% %LIBS% /link /IMPLIB:build\aks.lib /STACK:16777216
 if errorlevel 1 exit /b 1
+copy /y build\aks.dll build\tests\aks.dll >nul
 
 echo Building test helpers...
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\TestEmbed.exe tests\TestEmbed.c aks.lib /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\TestEmbed.exe tests\TestEmbed.c build\aks.lib /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\TestPythonDllTest.exe tests\TestPythonDllTest.c /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\TestPythonDllTest.exe tests\TestPythonDllTest.c /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\TestProtocols.exe tests\TestProtocols.c ws2_32.lib /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\TestProtocols.exe tests\TestProtocols.c ws2_32.lib /link /STACK:16777216
 if errorlevel 1 exit /b 1
 
 echo Linking test suites...
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\BorrowCheckerTests.exe tests\BorrowCheckerTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\BorrowCheckerTests.exe tests\BorrowCheckerTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\TypeSystemTests.exe tests\TypeSystemTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\TypeSystemTests.exe tests\TypeSystemTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\PerformanceTests.exe tests\PerformanceTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\PerformanceTests.exe tests\PerformanceTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fe:tests\NativeBenchmarkProof.exe tests\NativeBenchmarkProof.c
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\NativeBenchmarkProof.exe tests\NativeBenchmarkProof.c
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fe:tests\NativePiProof.exe tests\NativePiProof.c
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\NativePiProof.exe tests\NativePiProof.c
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fe:tests\IndustryBenchmarksNative.exe tests\IndustryBenchmarksNative.c
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\IndustryBenchmarksNative.exe tests\IndustryBenchmarksNative.c
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\StdlibTests.exe tests\StdlibTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\StdlibTests.exe tests\StdlibTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\EcosystemTests.exe tests\EcosystemTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\EcosystemTests.exe tests\EcosystemTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\UniqueFeaturesTests.exe tests\UniqueFeaturesTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\UniqueFeaturesTests.exe tests\UniqueFeaturesTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe %CFLAGS% /Fosrc\ /Fe:tests\StaticModeTests.exe tests\StaticModeTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\StaticModeTests.exe tests\StaticModeTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
 echo Build completed successfully.
 

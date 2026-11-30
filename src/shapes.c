@@ -45,7 +45,25 @@ static int ShapeGet(const ShapeEnv *env, const char *name, int64_t *out_len) {
 }
 
 static int ParseArrayTypeLen(const char *tname, int64_t *out_len) {
-    if (!tname || tname[0] != '[') return 0;
+    if (!tname) return 0;
+    if (strncmp(tname, "Array", 5) == 0) {
+        const char *lt = tname + 5;
+        while (*lt == ' ' || *lt == '\t') lt++;
+        if (*lt == '<') {
+            const char *comma = strchr(lt, ',');
+            const char *gt = strrchr(lt, '>');
+            if (comma && gt && comma < gt) {
+                const char *p = comma + 1;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p >= '0' && *p <= '9') {
+                    *out_len = _atoi64(p);
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if (tname[0] != '[') return 0;
     /* Supports [N]T or [T; N] */
     const char *semi = strchr(tname, ';');
     const char *rb = strchr(tname, ']');
@@ -119,8 +137,10 @@ static void CheckNodeShapes(Compiler *c, ShapeEnv *env, Node *n) {
                 CompError(c, n->line, msg);
             }
             ShapeSet(env, n->decl.name, len, 1);
-        } else if (n->decl.init && n->decl.init->type == NARRLIT) {
+        } else if (n->decl.init && n->decl.init->type == NARRLIT && n->decl.init->arrlit.count > 0) {
             ShapeSet(env, n->decl.name, (int64_t)n->decl.init->arrlit.count, 1);
+        } else if (n->decl.init && n->decl.init->type == NARRLIT) {
+            ShapeSet(env, n->decl.name, 0, 0);
         } else if (n->decl.init && n->decl.init->type == NINT) {
             ShapeSet(env, n->decl.name, n->decl.init->ival, 1);
         }
@@ -138,14 +158,15 @@ static void CheckNodeShapes(Compiler *c, ShapeEnv *env, Node *n) {
             has_arr_len = 1;
         }
         if (has_arr_len && EvalShapeExpr(env, n->index.idx, &idx_val)) {
-            if (idx_val < 0 || idx_val >= arr_len) {
+            int64_t norm_idx = (idx_val < 0) ? (arr_len + idx_val) : idx_val;
+            if (norm_idx < 0 || norm_idx >= arr_len) {
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "ShapeError: array index %lld out of bounds for shape length %lld",
                          (long long)idx_val, (long long)arr_len);
                 CompError(c, n->line, msg);
-            } else {
-                /* Proven in-bounds at compile time: elide runtime bounds check */
+            } else if (idx_val >= 0) {
+                /* Proven non-negative and in-bounds at compile time: elide runtime bounds check */
                 n->is_static_safe = 1;
             }
         }
@@ -156,10 +177,17 @@ static void CheckNodeShapes(Compiler *c, ShapeEnv *env, Node *n) {
             CheckNodeShapes(c, env, n->call.args[i]);
         }
         if (n->call.callee && n->call.callee->type == NIDENT && n->call.callee->sval) {
-            int fid = CompResolveGlobal(c, n->call.callee->sval, 0);
+            const char *cname = n->call.callee->sval;
+            if ((strcmp(cname, "Append") == 0 || strcmp(cname, "append") == 0 ||
+                 strcmp(cname, "push") == 0 || strcmp(cname, "pop") == 0 ||
+                 strcmp(cname, "arr_push") == 0 || strcmp(cname, "ArrPush") == 0) &&
+                n->call.argc >= 1 && n->call.args[0] && n->call.args[0]->type == NIDENT) {
+                ShapeSet(env, n->call.args[0]->sval, 0, 0);
+            }
+            int fid = CompResolveGlobal(c, cname, 0);
             if (fid >= 0 && fid < c->fncount && c->fns[fid] && c->fns[fid]->ast) {
                 Node *fdecl = c->fns[fid]->ast;
-                if (fdecl->type == NFNDECL && fdecl->fn.req_count > 0) {
+                if (fdecl->type == NFNDECL && fdecl->fn.is_verified && fdecl->fn.req_count > 0) {
                     ShapeEnv call_env;
                     call_env.count = 0;
                     for (int p = 0; p < fdecl->fn.pc && p < n->call.argc; p++) {
@@ -237,8 +265,37 @@ static void CheckNodeShapes(Compiler *c, ShapeEnv *env, Node *n) {
     case NASSIGN:
         CheckNodeShapes(c, env, n->assign.target);
         CheckNodeShapes(c, env, n->assign.value);
+        if (n->assign.target && n->assign.target->type == NIDENT && n->assign.target->sval) {
+            if (n->assign.value && n->assign.value->type == NARRLIT && n->assign.value->arrlit.count > 0) {
+                ShapeSet(env, n->assign.target->sval, (int64_t)n->assign.value->arrlit.count, 1);
+            } else if (n->assign.value && n->assign.value->type == NINT) {
+                ShapeSet(env, n->assign.target->sval, n->assign.value->ival, 1);
+            } else {
+                ShapeSet(env, n->assign.target->sval, 0, 0);
+            }
+        }
+        break;
+    case NHANDLE:
+        CheckNodeShapes(c, env, n->handlen.body);
+        for (int i = 0; i < n->handlen.count; i++) {
+            CheckNodeShapes(c, env, n->handlen.handlers[i]);
+        }
+        break;
+    case NPERFORM:
+        for (int i = 0; i < n->performn.argcount; i++) {
+            CheckNodeShapes(c, env, n->performn.args[i]);
+        }
+        break;
+    case NRESUME:
+        CheckNodeShapes(c, env, n->resumen.expr);
+        break;
+    case NATOMIC:
+        CheckNodeShapes(c, env, n->atomicn.body);
         break;
     case NBINOP:
+        CheckNodeShapes(c, env, n->binop.left);
+        CheckNodeShapes(c, env, n->binop.right);
+        break;
     case NUNOP:
         CheckNodeShapes(c, env, n->unop.operand);
         break;

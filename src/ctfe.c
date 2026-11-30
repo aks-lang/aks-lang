@@ -61,29 +61,7 @@ void CompRunCTFE(Compiler *c, Node *expr, int line) {
     for (int i = 0; i < c->strcount; i++) {
         AddStr(tmpc, c->strpool[i]);
     }
-    for (int i = 1; i < c->fncount; i++) {
-        FnProto *srcfn = c->fns[i];
-        FnProto *newproto = calloc(1, sizeof(FnProto));
-        CompCopyProtoMeta(newproto, srcfn);
-        newproto->chunk.count = srcfn->chunk.count;
-        newproto->chunk.cap = srcfn->chunk.cap;
-        if (srcfn->chunk.count > 0) {
-            newproto->chunk.code = malloc(srcfn->chunk.count);
-            memcpy(newproto->chunk.code, srcfn->chunk.code, srcfn->chunk.count);
-            newproto->chunk.lines = malloc(srcfn->chunk.count * sizeof(int));
-            memcpy(newproto->chunk.lines, srcfn->chunk.lines, srcfn->chunk.count * sizeof(int));
-        }
-        if (i < tmpc->fncount && tmpc->fns[i]) {
-            free(tmpc->fns[i]->chunk.code);
-            free(tmpc->fns[i]->chunk.lines);
-            if (tmpc->fns[i]->chunk.globalcache) free(tmpc->fns[i]->chunk.globalcache);
-            if (tmpc->fns[i]->chunk.fieldcache) free(tmpc->fns[i]->chunk.fieldcache);
-            if (tmpc->fns[i]->chunk.loopcounters) free(tmpc->fns[i]->chunk.loopcounters);
-            free(tmpc->fns[i]);
-        }
-        tmpc->fns[i] = newproto;
-    }
-    tmpc->fncount = c->fncount;
+    CompCloneFns(tmpc, c->fns, c->fncount);
     tmpc->iseval = 1;
     if (expr->type == NBLOCK || expr->type == NPROGRAM) {
         int sc = expr->block.count;

@@ -2,6 +2,7 @@
 // Freestanding no_std bare-metal and firmware C code generator with full AST parity.
 #include "nostdcodegen.h"
 #include "compiler.h"
+#include "aksmir.h"
 #include "parser.h"
 #include <stdlib.h>
 #include <string.h>
@@ -1352,6 +1353,271 @@ static int IsNoStdCompileTimeConst(Node *n) {
     return 0;
 }
 
+static const MIRFunc *NostdFindMIRFunc(const MIRModule *mir, const char *name) {
+    if (!mir || !name) return NULL;
+    for (int i = 0; i < mir->func_count; i++) {
+        if (mir->funcs[i].name && strcmp(mir->funcs[i].name, name) == 0) {
+            return &mir->funcs[i];
+        }
+    }
+    return NULL;
+}
+
+static const char *NostdCTyFromMIR(MIRTypeKind k) {
+    switch (k) {
+        case MIR_TY_VOID: return "void";
+        case MIR_TY_I1:   return "int";
+        case MIR_TY_I32:  return "int32_t";
+        case MIR_TY_F64:  return "double";
+        default:          return "int64_t";
+    }
+}
+
+static int NostdIsScalarMIRTy(MIRTypeKind k, int allow_void) {
+    if (k == MIR_TY_VOID) return allow_void;
+    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_F64;
+}
+
+static int NostdHasFnSig(const NoStdCtx *ctx, const char *name) {
+    if (!ctx || !name) return 0;
+    for (int i = 0; i < ctx->fn_count; i++) {
+        if (strcmp(ctx->fns[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int NostdCanEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_fn) {
+    if (!ctx || !mfn || !ast_fn || ast_fn->type != NFNDECL) return 0;
+    if (ast_fn->fn.isvariadic || mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
+    if (!NostdIsScalarMIRTy(mfn->ret_ty.kind, 1)) return 0;
+    if (mfn->param_count != ast_fn->fn.pc) return 0;
+
+    char ret_buf[128];
+    const char *ast_ret = MapAksTypeToC(ast_fn->fn.ret, ret_buf, sizeof(ret_buf));
+    if (strcmp(ast_ret, NostdCTyFromMIR(mfn->ret_ty.kind)) != 0) {
+        if (!(strcmp(ast_ret, "uint8_t") == 0 && mfn->ret_ty.kind == MIR_TY_I1) &&
+            !(strcmp(ast_ret, "void") == 0 && mfn->ret_ty.kind == MIR_TY_VOID)) {
+            return 0;
+        }
+    }
+    for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        if (!NostdIsScalarMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
+        if (ast_fn->fn.ptypes && ast_fn->fn.ptypes[p]) {
+            char pbuf[128];
+            const char *ap = MapAksTypeToC(ast_fn->fn.ptypes[p], pbuf, sizeof(pbuf));
+            const char *mp = NostdCTyFromMIR(mfn->locals[p].ty.kind);
+            if (strcmp(ap, mp) != 0 && !(strcmp(ap, "uint8_t") == 0 && mfn->locals[p].ty.kind == MIR_TY_I1)) {
+                return 0;
+            }
+        }
+    }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (!NostdIsScalarMIRTy(in->ty.kind, 1)) return 0;
+            switch (in->op) {
+                case MIR_NOP:
+                case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
+                case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
+                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR:
+                case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
+                case MIR_UNREACHABLE:
+                    break;
+                case MIR_CALL:
+                    if (!in->sval || !NostdHasFnSig(ctx, in->sval)) return 0;
+                    break;
+                default:
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void NostdEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb, int to_bb) {
+    if (!mfn || to_bb < 0 || to_bb >= mfn->block_count) return;
+    const MIRBlock *tbb = &mfn->blocks[to_bb];
+    int pred_idx = -1;
+    for (int p = 0; p < tbb->pred_count; p++) {
+        if (tbb->preds[p] == from_bb) { pred_idx = p; break; }
+    }
+    for (int i = 0; i < tbb->inst_count; i++) {
+        const MIRInst *in = &tbb->insts[i];
+        if (in->op == MIR_NOP) continue;
+        if (in->op != MIR_PHI) break;
+        if (in->dst >= 0 && in->argc > 0) {
+            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
+            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, NostdCTyFromMIR(in->ty.kind), arg_v);
+        }
+    }
+}
+
+static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_fn) {
+    FILE *f = ctx->out;
+    char ret_buf[128];
+    const char *ast_ret = MapAksTypeToC(ast_fn->fn.ret, ret_buf, sizeof(ret_buf));
+    if (ast_fn->fn.is_simd) {
+        fprintf(f, "\n/* @simd auto-vectorized kernel (aksmir lowered) */");
+    } else {
+        fprintf(f, "\n/* aksmir-lowered function */");
+    }
+    fprintf(f, "\n%s %s(", ast_ret, ast_fn->fn.name ? ast_fn->fn.name : "unnamed");
+    for (int p = 0; p < ast_fn->fn.pc; p++) {
+        if (p > 0) fprintf(f, ", ");
+        char pbuf[128];
+        const char *ptype = "int64_t";
+        if (ast_fn->fn.ptypes && ast_fn->fn.ptypes[p]) {
+            ptype = MapAksTypeToC(ast_fn->fn.ptypes[p], pbuf, sizeof(pbuf));
+        }
+        fprintf(f, "%s %s", ptype, ast_fn->fn.pnames[p]);
+    }
+    fprintf(f, ") {\n");
+
+    int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
+    MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
+
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op != MIR_NOP && in->dst >= 0 && in->dst < nv) {
+                MIRTypeKind k = (in->ty.kind == MIR_TY_VOID) ? MIR_TY_I64 : in->ty.kind;
+                vty[in->dst] = k;
+                if (in->op == MIR_ALLOCA) alloc_ty[in->dst] = k;
+            }
+        }
+    }
+
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->dst < 0 || in->dst >= nv) continue;
+            if (in->op == MIR_ALLOCA) {
+                fprintf(f, "    %s m%d = 0;\n", NostdCTyFromMIR(alloc_ty[in->dst]), in->dst);
+            } else {
+                fprintf(f, "    %s v%d = 0;\n", NostdCTyFromMIR(vty[in->dst]), in->dst);
+            }
+        }
+    }
+
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        fprintf(f, "bb%d:\n", bb->id);
+        int param_idx = 0;
+        int has_term = 0;
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->op == MIR_PHI) continue;
+            switch (in->op) {
+                case MIR_CONST_INT:
+                    fprintf(f, "    v%d = (%s)%lldLL;\n", in->dst, NostdCTyFromMIR(vty[in->dst]), (long long)in->ival);
+                    break;
+                case MIR_CONST_FLOAT:
+                    fprintf(f, "    v%d = %.17g;\n", in->dst, in->fval);
+                    break;
+                case MIR_CONST_BOOL:
+                    fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
+                    break;
+                case MIR_ALLOCA:
+                    if (b == 0 && param_idx < ast_fn->fn.pc && ast_fn->fn.pnames && ast_fn->fn.pnames[param_idx]) {
+                        fprintf(f, "    m%d = (%s)%s;\n",
+                                in->dst, NostdCTyFromMIR(alloc_ty[in->dst]), ast_fn->fn.pnames[param_idx]);
+                        param_idx++;
+                    }
+                    break;
+                case MIR_LOAD:
+                    fprintf(f, "    v%d = m%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_STORE:
+                    fprintf(f, "    m%d = (%s)v%d;\n", in->lhs, NostdCTyFromMIR(alloc_ty[in->lhs]), in->rhs);
+                    break;
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_EQ:  case MIR_NEQ: case MIR_LT:  case MIR_GT:  case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR: {
+                    const char *op = "+";
+                    switch (in->op) {
+                        case MIR_ADD: op = "+"; break; case MIR_SUB: op = "-"; break;
+                        case MIR_MUL: op = "*"; break; case MIR_DIV: op = "/"; break;
+                        case MIR_MOD: op = "%"; break; case MIR_SHL: op = "<<"; break;
+                        case MIR_SHR: op = ">>"; break; case MIR_AND: op = "&"; break;
+                        case MIR_OR:  op = "|"; break; case MIR_XOR: op = "^"; break;
+                        case MIR_EQ:  op = "=="; break; case MIR_NEQ: op = "!="; break;
+                        case MIR_LT:  op = "<"; break; case MIR_GT:  op = ">"; break;
+                        case MIR_LTE: op = "<="; break; case MIR_GTE: op = ">="; break;
+                        case MIR_LOG_AND: op = "&&"; break; case MIR_LOG_OR: op = "||"; break;
+                        default: break;
+                    }
+                    fprintf(f, "    v%d = (v%d %s v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    break;
+                }
+                case MIR_NEG:
+                    fprintf(f, "    v%d = -v%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_NOT:
+                    fprintf(f, "    v%d = !v%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_BITNOT:
+                    fprintf(f, "    v%d = ~v%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_CAST:
+                    fprintf(f, "    v%d = (%s)v%d;\n", in->dst, NostdCTyFromMIR(vty[in->dst]), in->lhs);
+                    break;
+                case MIR_CALL:
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        fprintf(f, "    v%d = (%s)%s(", in->dst, NostdCTyFromMIR(vty[in->dst]), in->sval);
+                    } else {
+                        fprintf(f, "    %s(", in->sval);
+                    }
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "%sv%d", a ? ", " : "", in->args[a]);
+                    }
+                    fprintf(f, ");\n");
+                    break;
+                case MIR_BR:
+                    NostdEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "    goto bb%d;\n", in->target_bb);
+                    has_term = 1;
+                    break;
+                case MIR_CONDBR:
+                    fprintf(f, "    if (v%d) {\n", in->cond);
+                    NostdEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "        goto bb%d;\n    } else {\n", in->target_bb);
+                    NostdEmitMIRPhiCopies(f, mfn, b, in->else_bb);
+                    fprintf(f, "        goto bb%d;\n    }\n", in->else_bb);
+                    has_term = 1;
+                    break;
+                case MIR_RET:
+                    if (strcmp(ast_ret, "void") == 0 || in->lhs < 0) {
+                        fprintf(f, "    return%s;\n", strcmp(ast_ret, "void") == 0 ? "" : " 0");
+                    } else {
+                        fprintf(f, "    return (%s)v%d;\n", ast_ret, in->lhs);
+                    }
+                    has_term = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!has_term) {
+            if (strcmp(ast_ret, "void") == 0) fprintf(f, "    return;\n");
+            else fprintf(f, "    return 0;\n");
+        }
+    }
+
+    free(vty);
+    free(alloc_ty);
+    fprintf(f, "}\n");
+}
+
 int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     FILE *f = fopen(out_filepath, "w");
     if (!f) return 0;
@@ -1667,12 +1933,28 @@ int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
         }
     }
 
+    /* Lower program into aksmir and run SSA optimization passes */
+    Node mir_prog;
+    memset(&mir_prog, 0, sizeof(mir_prog));
+    mir_prog.type = NPROGRAM;
+    mir_prog.block.stmts = col.nodes;
+    mir_prog.block.count = col.count;
+    MIRModule *mir = MIRLowerProgram(&mir_prog, NULL);
+    MIRRunStandardPasses(mir);
+    MIRVerify(mir, stderr);
+    fprintf(f, "/* aksmir SSA pipeline: %d function(s) analyzed */\n\n", mir ? mir->func_count : 0);
+
     /* Emit functions */
     int has_main_stmts = 0;
     for (int i = 0; i < col.count; i++) {
         Node *n = col.nodes[i];
         if (n && n->type == NFNDECL) {
-            EmitNoStdStmt(&ctx, n);
+            const MIRFunc *mfn = NostdFindMIRFunc(mir, n->fn.name);
+            if (NostdCanEmitMIRFunc(&ctx, mfn, n)) {
+                NostdEmitMIRFunc(&ctx, mfn, n);
+            } else {
+                EmitNoStdStmt(&ctx, n);
+            }
         } else if (n && n->type != NSTRUCTDECL && n->type != NENUMDECL &&
                    !(n->type == NCONSTDECL && IsNoStdCompileTimeConst(n->decl.init))) {
             has_main_stmts++;
@@ -1693,6 +1975,8 @@ int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     }
     fprintf(f, "    return 0;\n");
     fprintf(f, "}\n");
+
+    if (mir) MIRFreeModule(mir);
 
     /* Free collector and imported module ASTs */
     for (int i = 0; i < col.imported_count; i++) {

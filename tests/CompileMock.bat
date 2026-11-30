@@ -6,4 +6,5 @@ if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\B
 ) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" (
     call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul 2>nul
 )
-cl.exe /LD /Fe:tests/MockCom.dll tests/MockCom.c
+if not exist build\obj mkdir build\obj
+cl.exe /LD /Fdbuild\vc140.pdb /Fobuild\obj\ /Fe:tests/MockCom.dll tests/MockCom.c

@@ -229,6 +229,107 @@ static inline void EmitBlr(JITArm64Buffer *buf, int rn) {
     JITArm64Emit32(buf, inst);
 }
 
+static inline void EmitStpPre64(JITArm64Buffer *buf, int rt, int rt2, int rn, int imm_bytes) {
+    uint32_t inst = 0xA9800000 | (((imm_bytes / 8) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31);
+    JITArm64Emit32(buf, inst);
+}
+
+static inline void EmitStp64(JITArm64Buffer *buf, int rt, int rt2, int rn, int imm_bytes) {
+    uint32_t inst = 0xA9000000 | (((imm_bytes / 8) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31);
+    JITArm64Emit32(buf, inst);
+}
+
+static inline void EmitLdp64(JITArm64Buffer *buf, int rt, int rt2, int rn, int imm_bytes) {
+    uint32_t inst = 0xA9400000 | (((imm_bytes / 8) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31);
+    JITArm64Emit32(buf, inst);
+}
+
+static inline void EmitLdpPost64(JITArm64Buffer *buf, int rt, int rt2, int rn, int imm_bytes) {
+    uint32_t inst = 0xA8C00000 | (((imm_bytes / 8) & 0x7F) << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt & 31);
+    JITArm64Emit32(buf, inst);
+}
+
+static inline void EmitMovReg64(JITArm64Buffer *buf, int rd, int rm) {
+    uint32_t inst = 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31);
+    JITArm64Emit32(buf, inst);
+}
+
+static int GetArm64OpLen(uint8_t op) {
+    switch (op) {
+        case OPPUSHINT: case OPPUSHFLOAT: return 9;
+        case OPPUSHBOOL: return 2;
+        case OPLOAD: case OPSTORE: return 3;
+        case OPJUMP: case OPJUMPIFFALSE: return 5;
+        default: return 1;
+    }
+}
+
+typedef struct {
+    int patch_offset;
+    int target_step;
+} Arm64InternalFixup;
+
+static int GetArm64PinnedHotIdx(const int hot_slots[4], int slot) {
+    for (int k = 0; k < 4; k++) {
+        if (hot_slots[k] >= 0 && hot_slots[k] == slot) return k;
+    }
+    return -1;
+}
+
+static void ComputeArm64LoopHotSlots(const TraceStep *trace, int stepcount, int startoffset, int hot_slots[4]) {
+    for (int k = 0; k < 4; k++) hot_slots[k] = -1;
+    int slot_weight[256];
+    int in_backedge[256];
+    memset(slot_weight, 0, sizeof(slot_weight));
+    memset(in_backedge, 0, sizeof(in_backedge));
+
+    int *loop_depth = (int *)calloc((size_t)(stepcount > 0 ? stepcount : 1), sizeof(int));
+    if (loop_depth) {
+        for (int j = 0; j < stepcount; j++) {
+            if (trace[j].op == OPJUMP || trace[j].op == OPJUMPIFFALSE) {
+                int len = GetArm64OpLen(trace[j].op);
+                int target = trace[j].ipoffset + len + trace[j].jumpoffset;
+                if (trace[j].jumpoffset < 0 && target <= trace[j].ipoffset) {
+                    int hdr = (target == startoffset) ? 0 : -1;
+                    if (hdr < 0) {
+                        for (int k = 0; k <= j; k++) {
+                            if (trace[k].ipoffset == target) { hdr = k; break; }
+                        }
+                    }
+                    if (hdr < 0) hdr = 0;
+                    for (int s = hdr; s <= j; s++) loop_depth[s]++;
+                }
+            }
+        }
+        for (int i = 0; i < stepcount; i++) {
+            if ((trace[i].op == OPLOAD || trace[i].op == OPSTORE) && trace[i].slot < 256) {
+                int s = trace[i].slot;
+                slot_weight[s] += 1 + 16 * loop_depth[i];
+                if (loop_depth[i] > 0 && !in_backedge[s]) {
+                    in_backedge[s] = 1;
+                    slot_weight[s] += 32;
+                }
+            }
+        }
+        free(loop_depth);
+    }
+
+    for (int k = 0; k < 4; k++) {
+        int best_s = -1, best_w = 1;
+        for (int s = 0; s < 256; s++) {
+            int seen = 0;
+            for (int p = 0; p < k; p++) {
+                if (hot_slots[p] == s) { seen = 1; break; }
+            }
+            if (!seen && slot_weight[s] > best_w) {
+                best_w = slot_weight[s];
+                best_s = s;
+            }
+        }
+        hot_slots[k] = best_s;
+    }
+}
+
 static inline void EmitB(JITArm64Buffer *buf, int imm26) {
     // B imm26
     uint32_t inst = 0x14000000 | (imm26 & 0x03FFFFFF);
@@ -289,33 +390,50 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
     JITArm64Buffer buf;
     JITArm64BufferInit(&buf);
 
-    // Prologue:
-    // STP X19, X20, [SP, #-48]!
-    JITArm64Emit32(&buf, 0xA9BD53F3);
-    // STP X21, X22, [SP, #16]
-    JITArm64Emit32(&buf, 0xA9015BF5);
-    // STP X29, X30, [SP, #32]
-    JITArm64Emit32(&buf, 0xA9027BFD);
-    // ADD X29, SP, #32
-    JITArm64Emit32(&buf, 0x910083FD);
+    // Prologue: save X19..X26, X29, X30 (80 bytes, 16-byte aligned)
+    EmitStpPre64(&buf, 19, 20, 31, -80);
+    EmitStp64(&buf, 21, 22, 31, 16);
+    EmitStp64(&buf, 23, 24, 31, 32);
+    EmitStp64(&buf, 25, 26, 31, 48);
+    EmitStp64(&buf, 29, 30, 31, 64);
+    // ADD X29, SP, #64
+    JITArm64Emit32(&buf, 0x910103FD);
 
     // Copy incoming args:
-    // X0 (stack) -> X19 : MOV X19, X0 -> ORR X19, XZR, X0
-    JITArm64Emit32(&buf, 0xAA0003F3);
-    // X1 (vtopptr) -> X20 : MOV X20, X1
-    JITArm64Emit32(&buf, 0xAA0103F4);
-    // X2 (locals) -> X21 : MOV X21, X2
-    JITArm64Emit32(&buf, 0xAA0203F5);
-    // X3 (vm) -> X22 : MOV X22, X3
-    JITArm64Emit32(&buf, 0xAA0303F6);
+    EmitMovReg64(&buf, 19, 0); // X19 = stack
+    EmitMovReg64(&buf, 20, 1); // X20 = vtopptr
+    EmitMovReg64(&buf, 21, 2); // X21 = locals
+    EmitMovReg64(&buf, 22, 3); // X22 = vm
+
+    // Pin top 4 loop-back-edge local slots into callee-saved X23..X26
+    static const int hot_regs[4] = { 23, 24, 25, 26 };
+    int hot_slots[4] = { -1, -1, -1, -1 };
+    ComputeArm64LoopHotSlots(trace, stepcount, startoffset, hot_slots);
+    for (int k = 0; k < 4; k++) {
+        if (hot_slots[k] >= 0) {
+            EmitLdr64(&buf, hot_regs[k], 21, hot_slots[k] * 8);
+        }
+    }
 
     int vtop = startdepth;
     int loop_body_start = buf.size;
 
     int patches[256];
     int patchcount = 0;
+    int *step_buf_offsets = (int *)malloc((size_t)stepcount * sizeof(int));
+    for (int k = 0; k < stepcount; k++) step_buf_offsets[k] = -1;
+    Arm64InternalFixup fixups[256];
+    int fixup_count = 0;
 
     for (int i = 0; i < stepcount; i++) {
+        step_buf_offsets[i] = buf.size;
+        for (int f = 0; f < fixup_count; f++) {
+            if (fixups[f].target_step == i && fixups[f].patch_offset >= 0) {
+                int rel_words = (buf.size - fixups[f].patch_offset) / 4;
+                *(uint32_t *)(buf.code + fixups[f].patch_offset) = 0x14000000 | (rel_words & 0x03FFFFFF);
+                fixups[f].patch_offset = -1;
+            }
+        }
         TraceStep *step = &trace[i];
         switch (step->op) {
             case OPPUSHINT: {
@@ -343,15 +461,25 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 break;
             }
             case OPLOAD: {
-                EmitLdr64(&buf, 9, 21, step->slot * 8);
-                EmitStr64(&buf, 9, 21, vtop * 8);
+                int pin = GetArm64PinnedHotIdx(hot_slots, step->slot);
+                if (pin >= 0) {
+                    EmitStr64(&buf, hot_regs[pin], 21, vtop * 8);
+                } else {
+                    EmitLdr64(&buf, 9, 21, step->slot * 8);
+                    EmitStr64(&buf, 9, 21, vtop * 8);
+                }
                 vtop++;
                 break;
             }
             case OPSTORE: {
                 vtop--;
-                EmitLdr64(&buf, 9, 21, vtop * 8);
-                EmitStr64(&buf, 9, 21, step->slot * 8);
+                int pin = GetArm64PinnedHotIdx(hot_slots, step->slot);
+                if (pin >= 0) {
+                    EmitLdr64(&buf, hot_regs[pin], 21, vtop * 8);
+                } else {
+                    EmitLdr64(&buf, 9, 21, vtop * 8);
+                    EmitStr64(&buf, 9, 21, step->slot * 8);
+                }
                 break;
             }
             case OPADD: {
@@ -478,16 +606,29 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 break;
             }
             case OPJUMP: {
-                int targetoffset = step->jumpoffset < 0 ? (step->ipoffset + 5 + step->jumpoffset) : (step->ipoffset + 5);
+                int targetoffset = step->ipoffset + 5 + step->jumpoffset;
                 if (step->jumpoffset < 0 && targetoffset == startoffset && loop_body_start >= 0) {
+                    /* Back-edge loop branch: keep hot_slots pinned in X23..X26 across loop iteration */
                     int rel_bytes = loop_body_start - buf.size;
-                    int imm26 = rel_bytes / 4;
-                    EmitB(&buf, imm26);
+                    EmitB(&buf, rel_bytes / 4);
                 } else {
-                    EmitStoreAbsoluteVtop(&buf, vtop);
-                    EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                    patches[patchcount++] = buf.size;
-                    EmitB(&buf, 0);
+                    int internal_step = -1;
+                    for (int k = 0; k < stepcount; k++) {
+                        if (trace[k].ipoffset == targetoffset) { internal_step = k; break; }
+                    }
+                    if (internal_step >= 0 && step_buf_offsets[internal_step] >= 0) {
+                        EmitB(&buf, (step_buf_offsets[internal_step] - buf.size) / 4);
+                    } else if (internal_step >= 0 && fixup_count < 256) {
+                        fixups[fixup_count].patch_offset = buf.size;
+                        fixups[fixup_count].target_step = internal_step;
+                        fixup_count++;
+                        EmitB(&buf, 0);
+                    } else {
+                        EmitStoreAbsoluteVtop(&buf, vtop);
+                        EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
+                        patches[patchcount++] = buf.size;
+                        EmitB(&buf, 0);
+                    }
                 }
                 break;
             }
@@ -497,15 +638,28 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 EmitMovImm64(&buf, 9, (uint64_t)(uintptr_t)JITArm64HelperIsTruthy);
                 EmitBlr(&buf, 9);
                 int targetoffset = (step->guardoutcome == 1) ? (step->ipoffset + 5) : (step->ipoffset + 5 + step->jumpoffset);
+                int internal_step = -1;
+                for (int k = 0; k < stepcount; k++) {
+                    if (trace[k].ipoffset == targetoffset) { internal_step = k; break; }
+                }
                 // If truthy (W0 != 0), jump over bailout block
                 int cbnz_pos = buf.size;
                 JITArm64Emit32(&buf, 0x35000000);
 
-                // Bailout block:
-                EmitStoreAbsoluteVtop(&buf, vtop);
-                EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                patches[patchcount++] = buf.size;
-                EmitB(&buf, 0);
+                // False / guard path:
+                if (internal_step >= 0 && step_buf_offsets[internal_step] >= 0) {
+                    EmitB(&buf, (step_buf_offsets[internal_step] - buf.size) / 4);
+                } else if (internal_step >= 0 && fixup_count < 256) {
+                    fixups[fixup_count].patch_offset = buf.size;
+                    fixups[fixup_count].target_step = internal_step;
+                    fixup_count++;
+                    EmitB(&buf, 0);
+                } else {
+                    EmitStoreAbsoluteVtop(&buf, vtop);
+                    EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
+                    patches[patchcount++] = buf.size;
+                    EmitB(&buf, 0);
+                }
 
                 // Patch CBNZ with exact relative branch offset
                 int target_pos = buf.size;
@@ -523,20 +677,26 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
 
     int lastoffset = startoffset;
     if (stepcount > 0) {
-        lastoffset = trace[stepcount - 1].ipoffset + 1;
+        lastoffset = trace[stepcount - 1].ipoffset + GetArm64OpLen(trace[stepcount - 1].op);
     }
     EmitMovImm64(&buf, 0, (uint64_t)lastoffset);
 
-    // Epilogue label:
+    // Epilogue label: flush pinned X23..X26 registers back to locals array, then restore frame
     int epilogue_offset = buf.size;
-    // LDP X29, X30, [SP, #32]
-    JITArm64Emit32(&buf, 0xA9427BFD);
-    // LDP X21, X22, [SP, #16]
-    JITArm64Emit32(&buf, 0xA9415BF5);
-    // LDP X19, X20, [SP], #48
-    JITArm64Emit32(&buf, 0xA8C353F3);
+    for (int k = 0; k < 4; k++) {
+        if (hot_slots[k] >= 0) {
+            EmitStr64(&buf, hot_regs[k], 21, hot_slots[k] * 8);
+        }
+    }
+    EmitLdp64(&buf, 29, 30, 31, 64);
+    EmitLdp64(&buf, 25, 26, 31, 48);
+    EmitLdp64(&buf, 23, 24, 31, 32);
+    EmitLdp64(&buf, 21, 22, 31, 16);
+    EmitLdpPost64(&buf, 19, 20, 31, 80);
     // RET
     JITArm64Emit32(&buf, 0xD65F03C0);
+
+    free(step_buf_offsets);
 
     // Patch forward branches to epilogue
     for (int p = 0; p < patchcount; p++) {

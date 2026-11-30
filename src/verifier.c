@@ -229,7 +229,7 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
             int fid = CompResolveGlobal(c, n->call.callee->sval, 0);
             if (fid >= 0 && fid < c->fncount && c->fns[fid] && c->fns[fid]->ast) {
                 Node *fdecl = c->fns[fid]->ast;
-                if (fdecl->type == NFNDECL && (fdecl->fn.is_verified || fdecl->fn.req_count > 0)) {
+                if (fdecl->type == NFNDECL && fdecl->fn.is_verified && fdecl->fn.req_count > 0) {
                     VerifyEnv call_env;
                     call_env.count = 0;
                     for (int p = 0; p < fdecl->fn.pc && p < n->call.argc; p++) {

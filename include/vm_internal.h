@@ -123,9 +123,30 @@ static inline uint16_t VMFindTypeMethod(VM *vm, const char *typename, const char
     snprintf(fullmethod, sizeof(fullmethod), "%s.%s", typename, methodname);
     uint16_t found = 65535;
     for (int i = 0; i < vm->fncount; i++) {
-        if (vm->fns[i] && strcmp(vm->fns[i]->name, fullmethod) == 0) {
+        if (vm->fns[i] && vm->fns[i]->name[0] != '\0' && strcmp(vm->fns[i]->name, fullmethod) == 0) {
             found = (uint16_t)i;
             break;
+        }
+    }
+    if (found == 65535) {
+        const char *seps[] = { ".", "<", "::", "_" };
+        for (int si = 0; si < 4 && found == 65535; si++) {
+            const char *sep = strstr(typename, seps[si]);
+            if (sep && sep > typename) {
+                char basetype[128];
+                size_t baselen = (size_t)(sep - typename);
+                if (baselen < sizeof(basetype)) {
+                    memcpy(basetype, typename, baselen);
+                    basetype[baselen] = '\0';
+                    snprintf(fullmethod, sizeof(fullmethod), "%s.%s", basetype, methodname);
+                    for (int i = 0; i < vm->fncount; i++) {
+                        if (vm->fns[i] && vm->fns[i]->name[0] != '\0' && strcmp(vm->fns[i]->name, fullmethod) == 0) {
+                            found = (uint16_t)i;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     snprintf(entry->typename, sizeof(entry->typename), "%s", typename);
@@ -218,5 +239,31 @@ void  VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn);
 int   VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm);
 void  VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn, int targetoffset,
                            AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr, uint8_t **ipptr);
+
+/* Register-VM execution slice (src/vm_reg.c) */
+int   VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instructionsrun, RegInst *init_regip);
+
+static inline void VMRestoreEffectContOnFramePop(VMTask *task) {
+  while (task->cont_depth > 0 &&
+         task->cont_stack[task->cont_depth - 1].framecount >= task->framecount) {
+    VMContFrame *cf = &task->cont_stack[--task->cont_depth];
+    for (int s = 0; s < cf->saved_stack_len; s++) {
+      ValFree(&cf->saved_stack[s]);
+    }
+    free(cf->saved_stack);
+    free(cf->saved_frames);
+    cf->saved_stack = NULL;
+    cf->saved_frames = NULL;
+    cf->saved_stack_len = 0;
+    cf->saved_frame_len = 0;
+    task->effect_handler_mask = cf->saved_mask;
+  }
+  while (task->effect_handler_count > 0 &&
+         task->effect_handler_frames[task->effect_handler_count - 1] >= task->framecount) {
+    int idx = --task->effect_handler_count;
+    if (idx < 32) task->effect_handler_mask &= ~(1u << idx);
+    ValFree(&task->effect_handlers[idx]);
+  }
+}
 
 #endif

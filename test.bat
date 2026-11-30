@@ -9,111 +9,111 @@ if %errorlevel% neq 0 (
 )
 
 echo Running tests
-aks.exe run tests\TestNullPtr.aks || exit /b 1
-aks.exe run tests\TestBounds.aks || exit /b 1
-aks.exe run --no-bounds-check tests\TestBounds.aks || exit /b 1
-aks.exe run tests\TestOverflow.aks || exit /b 1
-aks.exe run --strict-overflow tests\TestOverflow.aks 2>nul
+build\aks.exe run tests\TestNullPtr.aks || exit /b 1
+build\aks.exe run tests\TestBounds.aks || exit /b 1
+build\aks.exe run --no-bounds-check tests\TestBounds.aks || exit /b 1
+build\aks.exe run tests\TestOverflow.aks || exit /b 1
+build\aks.exe run --strict-overflow tests\TestOverflow.aks 2>nul
 ver > nul
-aks.exe run tests\TestUaf.aks || exit /b 1
-aks.exe run tests\TestTypeError.aks 2>nul
+build\aks.exe run tests\TestUaf.aks || exit /b 1
+build\aks.exe run tests\TestTypeError.aks 2>nul
 ver > nul
-aks.exe run --immutable-by-default tests\TestConstError.aks 2>nul
+build\aks.exe run --immutable-by-default tests\TestConstError.aks 2>nul
 ver > nul
-aks.exe run tests\TestBorrowError.aks 2>nul
+build\aks.exe run tests\TestBorrowError.aks 2>nul
 ver > nul
-aks.exe run tests\TestStaticRecursion.aks 2>nul
+build\aks.exe run tests\TestStaticRecursion.aks 2>nul
 ver > nul
-aks.exe run tests\TestOpts.aks || exit /b 1
-aks.exe run tests\TestRaii.aks || exit /b 1
-aks.exe run tests\SecurityTest.aks || exit /b 1
-aks.exe run tests\PlatformTest.aks || exit /b 1
-aks.exe run tests\TestCollections.aks || exit /b 1
-aks.exe run tests\TestCrypto.aks || exit /b 1
-aks.exe run tests\TestSerialization.aks || exit /b 1
-aks.exe run tests\TestStringUnicode.aks || exit /b 1
-aks.exe run tests\TestNewFeatures.aks || exit /b 1
-aks.exe run tests\TestSimdSwizzle.aks || exit /b 1
-aks.exe run tests\TestPhysicalUnits.aks || exit /b 1
-aks.exe run tests\TestActorModel.aks || exit /b 1
-aks.exe run tests\TestAutoDiff.aks || exit /b 1
-aks.exe run tests\TestMatrixDualDeepSuite.aks || exit /b 1
-aks.exe run tests\TestContractsVerified.aks || exit /b 1
-aks.exe run tests\TestAlgebraicEffects.aks || exit /b 1
-aks.exe run --jit tests\TestJitHotLoop.aks || exit /b 1
-aks.exe run --jit tests\TestJitRegisterHotLoop.aks || exit /b 1
-tests\NativeBenchmarkProof.exe || exit /b 1
-aks.exe run --jit tests\TestSpeedProof.aks || exit /b 1
-tests\NativePiProof.exe || exit /b 1
-aks.exe run tests\TestPiProof.aks || exit /b 1
-tests\IndustryBenchmarksNative.exe || exit /b 1
-aks.exe run tests\IndustryBenchmarks.aks || exit /b 1
-aks.exe run --parallel tests\TestParallelCompilation.aks || exit /b 1
-aks.exe run tests\TestReverseModeAutodiff.aks || exit /b 1
-aks.exe run tests\TestTensorAutodiff.aks || exit /b 1
-aks.exe run tests\TestStructuredConcurrency.aks || exit /b 1
-aks.exe run tests\TestSupervisedActors.aks || exit /b 1
-aks.exe run tests\TestRegionSafety.aks || exit /b 1
-aks.exe run tests\TestComptimeExecution.aks || exit /b 1
-aks.exe run --jit tests\TestJitOsrRegAlloc.aks || exit /b 1
-aks.exe run tests\TestModuleTopologicalSort.aks || exit /b 1
-aks.exe run tests\TestSimdVec8i.aks || exit /b 1
-aks.exe run tests\TestFileLock.aks || exit /b 1
-aks.exe run tests\TestSystemDisplay.aks || exit /b 1
-aks.exe run tests\TestLockFreeQueue.aks || exit /b 1
-aks.exe run tests\TestSoftwareTransactionalMemory.aks || exit /b 1
-aks.exe run tests\TestScientificOdeSuite.aks || exit /b 1
-aks.exe run tests\TestPhase8Enhancements.aks || exit /b 1
-aks.exe run tests\TestSlicingAndRawStrings.aks || exit /b 1
-aks.exe run tests\TestLoopDestructuringAndPathPkg.aks || exit /b 1
-aks.exe test tests\TestLoopDestructuringAndPathPkg.aks || exit /b 1
-aks.exe run tests\TestFastBmi2.aks || exit /b 1
-aks.exe run tests\TestSimdStringMatch.aks || exit /b 1
-aks.exe run tests\TestSparseFile.aks || exit /b 1
-aks.exe run tests\TestHardLink.aks || exit /b 1
-aks.exe run tests\TestLanguageImprovements.aks || exit /b 1
-aks.exe test tests\TestLanguageImprovements.aks || exit /b 1
-aks.exe run tests\TestGenerics.aks || exit /b 1
-aks.exe test tests\TestGenerics.aks || exit /b 1
-aks.exe run tests\TestComptimeTypelevel.aks || exit /b 1
-aks.exe test tests\TestComptimeTypelevel.aks || exit /b 1
-aks.exe run tests\TestSqlite.aks || exit /b 1
-aks.exe test tests\TestSqlite.aks || exit /b 1
-aks.exe run tests\TestFnPatternDestructuring.aks || exit /b 1
-aks.exe test tests\TestFnPatternDestructuring.aks || exit /b 1
-aks.exe run tests\TestCHeaderImport.aks || exit /b 1
+build\aks.exe run tests\TestOpts.aks || exit /b 1
+build\aks.exe run tests\TestRaii.aks || exit /b 1
+build\aks.exe run tests\SecurityTest.aks || exit /b 1
+build\aks.exe run tests\PlatformTest.aks || exit /b 1
+build\aks.exe run tests\TestCollections.aks || exit /b 1
+build\aks.exe run tests\TestCrypto.aks || exit /b 1
+build\aks.exe run tests\TestSerialization.aks || exit /b 1
+build\aks.exe run tests\TestStringUnicode.aks || exit /b 1
+build\aks.exe run tests\TestNewFeatures.aks || exit /b 1
+build\aks.exe run tests\TestSimdSwizzle.aks || exit /b 1
+build\aks.exe run tests\TestPhysicalUnits.aks || exit /b 1
+build\aks.exe run tests\TestActorModel.aks || exit /b 1
+build\aks.exe run tests\TestAutoDiff.aks || exit /b 1
+build\aks.exe run tests\TestMatrixDualDeepSuite.aks || exit /b 1
+build\aks.exe run tests\TestContractsVerified.aks || exit /b 1
+build\aks.exe run tests\TestAlgebraicEffects.aks || exit /b 1
+build\aks.exe run --jit tests\TestJitHotLoop.aks || exit /b 1
+build\aks.exe run --jit tests\TestJitRegisterHotLoop.aks || exit /b 1
+build\tests\NativeBenchmarkProof.exe || exit /b 1
+build\aks.exe run --jit tests\TestSpeedProof.aks || exit /b 1
+build\tests\NativePiProof.exe || exit /b 1
+build\aks.exe run tests\TestPiProof.aks || exit /b 1
+build\tests\IndustryBenchmarksNative.exe || exit /b 1
+build\aks.exe run tests\IndustryBenchmarks.aks || exit /b 1
+build\aks.exe run --parallel tests\TestParallelCompilation.aks || exit /b 1
+build\aks.exe run tests\TestReverseModeAutodiff.aks || exit /b 1
+build\aks.exe run tests\TestTensorAutodiff.aks || exit /b 1
+build\aks.exe run tests\TestStructuredConcurrency.aks || exit /b 1
+build\aks.exe run tests\TestSupervisedActors.aks || exit /b 1
+build\aks.exe run tests\TestRegionSafety.aks || exit /b 1
+build\aks.exe run tests\TestComptimeExecution.aks || exit /b 1
+build\aks.exe run --jit tests\TestJitOsrRegAlloc.aks || exit /b 1
+build\aks.exe run tests\TestModuleTopologicalSort.aks || exit /b 1
+build\aks.exe run tests\TestSimdVec8i.aks || exit /b 1
+build\aks.exe run tests\TestFileLock.aks || exit /b 1
+build\aks.exe run tests\TestSystemDisplay.aks || exit /b 1
+build\aks.exe run tests\TestLockFreeQueue.aks || exit /b 1
+build\aks.exe run tests\TestSoftwareTransactionalMemory.aks || exit /b 1
+build\aks.exe run tests\TestScientificOdeSuite.aks || exit /b 1
+build\aks.exe run tests\TestPhase8Enhancements.aks || exit /b 1
+build\aks.exe run tests\TestSlicingAndRawStrings.aks || exit /b 1
+build\aks.exe run tests\TestLoopDestructuringAndPathPkg.aks || exit /b 1
+build\aks.exe test tests\TestLoopDestructuringAndPathPkg.aks || exit /b 1
+build\aks.exe run tests\TestFastBmi2.aks || exit /b 1
+build\aks.exe run tests\TestSimdStringMatch.aks || exit /b 1
+build\aks.exe run tests\TestSparseFile.aks || exit /b 1
+build\aks.exe run tests\TestHardLink.aks || exit /b 1
+build\aks.exe run tests\TestLanguageImprovements.aks || exit /b 1
+build\aks.exe test tests\TestLanguageImprovements.aks || exit /b 1
+build\aks.exe run tests\TestGenerics.aks || exit /b 1
+build\aks.exe test tests\TestGenerics.aks || exit /b 1
+build\aks.exe run tests\TestComptimeTypelevel.aks || exit /b 1
+build\aks.exe test tests\TestComptimeTypelevel.aks || exit /b 1
+build\aks.exe run tests\TestSqlite.aks || exit /b 1
+build\aks.exe test tests\TestSqlite.aks || exit /b 1
+build\aks.exe run tests\TestFnPatternDestructuring.aks || exit /b 1
+build\aks.exe test tests\TestFnPatternDestructuring.aks || exit /b 1
+build\aks.exe run tests\TestCHeaderImport.aks || exit /b 1
 if exist tests\c_math_helpers.h.aks exit /b 1
-aks.exe compile-exe tests\TestCHeaderImport.aks -o test_cheader_aot.exe || exit /b 1
-test_cheader_aot.exe || exit /b 1
-del /f /q test_cheader_aot.exe 2>nul
-aks.exe compile-llvm tests\TestCHeaderImport.aks -o test_cheader.ll || exit /b 1
-del /f /q test_cheader.ll 2>nul
+build\aks.exe compile-exe tests\TestCHeaderImport.aks -o build\test_cheader_aot.exe || exit /b 1
+build\test_cheader_aot.exe || exit /b 1
+del /f /q build\test_cheader_aot.exe 2>nul
+build\aks.exe compile-llvm tests\TestCHeaderImport.aks -o build\test_cheader.ll || exit /b 1
+del /f /q build\test_cheader.ll 2>nul
 if exist tests\c_math_helpers.h.aks exit /b 1
-aks.exe run tests\TestDynTraits.aks || exit /b 1
-aks.exe test tests\TestDynTraits.aks || exit /b 1
-aks.exe run --sanitize=address,thread tests\TestSanitizers.aks || exit /b 1
-aks.exe run --no-bounds-check --sanitize=address tests\TestFailSanitizerOob.aks 2>nul && exit /b 1
-aks.exe run --no-borrow-check --sanitize=address tests\TestFailSanitizerUaf.aks 2>nul && exit /b 1
-aks.exe run --sanitize=thread tests\TestFailSanitizerRace.aks 2>nul && exit /b 1
-aks.exe compile-exe tests\TestComptimeExecution.aks -o test_standalone.exe || exit /b 1
-test_standalone.exe || exit /b 1
-del /f /q test_standalone.exe 2>nul
+build\aks.exe run tests\TestDynTraits.aks || exit /b 1
+build\aks.exe test tests\TestDynTraits.aks || exit /b 1
+build\aks.exe run --sanitize=address,thread tests\TestSanitizers.aks || exit /b 1
+build\aks.exe run --no-bounds-check --sanitize=address tests\TestFailSanitizerOob.aks 2>nul && exit /b 1
+build\aks.exe run --no-borrow-check --sanitize=address tests\TestFailSanitizerUaf.aks 2>nul && exit /b 1
+build\aks.exe run --sanitize=thread tests\TestFailSanitizerRace.aks 2>nul && exit /b 1
+build\aks.exe compile-exe tests\TestComptimeExecution.aks -o build\test_standalone.exe || exit /b 1
+build\test_standalone.exe || exit /b 1
+del /f /q build\test_standalone.exe 2>nul
 
 echo Running Cross-Backend Differential Verification
 call tests\TestDifferential.bat || exit /b 1
 
 echo Running strict type tests
-aks.exe run --strict-types tests\TestStrict.aks || exit /b 1
-aks.exe run --strict-types tests\TestStrictFail.aks 2>nul
-aks.exe run --strict-types tests\TestAdvancedTypes.aks || exit /b 1
-aks.exe run --incremental tests\TestIncrementalTyping.aks || exit /b 1
-aks.exe run --strict-types tests\TestFailOpaque.aks && exit /b 1
-aks.exe run --strict-types tests\TestFailRefine.aks && exit /b 1
-aks.exe run --strict-types tests\TestFailArray.aks && exit /b 1
-aks.exe run --strict-types tests\TestFailEffect.aks && exit /b 1
-aks.exe run --strict-types tests\TestDynTraits.aks || exit /b 1
-aks.exe run --strict-types tests\TestFailDynTrait.aks 2>nul && exit /b 1
-aks.exe run --strict-types tests\TestErrorRecovery.aks 2>nul
+build\aks.exe run --strict-types tests\TestStrict.aks || exit /b 1
+build\aks.exe run --strict-types tests\TestStrictFail.aks 2>nul
+build\aks.exe run --strict-types tests\TestAdvancedTypes.aks || exit /b 1
+build\aks.exe run --incremental tests\TestIncrementalTyping.aks || exit /b 1
+build\aks.exe run --strict-types tests\TestFailOpaque.aks && exit /b 1
+build\aks.exe run --strict-types tests\TestFailRefine.aks && exit /b 1
+build\aks.exe run --strict-types tests\TestFailArray.aks && exit /b 1
+build\aks.exe run --strict-types tests\TestFailEffect.aks && exit /b 1
+build\aks.exe run --strict-types tests\TestDynTraits.aks || exit /b 1
+build\aks.exe run --strict-types tests\TestFailDynTrait.aks 2>nul && exit /b 1
+build\aks.exe run --strict-types tests\TestErrorRecovery.aks 2>nul
 ver > nul
 
 echo Running package tests
@@ -123,7 +123,7 @@ echo Running tools tests
 call tests\TestTools.bat || exit /b 1
 
 echo Running Editor Protocol tests (LSP and DAP)
-tests\TestProtocols.exe || exit /b 1
+build\tests\TestProtocols.exe || exit /b 1
 
 del /f /q akscoredump.json 2>nul
 del /f /q jittrace*.* 2>nul

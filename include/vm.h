@@ -61,6 +61,31 @@ typedef struct VMSemaphore VMSemaphore;
 #define MINFRAMES 16
 #define FRAMESGROW 32
 
+typedef struct {
+    int frameindex;
+    int stacktopbase;
+    uint8_t *catchip;
+} VMTryHandler;
+
+typedef struct {
+    VMChannel *chan;
+    int is_send;
+    AKSValue send_val;
+} VMSelectOp;
+
+typedef struct {
+    int framecount;
+    int stacktop;
+    int handler_depth;
+    uint32_t saved_mask;
+    int resumed;
+    AKSValue resume_val;
+    AKSValue *saved_stack;
+    int saved_stack_len;
+    CallFrame *saved_frames;
+    int saved_frame_len;
+} VMContFrame;
+
 struct VMTask {
     int refcount;
     int id;
@@ -72,12 +97,9 @@ struct VMTask {
     CallFrame *frames;
     int framecount;
     int framecap;
-    struct {
-        int frameindex;
-        int stacktopbase;
-        uint8_t *catchip;
-    } tryhandlers[256];
+    VMTryHandler *tryhandlers;
     int tryhandlercount;
+    int tryhandlercap;
     AKSValue result;
     
     VMTask **awaiters;
@@ -105,30 +127,22 @@ struct VMTask {
     int is_in_select;
     int select_woken_index;
     int select_op_count;
-    struct {
-        VMChannel *chan;
-        int is_send;
-        AKSValue send_val;
-    } select_ops[32];
+    int select_op_cap;
+    VMSelectOp *select_ops;
 
     char *stackarena;
     int stackarenatop;
     size_t stackarena_size;
     int arenatops[MAXFRAMES];
 
-    AKSValue effect_handlers[32];
-    int effect_handler_frames[32];
+    AKSValue *effect_handlers;
+    int *effect_handler_frames;
     int effect_handler_count;
+    int effect_handler_cap;
     uint32_t effect_handler_mask;
-    struct {
-        int framecount;
-        int stacktop;
-        int handler_depth;
-        uint32_t saved_mask;
-        int resumed;
-        AKSValue resume_val;
-    } cont_stack[32];
+    VMContFrame *cont_stack;
     int cont_depth;
+    int cont_cap;
 };
 
 struct VMChannel {
@@ -140,10 +154,12 @@ struct VMChannel {
     int count;
     int isclosed;
     void *lock;
-    VMTask *blockedreaders[256];
+    VMTask **blockedreaders;
     int readercount;
-    VMTask *blockedwriters[256];
+    int readercap;
+    VMTask **blockedwriters;
     int writercount;
+    int writercap;
 };
 
 struct VMMutex {
@@ -151,16 +167,18 @@ struct VMMutex {
     int islocked;
     VMTask *owner;
     void *lock;
-    VMTask *blockedtasks[256];
+    VMTask **blockedtasks;
     int blockedcount;
+    int blockedcap;
 };
 
 struct VMSemaphore {
     int refcount;
     int count;
     void *lock;
-    VMTask *blockedtasks[256];
+    VMTask **blockedtasks;
     int blockedcount;
+    int blockedcap;
 };
 
 typedef struct {
@@ -208,8 +226,9 @@ typedef struct {
 } VMContCapture;
 
 typedef struct {
-    FnProto *fns[MAXFNS];
+    FnProto **fns;
     int fncount;
+    int fncap;
 
     char **strpool;
     int strcount;
@@ -272,8 +291,9 @@ typedef struct {
     uint64_t static_rc_eliminated;
     void *gsched;
 
-    VMTimer timers[1024];
+    VMTimer *timers;
     int timercount;
+    int timercap;
     void *timerthread;
 
 #ifdef _WIN32
@@ -308,6 +328,69 @@ typedef struct {
     void *san_lock;
     VMMethodCacheEntry method_cache[VM_METHOD_CACHE_SIZE];
 } VM;
+
+static inline int VMGrowArray(void **ptr, int *cap, int needed, size_t elem_size, int init_cap) {
+    if (needed <= *cap) return 1;
+    int newcap = (*cap > 0) ? (*cap * 2) : init_cap;
+    while (newcap < needed) newcap *= 2;
+    void *p = realloc(*ptr, (size_t)newcap * elem_size);
+    if (!p) return 0;
+    memset((char *)p + (size_t)(*cap) * elem_size, 0, (size_t)(newcap - *cap) * elem_size);
+    *ptr = p;
+    *cap = newcap;
+    return 1;
+}
+
+static inline int VMEnsureFnCap(VM *vm, int needed) {
+    return vm && VMGrowArray((void **)&vm->fns, &vm->fncap, needed, sizeof(FnProto *), 256);
+}
+
+static inline int VMEnsureTimerCap(VM *vm) {
+    return vm && VMGrowArray((void **)&vm->timers, &vm->timercap, vm->timercount + 1, sizeof(VMTimer), 64);
+}
+
+static inline int TaskEnsureTryHandlerCap(VMTask *t) {
+    return t && VMGrowArray((void **)&t->tryhandlers, &t->tryhandlercap, t->tryhandlercount + 1, sizeof(VMTryHandler), 16);
+}
+
+static inline int TaskEnsureSelectOpCap(VMTask *t) {
+    return t && VMGrowArray((void **)&t->select_ops, &t->select_op_cap, t->select_op_count + 1, sizeof(VMSelectOp), 8);
+}
+
+static inline int TaskEnsureEffectHandlerCap(VMTask *t) {
+    if (!t) return 0;
+    if (t->effect_handler_count < t->effect_handler_cap) return 1;
+    int newcap = (t->effect_handler_cap > 0) ? (t->effect_handler_cap * 2) : 16;
+    AKSValue *hp = (AKSValue *)realloc(t->effect_handlers, (size_t)newcap * sizeof(AKSValue));
+    int *fp = (int *)realloc(t->effect_handler_frames, (size_t)newcap * sizeof(int));
+    if (!hp || !fp) {
+        if (hp) t->effect_handlers = hp;
+        if (fp) t->effect_handler_frames = fp;
+        return 0;
+    }
+    memset(hp + t->effect_handler_cap, 0, (size_t)(newcap - t->effect_handler_cap) * sizeof(AKSValue));
+    memset(fp + t->effect_handler_cap, 0, (size_t)(newcap - t->effect_handler_cap) * sizeof(int));
+    t->effect_handlers = hp;
+    t->effect_handler_frames = fp;
+    t->effect_handler_cap = newcap;
+    return 1;
+}
+
+static inline int TaskEnsureContCap(VMTask *t) {
+    return t && VMGrowArray((void **)&t->cont_stack, &t->cont_cap, t->cont_depth + 1, sizeof(VMContFrame), 16);
+}
+
+static inline int ChanEnsureReaderCap(VMChannel *c) {
+    return c && VMGrowArray((void **)&c->blockedreaders, &c->readercap, c->readercount + 1, sizeof(VMTask *), 16);
+}
+
+static inline int ChanEnsureWriterCap(VMChannel *c) {
+    return c && VMGrowArray((void **)&c->blockedwriters, &c->writercap, c->writercount + 1, sizeof(VMTask *), 16);
+}
+
+static inline int VMTaskListEnsureCap(VMTask ***arr, int count, int *cap) {
+    return VMGrowArray((void **)arr, cap, count + 1, sizeof(VMTask *), 16);
+}
 
 typedef enum {
     regophalt = 0,

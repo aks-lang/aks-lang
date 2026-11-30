@@ -164,7 +164,10 @@ static int test_lsp(void) {
     si.hStdInput = hChildStd_IN_Rd;
     si.dwFlags |= STARTF_USESTDHANDLES;
 
-    char cmdLine[] = ".\\aksls.exe";
+    char cmdLine[256];
+    DWORD ls_attr = GetFileAttributesA("build\\aksls.exe");
+    snprintf(cmdLine, sizeof(cmdLine), "%s",
+             (ls_attr != INVALID_FILE_ATTRIBUTES) ? "build\\aksls.exe" : ".\\aksls.exe");
     if (!CreateProcessA(NULL, cmdLine, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         printf("FAIL: Failed to spawn aksls.exe\n");
         return 1;
@@ -197,6 +200,7 @@ static int test_lsp(void) {
         dup2(out_pipe[1], STDOUT_FILENO);
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
+        execl("./build/aksls", "./build/aksls", (char *)NULL);
         execl("./aksls", "./aksls", (char *)NULL);
         _exit(127);
     }
@@ -286,7 +290,10 @@ static int test_dap(void) {
     ZeroMemory(&pi, sizeof(PROCESS_INFORMATION));
     ZeroMemory(&si, sizeof(STARTUPINFOA));
     si.cb = sizeof(STARTUPINFOA);
-    char cmdLine[] = ".\\aks.exe dap tests/debugTarget.aks 4711";
+    char cmdLine[256];
+    DWORD aks_attr = GetFileAttributesA("build\\aks.exe");
+    snprintf(cmdLine, sizeof(cmdLine), "%s dap tests/debugTarget.aks 4711",
+             (aks_attr != INVALID_FILE_ATTRIBUTES) ? "build\\aks.exe" : ".\\aks.exe");
     if (!CreateProcessA(NULL, cmdLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         printf("FAIL: Failed to spawn aks.exe dap\n");
         return 1;
@@ -296,6 +303,7 @@ static int test_dap(void) {
 #else
     pid_t pid = fork();
     if (pid == 0) {
+        execl("./build/aks", "./build/aks", "dap", "tests/debugTarget.aks", "4711", (char *)NULL);
         execl("./aks", "./aks", "dap", "tests/debugTarget.aks", "4711", (char *)NULL);
         _exit(127);
     }

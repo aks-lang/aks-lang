@@ -16,10 +16,12 @@
 const char *gProgramName = "aks_static_tests";
 
 #include "compiler.h"
+#include "aksmir.h"
 #include "ast.h"
 #include "typer.h"
 #include "staticcodegen.h"
 #include "wasmcodegen.h"
+#include "nostdcodegen.h"
 #include "bench.h"
 #include "parser.h"
 #include "value.h"
@@ -403,6 +405,314 @@ static void test_bench_nanosecond_profiler(void) {
          res.total_time_ms >= 0.0 && res.ops_per_sec > 0.0);
 }
 
+// Test 23 & 24: aksmir SSA mem2reg, strength reduction, const folding, DCE, and verification
+static void test_aksmir_pipeline(void) {
+    /* fn compute() -> int { let x = 20 + 22; return x * 1; } */
+    Node *c20 = NodeNew(NINT, 1); c20->ival = 20;
+    Node *c22 = NodeNew(NINT, 1); c22->ival = 22;
+    Node *add = NodeNew(NBINOP, 1); add->binop.op = strdup("+"); add->binop.left = c20; add->binop.right = c22;
+
+    Node *decl = NodeNew(NVARDECL, 1); decl->decl.name = strdup("x"); decl->decl.tname = strdup("int"); decl->decl.init = add;
+    Node *id = NodeNew(NIDENT, 2); id->sval = strdup("x");
+    Node *c1 = NodeNew(NINT, 2); c1->ival = 1;
+    Node *mul = NodeNew(NBINOP, 2); mul->binop.op = strdup("*"); mul->binop.left = id; mul->binop.right = c1;
+    Node *ret = NodeNew(NRETURN, 2); ret->single.expr = mul;
+
+    Node *blk = NodeNew(NBLOCK, 1);
+    blk->block.stmts = malloc(2 * sizeof(Node*));
+    blk->block.stmts[0] = decl;
+    blk->block.stmts[1] = ret;
+    blk->block.count = 2;
+
+    Node *fn = NodeNew(NFNDECL, 1);
+    fn->fn.name = strdup("compute");
+    fn->fn.ret = strdup("int");
+    fn->fn.pc = 0;
+    fn->fn.body = blk;
+
+    Node *prog = NodeNew(NPROGRAM, 1);
+    prog->block.stmts = malloc(sizeof(Node*));
+    prog->block.stmts[0] = fn;
+    prog->block.count = 1;
+
+    MIRModule *mir = MIRLowerProgram(prog, NULL);
+    MIRPromoteMemToReg(mir);
+    MIRStrengthReduce(mir);
+    MIRConstFoldAndDCE(mir);
+    int verified = MIRVerify(mir, stderr);
+
+    int folded_42 = 0, loads_left = 0;
+    if (mir && mir->func_count == 1 && mir->funcs[0].block_count == 1) {
+        const MIRBlock *bb = &mir->funcs[0].blocks[0];
+        for (int i = 0; i < bb->inst_count; i++) {
+            if (bb->insts[i].op == MIR_LOAD) loads_left++;
+            if (bb->insts[i].op == MIR_CONST_INT && bb->insts[i].ival == 42) folded_42 = 1;
+        }
+    }
+    MIRFreeModule(mir);
+    NodeFree(prog);
+    test("aksmir mem2reg + strength reduce + DCE: eliminates loads and folds to 42",
+         folded_42 && loads_left == 0);
+    test("aksmir MIRVerify: lowered SSA CFG passes verification", verified == 1);
+
+    /* Diamond if/else CFG -> MIRInsertPhis */
+    Node *dcond = NodeNew(NBOOL, 1); dcond->ival = 1;
+    Node *dzero = NodeNew(NINT, 1); dzero->ival = 0;
+    Node *ddecl = NodeNew(NVARDECL, 1); ddecl->decl.name = strdup("r"); ddecl->decl.tname = strdup("int"); ddecl->decl.init = dzero;
+    Node *tid = NodeNew(NIDENT, 2); tid->sval = strdup("r");
+    Node *tval = NodeNew(NINT, 2); tval->ival = 10;
+    Node *tas = NodeNew(NASSIGN, 2); tas->assign.target = tid; tas->assign.value = tval;
+    Node *fid = NodeNew(NIDENT, 3); fid->sval = strdup("r");
+    Node *fval = NodeNew(NINT, 3); fval->ival = 20;
+    Node *fas = NodeNew(NASSIGN, 3); fas->assign.target = fid; fas->assign.value = fval;
+    Node *dif = NodeNew(NIF, 2); dif->ifn.cond = dcond; dif->ifn.then = tas; dif->ifn.els = fas;
+    Node *rid = NodeNew(NIDENT, 4); rid->sval = strdup("r");
+    Node *dret = NodeNew(NRETURN, 4); dret->single.expr = rid;
+    Node *dblk = NodeNew(NBLOCK, 1);
+    dblk->block.stmts = malloc(3 * sizeof(Node*));
+    dblk->block.stmts[0] = ddecl; dblk->block.stmts[1] = dif; dblk->block.stmts[2] = dret;
+    dblk->block.count = 3;
+    Node *dfn = NodeNew(NFNDECL, 1); dfn->fn.name = strdup("diamond"); dfn->fn.ret = strdup("int"); dfn->fn.pc = 0; dfn->fn.body = dblk;
+    Node *dprog = NodeNew(NPROGRAM, 1);
+    dprog->block.stmts = malloc(sizeof(Node*)); dprog->block.stmts[0] = dfn; dprog->block.count = 1;
+    MIRModule *dmir = MIRLowerProgram(dprog, NULL);
+    MIRInsertPhis(dmir);
+    int phi_count = 0;
+    if (dmir && dmir->func_count == 1) {
+        for (int b = 0; b < dmir->funcs[0].block_count; b++) {
+            for (int i = 0; i < dmir->funcs[0].blocks[b].inst_count; i++) {
+                if (dmir->funcs[0].blocks[b].insts[i].op == MIR_PHI) phi_count++;
+            }
+        }
+    }
+    int dver = MIRVerify(dmir, stderr);
+    MIRFreeModule(dmir);
+    test("aksmir MIRInsertPhis: inserts SSA phi node at if/else join block", phi_count >= 1 && dver == 1);
+
+    extern int EmitMlirModule(Compiler *c, Node *ast, const char *outpath, const char *preferred_dialect);
+    int mlir_ok = EmitMlirModule(NULL, dprog, "test_phi_out.mlir", "func,arith,cf");
+    int has_bb_arg = 0;
+    FILE *mf = fopen("test_phi_out.mlir", "r");
+    if (mf) {
+        char mbuf[512];
+        while (fgets(mbuf, sizeof(mbuf), mf)) {
+            if (strstr(mbuf, "^bb") && strstr(mbuf, ": i64)")) has_bb_arg = 1;
+        }
+        fclose(mf);
+        remove("test_phi_out.mlir");
+    }
+    NodeFree(dprog);
+    test("mlircodegen: lowers MIR_PHI to MLIR block arguments", mlir_ok && has_bb_arg);
+
+    /* While-loop CFG -> MIRComputeIdoms + MIRInsertPhis + MIRVectorizeLoops */
+    Node *wi_zero = NodeNew(NINT, 1); wi_zero->ival = 0;
+    Node *wi_decl = NodeNew(NVARDECL, 1); wi_decl->decl.name = strdup("i"); wi_decl->decl.tname = strdup("int"); wi_decl->decl.init = wi_zero;
+    Node *wi_id1 = NodeNew(NIDENT, 2); wi_id1->sval = strdup("i");
+    Node *wi_ten = NodeNew(NINT, 2); wi_ten->ival = 10;
+    Node *wi_cmp = NodeNew(NBINOP, 2); wi_cmp->binop.op = strdup("<"); wi_cmp->binop.left = wi_id1; wi_cmp->binop.right = wi_ten;
+    Node *wi_id2 = NodeNew(NIDENT, 3); wi_id2->sval = strdup("i");
+    Node *wi_id3 = NodeNew(NIDENT, 3); wi_id3->sval = strdup("i");
+    Node *wi_one = NodeNew(NINT, 3); wi_one->ival = 1;
+    Node *wi_add = NodeNew(NBINOP, 3); wi_add->binop.op = strdup("+"); wi_add->binop.left = wi_id3; wi_add->binop.right = wi_one;
+    Node *wi_as  = NodeNew(NASSIGN, 3); wi_as->assign.target = wi_id2; wi_as->assign.value = wi_add;
+    Node *wi_lp  = NodeNew(NWHILE, 2); wi_lp->whilen.cond = wi_cmp; wi_lp->whilen.body = wi_as;
+    Node *wi_id4 = NodeNew(NIDENT, 4); wi_id4->sval = strdup("i");
+    Node *wi_ret = NodeNew(NRETURN, 4); wi_ret->single.expr = wi_id4;
+    Node *wi_blk = NodeNew(NBLOCK, 1);
+    wi_blk->block.stmts = malloc(3 * sizeof(Node*));
+    wi_blk->block.stmts[0] = wi_decl; wi_blk->block.stmts[1] = wi_lp; wi_blk->block.stmts[2] = wi_ret;
+    wi_blk->block.count = 3;
+    Node *wi_fn = NodeNew(NFNDECL, 1); wi_fn->fn.name = strdup("loop_sum"); wi_fn->fn.ret = strdup("int"); wi_fn->fn.pc = 0; wi_fn->fn.body = wi_blk;
+    Node *wi_prog = NodeNew(NPROGRAM, 1);
+    wi_prog->block.stmts = malloc(sizeof(Node*)); wi_prog->block.stmts[0] = wi_fn; wi_prog->block.count = 1;
+
+    MIRModule *wmir = MIRLowerProgram(wi_prog, NULL);
+    MIRInsertPhis(wmir);
+    MIRLoopInvariantHoist(wmir);
+    MIRVectorizeLoops(wmir);
+    int idoms[16];
+    int idom_ok = (wmir && wmir->func_count == 1 && wmir->funcs[0].block_count <= 16)
+                      ? MIRComputeIdoms(&wmir->funcs[0], idoms)
+                      : 0;
+    int loop_simd = (wmir && wmir->func_count == 1) ? wmir->funcs[0].is_simd : 0;
+    int wver = MIRVerify(wmir, stderr);
+    MIRFreeModule(wmir);
+    NodeFree(wi_prog);
+    test("aksmir MIRComputeIdoms + LICM + MIRVectorizeLoops: hoists invariants and marks SIMD",
+         idom_ok && loop_simd == 1 && wver == 1 && idoms[0] == 0);
+
+    /* GVN test: fn gvn(a: int, b: int) -> int { return (a + b) * (b + a); } */
+    Node *ga1 = NodeNew(NIDENT, 1); ga1->sval = strdup("a");
+    Node *gb1 = NodeNew(NIDENT, 1); gb1->sval = strdup("b");
+    Node *gadd1 = NodeNew(NBINOP, 1); gadd1->binop.op = strdup("+"); gadd1->binop.left = ga1; gadd1->binop.right = gb1;
+    Node *gb2 = NodeNew(NIDENT, 1); gb2->sval = strdup("b");
+    Node *ga2 = NodeNew(NIDENT, 1); ga2->sval = strdup("a");
+    Node *gadd2 = NodeNew(NBINOP, 1); gadd2->binop.op = strdup("+"); gadd2->binop.left = gb2; gadd2->binop.right = ga2;
+    Node *gmul = NodeNew(NBINOP, 1); gmul->binop.op = strdup("*"); gmul->binop.left = gadd1; gmul->binop.right = gadd2;
+    Node *gret = NodeNew(NRETURN, 1); gret->single.expr = gmul;
+    Node *gfn = NodeNew(NFNDECL, 1);
+    gfn->fn.name = strdup("gvn"); gfn->fn.ret = strdup("int"); gfn->fn.pc = 2;
+    gfn->fn.pnames = malloc(2 * sizeof(char*)); gfn->fn.pnames[0] = strdup("a"); gfn->fn.pnames[1] = strdup("b");
+    gfn->fn.ptypes = malloc(2 * sizeof(char*)); gfn->fn.ptypes[0] = strdup("int"); gfn->fn.ptypes[1] = strdup("int");
+    gfn->fn.body = gret;
+    Node *gprog = NodeNew(NPROGRAM, 1);
+    gprog->block.stmts = malloc(sizeof(Node*)); gprog->block.stmts[0] = gfn; gprog->block.count = 1;
+    MIRModule *gmir = MIRLowerProgram(gprog, NULL);
+    MIRPromoteMemToReg(gmir);
+    MIRGvn(gmir);
+    int add_cnt = 0;
+    if (gmir && gmir->func_count == 1 && gmir->funcs[0].block_count == 1) {
+        const MIRBlock *gbb = &gmir->funcs[0].blocks[0];
+        for (int i = 0; i < gbb->inst_count; i++) {
+            if (gbb->insts[i].op == MIR_ADD) add_cnt++;
+        }
+    }
+    int gver = MIRVerify(gmir, stderr);
+    MIRFreeModule(gmir);
+    NodeFree(gprog);
+    test("aksmir MIRGvn: deduplicates commutative (a+b) and (b+a) to single MIR_ADD", add_cnt == 1 && gver == 1);
+
+    /* Inline leaf function test: fn sq(x: int) -> int { return x * x; } fn main_i() -> int { return sq(7); } */
+    Node *sq_x1 = NodeNew(NIDENT, 1); sq_x1->sval = strdup("x");
+    Node *sq_x2 = NodeNew(NIDENT, 1); sq_x2->sval = strdup("x");
+    Node *sq_mul = NodeNew(NBINOP, 1); sq_mul->binop.op = strdup("*"); sq_mul->binop.left = sq_x1; sq_mul->binop.right = sq_x2;
+    Node *sq_ret = NodeNew(NRETURN, 1); sq_ret->single.expr = sq_mul;
+    Node *sq_fn = NodeNew(NFNDECL, 1);
+    sq_fn->fn.name = strdup("sq"); sq_fn->fn.ret = strdup("int"); sq_fn->fn.pc = 1;
+    sq_fn->fn.pnames = malloc(sizeof(char*)); sq_fn->fn.pnames[0] = strdup("x");
+    sq_fn->fn.ptypes = malloc(sizeof(char*)); sq_fn->fn.ptypes[0] = strdup("int");
+    sq_fn->fn.body = sq_ret;
+
+    Node *ci7 = NodeNew(NINT, 2); ci7->ival = 7;
+    Node *callee = NodeNew(NIDENT, 2); callee->sval = strdup("sq");
+    Node *calln = NodeNew(NCALL, 2); calln->call.callee = callee; calln->call.argc = 1;
+    calln->call.args = malloc(sizeof(Node*)); calln->call.args[0] = ci7;
+    Node *mret = NodeNew(NRETURN, 2); mret->single.expr = calln;
+    Node *mfn = NodeNew(NFNDECL, 2);
+    mfn->fn.name = strdup("caller_fn"); mfn->fn.ret = strdup("int"); mfn->fn.pc = 0; mfn->fn.body = mret;
+
+    Node *iprog = NodeNew(NPROGRAM, 1);
+    iprog->block.stmts = malloc(2 * sizeof(Node*)); iprog->block.stmts[0] = sq_fn; iprog->block.stmts[1] = mfn; iprog->block.count = 2;
+    MIRModule *imir = MIRLowerProgram(iprog, NULL);
+    MIRInlineSmallLeafFuncs(imir);
+    MIRConstFoldAndDCE(imir);
+    int calls_left = 0, folded_49 = 0;
+    if (imir && imir->func_count == 2 && imir->funcs[1].block_count == 1) {
+        const MIRBlock *ibb = &imir->funcs[1].blocks[0];
+        for (int i = 0; i < ibb->inst_count; i++) {
+            if (ibb->insts[i].op == MIR_CALL) calls_left++;
+            if (ibb->insts[i].op == MIR_CONST_INT && ibb->insts[i].ival == 49) folded_49 = 1;
+        }
+    }
+    int iver = MIRVerify(imir, stderr);
+    MIRFreeModule(imir);
+    NodeFree(iprog);
+    test("aksmir MIRInlineSmallLeafFuncs: inlines sq(7) and folds to 49", calls_left == 0 && folded_49 == 1 && iver == 1);
+}
+
+static int file_contains(const char *path, const char *needle) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[1024];
+    int found = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        if (strstr(buf, needle)) { found = 1; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static void test_stype_unification(void) {
+    Compiler *c = make_compiler();
+    SType *ti = StypeResolve(c, "int");
+    SType *tf = StypeResolve(c, "float");
+    SType *tu = StypeResolve(c, "int|string");
+    SType *to = StypeResolve(c, "Option<int>");
+    SType *tr = StypeResolve(c, "Result<int, string>");
+    int compat_ok = StypeIsCompatible(c, tf, tf) &&
+                    StypeIsCompatible(c, tu, ti) &&
+                    !StypeIsCompatible(c, tf, ti) &&
+                    !StypeIsCompatible(c, ti, tf) &&
+                    to && to->kind == STYPE_OPTION && to->inner && to->inner->kind == STYPE_INT &&
+                    tr && tr->kind == STYPE_RESULT && tr->inner && tr->inner->kind == STYPE_INT;
+
+    int eh = 0;
+    Node *prog = Parse("fn add_nums(a: int, b: float) -> float { let s: int | string = a; return b; }\n", &eh);
+    NodeFlowTypeCheck(c, prog);
+    int flow_ok = (!eh && c->haderror == 0);
+
+    int eeh = 0;
+    Node *expr = ParseExpr("1 + 2.5", &eeh);
+    SType *ei = CompInferExprSType(c, expr);
+    int expr_ok = (!eeh && ei && ei->kind == STYPE_FLOAT && expr->stype == ei);
+
+    NodeFree(expr);
+    NodeFree(prog);
+    CompFree(c);
+    test("SType unification: resolves compounds, checks compatibility, populates Node->stype",
+         compat_ok && flow_ok && expr_ok);
+}
+
+static void test_static_mir_codegen(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn sum_loop(n: int) -> int { let mut acc = 0; let mut i = 0; "
+        "while (i < n) { acc = acc + i; i = i + 1; } return acc; }\n",
+        &eh);
+    Compiler *c = make_compiler();
+    const char *outpath = "build/test_static_mir.ll";
+    int ok = (!eh && prog) ? StaticCodeGenEmit(c, prog, outpath) : 0;
+    int has_mir = file_contains(outpath, "; aksmir-lowered function");
+    int has_fn = file_contains(outpath, "sum_loop");
+    int has_ret = file_contains(outpath, "ret i64");
+    remove(outpath);
+    NodeFree(prog);
+    CompFree(c);
+    test("staticcodegen.c MIR lowering: emits LLVM SSA CFG from aksmir",
+         ok && has_mir && has_fn && has_ret);
+}
+
+static void test_nostd_mir_codegen(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn fib_iter(n: int) -> int { let mut a = 0; let mut b = 1; let mut i = 0; "
+        "while (i < n) { let t = a + b; a = b; b = t; i = i + 1; } return a; }\n",
+        &eh);
+    Compiler *c = make_compiler();
+    const char *outpath = "build/test_nostd_mir.c";
+    int ok = (!eh && prog) ? EmitNoStdCModule(c, prog, outpath) : 0;
+    int has_mir = file_contains(outpath, "/* aksmir-lowered function */");
+    int has_cfg = file_contains(outpath, "goto bb");
+    remove(outpath);
+    NodeFree(prog);
+    CompFree(c);
+    test("nostdcodegen.c MIR lowering: emits freestanding C99 CFG from aksmir",
+         ok && has_mir && has_cfg);
+}
+
+static void test_aot_mir_codegen(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn helper_sq(x: int) -> int { return x * x; }\n"
+        "fn main_sum(n: int) -> int { let mut s = 0; let mut i = 0; "
+        "while (i < n) { s = s + helper_sq(i); i = i + 1; } return s; }\n"
+        "print(main_sum(5));\n",
+        &eh);
+    Compiler *c = make_compiler();
+    int cok = (!eh && prog) ? CompCompile(c, prog) : 0;
+    int has_mir_mod = (c && c->mir_mod != NULL);
+    const char *outpath = "build/test_aot_mir.c";
+    int aok = cok ? CompAot(c, outpath) : 0;
+    int has_mir = file_contains(outpath, "aot_mir_");
+    int has_loop_cfg = file_contains(outpath, "bb1:");
+    remove(outpath);
+    remove("build/test_aot_mir.c.map");
+    NodeFree(prog);
+    CompFree(c);
+    test("aot.c MIR lowering: CompCompile -> CompAot emits unboxed aot_mir_ SSA C99 functions",
+         cok && aok && has_mir_mod && has_mir && has_loop_cfg);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -429,6 +739,11 @@ int main(void) {
     test_staticcodegen_header();
     test_wasm_codegen_wat();
     test_bench_nanosecond_profiler();
+    test_aksmir_pipeline();
+    test_stype_unification();
+    test_static_mir_codegen();
+    test_nostd_mir_codegen();
+    test_aot_mir_codegen();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

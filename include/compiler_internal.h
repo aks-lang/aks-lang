@@ -75,6 +75,7 @@ void  CompRunCTFE(Compiler *c, Node *expr, int line);
 void  CompASTSpecialize(Compiler *c, Node *program, Node *n);
 
 /* Expression type inference & compatibility (src/inferexpr.c) */
+SType *CompInferExprSType(Compiler *c, Node *expr);
 const char *CompInferExprType(Compiler *c, Node *expr);
 const char *CompCanonicalPrimitiveType(const char *t);
 int  CompIsNonPrimitiveType(const char *type);
@@ -84,6 +85,7 @@ void CompEmitRefCheck(Compiler *c, const char *typename, int line, Node *valnode
 const char *CompResolveType(Compiler *c, const char *typename);
 int  CompTypeNameMatches(const char *t1, const char *t2);
 int  CompTypesCompatible(Compiler *c, const char *expected, const char *actual);
+int  CompTypesCompatibleSType(Compiler *c, SType *expected, SType *actual);
 void CompAppendUnionDetails(char *buf, size_t bufsize, const char *expected);
 void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode);
 void CompGetNodeStr(Node *n, char *buf, size_t bufsize);
@@ -99,5 +101,21 @@ void CompResetBorrowState(void);
 
 /* Bytecode optimizer (src/bytecode_opt.c) */
 void CompOptBytecode(Chunk *ch);
+
+
+/* Shared compiler module helpers */
+void SubstituteTypes(char **typeptr, char **tparams, int tpc, char **targs, int tc);
+void CompileContractCheck(Compiler *c, Node *cond, const char *err_msg, int line);
+void VerifyFnContracts(Compiler *c, Node *n);
+void ChkEffects(Compiler *c, Node *n, const char *eff);
+void DesugArgEn(Compiler *c, Node *n);
+void EmitDestructureStore(Compiler *c, Node *target, int line);
+int ResolveDropFn(Compiler *c, const char *typename);
+void ChkStaticRecUrsion(Compiler *c, Node *node, const char *fnname, int incond);
+void TypeSubstitute(Node *n, char **tparams, char **targs, int tc);
+void EmitStructTraitMetadata(Compiler *c, int tmpslot, CompilerStruct *s, int line);
+void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *failcount);
+void EmitStructMetadata(Compiler *c, Node *n);
+int MatchPatternMatchesVariant(Node *pat, const char *variant);
 
 #endif

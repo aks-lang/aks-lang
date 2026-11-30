@@ -101,7 +101,13 @@ void TaskFree(VMTask *t) {
     ValFree(&t->stack[i]);
   }
   while (t->cont_depth > 0) {
-    int hd = t->cont_stack[--t->cont_depth].handler_depth;
+    VMContFrame *cf = &t->cont_stack[--t->cont_depth];
+    for (int s = 0; s < cf->saved_stack_len; s++) {
+      ValFree(&cf->saved_stack[s]);
+    }
+    free(cf->saved_stack);
+    free(cf->saved_frames);
+    int hd = cf->handler_depth;
     if (hd > t->effect_handler_count) {
       t->effect_handler_count = hd;
     }
@@ -113,6 +119,11 @@ void TaskFree(VMTask *t) {
   t->effect_handler_mask = 0;
   ValFree(&t->result);
   free(t->awaiters);
+  free(t->tryhandlers);
+  free(t->select_ops);
+  free(t->effect_handlers);
+  free(t->effect_handler_frames);
+  free(t->cont_stack);
   if (t->recordedtrace)
     free(t->recordedtrace);
   FreeStackArenaWithGuard(t->stackarena, t->stackarena_size ? t->stackarena_size : 65536);
@@ -149,18 +160,22 @@ void ChanFree(VMChannel *c) {
     ValFree(&c->buffer[(c->head + i) % c->capacity]);
   }
   free(c->buffer);
+  free(c->blockedreaders);
+  free(c->blockedwriters);
   MutexFreeNative(c->lock);
   free(c);
 }
 void MutexFree(VMMutex *m) {
   if (!m)
     return;
+  free(m->blockedtasks);
   MutexFreeNative(m->lock);
   free(m);
 }
 void SemFree(VMSemaphore *s) {
   if (!s)
     return;
+  free(s->blockedtasks);
   MutexFreeNative(s->lock);
   free(s);
 }

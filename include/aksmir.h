@@ -1,0 +1,151 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#ifndef AKSMIR_H
+#define AKSMIR_H
+
+#include "ast.h"
+#include <stdint.h>
+#include <stdio.h>
+
+typedef enum {
+    MIR_TY_VOID = 0,
+    MIR_TY_I1,
+    MIR_TY_I32,
+    MIR_TY_I64,
+    MIR_TY_F64,
+    MIR_TY_PTR,
+    MIR_TY_STR,
+    MIR_TY_STRUCT,
+    MIR_TY_ARRAY,
+    MIR_TY_VEC4F,
+    MIR_TY_ANY
+} MIRTypeKind;
+
+typedef struct MIRType {
+    MIRTypeKind kind;
+    const char *name;
+    struct MIRType *elem;
+    int vec_len;
+} MIRType;
+
+typedef enum {
+    MIR_NOP = 0,
+    MIR_CONST_INT,
+    MIR_CONST_FLOAT,
+    MIR_CONST_BOOL,
+    MIR_CONST_STR,
+    MIR_CONST_NULL,
+    MIR_ADD,
+    MIR_SUB,
+    MIR_MUL,
+    MIR_DIV,
+    MIR_MOD,
+    MIR_NEG,
+    MIR_NOT,
+    MIR_BITNOT,
+    MIR_SHL,
+    MIR_SHR,
+    MIR_AND,
+    MIR_OR,
+    MIR_XOR,
+    MIR_EQ,
+    MIR_NEQ,
+    MIR_LT,
+    MIR_GT,
+    MIR_LTE,
+    MIR_GTE,
+    MIR_LOG_AND,
+    MIR_LOG_OR,
+    MIR_ALLOCA,
+    MIR_LOAD,
+    MIR_STORE,
+    MIR_GEP_FIELD,
+    MIR_GEP_INDEX,
+    MIR_CALL,
+    MIR_CAST,
+    MIR_PHI,
+    MIR_BR,
+    MIR_CONDBR,
+    MIR_RET,
+    MIR_UNREACHABLE
+} MIROp;
+
+typedef struct {
+    MIROp op;
+    int dst;
+    MIRType ty;
+    int lhs;
+    int rhs;
+    int cond;
+    int64_t ival;
+    double fval;
+    char *sval;
+    int *args;
+    int argc;
+    int target_bb;
+    int else_bb;
+    int line;
+} MIRInst;
+
+typedef struct {
+    int id;
+    char label[64];
+    MIRInst *insts;
+    int inst_count;
+    int inst_cap;
+    int *preds;
+    int pred_count;
+    int *succs;
+    int succ_count;
+    int terminated;
+} MIRBlock;
+
+typedef struct {
+    char *name;
+    MIRType ty;
+    int alloca_val;
+    int is_param;
+} MIRLocal;
+
+typedef struct {
+    char *name;
+    MIRType ret_ty;
+    MIRLocal *locals;
+    int local_count;
+    int local_cap;
+    int param_count;
+    MIRBlock *blocks;
+    int block_count;
+    int block_cap;
+    int next_vreg;
+    int is_gpu;
+    int is_simd;
+    int unsupported_nodes;
+} MIRFunc;
+
+typedef struct {
+    MIRFunc *funcs;
+    int func_count;
+    int func_cap;
+    char **intern_strs;
+    int intern_count;
+    int intern_cap;
+} MIRModule;
+
+MIRModule *MIRLowerProgram(Node *prog, void *typer);
+void MIRInlineSmallLeafFuncs(MIRModule *m);
+void MIRPromoteMemToReg(MIRModule *m);
+void MIRInsertPhis(MIRModule *m);
+void MIRVectorizeLoops(MIRModule *m);
+void MIRLoopInvariantHoist(MIRModule *m);
+void MIRGvn(MIRModule *m);
+void MIRStrengthReduce(MIRModule *m);
+void MIRConstFoldAndDCE(MIRModule *m);
+void MIRRunStandardPasses(MIRModule *m);
+int  MIRComputeIdoms(const MIRFunc *fn, int *idom_out);
+int  MIRVerify(const MIRModule *m, FILE *err_out);
+void MIRDump(const MIRModule *m, FILE *out);
+void MIRFreeModule(MIRModule *m);
+const char *MIRTypeName(MIRTypeKind k);
+const char *MIROpName(MIROp op);
+
+#endif

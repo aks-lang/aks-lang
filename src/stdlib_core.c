@@ -1416,41 +1416,13 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     for (int i = 0; i < vm->strcount; i++) {
       AddStr(tmpc, vm->strpool[i]);
     }
-    for (int i = 1; i < vm->fncount; i++) {
-      FnProto *vmfn = vm->fns[i];
-      FnProto *newproto = calloc(1, sizeof(FnProto));
-      snprintf(newproto->name, sizeof(newproto->name), "%s", vmfn->name);
-      snprintf(newproto->file_name, sizeof(newproto->file_name), "%s", vmfn->file_name);
-      newproto->id = vmfn->id;
-      newproto->paramcount = vmfn->paramcount;
-      newproto->localcount = vmfn->localcount;
-      newproto->scopedepth = vmfn->scopedepth;
-      newproto->isasync = vmfn->isasync;
-      snprintf(newproto->rettype, sizeof(newproto->rettype), "%s", vmfn->rettype);
-      for (int p = 0; p < vmfn->paramcount; p++) {
-        snprintf(newproto->paramtypes[p], sizeof(newproto->paramtypes[p]), "%s", vmfn->paramtypes[p]);
-      }
-      newproto->chunk.count = vmfn->chunk.count;
-      newproto->chunk.cap = vmfn->chunk.cap;
-      if (vmfn->chunk.count > 0) {
-        newproto->chunk.code = malloc(vmfn->chunk.count);
-        memcpy(newproto->chunk.code, vmfn->chunk.code, vmfn->chunk.count);
-        newproto->chunk.lines = malloc(vmfn->chunk.count * sizeof(int));
-        memcpy(newproto->chunk.lines, vmfn->chunk.lines,
-               vmfn->chunk.count * sizeof(int));
-      }
-      if (i < tmpc->fncount && tmpc->fns[i]) {
-        free(tmpc->fns[i]->chunk.code);
-        free(tmpc->fns[i]->chunk.lines);
-        if (tmpc->fns[i]->chunk.globalcache)
-          free(tmpc->fns[i]->chunk.globalcache);
-        if (tmpc->fns[i]->chunk.loopcounters)
-          free(tmpc->fns[i]->chunk.loopcounters);
-        free(tmpc->fns[i]);
-      }
-      tmpc->fns[i] = newproto;
+    if (!CompCloneFns(tmpc, vm->fns, vm->fncount)) {
+      CompFree(tmpc);
+      ValFree(&arg);
+      PUSH(ValNull());
+      *stacktopptr = stacktop;
+      return 1;
     }
-    tmpc->fncount = vm->fncount;
     int compres = CompCompile(tmpc, prog);
     NodeFree(prog);
     if (!compres) {
@@ -1475,7 +1447,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     evalfn->chunk.lines = malloc(evalfn->chunk.count * sizeof(int));
     memcpy(evalfn->chunk.lines, tmpc->fns[0]->chunk.lines,
            evalfn->chunk.count * sizeof(int));
-    if (vm->fncount < MAXFNS) {
+    if (VMEnsureFnCap(vm, vm->fncount + 1)) {
       vm->fns[vm->fncount++] = evalfn;
     } else {
       fprintf(stderr, "VM error: Maximum function count reached in eval\n");
@@ -1770,7 +1742,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
         *stacktopptr = stacktop;
         return 1;
       } else {
-        if (c->writercount >= 256) {
+        if (!ChanEnsureWriterCap(c)) {
           MutexUnlockNative(c->lock);
           ValFree(&val);
           ValFree(&chanval);
@@ -1807,7 +1779,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       *stacktopptr = stacktop;
       return 1;
     } else {
-      if (c->writercount >= 256) {
+      if (!ChanEnsureWriterCap(c)) {
         MutexUnlockNative(c->lock);
         ValFree(&val);
         ValFree(&chanval);
@@ -1885,7 +1857,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
           *stacktopptr = stacktop;
           return 1;
         }
-        if (c->readercount >= 256) {
+        if (!ChanEnsureReaderCap(c)) {
           MutexUnlockNative(c->lock);
           ValFree(&chanval);
           fprintf(stderr, "Runtime error: channel reader queue overflow\n");
@@ -1927,7 +1899,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
         *stacktopptr = stacktop;
         return 1;
       }
-      if (c->readercount >= 256) {
+      if (!ChanEnsureReaderCap(c)) {
         MutexUnlockNative(c->lock);
         ValFree(&chanval);
         fprintf(stderr, "Runtime error: channel reader queue overflow\n");
@@ -2078,7 +2050,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       *stacktopptr = stacktop;
       return 1;
     } else {
-      if (m->blockedcount >= 256) {
+      if (!VMTaskListEnsureCap(&m->blockedtasks, m->blockedcount, &m->blockedcap)) {
         MutexUnlockNative(m->lock);
         ValFree(&mutval);
         fprintf(stderr, "Runtime error: mutex blocked queue overflow\n");
@@ -2175,7 +2147,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       *stacktopptr = stacktop;
       return 1;
     } else {
-      if (s->blockedcount >= 256) {
+      if (!VMTaskListEnsureCap(&s->blockedtasks, s->blockedcount, &s->blockedcap)) {
         MutexUnlockNative(s->lock);
         ValFree(&semval);
         fprintf(stderr, "Runtime error: semaphore blocked queue overflow\n");
@@ -2538,11 +2510,12 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       return -1;
     }
     VMTask *subtask = TaskNew(vm, vm->fns[fnid], 0);
-    for (int i = 0; i < task->effect_handler_count && i < 31; i++) {
-      subtask->effect_handlers[i] = ValCopy(task->effect_handlers[i]);
+    for (int i = 0; i < task->effect_handler_count; i++) {
+      if (TaskEnsureEffectHandlerCap(subtask)) {
+        subtask->effect_handlers[subtask->effect_handler_count++] = ValCopy(task->effect_handlers[i]);
+      }
     }
-    subtask->effect_handler_count = task->effect_handler_count;
-    if (subtask->effect_handler_count < 32) {
+    if (TaskEnsureEffectHandlerCap(subtask)) {
       subtask->effect_handlers[subtask->effect_handler_count++] = ValCopy(hmap);
     }
     while (subtask->state != 3 && subtask->state != 4) {
@@ -2614,10 +2587,11 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
 
     int hfnid = (ValKind(handler_fn) == VALFN) ? ValToFn(handler_fn) : 0;
     VMTask *htask = TaskNew(vm, vm->fns[hfnid], 0);
-    for (int k = 0; k < found_handler_depth && k < 32; k++) {
-      htask->effect_handlers[k] = ValCopy(task->effect_handlers[k]);
+    for (int k = 0; k < found_handler_depth; k++) {
+      if (TaskEnsureEffectHandlerCap(htask)) {
+        htask->effect_handlers[htask->effect_handler_count++] = ValCopy(task->effect_handlers[k]);
+      }
     }
-    htask->effect_handler_count = found_handler_depth;
 
     if (ValKind(argsval) == VALARR) {
       AKSArray *arr = ValToArr(argsval);

@@ -21,38 +21,39 @@ if [ -z "${CC:-}" ]; then
     fi
 fi
 
-$CC -O3 $ARCH_FLAGS -DNDEBUG tests/NativeBenchmarkProof.c -o tests/NativeBenchmarkProof -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/NativeBenchmarkProof.c -o tests/NativeBenchmarkProof -lm
-$CC -O3 $ARCH_FLAGS -DNDEBUG tests/NativePiProof.c -o tests/NativePiProof -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/NativePiProof.c -o tests/NativePiProof -lm
-$CC -O3 $ARCH_FLAGS -DNDEBUG tests/IndustryBenchmarksNative.c -o tests/IndustryBenchmarksNative -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/IndustryBenchmarksNative.c -o tests/IndustryBenchmarksNative -lm
+mkdir -p build/tests
+$CC -O3 $ARCH_FLAGS -DNDEBUG tests/NativeBenchmarkProof.c -o build/tests/NativeBenchmarkProof -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/NativeBenchmarkProof.c -o build/tests/NativeBenchmarkProof -lm
+$CC -O3 $ARCH_FLAGS -DNDEBUG tests/NativePiProof.c -o build/tests/NativePiProof -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/NativePiProof.c -o build/tests/NativePiProof -lm
+$CC -O3 $ARCH_FLAGS -DNDEBUG tests/IndustryBenchmarksNative.c -o build/tests/IndustryBenchmarksNative -lm 2>/dev/null || $CC -O3 -DNDEBUG tests/IndustryBenchmarksNative.c -o build/tests/IndustryBenchmarksNative -lm
 
 echo "Step 2: Executing compiled native baseline benchmarks..."
 echo ""
-./tests/NativeBenchmarkProof
+./build/tests/NativeBenchmarkProof
 
 echo ""
 echo "Step 3: Executing AKS runtime proof suite..."
 echo ""
-./aks run --jit tests/TestSpeedProof.aks
+./build/aks run --jit tests/TestSpeedProof.aks
 
 echo ""
 echo "Step 4: Executing native billion-value Pi benchmark..."
 echo ""
-./tests/NativePiProof
+./build/tests/NativePiProof
 
 echo ""
 echo "Step 5: Executing AKS billion-value Pi benchmark..."
 echo ""
-./aks run tests/TestPiProof.aks
+./build/aks run tests/TestPiProof.aks
 
 echo ""
 echo "Step 6: Executing industry standard native benchmarks..."
 echo ""
-./tests/IndustryBenchmarksNative
+./build/tests/IndustryBenchmarksNative
 
 echo ""
 echo "Step 7: Executing AKS industry standard benchmarks..."
 echo ""
-./aks run tests/IndustryBenchmarks.aks
+./build/aks run tests/IndustryBenchmarks.aks
 
 echo ""
 echo "Reproducible benchmark verification completed successfully."

@@ -366,7 +366,31 @@ int StypeEquals(SType *a, SType *b) {
     if (!a || !b) return 0;
     if (a->kind != b->kind) return 0;
     if (a->kind == STYPE_INT || a->kind == STYPE_FLOAT || a->kind == STYPE_BOOL ||
-        a->kind == STYPE_STR || a->kind == STYPE_VOID) return 1;
+        a->kind == STYPE_STR || a->kind == STYPE_VOID || a->kind == STYPE_NEVER) return 1;
+    if (a->kind == STYPE_ARRAY) {
+        if (a->array_len >= 0 && b->array_len >= 0 && a->array_len != b->array_len) return 0;
+        return StypeEquals(a->inner, b->inner);
+    }
+    if (a->kind == STYPE_REF || a->kind == STYPE_MUTREF || a->kind == STYPE_PTR || a->kind == STYPE_OPTION) {
+        return StypeEquals(a->inner, b->inner);
+    }
+    if (a->kind == STYPE_RESULT) {
+        return StypeEquals(a->inner, b->inner) && StypeEquals(a->inner2, b->inner2);
+    }
+    if (a->kind == STYPE_TUPLE) {
+        if (a->param_count != b->param_count) return 0;
+        for (int i = 0; i < a->param_count; i++) {
+            if (!StypeEquals(a->params[i], b->params[i])) return 0;
+        }
+        return 1;
+    }
+    if (a->kind == STYPE_FN) {
+        if (a->param_count != b->param_count) return 0;
+        for (int i = 0; i < a->param_count; i++) {
+            if (!StypeEquals(a->params[i], b->params[i])) return 0;
+        }
+        return StypeEquals(a->ret, b->ret);
+    }
     if (strcmp(a->name, b->name) != 0) return 0;
     return 1;
 }
@@ -381,7 +405,7 @@ const char *StypeName(SType *t, char *buf, int buflen) {
         case STYPE_NEVER: strncpy(buf, "!", buflen-1); break;
         case STYPE_STR:   strncpy(buf, "str", buflen-1); break;
         case STYPE_TRAIT: snprintf(buf, buflen, "dyn %s", t->name[0] ? t->name : "Trait"); return buf;
-        case STYPE_UNKNOWN: strncpy(buf, "unknown", buflen-1); break;
+        case STYPE_UNKNOWN: strncpy(buf, t->name[0] ? t->name : "unknown", buflen-1); break;
         default: strncpy(buf, t->name[0] ? t->name : "?", buflen-1); break;
     }
     buf[buflen-1] = '\0';
@@ -595,19 +619,27 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
     clean[cidx] = '\0';
     if (clean[0] == '\0') return StypeInternGet(c, STYPE_UNKNOWN, "");
 
-    /* Strip effect annotations like !IO */
+    /* Strip effect annotations like !IO and refinement predicates like {x: x > 0} */
     char *bang = strchr(clean, '!');
     if (bang && bang != clean) *bang = '\0';
+    char *brace = strchr(clean, '{');
+    if (brace && brace != clean) *brace = '\0';
 
     if (is_dyn_kw && clean[3] != '\0') {
         return StypeInternGet(c, STYPE_TRAIT, clean + 3);
     }
-    if (strcmp(clean, "any") == 0 || strcmp(clean, "unknown") == 0)
+    if (strncmp(clean, "dyn", 3) == 0 && clean[3] >= 'A' && clean[3] <= 'Z') {
+        return StypeInternGet(c, STYPE_TRAIT, clean + 3);
+    }
+    if (strcmp(clean, "any") == 0 || strcmp(clean, "unknown") == 0 || strcmp(clean, "?") == 0)
         return StypeInternGet(c, STYPE_UNKNOWN, "any");
+    if (strcmp(clean, "null") == 0)
+        return StypeInternGet(c, STYPE_UNKNOWN, "null");
     if (strcmp(clean, "int") == 0 || strcmp(clean, "i64") == 0 || strcmp(clean, "i32") == 0 ||
         strcmp(clean, "i16") == 0 || strcmp(clean, "i8") == 0 || strcmp(clean, "isize") == 0 ||
         strcmp(clean, "u64") == 0 || strcmp(clean, "u32") == 0 || strcmp(clean, "u16") == 0 ||
-        strcmp(clean, "u8") == 0 || strcmp(clean, "usize") == 0)
+        strcmp(clean, "u8") == 0 || strcmp(clean, "usize") == 0 ||
+        strcmp(clean, "long") == 0 || strcmp(clean, "uint") == 0 || strcmp(clean, "ulong") == 0)
         return StypeInternGet(c, STYPE_INT, clean);
     if (strcmp(clean, "float") == 0 || strcmp(clean, "double") == 0 || strcmp(clean, "f64") == 0 || strcmp(clean, "f32") == 0)
         return StypeInternGet(c, STYPE_FLOAT, clean);
@@ -617,6 +649,14 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
         return StypeInternGet(c, STYPE_STR, "str");
     if (strcmp(clean, "void") == 0)
         return StypeInternGet(c, STYPE_VOID, "void");
+    if (strcmp(clean, "array") == 0)
+        return StypeMakeArray(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), -1);
+    if (strcmp(clean, "Option") == 0)
+        return StypeMakeOption(c, StypeInternGet(c, STYPE_UNKNOWN, "any"));
+    if (strcmp(clean, "Result") == 0)
+        return StypeMakeResult(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), StypeInternGet(c, STYPE_UNKNOWN, "any"));
+    if (strcmp(clean, "fn") == 0)
+        return StypeMakeFn(c, NULL, 0, StypeInternGet(c, STYPE_UNKNOWN, "any"));
     if (clean[0] == '!' && clean[1] == '\0') return StypeInternGet(c, STYPE_NEVER, "!");
 
     /* Pointer types *T, *mut T, *const T and reference types &T, &mut T (use tp to preserve spaces before type name) */
@@ -789,8 +829,211 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
         strncmp(clean, "f64x", 4) == 0 || strncmp(clean, "i64x", 4) == 0) {
         return StypeInternGet(c, STYPE_SIMD, clean);
     }
-    /* Generic parameter  -  leave as STYPE_GENERIC for monomorphization */
+    /* Generic parameter / union / unresolved symbol */
+    if (clean[0] == '$') return StypeInternGet(c, STYPE_GENERIC, clean);
+    if (strchr(clean, '|') || strchr(clean, '&')) {
+        return StypeInternGet(c, STYPE_UNKNOWN, clean);
+    }
     return StypeInternGet(c, STYPE_GENERIC, clean);
+}
+
+static int StypeHasUnionBar(const SType *t) {
+    return (t && t->name[0] && strchr(t->name, '|') != NULL);
+}
+
+static int StypeSplitTopChar(const char *s, char sep, char out[16][128]) {
+    if (!s || !*s) return 0;
+    int depth = 0, count = 0;
+    const char *start = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '<' || *p == '(' || *p == '{') depth++;
+        else if (*p == '>' || *p == ')' || *p == '}') depth--;
+        else if (*p == sep && depth == 0) {
+            int len = (int)(p - start);
+            if (len > 127) len = 127;
+            if (count < 16 && len > 0) {
+                memcpy(out[count], start, (size_t)len);
+                out[count][len] = '\0';
+                count++;
+            }
+            start = p + 1;
+        }
+    }
+    int len = (int)strlen(start);
+    if (len > 127) len = 127;
+    if (count < 16 && len > 0) {
+        memcpy(out[count], start, (size_t)len);
+        out[count][len] = '\0';
+        count++;
+    }
+    return count;
+}
+
+SType *StypeResolve(Compiler *c, const char *tname) {
+    return TyperResolveName(c, tname);
+}
+
+static int TyperCheckTraitImpl(Compiler *c, const char *struct_name, const char *trait_name);
+
+int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
+    if (!expected || !actual) return 1;
+    if (expected->kind == STYPE_NEVER || actual->kind == STYPE_NEVER) return 1;
+    if (expected->kind == STYPE_UNKNOWN && !strchr(expected->name, '|') && !strchr(expected->name, '&')) {
+        if (strcmp(expected->name, "null") == 0) {
+            return (actual->kind == STYPE_UNKNOWN && (strcmp(actual->name, "null") == 0 || strcmp(actual->name, "any") == 0 || actual->name[0] == '\0'));
+        }
+        return 1; /* any / unknown */
+    }
+    if (actual->kind == STYPE_UNKNOWN && !strchr(actual->name, '|') && !strchr(actual->name, '&')) {
+        return 1; /* any / null literal assignable in gradual mode */
+    }
+    if ((expected->kind == STYPE_GENERIC && expected->name[0] == '$') ||
+        (actual->kind == STYPE_GENERIC && actual->name[0] == '$')) {
+        return 1;
+    }
+
+    /* Union/intersection represented via compound SType name */
+    if (StypeHasUnionBar(expected)) {
+        char parts[16][128];
+        int pc = StypeSplitTopChar(expected->name, '|', parts);
+        for (int i = 0; i < pc; i++) {
+            SType *pt = TyperResolveName(c, parts[i]);
+            if (StypeIsCompatible(c, pt, actual)) return 1;
+        }
+        return 0;
+    }
+    if (StypeHasUnionBar(actual)) {
+        char parts[16][128];
+        int pc = StypeSplitTopChar(actual->name, '|', parts);
+        if (pc == 0) return 0;
+        for (int i = 0; i < pc; i++) {
+            SType *pt = TyperResolveName(c, parts[i]);
+            if (!StypeIsCompatible(c, expected, pt)) return 0;
+        }
+        return 1;
+    }
+    if (expected->name[0] && strchr(expected->name, '&')) {
+        char parts[16][128];
+        int pc = StypeSplitTopChar(expected->name, '&', parts);
+        for (int i = 0; i < pc; i++) {
+            SType *pt = TyperResolveName(c, parts[i]);
+            if (!StypeIsCompatible(c, pt, actual)) return 0;
+        }
+        return pc > 0;
+    }
+    if (actual->name[0] && strchr(actual->name, '&')) {
+        char parts[16][128];
+        int pc = StypeSplitTopChar(actual->name, '&', parts);
+        for (int i = 0; i < pc; i++) {
+            SType *pt = TyperResolveName(c, parts[i]);
+            if (StypeIsCompatible(c, expected, pt)) return 1;
+        }
+        return 0;
+    }
+
+    if (StypeEquals(expected, actual)) return 1;
+
+    if (expected->kind == STYPE_ARRAY && actual->kind == STYPE_ARRAY) {
+        if (expected->array_len > 0 && actual->array_len >= 0 && expected->array_len != actual->array_len) return 0;
+        return StypeIsCompatible(c, expected->inner, actual->inner);
+    }
+    if ((expected->kind == STYPE_SIMD && actual->kind == STYPE_ARRAY) ||
+        (expected->kind == STYPE_ARRAY && actual->kind == STYPE_SIMD)) {
+        return 1;
+    }
+    if (expected->kind == STYPE_TUPLE && actual->kind == STYPE_TUPLE) {
+        if (expected->param_count != actual->param_count) return 0;
+        for (int i = 0; i < expected->param_count; i++) {
+            if (!StypeIsCompatible(c, expected->params[i], actual->params[i])) return 0;
+        }
+        return 1;
+    }
+    if (expected->kind == STYPE_FN && actual->kind == STYPE_FN) {
+        if (expected->param_count == 0 && expected->params == NULL && expected->ret && expected->ret->kind == STYPE_UNKNOWN) return 1;
+        if (actual->param_count == 0 && actual->params == NULL && actual->ret && actual->ret->kind == STYPE_UNKNOWN) return 1;
+        if (expected->param_count != actual->param_count) return 0;
+        for (int i = 0; i < expected->param_count; i++) {
+            if (!StypeIsCompatible(c, actual->params[i], expected->params[i])) return 0;
+        }
+        return StypeIsCompatible(c, expected->ret, actual->ret);
+    }
+    if (expected->kind == STYPE_OPTION && actual->kind == STYPE_OPTION) {
+        return StypeIsCompatible(c, expected->inner, actual->inner);
+    }
+    if (expected->kind == STYPE_RESULT && actual->kind == STYPE_RESULT) {
+        return StypeIsCompatible(c, expected->inner, actual->inner) &&
+               StypeIsCompatible(c, expected->inner2, actual->inner2);
+    }
+    if ((expected->kind == STYPE_REF || expected->kind == STYPE_MUTREF || expected->kind == STYPE_PTR) &&
+        expected->kind == actual->kind) {
+        return StypeIsCompatible(c, expected->inner, actual->inner);
+    }
+    if (expected->kind == STYPE_TRAIT && actual->kind == STYPE_STRUCT) {
+        if (TyperCheckTraitImpl(c, actual->name, expected->name)) return 1;
+    }
+    if (expected->kind == STYPE_STRUCT && actual->kind == STYPE_TRAIT) {
+        if (TyperCheckTraitImpl(c, expected->name, actual->name)) return 1;
+    }
+    if (expected->kind == STYPE_ENUM || actual->kind == STYPE_ENUM) {
+        if (expected->name[0] && actual->name[0]) {
+            size_t el = strlen(expected->name);
+            size_t al = strlen(actual->name);
+            if (strncmp(actual->name, expected->name, el) == 0 &&
+                (actual->name[el] == '_' || actual->name[el] == '<' || actual->name[el] == '\0')) return 1;
+            if (strncmp(expected->name, actual->name, al) == 0 &&
+                (expected->name[al] == '_' || expected->name[al] == '<' || expected->name[al] == '\0')) return 1;
+        }
+    }
+    /* Match namespace-qualified names or generic templates like Box<T> vs Box */
+    const char *en = expected->name;
+    const char *an = actual->name;
+    const char *esep = strrchr(en, ':'); if (esep) en = esep + 1;
+    const char *asep = strrchr(an, ':'); if (asep) an = asep + 1;
+    if (en[0] && an[0] && strcmp(en, an) == 0 && expected->kind == actual->kind) return 1;
+    return 0;
+}
+
+SType *StypeJoin(Compiler *c, SType *a, SType *b) {
+    if (!a) return b ? b : StypeInternGet(c, STYPE_UNKNOWN, "any");
+    if (!b) return a;
+    if (StypeEquals(a, b)) return a;
+    char na[128], nb[128];
+    StypeName(a, na, sizeof(na));
+    StypeName(b, nb, sizeof(nb));
+    if (strcmp(na, nb) == 0) return a;
+    if ((a->kind == STYPE_UNKNOWN && (strcmp(a->name, "any") == 0 || a->name[0] == '\0')) ||
+        (b->kind == STYPE_UNKNOWN && (strcmp(b->name, "any") == 0 || b->name[0] == '\0'))) {
+        return StypeInternGet(c, STYPE_UNKNOWN, "any");
+    }
+    char u[128];
+    if (a->kind == STYPE_UNKNOWN && strcmp(a->name, "null") == 0) {
+        snprintf(u, sizeof(u), "%.60s|null", nb);
+    } else if (b->kind == STYPE_UNKNOWN && strcmp(b->name, "null") == 0) {
+        snprintf(u, sizeof(u), "%.60s|null", na);
+    } else {
+        snprintf(u, sizeof(u), "%.60s|%.60s", na, nb);
+    }
+    return StypeInternGet(c, STYPE_UNKNOWN, u);
+}
+
+SType *StypeNarrowNotNull(Compiler *c, SType *t) {
+    if (!t) return StypeInternGet(c, STYPE_UNKNOWN, "any");
+    if (t->kind == STYPE_OPTION && t->inner) return t->inner;
+    if (!t->name[0]) return t;
+    const char *p = strstr(t->name, "|null");
+    if (p) {
+        char buf[128];
+        size_t len = (size_t)(p - t->name);
+        if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+        memcpy(buf, t->name, len);
+        buf[len] = '\0';
+        return TyperResolveName(c, buf);
+    }
+    const char *q = strstr(t->name, "null|");
+    if (q == t->name) {
+        return TyperResolveName(c, t->name + 5);
+    }
+    return t;
 }
 
 static int TyperCheckTraitImpl(Compiler *c, const char *struct_name, const char *trait_name) {

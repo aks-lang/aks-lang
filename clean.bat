@@ -42,6 +42,7 @@ rd /s /q templibrarydir 2>nul
 rd /s /q LibraryTestDir 2>nul
 rd /s /q .aks_cache 2>nul
 rd /s /q .akscache 2>nul
+rd /s /q build 2>nul
 rd /s /q obj 2>nul
 
 :: 3. Remove compiled test executables in tests/ directory and test leftovers
