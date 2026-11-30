@@ -116,9 +116,11 @@ for src in "${COMMON_SRCS[@]}"; do
         PIDS=()
     fi
 done
-for pid in "${PIDS[@]}"; do
-    wait "$pid"
-done
+if [ "${#PIDS[@]}" -gt 0 ]; then
+    for pid in "${PIDS[@]}"; do
+        wait "$pid"
+    done
+fi
 
 echo "Linking build/aks..."
 $CC $CFLAGS src/main.c src/cli_commands.c "${COMMON_OBJS[@]}" $LIBS -o build/aks
