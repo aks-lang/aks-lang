@@ -296,6 +296,7 @@ int VMLoad(VM *vm, const char *path) {
     fn->id = (int)i;
     fn->paramcount = (int)paramcount;
     fn->localcount = (int)localcount;
+    FnEnsureLocals(fn, (int)(localcount > paramcount ? localcount : paramcount));
     fn->chunk.code = code;
     fn->chunk.count = (int)codesize;
     fn->chunk.cap = (int)codesize;
@@ -335,8 +336,10 @@ int VMLoad(VM *vm, const char *path) {
         return 0;
       }
       pname[plen] = '\0';
-      strncpy(fn->locals[p].name, pname, 127);
-      fn->locals[p].slot = p;
+      if (fn->locals) {
+        strncpy(fn->locals[p].name, pname, 127);
+        fn->locals[p].slot = p;
+      }
       free(pname);
     }
 
@@ -344,7 +347,7 @@ int VMLoad(VM *vm, const char *path) {
     if (fread(&flen, 4, 1, file) != 1) {
       fprintf(stderr, "Error: failed to read file_name length\n");
       free(code);
-      free(fn);
+      free(fn->locals); free(fn);
       fclose(file);
       return 0;
     }
@@ -354,7 +357,7 @@ int VMLoad(VM *vm, const char *path) {
         fprintf(stderr, "Error: failed to read file_name\n");
         free(fname);
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         fclose(file);
         return 0;
       }
@@ -372,7 +375,7 @@ int VMLoad(VM *vm, const char *path) {
       if (fread(fn->chunk.lines, sizeof(int), codesize, file) != codesize) {
         fprintf(stderr, "Error: failed to read lines array\n");
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         fclose(file);
         return 0;
       }
@@ -595,6 +598,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     fn->id = (int)i;
     fn->paramcount = (int)paramcount;
     fn->localcount = (int)localcount;
+    FnEnsureLocals(fn, (int)(localcount > paramcount ? localcount : paramcount));
     fn->chunk.code = code;
     fn->chunk.count = (int)codesize;
     fn->chunk.cap = (int)codesize;
@@ -611,7 +615,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     if (!BufRead(&r, &isasync, 1)) {
       fprintf(stderr, "Error: failed to read isasync from buffer\n");
       free(code);
-      free(fn);
+      free(fn->locals); free(fn);
       return 0;
     }
     fn->isasync = (int)isasync;
@@ -622,7 +626,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
         fprintf(stderr,
                 "Error: failed to read parameter name length from buffer\n");
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         return 0;
       }
       char *pname = malloc(plen + 1);
@@ -630,12 +634,14 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
         fprintf(stderr, "Error: failed to read parameter name from buffer\n");
         free(pname);
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         return 0;
       }
       pname[plen] = '\0';
-      strncpy(fn->locals[p].name, pname, 127);
-      fn->locals[p].slot = p;
+      if (fn->locals) {
+        strncpy(fn->locals[p].name, pname, 127);
+        fn->locals[p].slot = p;
+      }
       free(pname);
     }
 
@@ -643,7 +649,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     if (!BufRead(&r, &flen, 4)) {
       fprintf(stderr, "Error: failed to read file_name length from buffer\n");
       free(code);
-      free(fn);
+      free(fn->locals); free(fn);
       return 0;
     }
     if (flen > 0) {
@@ -652,7 +658,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
         fprintf(stderr, "Error: failed to read file_name from buffer\n");
         free(fname);
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         return 0;
       }
       fname[flen] = '\0';
@@ -669,7 +675,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       if (!BufRead(&r, fn->chunk.lines, codesize * sizeof(int))) {
         fprintf(stderr, "Error: failed to read lines array from buffer\n");
         free(code);
-        free(fn);
+        free(fn->locals); free(fn);
         return 0;
       }
     }
@@ -836,6 +842,9 @@ int VMLoadMem(VM *vm, Compiler *c) {
     destfn->id = srcfn->id;
     destfn->paramcount = srcfn->paramcount;
     destfn->localcount = srcfn->localcount;
+    if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
+      memcpy(destfn->locals, srcfn->locals, (size_t)srcfn->localcount * sizeof(Local));
+    }
     destfn->scopedepth = srcfn->scopedepth;
 
     destfn->chunk.count = srcfn->chunk.count;
@@ -861,10 +870,12 @@ int VMLoadMem(VM *vm, Compiler *c) {
     destfn->is_simd = srcfn->is_simd;
     destfn->is_adaptive = srcfn->is_adaptive;
     destfn->sec_flags = srcfn->sec_flags;
-    for (int p = 0; p < srcfn->localcount; p++) {
-      strncpy(destfn->locals[p].name, srcfn->locals[p].name, 127);
-      destfn->locals[p].slot = srcfn->locals[p].slot;
-      strncpy(destfn->locals[p].typename, srcfn->locals[p].typename, 63);
+    if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
+      for (int p = 0; p < srcfn->localcount; p++) {
+        snprintf(destfn->locals[p].name, sizeof(destfn->locals[p].name), "%s", srcfn->locals[p].name);
+        destfn->locals[p].slot = srcfn->locals[p].slot;
+        snprintf(destfn->locals[p].typename, sizeof(destfn->locals[p].typename), "%s", srcfn->locals[p].typename);
+      }
     }
 
     VMEnsureFnCap(vm, i + 1);
@@ -878,8 +889,7 @@ int VMLoadMem(VM *vm, Compiler *c) {
   for (int i = 0; i < c->structcount; i++) {
     CompilerStruct *srcs = &c->structs[i];
     VMRegisterStruct(vm, srcs->name, srcs->fc, srcs->fnames, srcs->ftypes);
-    strncpy(vm->structs[i].name, srcs->name, sizeof(vm->structs[i].name) - 1);
-    vm->structs[i].name[sizeof(vm->structs[i].name) - 1] = '\0';
+    snprintf(vm->structs[i].name, sizeof(vm->structs[i].name), "%s", srcs->name);
     vm->structs[i].fc = srcs->fc;
     vm->structs[i].fnames = malloc((srcs->fc + 1) * sizeof(char *));
     vm->structs[i].ftypes = malloc((srcs->fc + 1) * sizeof(char *));

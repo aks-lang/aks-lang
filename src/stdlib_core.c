@@ -1439,6 +1439,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     evalfn->id = vm->fncount;
     evalfn->paramcount = 0;
     evalfn->localcount = tmpc->fns[0]->localcount;
+    if (evalfn->localcount > 0 && tmpc->fns[0]->locals && FnEnsureLocals(evalfn, evalfn->localcount)) {
+      memcpy(evalfn->locals, tmpc->fns[0]->locals, (size_t)evalfn->localcount * sizeof(Local));
+    }
     evalfn->scopedepth = 0;
     evalfn->chunk.count = tmpc->fns[0]->chunk.count;
     evalfn->chunk.cap = tmpc->fns[0]->chunk.cap;
@@ -1453,6 +1456,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       fprintf(stderr, "VM error: Maximum function count reached in eval\n");
       free(evalfn->chunk.code);
       free(evalfn->chunk.lines);
+      free(evalfn->locals);
       free(evalfn);
       MutexUnlockNative(vm->globallock);
       CompFree(tmpc);
@@ -3113,7 +3117,7 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     for (int t = 0; t < ntasks; t++) {
       if (!tasks[t])
         continue;
-      while (tasks[t]->state != 3 && !vm->shouldterminate) {
+      while (!VMAtomicLoadInt(&tasks[t]->worker_done) && !VMAtomicLoadInt(&vm->shouldterminate)) {
 #ifdef _WIN32
         SwitchToThread();
 #else

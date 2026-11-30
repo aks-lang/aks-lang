@@ -2177,7 +2177,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           uint16_t fnid = ValToFn(fieldval);
           if (fnid < vm->fncount) {
             FnProto *fn = vm->fns[fnid];
-            if (fn->paramcount > 0 && strcmp(fn->locals[0].name, "self") == 0) {
+            if (fn->paramcount > 0 && fn->locals && strcmp(fn->locals[0].name, "self") == 0) {
               res = ValBoundmethod(objval, curr_inst->fieldname);
             } else {
               res = ValCopy(fieldval);

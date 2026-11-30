@@ -51,6 +51,24 @@ typedef struct FlameNode {
     int depth;
 } FlameNode;
 
+static inline int VMAtomicLoadInt(const int *p) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#else
+    int v = *(const volatile int *)p;
+    MemoryBarrier();
+    return v;
+#endif
+}
+static inline void VMAtomicStoreInt(int *p, int val) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(p, val, __ATOMIC_RELEASE);
+#else
+    MemoryBarrier();
+    *(volatile int *)p = val;
+#endif
+}
+
 typedef struct VMTask VMTask;
 typedef struct VMChannel VMChannel;
 typedef struct VMMutex VMMutex;
@@ -89,7 +107,8 @@ typedef struct {
 struct VMTask {
     int refcount;
     int id;
-    int state; // =ready, 1=running, 2=blocked, 3=completed
+    int state;
+    int worker_done; // =ready, 1=running, 2=blocked, 3=completed
     AKSValue *stack;
     int stacktop;
     int stackcap;
@@ -206,11 +225,14 @@ typedef struct {
 
 #define VM_METHOD_CACHE_SIZE 1024
 
+typedef int (*VMJitLoopFn)(AKSValue *stack, int *stacktop, AKSValue *locals, void *vm,
+                           AKSValue (*valcopy)(AKSValue), void (*valfree)(AKSValue *));
+
 typedef struct {
     int fnid;
     int targetoffset;
     void *libhandle;
-    void (*jitfn)(AKSValue *stack, int *stacktop, AKSValue *locals, void *vm);
+    VMJitLoopFn jitfn;
 } VMJitLoop;
 
 typedef struct {

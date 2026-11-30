@@ -9,14 +9,25 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
 #endif
 
 // Allocates memory with write-only permissions
 static void *AllocExecMem(size_t size) {
 #ifdef _WIN32
     return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_ANONYMOUS | MAP_PRIVATE | MAP_JIT, -1, 0);
+    if (ptr == MAP_FAILED) return NULL;
+    pthread_jit_write_protect_np(0);
+    return ptr;
 #else
-    return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    return (ptr == MAP_FAILED) ? NULL : ptr;
 #endif
 }
 
@@ -28,6 +39,10 @@ static int MarkExecMem(void *ptr, size_t size) {
     int ok = VirtualProtect(ptr, size, PAGE_EXECUTE_READ, &old_protect) ? 1 : 0;
     FlushInstructionCache(GetCurrentProcess(), ptr, size);
     return ok;
+#elif defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(ptr, size);
+    return 1;
 #else
     int ok = (mprotect(ptr, size, PROT_READ | PROT_EXEC) == 0) ? 1 : 0;
 #if defined(__GNUC__) || defined(__clang__)

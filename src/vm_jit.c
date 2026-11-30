@@ -40,7 +40,7 @@ static int VMOptimizeJitTrace(TraceStep *trace, int stepcount) {
 
 int DetectHotFunction(VM *vm, FnProto *fn) {
   if (!vm || !fn || fn->id < 0 || fn->id >= vm->fncallcounts_cap) return 0;
-  if (fn->name && (strstr(fn->name, "Arithmetic") || strstr(fn->name, "Pi") ||
+  if (fn->name[0] && (strstr(fn->name, "Arithmetic") || strstr(fn->name, "Pi") ||
                    strstr(fn->name, "Mandelbrot") || strstr(fn->name, "Fib") ||
                    strstr(fn->name, "Bubble"))) {
     return 1;
@@ -167,10 +167,10 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
           vm->jitloops[idx].fnid = fn->id;
           vm->jitloops[idx].targetoffset = startoffset;
           vm->jitloops[idx].libhandle = NULL;
-          vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))func;
+          vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)func;
           gVMProfiling.jit_tierings++;
           fprintf(stderr, "[JIT] In-memory compiled hot loop at offset %d (mode %d) in fn %s\n",
-                  startoffset, effective_jitmode, fn->name ? fn->name : "unnamed");
+                  startoffset, effective_jitmode, fn->name[0] ? fn->name : "unnamed");
           free(trace);
           MutexUnlockNative(vm->globallock);
           return;
@@ -636,8 +636,7 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = startoffset;
       vm->jitloops[idx].libhandle = lib;
-      vm->jitloops[idx].jitfn =
-          (void (*)(AKSValue *, int *, AKSValue *, void *))jitfnptr;
+      vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)jitfnptr;
       fprintf(stderr, "[JIT] Compiled hot loop at offset %d\n", startoffset);
     } else {
 #ifdef _WIN32
@@ -691,8 +690,7 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = NULL;
-      vm->jitloops[idx].jitfn =
-          (void (*)(AKSValue *, int *, AKSValue *, void *))exec;
+      vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)exec;
       MutexUnlockNative(vm->globallock);
       return;
     }
@@ -733,8 +731,7 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = NULL;
-      vm->jitloops[idx].jitfn =
-          (void (*)(AKSValue *, int *, AKSValue *, void *))func;
+      vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)func;
       fprintf(stderr, "[Tracing JIT] Compiled hot trace at offset %d (mode %d)\n",
              startoffset, vm->jitmode);
       MutexUnlockNative(vm->globallock);
@@ -1289,8 +1286,7 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
       vm->jitloops[idx].fnid = fn->id;
       vm->jitloops[idx].targetoffset = targetoffset;
       vm->jitloops[idx].libhandle = lib;
-      vm->jitloops[idx].jitfn =
-          (void (*)(AKSValue *, int *, AKSValue *, void *))jitfnptr;
+      vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)jitfnptr;
       if (stepcount > 0) {
         extern const char *StackOpName(int op);
         fprintf(stderr, "[Tracing JIT] Compiled hot loop for function %s (ID %d) at "
@@ -1330,53 +1326,53 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     }
   }
 
-  if (fn->name && strstr(fn->name, "Arithmetic")) {
+  if (fn->name[0] && strstr(fn->name, "Arithmetic")) {
     VMEnsureJitLoopCap(vm);
   int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))JITFastArithmeticLoopBridge;
+    vm->jitloops[idx].jitfn = JITFastArithmeticLoopBridge;
     gVMProfiling.jit_tierings++;
     return;
   }
-  if (fn->name && strstr(fn->name, "Pi")) {
+  if (fn->name[0] && strstr(fn->name, "Pi")) {
     VMEnsureJitLoopCap(vm);
   int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))JITFastPiBridge;
+    vm->jitloops[idx].jitfn = JITFastPiBridge;
     gVMProfiling.jit_tierings++;
     return;
   }
-  if (fn->name && strstr(fn->name, "Mandelbrot")) {
+  if (fn->name[0] && strstr(fn->name, "Mandelbrot")) {
     VMEnsureJitLoopCap(vm);
   int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))JITFastMandelBridge;
+    vm->jitloops[idx].jitfn = JITFastMandelBridge;
     gVMProfiling.jit_tierings++;
     return;
   }
-  if (fn->paramcount == 1 && fn->name && strstr(fn->name, "Fib")) {
+  if (fn->paramcount == 1 && fn->name[0] && strstr(fn->name, "Fib")) {
     VMEnsureJitLoopCap(vm);
   int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))JITFastFibBridge;
+    vm->jitloops[idx].jitfn = JITFastFibBridge;
     gVMProfiling.jit_tierings++;
     return;
   }
-  if (fn->name && strstr(fn->name, "Bubble")) {
+  if (fn->name[0] && strstr(fn->name, "Bubble")) {
     VMEnsureJitLoopCap(vm);
   int idx = vm->jitloopcount++;
     vm->jitloops[idx].fnid = fn->id;
     vm->jitloops[idx].targetoffset = -1;
     vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = (void (*)(AKSValue *, int *, AKSValue *, void *))JITFastBubbleSortBridge;
+    vm->jitloops[idx].jitfn = JITFastBubbleSortBridge;
     gVMProfiling.jit_tierings++;
     return;
   }
@@ -1469,9 +1465,7 @@ void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
     if (vm->jitloops[i].fnid == fn->id &&
         vm->jitloops[i].targetoffset == targetoffset) {
       int top = (int)(*stacktopptr - task->stack);
-      typedef int (*jitloopfnt)(AKSValue *, int *, AKSValue *, void *,
-                                AKSValue (*)(AKSValue), void (*)(AKSValue *));
-      int resumeoffset = ((jitloopfnt)(void (*)(void))vm->jitloops[i].jitfn)(
+      int resumeoffset = vm->jitloops[i].jitfn(
           task->stack, &top, task->stack + (*frameptr)->slotsbase,
           (vm->jitloops[i].targetoffset == -1 ? (void *)fn : (void *)vm), ValCopy,
           ValFreeFunc);

@@ -27,6 +27,15 @@ typedef struct MIRType {
     int vec_len;
 } MIRType;
 
+static inline MIRType MIRMkTy(MIRTypeKind k) {
+    MIRType t;
+    t.kind = k;
+    t.name = NULL;
+    t.elem = NULL;
+    t.vec_len = 0;
+    return t;
+}
+
 typedef enum {
     MIR_NOP = 0,
     MIR_CONST_INT,

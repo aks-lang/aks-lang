@@ -399,7 +399,7 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
             int fbb = MIRNewBlock(b->fn, "tern_f");
             int mbb = MIRNewBlock(b->fn, "tern_m");
             int res_slot = MIRAddLocal(b, "__tern", ty, 0, n->line);
-            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
             if (cbr) { cbr->cond = cval; cbr->target_bb = tbb; cbr->else_bb = fbb; }
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
@@ -407,18 +407,18 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
 
             b->cur_bb = tbb;
             int tv = MIRLowerExpr(b, n->ternary.tval, NULL);
-            MIRInst *st1 = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *st1 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
             if (st1) { st1->lhs = res_slot; st1->rhs = tv; }
-            MIRInst *br1 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *br1 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
             if (br1) br1->target_bb = mbb;
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
 
             b->cur_bb = fbb;
             int fv = MIRLowerExpr(b, n->ternary.fval, NULL);
-            MIRInst *st2 = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *st2 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
             if (st2) { st2->lhs = res_slot; st2->rhs = fv; }
-            MIRInst *br2 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
             if (br2) br2->target_bb = mbb;
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
@@ -446,12 +446,14 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
                     MIRInst *ld = MIREmitRaw(b, MIR_LOAD, lty, n->line);
                     if (ld) ld->lhs = ptr;
                     int cur = ld ? ld->dst : -1;
-                    MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, (MIRType){MIR_TY_I64}, n->line);
+                    MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
                     if (one) one->ival = 1;
+                    int one_v = one ? one->dst : -1;
                     MIRInst *upd = MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, lty, n->line);
-                    if (upd) { upd->lhs = cur; upd->rhs = one ? one->dst : -1; }
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
-                    if (st) { st->lhs = ptr; st->rhs = upd ? upd->dst : -1; }
+                    if (upd) { upd->lhs = cur; upd->rhs = one_v; }
+                    int upd_v = upd ? upd->dst : -1;
+                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+                    if (st) { st->lhs = ptr; st->rhs = upd_v; }
                     return cur;
                 }
             }
@@ -466,7 +468,7 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
                 if (ptr >= 0) {
                     MIRType vt = lty;
                     int val = MIRLowerExpr(b, n->assign.value, &vt);
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
+                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
                     if (st) { st->lhs = ptr; st->rhs = val; }
                     *out_ty = lty;
                     return val;
@@ -513,7 +515,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             int ptr = MIRAddLocal(b, n->decl.name, ty, 0, n->line);
             if (n->decl.init) {
                 int v = MIRLowerExpr(b, n->decl.init, NULL);
-                MIRInst *st = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
                 if (st) { st->lhs = ptr; st->rhs = v; }
             }
             break;
@@ -524,7 +526,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
                 int ptr = MIRFindLocal(b, n->assign.target->sval, &lty);
                 int v = MIRLowerExpr(b, n->assign.value, NULL);
                 if (ptr >= 0) {
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, (MIRType){MIR_TY_VOID}, n->line);
+                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
                     if (st) { st->lhs = ptr; st->rhs = v; }
                 } else {
                     b->fn->unsupported_nodes++;
@@ -539,12 +541,12 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             MIRLowerExpr(b, n->single.expr, NULL);
             break;
         case NRETURN: {
-            MIRType rty = (MIRType){MIR_TY_VOID};
+            MIRType rty = MIRMkTy(MIR_TY_VOID);
             int val = n->single.expr ? MIRLowerExpr(b, n->single.expr, &rty) : -1;
             if (b->fn->ret_ty.kind == MIR_TY_VOID && val >= 0 && rty.kind != MIR_TY_VOID) {
                 b->fn->ret_ty = rty;
             }
-            MIRInst *r = MIREmitRaw(b, MIR_RET, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *r = MIREmitRaw(b, MIR_RET, MIRMkTy(MIR_TY_VOID), n->line);
             if (r) r->lhs = val;
             b->fn->blocks[b->cur_bb].terminated = 1;
             break;
@@ -555,7 +557,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             int fbb = n->ifn.els ? MIRNewBlock(b->fn, "if_else") : -1;
             int mbb = MIRNewBlock(b->fn, "if_end");
             int else_target = (fbb >= 0) ? fbb : mbb;
-            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
             if (cbr) { cbr->cond = cval; cbr->target_bb = tbb; cbr->else_bb = else_target; }
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
@@ -564,7 +566,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             b->cur_bb = tbb;
             MIRLowerStmt(b, n->ifn.then);
             if (!b->fn->blocks[b->cur_bb].terminated) {
-                MIRInst *br = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br) br->target_bb = mbb;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
@@ -573,7 +575,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
                 b->cur_bb = fbb;
                 MIRLowerStmt(b, n->ifn.els);
                 if (!b->fn->blocks[b->cur_bb].terminated) {
-                    MIRInst *br = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                    MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                     if (br) br->target_bb = mbb;
                     b->fn->blocks[b->cur_bb].terminated = 1;
                     MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
@@ -586,14 +588,14 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             int hbb = MIRNewBlock(b->fn, "while_hdr");
             int bbb = MIRNewBlock(b->fn, "while_body");
             int ebb = MIRNewBlock(b->fn, "while_exit");
-            MIRInst *br0 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *br0 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
             if (br0) br0->target_bb = hbb;
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
 
             b->cur_bb = hbb;
             int cval = MIRLowerExpr(b, n->whilen.cond, NULL);
-            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
             if (cbr) { cbr->cond = cval; cbr->target_bb = bbb; cbr->else_bb = ebb; }
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, hbb, bbb);
@@ -603,7 +605,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             b->cur_bb = bbb;
             MIRLowerStmt(b, n->whilen.body);
             if (!b->fn->blocks[b->cur_bb].terminated) {
-                MIRInst *br1 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br1 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br1) br1->target_bb = hbb;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
@@ -618,7 +620,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             int bbb = MIRNewBlock(b->fn, "for_body");
             int pbb = MIRNewBlock(b->fn, "for_post");
             int ebb = MIRNewBlock(b->fn, "for_exit");
-            MIRInst *br0 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *br0 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
             if (br0) br0->target_bb = hbb;
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
@@ -626,13 +628,13 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             b->cur_bb = hbb;
             if (n->forn.cond) {
                 int cval = MIRLowerExpr(b, n->forn.cond, NULL);
-                MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (cbr) { cbr->cond = cval; cbr->target_bb = bbb; cbr->else_bb = ebb; }
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, hbb, bbb);
                 MIRBlockAddEdge(b->fn, hbb, ebb);
             } else {
-                MIRInst *br1 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br1 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br1) br1->target_bb = bbb;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, hbb, bbb);
@@ -642,14 +644,14 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
             b->cur_bb = bbb;
             MIRLowerStmt(b, n->forn.body);
             if (!b->fn->blocks[b->cur_bb].terminated) {
-                MIRInst *br2 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br2) br2->target_bb = pbb;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, b->cur_bb, pbb);
             }
             b->cur_bb = pbb;
             if (n->forn.post) MIRLowerExpr(b, n->forn.post, NULL);
-            MIRInst *br3 = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+            MIRInst *br3 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
             if (br3) br3->target_bb = hbb;
             b->fn->blocks[b->cur_bb].terminated = 1;
             MIRBlockAddEdge(b->fn, pbb, hbb);
@@ -660,7 +662,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
         case NBREAK:
             if (b->loop_depth > 0) {
                 int target = b->loops[b->loop_depth - 1].break_bb;
-                MIRInst *br = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br) br->target_bb = target;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, b->cur_bb, target);
@@ -669,7 +671,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
         case NCONTINUE:
             if (b->loop_depth > 0) {
                 int target = b->loops[b->loop_depth - 1].continue_bb;
-                MIRInst *br = MIREmitRaw(b, MIR_BR, (MIRType){MIR_TY_VOID}, n->line);
+                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
                 if (br) br->target_bb = target;
                 b->fn->blocks[b->cur_bb].terminated = 1;
                 MIRBlockAddEdge(b->fn, b->cur_bb, target);
@@ -724,14 +726,14 @@ static void MIRLowerFn(MIRModule *m, Node *fn_node, void *typer) {
     for (int i = 0; i < fn_node->fn.pc; i++) {
         MIRType pty = (fn_node->fn.ptypes && fn_node->fn.ptypes[i])
                           ? MIRTypeFromName(m, fn_node->fn.ptypes[i])
-                          : (MIRType){MIR_TY_I64};
+                          : MIRMkTy(MIR_TY_I64);
         if (pty.kind == MIR_TY_VOID) pty.kind = MIR_TY_I64;
         MIRAddLocal(&b, fn_node->fn.pnames[i], pty, 1, fn_node->line);
     }
 
     MIRLowerStmt(&b, fn_node->fn.body);
     if (!fn->blocks[b.cur_bb].terminated) {
-        MIRInst *ret = MIREmitRaw(&b, MIR_RET, (MIRType){MIR_TY_VOID}, fn_node->line);
+        MIRInst *ret = MIREmitRaw(&b, MIR_RET, MIRMkTy(MIR_TY_VOID), fn_node->line);
         if (ret) ret->lhs = -1;
         fn->blocks[b.cur_bb].terminated = 1;
     }
@@ -941,6 +943,7 @@ void MIRLoopInvariantHoist(MIRModule *m) {
                         memset(ni + entry->inst_cap, 0, (size_t)(nc - entry->inst_cap) * sizeof(MIRInst));
                         entry->insts = ni;
                         entry->inst_cap = nc;
+                        if (bb == entry) in = &bb->insts[i];
                     }
                     if (entry->inst_count > 0 &&
                         (entry->insts[entry->inst_count - 1].op == MIR_BR ||

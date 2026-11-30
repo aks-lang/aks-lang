@@ -2,6 +2,7 @@
 #ifndef EFFECTS_H
 #define EFFECTS_H
 
+#include <stddef.h>
 #include "compiler.h"
 #include "ast.h"
 

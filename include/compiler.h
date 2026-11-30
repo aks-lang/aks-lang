@@ -3,6 +3,8 @@
 #define COMPH
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* Static Type System: Dual-tier architecture.
  * Static mode uses concrete native types (i64, double, i1)
@@ -130,8 +132,9 @@ typedef struct {
     int id;
     int paramcount;
     int localcount;
+    int localcap;
     int scopedepth;
-    Local locals[MAXLOCALS];
+    Local *locals;
     Chunk chunk;
     int isasync;
     int is_simd;
@@ -144,6 +147,7 @@ typedef struct {
     int maxregisters;
     int *offsettomap;
     struct Node *ast;
+    int owns_ast;
     char file_name[256];
     int is_lazy_stub;   /* 1 = fn declared but body not yet compiled */
     int (*fast_handler)(void *vm, void *task, int argc, void *stacktopptr);
@@ -155,6 +159,21 @@ typedef struct {
     int errdefer_depths[64];
     int errdefer_count;
 } FnProto;
+
+static inline int FnEnsureLocals(FnProto *fn, int needed) {
+    if (!fn || needed <= 0) return 1;
+    if (needed <= fn->localcap && fn->locals) return 1;
+    if (needed > MAXLOCALS) return 0;
+    int newcap = fn->localcap > 0 ? fn->localcap : 8;
+    while (newcap < needed) newcap *= 2;
+    if (newcap > MAXLOCALS) newcap = MAXLOCALS;
+    Local *nl = (Local *)realloc(fn->locals, (size_t)newcap * sizeof(Local));
+    if (!nl) return 0;
+    memset(nl + fn->localcap, 0, (size_t)(newcap - fn->localcap) * sizeof(Local));
+    fn->locals = nl;
+    fn->localcap = newcap;
+    return 1;
+}
 
 typedef struct {
     char name[128];

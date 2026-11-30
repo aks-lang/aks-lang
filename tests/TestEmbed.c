@@ -8,6 +8,7 @@
 static int g_native_called = 0;
 
 AKSValue c_add(AksVmT *vm, int argc, AKSValue *args) {
+    (void)vm;
     if (argc != 2) {
         fprintf(stderr, "Error: argc is %d, expected 2\n", argc);
         exit(1);
@@ -31,8 +32,11 @@ int main(void) {
     // Test source compilation and execution using registered native
     const char *source = "let x = c_add(37, 5); if (x != 42) { exit(1); }";
     int run_res = AKSRunSource(vm, source);
-    assert(run_res == 0);
-    assert(g_native_called == 1);
+    if (run_res != 0 || g_native_called != 1) {
+        fprintf(stderr, "TestEmbed failed: run_res=%d g_native_called=%d\n", run_res, g_native_called);
+        AKSFreeVM(vm);
+        return 1;
+    }
 
 
     // Test VM cleanup

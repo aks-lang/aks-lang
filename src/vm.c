@@ -95,10 +95,6 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
   AKSValue *stacklimit = task->stack + task->stackcap; /* tracks actual capacity, not MAXSTACK */
   int instructionsrun = 0;
   int lastframecount = task->framecount;
-  /* Cache frequently-read VM flags as locals so the compiler can keep them
-   * in registers throughout the dispatch loop rather than reloading from
-   * the VM struct pointer on every instruction. */
-  const int strict_ovf = vm->strict_ovf;
 
   /* Growable frame-array: save/restore frame ptr around FrameEnsure. */
 #define FRAME_GROW() do { \
@@ -201,7 +197,6 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
 #define PEEK() (*(stacktop - 1))
 
   RegInst *regip = NULL;
-  RegInst *curr_inst = NULL;
   if (frame->fn->regcode && vm->jitmode == 0) {
     goto enter_register_interpreter;
   }
@@ -2671,7 +2666,7 @@ enter_stack_interpreter: for (;;) {
         uint16_t fnid = ValToFn(fieldval);
         if (fnid < vm->fncount) {
           FnProto *fn = vm->fns[fnid];
-          if (fn->paramcount > 0 && strcmp(fn->locals[0].name, "self") == 0) {
+          if (fn->paramcount > 0 && fn->locals && strcmp(fn->locals[0].name, "self") == 0) {
             PUSH(ValBoundmethod(objval, fieldname));
           } else {
             PUSH(ValCopy(fieldval));
@@ -3814,7 +3809,7 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
     }
     if (task == vm->maintask &&
         strncmp(task->frames[0].fn->name, "axseval", 7) != 0) {
-      vm->shouldterminate = 1;
+      VMAtomicStoreInt(&vm->shouldterminate, 1);
     } else {
       task->result = ValCopy(exception_val);
     }
@@ -3839,10 +3834,10 @@ int VMRepl(VM *vm, int startipoffset) {
   }
   VMTask *repltask = TaskNew(vm, vm->fns[0], startipoffset);
   WorkerPushTail(&vm->workers[0], repltask);
-  while (repltask->state != 3 && !vm->shouldterminate) {
+  while (!VMAtomicLoadInt(&repltask->worker_done)) {
     SleepMs(1);
   }
-  int success = (repltask->state == 3 && !vm->shouldterminate);
+  int success = (repltask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
   MutexLockNative(vm->globallock);
   for (int i = 0; i < vm->alltaskscount; i++) {
     if (vm->alltasks[i] == repltask) {
@@ -3909,10 +3904,10 @@ int VMRun(VM *vm) {
   VMLoadPGOProfile(vm);
   vm->maintask = TaskNew(vm, vm->fns[0], 0);
   WorkerPushTail(&vm->workers[0], vm->maintask);
-  while (vm->maintask->state != 3 && !vm->shouldterminate) {
+  while (!VMAtomicLoadInt(&vm->maintask->worker_done) && !VMAtomicLoadInt(&vm->shouldterminate)) {
     SleepMs(1);
   }
-  int success = (vm->maintask->state == 3 && !vm->shouldterminate);
+  int success = (vm->maintask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
   if (vm->sanitize_address) {
     if (vm->san_error_count > 0) {
       fprintf(stderr, "[AddressSanitizer] SUMMARY: AddressSanitizer: %d error(s) detected.\n", vm->san_error_count);
@@ -3954,6 +3949,9 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     FnProto *src = c->fns[i];
 
     dest->localcount = src->localcount;
+    if (src->localcount > 0 && src->locals && FnEnsureLocals(dest, src->localcount)) {
+      memcpy(dest->locals, src->locals, (size_t)src->localcount * sizeof(Local));
+    }
     dest->scopedepth = src->scopedepth;
 
     if (dest->chunk.code)
@@ -3998,6 +3996,9 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     destfn->id = srcfn->id;
     destfn->paramcount = srcfn->paramcount;
     destfn->localcount = srcfn->localcount;
+    if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
+      memcpy(destfn->locals, srcfn->locals, (size_t)srcfn->localcount * sizeof(Local));
+    }
     destfn->maxregisters = srcfn->maxregisters;
     destfn->scopedepth = srcfn->scopedepth;
 

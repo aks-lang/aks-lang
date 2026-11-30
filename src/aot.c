@@ -2376,7 +2376,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     fprintf(f, "    switch (fnid) {\n");
     for (int i = 0; i < c->fncount; i++) {
         FnProto *fn = c->fns[i];
-        if (fn->paramcount > 0 && strcmp(fn->locals[0].name, "self") == 0) {
+        if (fn->paramcount > 0 && fn->locals && strcmp(fn->locals[0].name, "self") == 0) {
             fprintf(f, "        case %d: return 1;\n", i);
         }
     }

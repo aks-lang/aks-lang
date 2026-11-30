@@ -387,7 +387,7 @@ static int RegisterEmbedAsset(NoStdCtx *ctx, const char *path) {
     ctx->embeds[idx].path[259] = '\0';
     snprintf(ctx->embeds[idx].symbol_name, 63, "s_embed_asset_%d", idx);
 
-    char fullpath[512];
+    char fullpath[1024];
     if (ctx->base_dir[0] && path[0] != '/' && path[0] != '\\' && (strlen(path) < 2 || path[1] != ':')) {
         snprintf(fullpath, sizeof(fullpath), "%s/%s", ctx->base_dir, path);
     } else {
@@ -403,10 +403,11 @@ static int RegisterEmbedAsset(NoStdCtx *ctx, const char *path) {
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
         if (sz > 0) {
-            ctx->embeds[idx].size = (size_t)sz;
-            ctx->embeds[idx].data = (uint8_t*)malloc(sz);
+            ctx->embeds[idx].data = (uint8_t*)malloc((size_t)sz);
             if (ctx->embeds[idx].data) {
-                fread(ctx->embeds[idx].data, 1, sz, f);
+                ctx->embeds[idx].size = fread(ctx->embeds[idx].data, 1, (size_t)sz, f);
+            } else {
+                ctx->embeds[idx].size = 0;
             }
         }
         fclose(f);
@@ -1259,8 +1260,8 @@ static char *ReadFileContent(const char *path) {
     if (sz < 0) { fclose(f); return NULL; }
     char *buf = (char*)malloc(sz + 1);
     if (!buf) { fclose(f); return NULL; }
-    fread(buf, 1, sz, f);
-    buf[sz] = '\0';
+    size_t nread = fread(buf, 1, (size_t)sz, f);
+    buf[nread] = '\0';
     fclose(f);
     return buf;
 }
@@ -1289,7 +1290,8 @@ static void CollectAst(AstCollector *col, Node *node, const char *cur_file_dir) 
                     }
                 }
                 if (!already_visited && col->visited_count < 128) {
-                    strncpy(col->visited_files[col->visited_count++], resolved, 511);
+                    snprintf(col->visited_files[col->visited_count], sizeof(col->visited_files[col->visited_count]), "%s", resolved);
+                    col->visited_count++;
                     char *sub_src = ReadFileContent(resolved);
                     if (!sub_src) {
                         fprintf(stderr, "nostdcodegen error: could not open imported module '%s'\n", resolved);
@@ -1637,7 +1639,8 @@ int EmitNoStdCModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
         path_copy[sizeof(path_copy)-1] = '\0';
         NormalizePath(path_copy);
         if (col.visited_count < 128) {
-            strncpy(col.visited_files[col.visited_count++], path_copy, 511);
+            snprintf(col.visited_files[col.visited_count], sizeof(col.visited_files[col.visited_count]), "%s", path_copy);
+            col.visited_count++;
         }
         char *last_slash = strrchr(path_copy, '/');
         if (last_slash) {

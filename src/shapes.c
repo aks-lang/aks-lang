@@ -56,7 +56,7 @@ static int ParseArrayTypeLen(const char *tname, int64_t *out_len) {
                 const char *p = comma + 1;
                 while (*p == ' ' || *p == '\t') p++;
                 if (*p >= '0' && *p <= '9') {
-                    *out_len = _atoi64(p);
+                    *out_len = (int64_t)strtoll(p, NULL, 10);
                     return 1;
                 }
             }
@@ -71,14 +71,14 @@ static int ParseArrayTypeLen(const char *tname, int64_t *out_len) {
         const char *p = semi + 1;
         while (*p == ' ' || *p == '\t') p++;
         if (*p >= '0' && *p <= '9') {
-            *out_len = _atoi64(p);
+            *out_len = (int64_t)strtoll(p, NULL, 10);
             return 1;
         }
     } else if (rb && rb > tname + 1) {
         const char *p = tname + 1;
         while (*p == ' ' || *p == '\t') p++;
         if (*p >= '0' && *p <= '9') {
-            *out_len = _atoi64(p);
+            *out_len = (int64_t)strtoll(p, NULL, 10);
             return 1;
         }
     }

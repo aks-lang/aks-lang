@@ -41,7 +41,7 @@ static void EmitModuleHeader(SCGCtx *ctx, const char *source_path);
 
 static const char *LLVMType(SType *t) {
     if (!t) return "i64";
-    if (t->name && t->name[0]) {
+    if (t->name[0]) {
         if (strcmp(t->name, "double") == 0 || strcmp(t->name, "float") == 0 || strcmp(t->name, "f64") == 0) return "double";
         if (strcmp(t->name, "f32") == 0) return "float";
         if (strcmp(t->name, "bool") == 0) return "i1";
@@ -343,7 +343,7 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
                     fprintf(ctx->out, "  %%%d = and i1 %s, %%%d\n", and_id, accum_reg, cmp_id);
                     snprintf(accum_reg, sizeof(accum_reg), "%%%d", and_id);
                 }
-                strncpy(prev_reg, next_reg, sizeof(prev_reg) - 1);
+                snprintf(prev_reg, sizeof(prev_reg), "%s", next_reg);
                 prev_lt = next_lt;
             }
             snprintf(out_reg, out_reg_len, "%s", accum_reg);
@@ -1193,8 +1193,8 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             /* Assign loop metadata ID for vectorization/unrolling hints */
             int lmid = ctx->loop_meta_id++;
             char saved_break[64], saved_cont[64];
-            strncpy(saved_break, ctx->cur_break_target, 63);
-            strncpy(saved_cont, ctx->cur_continue_target, 63);
+            snprintf(saved_break, sizeof(saved_break), "%s", ctx->cur_break_target);
+            snprintf(saved_cont, sizeof(saved_cont), "%s", ctx->cur_continue_target);
             snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "end%d", end_lbl);
             snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "cond%d", cond_lbl);
 
@@ -1224,16 +1224,16 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                 fprintf(ctx->out, "  br label %%cond%d\n", cond_lbl);
             }
             fprintf(ctx->out, "end%d:\n", end_lbl);
-            strncpy(ctx->cur_break_target, saved_break, 63);
-            strncpy(ctx->cur_continue_target, saved_cont, 63);
+            snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "%s", saved_break);
+            snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "%s", saved_cont);
             break;
         }
         case NFOR: {
             int cond_lbl = ScgLbl(ctx), body_lbl = ScgLbl(ctx), post_lbl = ScgLbl(ctx), end_lbl = ScgLbl(ctx);
             int lmid = ctx->loop_meta_id++;
             char saved_break[64], saved_cont[64];
-            strncpy(saved_break, ctx->cur_break_target, 63);
-            strncpy(saved_cont, ctx->cur_continue_target, 63);
+            snprintf(saved_break, sizeof(saved_break), "%s", ctx->cur_break_target);
+            snprintf(saved_cont, sizeof(saved_cont), "%s", ctx->cur_continue_target);
             snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "forend%d", end_lbl);
             snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "forpost%d", post_lbl);
 
@@ -1272,8 +1272,8 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                 fprintf(ctx->out, "  br label %%forcond%d\n", cond_lbl);
             }
             fprintf(ctx->out, "forend%d:\n", end_lbl);
-            strncpy(ctx->cur_break_target, saved_break, 63);
-            strncpy(ctx->cur_continue_target, saved_cont, 63);
+            snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "%s", saved_break);
+            snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "%s", saved_cont);
             break;
         }
         case NFORIN: {
@@ -1283,8 +1283,8 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                 int cond_lbl = ScgLbl(ctx), body_lbl = ScgLbl(ctx), post_lbl = ScgLbl(ctx), end_lbl = ScgLbl(ctx);
                 int lmid = ctx->loop_meta_id++;
                 char saved_break[64], saved_cont[64];
-                strncpy(saved_break, ctx->cur_break_target, 63);
-                strncpy(saved_cont, ctx->cur_continue_target, 63);
+                snprintf(saved_break, sizeof(saved_break), "%s", ctx->cur_break_target);
+                snprintf(saved_cont, sizeof(saved_cont), "%s", ctx->cur_continue_target);
                 snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "forend%d", end_lbl);
                 snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "forpost%d", post_lbl);
 
@@ -1334,8 +1334,8 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                     fprintf(ctx->out, "  br label %%forcond%d\n", cond_lbl);
                 }
                 fprintf(ctx->out, "forend%d:\n", end_lbl);
-                strncpy(ctx->cur_break_target, saved_break, 63);
-                strncpy(ctx->cur_continue_target, saved_cont, 63);
+                snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "%s", saved_break);
+                snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "%s", saved_cont);
             }
             break;
         }
@@ -1604,7 +1604,6 @@ static void EmitFn(SCGCtx *ctx, Node *fn) {
     /* Allocate parameter slots */
     for (int i = 0; i < fn->fn.pc; i++) {
         const char *pt = "i64";
-        int is_ptr = 0;
         SType *ps = NULL;
         if (fn->fn.ptypes && fn->fn.ptypes[i]) {
             ps = TyperResolveName(ctx->comp, fn->fn.ptypes[i]);
@@ -1614,8 +1613,6 @@ static void EmitFn(SCGCtx *ctx, Node *fn) {
         }
         if (ps) {
             pt = LLVMType(ps);
-            is_ptr = (ps->kind == STYPE_PTR || ps->kind == STYPE_REF ||
-                      ps->kind == STYPE_MUTREF || ps->kind == STYPE_ARRAY);
         }
         int slot = ctx->slot_count++;
         if (fn->fn.pnames && fn->fn.pnames[i])

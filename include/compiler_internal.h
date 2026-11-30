@@ -50,6 +50,7 @@ void CompSubstituteVarWithConst(Node *node, const char *varname, Node *valnode);
 void CompPreregisterFns(Compiler *c, Node *n);
 void CompPreregisterTypes(Compiler *c, Node *n);
 void CompCopyProtoMeta(FnProto *dst, const FnProto *src);
+void CompSetFnAst(FnProto *fn, Node *n);
 void CompAppendNs(char *dst, size_t cap, const char *sub);
 
 /* Module loader & incremental cache (src/module_loader.c) */

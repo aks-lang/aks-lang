@@ -1628,7 +1628,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
             }
             if (!fn) fn = CompNewFn(c, n->fn.name);
             if (!fn) break;
-            fn->ast = n;
+            CompSetFnAst(fn, n);
             fn->paramcount = n->fn.pc;
             fn->isasync = n->fn.isasync;
             fn->is_simd = n->fn.is_simd;
@@ -1919,7 +1919,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *
                                     int fnid = CompResolveGlobal(c, checkname, 0);
                                     if (fnid >= 0 && c->fns[fnid]->paramcount == 0) {
                                         is_zero_variant = 1;
-                                        strncpy(z_enumname, c->enums[i].name, sizeof(z_enumname) - 1);
+                                        snprintf(z_enumname, sizeof(z_enumname), "%s", c->enums[i].name);
                                         snprintf(z_variantname, sizeof(z_variantname), "%s", checkname);
                                     }
                                 } else {
@@ -1949,7 +1949,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *
                                 int fnid = CompResolveGlobal(c, checkname, 0);
                                 if (fnid >= 0 && c->fns[fnid]->paramcount == 0) {
                                     is_zero_variant = 1;
-                                    strncpy(z_enumname, c->enums[i].name, sizeof(z_enumname) - 1);
+                                    snprintf(z_enumname, sizeof(z_enumname), "%s", c->enums[i].name);
                                     snprintf(z_variantname, sizeof(z_variantname), "%s", checkname);
                                     break;
                                 }
@@ -2259,7 +2259,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *
                             for (int m = 0; m < c->enums[i].count; m++) {
                                 if (strcmp(c->enums[i].members[m], pat->call.callee->member.field) == 0) {
                                     isadt = 1;
-                                    strncpy(enumname, c->enums[i].name, sizeof(enumname) - 1);
+                                    snprintf(enumname, sizeof(enumname), "%s", c->enums[i].name);
                                     snprintf(variantname, sizeof(variantname), "%s.%s", c->enums[i].name, c->enums[i].members[m]);
                                     break;
                                 }
@@ -2284,7 +2284,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *
                             for (int m = 0; m < c->enums[i].count; m++) {
                                 if (strcmp(c->enums[i].members[m], post) == 0) {
                                     isadt = 1;
-                                    strncpy(enumname, c->enums[i].name, sizeof(enumname) - 1);
+                                    snprintf(enumname, sizeof(enumname), "%s", c->enums[i].name);
                                     snprintf(variantname, sizeof(variantname), "%s.%s", c->enums[i].name, c->enums[i].members[m]);
                                     break;
                                 }
@@ -2302,7 +2302,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *
                             for (int m = 0; m < c->enums[i].count; m++) {
                                 if (strcmp(c->enums[i].members[m], csval) == 0) {
                                     isadt = 1;
-                                    strncpy(enumname, c->enums[i].name, sizeof(enumname) - 1);
+                                    snprintf(enumname, sizeof(enumname), "%s", c->enums[i].name);
                                     snprintf(variantname, sizeof(variantname), "%s.%s", c->enums[i].name, c->enums[i].members[m]);
                                     break;
                                 }

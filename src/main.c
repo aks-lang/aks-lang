@@ -1239,7 +1239,7 @@ int ExecuteRunTest(const char *sourcepath, int coverage) {
             VMTask *task = TaskNew(aksVM, fn, 0);
             aksVM->maintask = task;
             VMPushTask(aksVM, task);
-            while (task->state != 3 && !aksVM->shouldterminate) {
+            while (!VMAtomicLoadInt(&task->worker_done)) {
                 SleepMs(1);
             }
             
@@ -1267,7 +1267,7 @@ int ExecuteRunTest(const char *sourcepath, int coverage) {
                 VMTask *task = TaskNew(aksVM, fn, 0);
                 aksVM->maintask = task;
                 VMPushTask(aksVM, task);
-                while (task->state != 3 && !aksVM->shouldterminate) {
+                while (!VMAtomicLoadInt(&task->worker_done)) {
                     SleepMs(1);
                 }
                 if (task->haserror) {

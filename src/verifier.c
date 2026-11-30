@@ -86,9 +86,12 @@ static Interval EvalIv(const VerifyEnv *env, Node *n) {
         if (strcmp(op, "*") == 0) {
             int64_t p1 = a.lo * b.lo, p2 = a.lo * b.hi, p3 = a.hi * b.lo, p4 = a.hi * b.hi;
             int64_t mn = p1, mx = p1;
-            if (p2 < mn) mn = p2; if (p2 > mx) mx = p2;
-            if (p3 < mn) mn = p3; if (p3 > mx) mx = p3;
-            if (p4 < mn) mn = p4; if (p4 > mx) mx = p4;
+            if (p2 < mn) mn = p2;
+            if (p2 > mx) mx = p2;
+            if (p3 < mn) mn = p3;
+            if (p3 > mx) mx = p3;
+            if (p4 < mn) mn = p4;
+            if (p4 > mx) mx = p4;
             Interval r = { mn, mx, (a.non_zero && b.non_zero) ? 1 : 0 };
             return r;
         }

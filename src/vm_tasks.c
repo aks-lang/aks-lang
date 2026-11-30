@@ -204,6 +204,7 @@ VMSemaphore *SemNew(int initialcount) {
 
 // deque operations
 void WorkerPushTail(VMWorker *w, VMTask *t) {
+  VMAtomicStoreInt(&t->worker_done, 0);
   MutexLockNative(w->lock);
   while ((uint32_t)(w->tail - w->head) >= 1024) {
     MutexUnlockNative(w->lock);
@@ -1378,14 +1379,18 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
 
 // Worker context defined in vm_internal.h
 
+#ifdef _WIN32
 DWORD WINAPI WorkerThreadFunc(LPVOID lpParam) {
+#else
+void *WorkerThreadFunc(void *lpParam) {
+#endif
   WorkerContext *ctx = (WorkerContext *)lpParam;
   VM *vm = ctx->vm;
   int id = ctx->workerid;
   VMWorker *myworker = &vm->workers[id];
   free(ctx);
   srand((unsigned int)time(NULL) ^ id);
-  while (!vm->shouldterminate) {
+  while (!VMAtomicLoadInt(&vm->shouldterminate)) {
     VMTask *task = WorkerPopTail(myworker);
     if (!task) {
       int startidx = rand() % vm->workercount;
@@ -1436,6 +1441,7 @@ DWORD WINAPI WorkerThreadFunc(LPVOID lpParam) {
           awaiter->state = 0; // Ready
           WorkerPushTail(myworker, awaiter);
         }
+        VMAtomicStoreInt(&task->worker_done, 1);
         MutexUnlockNative(vm->globallock);
       } else if (res == 0) {
         WorkerPushTail(myworker, task);
@@ -1447,5 +1453,9 @@ DWORD WINAPI WorkerThreadFunc(LPVOID lpParam) {
       }
     }
   }
+#ifdef _WIN32
   return 0;
+#else
+  return NULL;
+#endif
 }

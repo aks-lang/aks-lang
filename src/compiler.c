@@ -53,12 +53,43 @@ void CompAppendNs(char *dst, size_t cap, const char *sub) {
     }
 }
 
+void CompSetFnAst(FnProto *fn, Node *n) {
+    if (!fn) return;
+    if (fn->owns_ast && fn->ast) {
+        NodeFree(fn->ast);
+    }
+    fn->ast = NULL;
+    fn->owns_ast = 0;
+    if (!n) return;
+    if (n->type == NFNDECL) {
+        Node *saved_body = n->fn.body;
+        n->fn.body = NULL;
+        Node *sig = NodeCopy(n);
+        n->fn.body = saved_body;
+        if (sig) {
+            sig->fn.visibility = n->fn.visibility;
+            sig->fn.has_effects_spec = n->fn.has_effects_spec;
+            sig->fn.is_simd = n->fn.is_simd;
+            sig->fn.is_adaptive = n->fn.is_adaptive;
+            sig->fn.is_verified = n->fn.is_verified;
+            sig->fn.sec_flags = n->fn.sec_flags;
+            fn->ast = sig;
+            fn->owns_ast = 1;
+            return;
+        }
+    }
+    fn->ast = n;
+}
+
 void CompCopyProtoMeta(FnProto *dst, const FnProto *src) {
     CompSafeCopy(dst->name, sizeof(dst->name), src->name);
     CompSafeCopy(dst->file_name, sizeof(dst->file_name), src->file_name);
     dst->id = src->id;
     dst->paramcount = src->paramcount;
     dst->localcount = src->localcount;
+    if (src->localcount > 0 && src->locals && FnEnsureLocals(dst, src->localcount)) {
+        memcpy(dst->locals, src->locals, (size_t)src->localcount * sizeof(Local));
+    }
     dst->scopedepth = src->scopedepth;
     dst->isasync = src->isasync;
     dst->is_simd = src->is_simd;
@@ -610,7 +641,7 @@ void DesugArgEn(Compiler *c, Node *n) {
     CompEmitNode(c, helperdecl);
     int helper_fid = CompResolveGlobal(c, helpername, 0);
     if (helper_fid >= 0) {
-        c->fns[helper_fid]->ast = NULL;
+        CompSetFnAst(c->fns[helper_fid], NULL);
     }
     NodeFree(helperdecl);
     
@@ -943,7 +974,7 @@ int AddStr(Compiler *c, const char *s) {
 
 int CompAddLocal(Compiler *c, const char *name, int isconst) {
     FnProto *fn=c->current;
-    if(fn->localcount>=MAXLOCALS){ CompError(c,0,"Too many locals"); return -1; }
+    if(fn->localcount>=MAXLOCALS || !FnEnsureLocals(fn, fn->localcount + 1)){ CompError(c,0,"Too many locals"); return -1; }
     Local *l=&fn->locals[fn->localcount];
     memset(l, 0, sizeof(Local));
     strncpy(l->name,name,127);
@@ -955,7 +986,7 @@ int CompAddLocal(Compiler *c, const char *name, int isconst) {
 
 int CompResolveLocal(Compiler *c, const char *name) {
     FnProto *fn=c->current;
-    if (!fn) return -1;
+    if (!fn || !fn->locals) return -1;
     for(int i=fn->localcount-1;i>=0;i--)
         if(!strcmp(fn->locals[i].name,name)) return fn->locals[i].slot;
     return -1;
@@ -1108,6 +1139,7 @@ int CompCloneFns(Compiler *dst, FnProto **src_fns, int src_fncount) {
             if (dst->fns[i]->chunk.globalcache) free(dst->fns[i]->chunk.globalcache);
             if (dst->fns[i]->chunk.fieldcache) free(dst->fns[i]->chunk.fieldcache);
             if (dst->fns[i]->chunk.loopcounters) free(dst->fns[i]->chunk.loopcounters);
+            free(dst->fns[i]->locals);
             free(dst->fns[i]);
         }
         dst->fns[i] = newproto;
@@ -2224,10 +2256,12 @@ static void EmitNodeInternal(Compiler *c, Node *n) {
                 int has_defer = (c->current->defer_count > 0 || c->current->errdefer_count > 0);
                 if (has_defer) {
                     int ret_slot = c->current->localcount;
-                    c->current->locals[ret_slot].slot = ret_slot;
-                    snprintf(c->current->locals[ret_slot].name, 64, "$ret_def_%d", n->line);
-                    c->current->locals[ret_slot].depth = c->current->scopedepth;
-                    c->current->localcount++;
+                    if (FnEnsureLocals(c->current, ret_slot + 1)) {
+                        c->current->locals[ret_slot].slot = ret_slot;
+                        snprintf(c->current->locals[ret_slot].name, 64, "$ret_def_%d", n->line);
+                        c->current->locals[ret_slot].depth = c->current->scopedepth;
+                        c->current->localcount++;
+                    }
                     ChunkWrite(ch, OPSTORE, n->line);
                     ChunkWriteU16(ch, (uint16_t)ret_slot, n->line);
 
@@ -2450,7 +2484,7 @@ static void EmitNodeInternal(Compiler *c, Node *n) {
             if(!fn) {
                 break;
             }
-            fn->ast = n;
+            CompSetFnAst(fn, n);
             fn->paramcount=n->fn.pc;
             fn->isasync=n->fn.isasync;
             if (n->fn.ret) strncpy(fn->rettype, n->fn.ret, 63);
@@ -3005,6 +3039,7 @@ static void EmitNodeInternal(Compiler *c, Node *n) {
                     if (!fn) continue;
                     fn->paramcount = paramcount;
                     fn->localcount = paramcount + 1; // arg slots 0..N-1, slot N is struct
+                    FnEnsureLocals(fn, fn->localcount);
                     CompSafeCopy(fn->rettype, sizeof(fn->rettype), en->name);
                     for (int p = 0; p < paramcount; p++) {
                         if (n->enumdecl.membertypes[i][p]) {
@@ -5142,6 +5177,8 @@ void CompFree(Compiler *c) {
             free(c->fns[i]->regcode);
         }
         if (c->fns[i]->offsettomap) free(c->fns[i]->offsettomap);
+        if (c->fns[i]->owns_ast && c->fns[i]->ast) NodeFree(c->fns[i]->ast);
+        free(c->fns[i]->locals);
         free(c->fns[i]);
     }
     free(c->fns);

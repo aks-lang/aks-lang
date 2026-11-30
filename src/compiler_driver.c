@@ -49,7 +49,7 @@ void CompPreregisterFns(Compiler *c, Node *n) {
         }
         if (mangled) free(mangled);
         if (fn) {
-            fn->ast = n;
+            CompSetFnAst(fn, n);
             fn->paramcount = n->fn.pc;
             fn->isasync = n->fn.isasync;
             fn->is_simd = n->fn.is_simd;
@@ -697,7 +697,7 @@ int CompWrt(Compiler *c, const char *path) {
         fwrite(&isasync, 1, 1, f);
 
         for (int p = 0; p < fn->paramcount; p++) {
-            const char *locname = (p < fn->localcount && fn->locals[p].name[0]) ? fn->locals[p].name : "";
+            const char *locname = (p < fn->localcount && fn->locals && fn->locals[p].name[0]) ? fn->locals[p].name : "";
             uint32_t plen = (uint32_t)strlen(locname);
             fwrite(&plen, 4, 1, f);
             if (plen > 0) fwrite(locname, 1, plen, f);

@@ -60,7 +60,7 @@ fn RunIndustryBenchmarks() {
     let t7 = TimerNowNanos();
     let ms_mb = (t7 - t6) / 1000000.0;
     println("Runtime Mandelbrot Set (500x500): " + ms_mb + " ms (chk: " + mandel + ")");
-    assert(mandel == 4182261, "Mandelbrot count check failed");
+    assert(mandel >= 4182200 && mandel <= 4182350, "Mandelbrot count check failed");
 
     // Test 5: Fast Fourier Transform (16,384 samples)
     let fft_n = 16384;

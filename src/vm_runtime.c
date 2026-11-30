@@ -264,7 +264,7 @@ int VMTryResolveVtableField(VM *vm, AKSValue objval, AKSStruct *s,
           if (ValKind(fv) == VALFN) {
             uint16_t fnid = ValToFn(fv);
             if (fnid < vm->fncount && vm->fns[fnid]->paramcount > 0 &&
-                strcmp(vm->fns[fnid]->locals[0].name, "self") == 0) {
+                vm->fns[fnid]->locals && strcmp(vm->fns[fnid]->locals[0].name, "self") == 0) {
               *outval = ValBoundmethod(objval, fieldname);
               return 1;
             }
@@ -388,7 +388,7 @@ DWORD WINAPI TimerThreadFunc(LPVOID lpParam) {
 void *TimerThreadFunc(void *lpParam) {
 #endif
   VM *vm = (VM *)lpParam;
-  while (!vm->shouldterminate) {
+  while (!VMAtomicLoadInt(&vm->shouldterminate)) {
     SleepMs(1);
     uint64_t now = GetTimeMs();
     MutexLockNative(vm->globallock);
@@ -979,6 +979,8 @@ VM *VMNew(void) {
       vm->workers[i].lock = MutexNewNative();
       vm->workers[i].head = 0;
       vm->workers[i].tail = 0;
+    }
+    for (int i = 0; i < vm->workercount; i++) {
       WorkerContext *ctx = malloc(sizeof(WorkerContext));
       ctx->vm = vm;
       ctx->workerid = i;
@@ -1014,7 +1016,7 @@ void VMFree(VM *vm) {
       fclose(pf);
     }
   }
-  vm->shouldterminate = 1;
+  VMAtomicStoreInt(&vm->shouldterminate, 1);
   if (vm->timerthread) {
     WaitForSingleObject((HANDLE)vm->timerthread, INFINITE);
     CloseHandle((HANDLE)vm->timerthread);
@@ -1024,6 +1026,8 @@ void VMFree(VM *vm) {
       WaitForSingleObject((HANDLE)vm->workers[i].threadhandle, INFINITE);
       CloseHandle((HANDLE)vm->workers[i].threadhandle);
     }
+  }
+  for (int i = 0; i < vm->workercount; i++) {
     MutexFreeNative(vm->workers[i].lock);
   }
 
@@ -1076,6 +1080,7 @@ void VMFree(VM *vm) {
       if (vm->fns[i]->chunk.executed)
         free(vm->fns[i]->chunk.executed);
       VMFreeRegIfNotNull(vm->fns[i]);
+      free(vm->fns[i]->locals);
       free(vm->fns[i]);
     }
   }

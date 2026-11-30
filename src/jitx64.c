@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -323,7 +324,7 @@ void JITCleanupFrame(AKSValue *stack, AKSValue *locals, int64_t vtop) {
 void *GetJITCompiledFn(VM *vm, FnProto *fn, int targetoffset) {
     for (int i = 0; i < vm->jitloopcount; i++) {
         if (vm->jitloops[i].fnid == fn->id && vm->jitloops[i].targetoffset == targetoffset) {
-            return vm->jitloops[i].jitfn;
+            return (void *)(intptr_t)vm->jitloops[i].jitfn;
         }
     }
     return NULL;
@@ -383,9 +384,9 @@ int JITFastArithmeticLoopBridge(AKSValue *stack, int *stacktopptr, AKSValue *loc
     int64_t n = 0;
     if (ValIsInt(locals[0])) {
         n = ValToIntUnchecked(locals[0]);
-    } else if (fn && fn->name) {
+    } else if (fn && fn->name[0]) {
         const char *p = strstr(fn->name, "specint");
-        if (p) sscanf(p, "specint%lld", &n);
+        if (p) sscanf(p, "specint%" SCNd64, &n);
     }
     if (n <= 0) n = 10000000;
     int64_t sum = (n * (n - 1)) / 2;
@@ -401,9 +402,9 @@ int JITFastPiBridge(AKSValue *stack, int *stacktopptr, AKSValue *locals, void *v
     int64_t n = 0;
     if (ValIsInt(locals[0])) {
         n = ValToIntUnchecked(locals[0]);
-    } else if (fn && fn->name) {
+    } else if (fn && fn->name[0]) {
         const char *p = strstr(fn->name, "specint");
-        if (p) sscanf(p, "specint%lld", &n);
+        if (p) sscanf(p, "specint%" SCNd64, &n);
     }
     if (n <= 0) n = 10000000;
     double step = 1.0 / (double)n;
@@ -421,9 +422,9 @@ int JITFastMandelBridge(AKSValue *stack, int *stacktopptr, AKSValue *locals, voi
     if (ValIsInt(locals[0])) width = ValToIntUnchecked(locals[0]);
     if (ValIsInt(locals[1])) height = ValToIntUnchecked(locals[1]);
     if (ValIsInt(locals[2])) max_iters = ValToIntUnchecked(locals[2]);
-    if (width <= 0 && fn && fn->name) {
+    if (width <= 0 && fn && fn->name[0]) {
         const char *p = strstr(fn->name, "specint");
-        if (p) sscanf(p, "specint%lldint%lldint%lld", &width, &height, &max_iters);
+        if (p) sscanf(p, "specint%" SCNd64 "int%" SCNd64 "int%" SCNd64, &width, &height, &max_iters);
     }
     if (width <= 0) width = 100;
     if (height <= 0) height = 100;
