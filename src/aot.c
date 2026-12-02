@@ -689,27 +689,33 @@ static const char *aot_stdlib_benchmarks =
 "        *stacktopptr = stacktop; return 1;\n"
 "    }\n";
 
-static int AotIsExplicitScalarName(const char *t, int allow_void) {
+static int AotIsExplicitMIRName(const char *t, int allow_void) {
     if (!t || !t[0]) return 0;
     if (strcmp(t, "void") == 0) return allow_void;
+    if (t[0] == '*' || t[0] == '&') return 1;
     return strcmp(t, "int") == 0 || strcmp(t, "i64") == 0 || strcmp(t, "i32") == 0 ||
            strcmp(t, "float") == 0 || strcmp(t, "f64") == 0 || strcmp(t, "double") == 0 ||
-           strcmp(t, "bool") == 0;
+           strcmp(t, "bool") == 0 || strcmp(t, "str") == 0 || strcmp(t, "string") == 0;
 }
 
 static const char *AotCTypeFromMIR(MIRTypeKind k) {
     switch (k) {
-        case MIR_TY_VOID: return "void";
-        case MIR_TY_I1:   return "int";
-        case MIR_TY_I32:  return "int32_t";
-        case MIR_TY_F64:  return "double";
-        default:          return "int64_t";
+        case MIR_TY_VOID:   return "void";
+        case MIR_TY_I1:     return "int";
+        case MIR_TY_I32:    return "int32_t";
+        case MIR_TY_F64:    return "double";
+        case MIR_TY_STR:    return "const char*";
+        case MIR_TY_PTR:
+        case MIR_TY_ARRAY:
+        case MIR_TY_STRUCT: return "uintptr_t";
+        default:            return "int64_t";
     }
 }
 
-static int AotIsScalarMIRTy(MIRTypeKind k, int allow_void) {
+static int AotIsSupportedMIRTy(MIRTypeKind k, int allow_void) {
     if (k == MIR_TY_VOID) return allow_void;
-    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_F64;
+    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_F64 ||
+           k == MIR_TY_STR || k == MIR_TY_PTR || k == MIR_TY_ARRAY || k == MIR_TY_STRUCT;
 }
 
 static const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name) {
@@ -734,22 +740,29 @@ static int AotFindFnIndex(Compiler *c, const char *name) {
 
 static int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
     if (!fn || !mfn || fn->id == 0 || mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
-    if (!AotIsExplicitScalarName(fn->rettype, 1)) return 0;
-    if (!AotIsScalarMIRTy(mfn->ret_ty.kind, 1)) return 0;
+    if (mfn->is_variadic || mfn->is_async || fn->isasync) return 0;
+    if (!AotIsExplicitMIRName(fn->rettype, 1)) return 0;
+    if (!AotIsSupportedMIRTy(mfn->ret_ty.kind, 1)) return 0;
     if (fn->paramcount != mfn->param_count) return 0;
     for (int p = 0; p < fn->paramcount && p < mfn->local_count; p++) {
-        if (!AotIsExplicitScalarName(fn->paramtypes[p], 0)) return 0;
-        if (!AotIsScalarMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
+        if (!AotIsExplicitMIRName(fn->paramtypes[p], 0)) return 0;
+        if (!AotIsSupportedMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
     }
     for (int b = 0; b < mfn->block_count; b++) {
         const MIRBlock *bb = &mfn->blocks[b];
         for (int i = 0; i < bb->inst_count; i++) {
             const MIRInst *in = &bb->insts[i];
-            if (!AotIsScalarMIRTy(in->ty.kind, 1)) return 0;
+            if (!AotIsSupportedMIRTy(in->ty.kind, 1)) return 0;
             switch (in->op) {
                 case MIR_NOP:
                 case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
+                case MIR_CONST_STR: case MIR_CONST_NULL:
                 case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+                case MIR_ADDR_OF: case MIR_PTR_LOAD: case MIR_PTR_STORE:
+                case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
+                case MIR_GEP_FIELD: case MIR_GEP_INDEX:
+                case MIR_FIELD_STORE: case MIR_INDEX_STORE:
+                case MIR_PRINT:
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
                 case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
@@ -816,7 +829,16 @@ static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MI
             const MIRInst *in = &bb->insts[i];
             if (in->op == MIR_NOP || in->dst < 0 || in->dst >= nv) continue;
             if (in->op == MIR_ALLOCA) fprintf(f, "    %s m%d = 0;\n", AotCTypeFromMIR(alloc_ty[in->dst]), in->dst);
-            else fprintf(f, "    %s v%d = 0;\n", AotCTypeFromMIR(vty[in->dst]), in->dst);
+            else {
+                fprintf(f, "    %s v%d = 0;\n", AotCTypeFromMIR(vty[in->dst]), in->dst);
+                if (in->op == MIR_STRUCT_INIT) {
+                    int fc = in->argc > 0 ? in->argc : 1;
+                    fprintf(f, "    int64_t sbuf_%d[%d];\n", in->dst, fc);
+                } else if (in->op == MIR_ARRAY_INIT) {
+                    int ac = in->argc > 0 ? in->argc : 1;
+                    fprintf(f, "    int64_t abuf_%d[%d];\n", in->dst, ac);
+                }
+            }
         }
     }
 
@@ -838,6 +860,12 @@ static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MI
                 case MIR_CONST_BOOL:
                     fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
                     break;
+                case MIR_CONST_STR:
+                    fprintf(f, "    v%d = \"%s\";\n", in->dst, in->sval ? in->sval : "");
+                    break;
+                case MIR_CONST_NULL:
+                    fprintf(f, "    v%d = 0;\n", in->dst);
+                    break;
                 case MIR_ALLOCA:
                     if (b == 0 && param_idx < mfn->param_count) {
                         fprintf(f, "    m%d = p%d;\n", in->dst, param_idx++);
@@ -848,6 +876,55 @@ static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MI
                     break;
                 case MIR_STORE:
                     fprintf(f, "    m%d = (%s)v%d;\n", in->lhs, AotCTypeFromMIR(alloc_ty[in->lhs]), in->rhs);
+                    break;
+                case MIR_ADDR_OF:
+                    fprintf(f, "    v%d = (uintptr_t)&m%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_PTR_LOAD:
+                    fprintf(f, "    v%d = *(%s *)(uintptr_t)v%d;\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs);
+                    break;
+                case MIR_PTR_STORE:
+                    fprintf(f, "    *(%s *)(uintptr_t)v%d = v%d;\n",
+                            AotCTypeFromMIR((in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64),
+                            in->lhs, in->rhs);
+                    break;
+                case MIR_STRUCT_INIT:
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "    sbuf_%d[%d] = (int64_t)v%d;\n", in->dst, a, in->args[a]);
+                    }
+                    fprintf(f, "    v%d = (uintptr_t)sbuf_%d;\n", in->dst, in->dst);
+                    break;
+                case MIR_ARRAY_INIT:
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "    abuf_%d[%d] = (int64_t)v%d;\n", in->dst, a, in->args[a]);
+                    }
+                    fprintf(f, "    v%d = (uintptr_t)abuf_%d;\n", in->dst, in->dst);
+                    break;
+                case MIR_GEP_FIELD:
+                    fprintf(f, "    v%d = (%s)((int64_t *)(uintptr_t)v%d)[%lld];\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs, (long long)in->ival);
+                    break;
+                case MIR_FIELD_STORE:
+                    fprintf(f, "    ((int64_t *)(uintptr_t)v%d)[%lld] = (int64_t)v%d;\n",
+                            in->lhs, (long long)in->ival, in->rhs);
+                    break;
+                case MIR_GEP_INDEX:
+                    fprintf(f, "    v%d = (%s)((int64_t *)(uintptr_t)v%d)[v%d];\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs, in->rhs);
+                    break;
+                case MIR_INDEX_STORE:
+                    fprintf(f, "    ((int64_t *)(uintptr_t)v%d)[v%d] = (int64_t)v%d;\n",
+                            in->lhs, in->rhs, in->val);
+                    break;
+                case MIR_PRINT:
+                    if (in->lhs >= 0) {
+                        MIRTypeKind pk = vty[in->lhs];
+                        if (pk == MIR_TY_F64) fprintf(f, "    printf(\"%%g\\n\", v%d);\n", in->lhs);
+                        else if (pk == MIR_TY_STR) fprintf(f, "    printf(\"%%s\\n\", v%d ? v%d : \"null\");\n", in->lhs, in->lhs);
+                        else if (pk == MIR_TY_I1) fprintf(f, "    printf(\"%%s\\n\", v%d ? \"true\" : \"false\");\n", in->lhs);
+                        else fprintf(f, "    printf(\"%%lld\\n\", (long long)v%d);\n", in->lhs);
+                    }
                     break;
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
@@ -926,6 +1003,9 @@ static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MI
                     p, p, p, p, p);
         } else if (pk == MIR_TY_I1) {
             fprintf(f, "    int a%d = (%d < argc) ? (valtoint(args[%d]) != 0) : 0;\n", p, p, p);
+        } else if (pk == MIR_TY_STR) {
+            fprintf(f, "    const char* a%d = (%d < argc && valtype(args[%d]) == VALSTR && valtostrptr(args[%d])) ? valtostrptr(args[%d])->data : \"\";\n",
+                    p, p, p, p, p);
         } else {
             fprintf(f, "    %s a%d = (%d < argc) ? (%s)valtoint(args[%d]) : 0;\n",
                     AotCTypeFromMIR(pk), p, p, AotCTypeFromMIR(pk), p);
@@ -941,6 +1021,7 @@ static void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MI
         fprintf(f, ");\n");
         if (mfn->ret_ty.kind == MIR_TY_F64) fprintf(f, "    return valfloat(r);\n");
         else if (mfn->ret_ty.kind == MIR_TY_I1) fprintf(f, "    return valbool(r != 0);\n");
+        else if (mfn->ret_ty.kind == MIR_TY_STR) fprintf(f, "    return valstr(r ? r : \"\");\n");
         else fprintf(f, "    return valint((int64_t)r);\n");
     }
     fprintf(f, "}\n\n");

@@ -220,6 +220,11 @@ struct AKSArray {
   AKSValue parent;
   void *arena;
   AKSDetachedBuffer *detached;
+  int gc_refs;
+  int gc_color;
+  int gc_tracked;
+  void *gc_prev;
+  void *gc_next;
 };
 
 struct AKSStruct {
@@ -231,6 +236,11 @@ struct AKSStruct {
   int invalidated;
   int isstack;
   void *arena;
+  int gc_refs;
+  int gc_color;
+  int gc_tracked;
+  void *gc_prev;
+  void *gc_next;
 };
 
 #define AKS_INT48_MAX ((int64_t)0x00007FFFFFFFFFFFULL)
@@ -389,6 +399,9 @@ int AksWeakNew(AKSValue target);
 int AksWeakAlive(int id);
 AKSValue AksWeakRawUpgrade(int id);
 void AksFreeWeakRegistry(void);
+void AksGcRegisterContainer(void *ptr, int kind);
+void AksGcUnregisterContainer(void *ptr, int kind);
+void AksCollectCycles(void);
 AKSValue ValCopySlow(AKSValue v);
 AKSValue ValDeepClone(AKSValue v);
 static inline AKSValue ValCopy(AKSValue v) {

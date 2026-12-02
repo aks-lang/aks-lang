@@ -410,8 +410,12 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
                       AKSValue **stacktopptr);
 int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
                              AKSValue **stacktopptr);
+int ExecuteStdlibStringsJson(VM *vm, VMTask *task, const char *name, int argc,
+                             AKSValue **stacktopptr);
 int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
                           AKSValue **stacktopptr);
+int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc,
+                           AKSValue **stacktopptr);
 int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
                           AKSValue **stacktopptr);
 int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,

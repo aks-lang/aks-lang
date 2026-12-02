@@ -330,7 +330,91 @@ AKSValue ValStr(const char *s) {
     return ValStrLen(s, s ? (int)strlen(s) : 0);
 }
 
-AKSValue ValArr(int cap) {
+static AKSArray *g_gc_arr_head = NULL;
+static AKSStruct *g_gc_obj_head = NULL;
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_gc_cs;
+static volatile LONG g_gc_cs_init = 0;
+static inline void GcLock(void) {
+    if (g_gc_cs_init == 0) {
+        if (InterlockedCompareExchange(&g_gc_cs_init, 1, 0) == 0) {
+            InitializeCriticalSection(&g_gc_cs);
+            g_gc_cs_init = 2;
+        } else {
+            while (g_gc_cs_init != 2) Sleep(0);
+        }
+    }
+    EnterCriticalSection(&g_gc_cs);
+}
+static inline void GcUnlock(void) { LeaveCriticalSection(&g_gc_cs); }
+#else
+static pthread_mutex_t g_gc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static inline void GcLock(void) { pthread_mutex_lock(&g_gc_mutex); }
+static inline void GcUnlock(void) { pthread_mutex_unlock(&g_gc_mutex); }
+#endif
+
+void AksGcRegisterContainer(void *ptr, int kind) {
+    if (!ptr) return;
+    GcLock();
+    if (kind == 1) {
+        AKSArray *a = (AKSArray *)ptr;
+        if (!a->gc_tracked) {
+            a->gc_tracked = 1;
+            a->gc_refs = 0;
+            a->gc_color = 0;
+            a->gc_prev = NULL;
+            a->gc_next = g_gc_arr_head;
+            if (g_gc_arr_head) g_gc_arr_head->gc_prev = a;
+            g_gc_arr_head = a;
+        }
+    } else if (kind == 2) {
+        AKSStruct *o = (AKSStruct *)ptr;
+        if (!o->gc_tracked) {
+            o->gc_tracked = 2;
+            o->gc_refs = 0;
+            o->gc_color = 0;
+            o->gc_prev = NULL;
+            o->gc_next = g_gc_obj_head;
+            if (g_gc_obj_head) g_gc_obj_head->gc_prev = o;
+            g_gc_obj_head = o;
+        }
+    }
+    GcUnlock();
+}
+
+void AksGcUnregisterContainer(void *ptr, int kind) {
+    if (!ptr) return;
+    GcLock();
+    if (kind == 1) {
+        AKSArray *a = (AKSArray *)ptr;
+        if (a->gc_tracked == 1) {
+            AKSArray *prev = (AKSArray *)a->gc_prev;
+            AKSArray *next = (AKSArray *)a->gc_next;
+            if (prev) prev->gc_next = next;
+            else if (g_gc_arr_head == a) g_gc_arr_head = next;
+            if (next) next->gc_prev = prev;
+            a->gc_tracked = 0;
+            a->gc_prev = NULL;
+            a->gc_next = NULL;
+        }
+    } else if (kind == 2) {
+        AKSStruct *o = (AKSStruct *)ptr;
+        if (o->gc_tracked == 2) {
+            AKSStruct *prev = (AKSStruct *)o->gc_prev;
+            AKSStruct *next = (AKSStruct *)o->gc_next;
+            if (prev) prev->gc_next = next;
+            else if (g_gc_obj_head == o) g_gc_obj_head = next;
+            if (next) next->gc_prev = prev;
+            o->gc_tracked = 0;
+            o->gc_prev = NULL;
+            o->gc_next = NULL;
+        }
+    }
+    GcUnlock();
+}
+
+static AKSValue ValArrInternal(int cap, int track_gc) {
     AKSArray *arr = malloc(sizeof(AKSArray));
     if (!arr) return ValNull();
     arr->items = cap > 0 ? SAFE_ALLOC(cap, sizeof(AKSValue)) : NULL;
@@ -344,18 +428,28 @@ AKSValue ValArr(int cap) {
     arr->parent = ValNull();
     arr->arena = NULL;
     arr->detached = NULL;
+    arr->gc_refs = 0;
+    arr->gc_color = 0;
+    arr->gc_tracked = 0;
+    arr->gc_prev = NULL;
+    arr->gc_next = NULL;
     if (gAksAsanActive) AksSanUnquarantinePtr(arr);
     AtomicIncrement(&gactivearrs);
+    if (track_gc) AksGcRegisterContainer(arr, 1);
     return ((uint64_t)0xFFF5 << 48) | ((uintptr_t)arr & 0x0000FFFFFFFFFFFFULL);
 }
 
+AKSValue ValArr(int cap) {
+    return ValArrInternal(cap, 1);
+}
+
 AKSValue ValArrArena(int cap, void *arena) {
-    AKSValue res = ValArr(cap);
+    AKSValue res = ValArrInternal(cap, 0);
     if (ValKind(res) == VALARR) ValToArr(res)->arena = arena;
     return res;
 }
 
-AKSValue ValStruct(const char *typename) {
+static AKSValue ValStructInternal(const char *typename, int track_gc) {
     AKSStruct *obj = malloc(sizeof(AKSStruct));
     if (!obj) return ValNull();
     obj->typename = strdup(typename ? typename : "struct");
@@ -366,13 +460,23 @@ AKSValue ValStruct(const char *typename) {
     obj->invalidated = 0;
     obj->isstack = 0;
     obj->arena = NULL;
+    obj->gc_refs = 0;
+    obj->gc_color = 0;
+    obj->gc_tracked = 0;
+    obj->gc_prev = NULL;
+    obj->gc_next = NULL;
     if (gAksAsanActive) AksSanUnquarantinePtr(obj);
     AtomicIncrement(&gactivestructs);
+    if (track_gc) AksGcRegisterContainer(obj, 2);
     return ((uint64_t)0xFFF6 << 48) | ((uintptr_t)obj & 0x0000FFFFFFFFFFFFULL);
 }
 
+AKSValue ValStruct(const char *typename) {
+    return ValStructInternal(typename, 1);
+}
+
 AKSValue ValStructArena(const char *typename, void *arena) {
-    AKSValue res = ValStruct(typename);
+    AKSValue res = ValStructInternal(typename, 0);
     if (ValKind(res) == VALSTRUCT) ValToObj(res)->arena = arena;
     return res;
 }
@@ -529,6 +633,246 @@ void AksFreeWeakRegistry(void) {
     WeakUnlock();
 }
 
+static inline void GcTrialDecVal(AKSValue v) {
+    ValType t = ValKind(v);
+    if (t == VALARR || t == VALTUPLE) {
+        AKSArray *ca = ValToArr(v);
+        if (ca && ca->gc_tracked == 1) ca->gc_refs--;
+    } else if (t == VALSTRUCT) {
+        AKSStruct *co = ValToObj(v);
+        if (co && co->gc_tracked == 2) co->gc_refs--;
+    } else if (t == VALBOUNDMETHOD) {
+        AKSBoundMethod *bm = ValToBoundMethod(v);
+        if (bm && bm->receiver && bm->refcount == 1) GcTrialDecVal(*bm->receiver);
+    }
+}
+
+typedef struct {
+    void **ptrs;
+    int *kinds;
+    int count;
+    int cap;
+} GcWorkList;
+
+static void GcWorkPush(GcWorkList *wl, void *ptr, int kind) {
+    if (!ptr) return;
+    if (wl->count >= wl->cap) {
+        int nc = wl->cap ? wl->cap * 2 : 64;
+        void **np = (void **)realloc(wl->ptrs, (size_t)nc * sizeof(void *));
+        int *nk = (int *)realloc(wl->kinds, (size_t)nc * sizeof(int));
+        if (!np || !nk) {
+            if (np) wl->ptrs = np;
+            if (nk) wl->kinds = nk;
+            return;
+        }
+        wl->ptrs = np;
+        wl->kinds = nk;
+        wl->cap = nc;
+    }
+    wl->ptrs[wl->count] = ptr;
+    wl->kinds[wl->count] = kind;
+    wl->count++;
+}
+
+static void GcMarkVal(GcWorkList *wl, AKSValue v) {
+    ValType t = ValKind(v);
+    if (t == VALARR || t == VALTUPLE) {
+        AKSArray *ca = ValToArr(v);
+        if (ca && ca->gc_tracked == 1 && ca->gc_color == 0) {
+            ca->gc_color = 1;
+            GcWorkPush(wl, ca, 1);
+        }
+    } else if (t == VALSTRUCT) {
+        AKSStruct *co = ValToObj(v);
+        if (co && co->gc_tracked == 2 && co->gc_color == 0) {
+            co->gc_color = 1;
+            GcWorkPush(wl, co, 2);
+        }
+    } else if (t == VALBOUNDMETHOD) {
+        AKSBoundMethod *bm = ValToBoundMethod(v);
+        if (bm && bm->receiver) GcMarkVal(wl, *bm->receiver);
+    }
+}
+
+void AksCollectCycles(void) {
+    for (int pass = 0; pass < 8; pass++) {
+        GcLock();
+        if (!g_gc_arr_head && !g_gc_obj_head) {
+            GcUnlock();
+            return;
+        }
+        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
+            a->gc_refs = a->refcount;
+            a->gc_color = 0;
+        }
+        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
+            o->gc_refs = o->refcount;
+            o->gc_color = 0;
+        }
+        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
+            if (a->invalidated) continue;
+            if (a->isslice) {
+                GcTrialDecVal(a->parent);
+            } else {
+                for (int i = 0; i < a->count; i++) GcTrialDecVal(a->items[i]);
+            }
+            for (AKSDetachedBuffer *d = a->detached; d; d = d->next) {
+                for (int i = 0; i < d->count; i++) GcTrialDecVal(d->items[i]);
+            }
+        }
+        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
+            if (o->invalidated) continue;
+            for (int i = 0; i < o->fieldcount; i++) GcTrialDecVal(o->fieldvals[i]);
+        }
+
+        GcWorkList wl = { NULL, NULL, 0, 0 };
+        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
+            if (a->gc_refs > 0) {
+                a->gc_color = 1;
+                GcWorkPush(&wl, a, 1);
+            }
+        }
+        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
+            if (o->gc_refs > 0) {
+                o->gc_color = 1;
+                GcWorkPush(&wl, o, 2);
+            }
+        }
+        while (wl.count > 0) {
+            wl.count--;
+            void *ptr = wl.ptrs[wl.count];
+            int kind = wl.kinds[wl.count];
+            if (kind == 1) {
+                AKSArray *a = (AKSArray *)ptr;
+                if (!a->invalidated) {
+                    if (a->isslice) {
+                        GcMarkVal(&wl, a->parent);
+                    } else {
+                        for (int i = 0; i < a->count; i++) GcMarkVal(&wl, a->items[i]);
+                    }
+                    for (AKSDetachedBuffer *d = a->detached; d; d = d->next) {
+                        for (int i = 0; i < d->count; i++) GcMarkVal(&wl, d->items[i]);
+                    }
+                }
+            } else {
+                AKSStruct *o = (AKSStruct *)ptr;
+                if (!o->invalidated) {
+                    for (int i = 0; i < o->fieldcount; i++) GcMarkVal(&wl, o->fieldvals[i]);
+                }
+            }
+        }
+        free(wl.ptrs);
+        free(wl.kinds);
+
+        GcWorkList garbage = { NULL, NULL, 0, 0 };
+        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
+            if (a->gc_color == 0) GcWorkPush(&garbage, a, 1);
+        }
+        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
+            if (o->gc_color == 0) GcWorkPush(&garbage, o, 2);
+        }
+        if (garbage.count == 0) {
+            free(garbage.ptrs);
+            free(garbage.kinds);
+            GcUnlock();
+            return;
+        }
+        for (int i = 0; i < garbage.count; i++) {
+            if (garbage.kinds[i] == 1) {
+                AKSArray *a = (AKSArray *)garbage.ptrs[i];
+                a->refcount += 1000;
+                AKSArray *prev = (AKSArray *)a->gc_prev;
+                AKSArray *next = (AKSArray *)a->gc_next;
+                if (prev) prev->gc_next = next;
+                else if (g_gc_arr_head == a) g_gc_arr_head = next;
+                if (next) next->gc_prev = prev;
+                a->gc_tracked = 0;
+                a->gc_prev = NULL;
+                a->gc_next = NULL;
+            } else {
+                AKSStruct *o = (AKSStruct *)garbage.ptrs[i];
+                o->refcount += 1000;
+                AKSStruct *prev = (AKSStruct *)o->gc_prev;
+                AKSStruct *next = (AKSStruct *)o->gc_next;
+                if (prev) prev->gc_next = next;
+                else if (g_gc_obj_head == o) g_gc_obj_head = next;
+                if (next) next->gc_prev = prev;
+                o->gc_tracked = 0;
+                o->gc_prev = NULL;
+                o->gc_next = NULL;
+            }
+        }
+        GcUnlock();
+
+        for (int i = 0; i < garbage.count; i++) {
+            AksNotifyWeakFreed(garbage.ptrs[i]);
+            if (garbage.kinds[i] == 1) {
+                AKSArray *a = (AKSArray *)garbage.ptrs[i];
+                if (!a->invalidated) {
+                    if (a->isslice) {
+                        AKSValue parent = a->parent;
+                        a->parent = ValNull();
+                        a->isslice = 0;
+                        a->items = NULL;
+                        a->count = 0;
+                        ValFree(&parent);
+                    } else {
+                        AKSValue *items = a->items;
+                        int cnt = a->count;
+                        int isstk = a->isstack;
+                        a->items = NULL;
+                        a->count = 0;
+                        for (int j = 0; j < cnt; j++) ValFree(&items[j]);
+                        if (isstk != 1 && items) free(items);
+                    }
+                    AKSDetachedBuffer *d = a->detached;
+                    a->detached = NULL;
+                    while (d) {
+                        AKSDetachedBuffer *nd = d->next;
+                        for (int j = 0; j < d->count; j++) ValFree(&d->items[j]);
+                        free(d->items);
+                        free(d);
+                        d = nd;
+                    }
+                }
+                if (!a->isstack) {
+                    if (gAksAsanActive) AksSanQuarantinePtr(a);
+                    free(a);
+                }
+                AtomicDecrement(&gactivearrs);
+            } else {
+                AKSStruct *o = (AKSStruct *)garbage.ptrs[i];
+                if (!o->invalidated) {
+                    int fc = o->fieldcount;
+                    char **fnames = o->fieldnames;
+                    AKSValue *fvals = o->fieldvals;
+                    int isstk = o->isstack;
+                    o->fieldcount = 0;
+                    o->fieldnames = NULL;
+                    o->fieldvals = NULL;
+                    for (int j = 0; j < fc; j++) {
+                        if (fnames && isstk != 1) free(fnames[j]);
+                        ValFree(&fvals[j]);
+                    }
+                    if (fnames) free(fnames);
+                    if (fvals) free(fvals);
+                    if (!isstk && o->typename) {
+                        free(o->typename);
+                        o->typename = NULL;
+                    }
+                }
+                if (!o->isstack) {
+                    if (gAksAsanActive) AksSanQuarantinePtr(o);
+                    free(o);
+                }
+                AtomicDecrement(&gactivestructs);
+            }
+        }
+        free(garbage.ptrs);
+        free(garbage.kinds);
+    }
+}
+
 void ValFreeFunc(AKSValue *v) {
     if (!v) return;
     ValType t = ValKind(*v);
@@ -573,6 +917,7 @@ void ValFreeFunc(AKSValue *v) {
             AKSArray *arr = ValToArr(*v);
             if (arr) {
                 if (AtomicDecrement(&arr->refcount) <= 0) {
+                    AksGcUnregisterContainer(arr, 1);
                     AksNotifyWeakFreed(arr);
                     if (arr->invalidated) {
                         // Arena-freed: items already freed in arena_free.
@@ -611,6 +956,7 @@ void ValFreeFunc(AKSValue *v) {
             AKSStruct *obj = ValToObj(*v);
             if (obj) {
                 if (AtomicDecrement(&obj->refcount) <= 0) {
+                    AksGcUnregisterContainer(obj, 2);
                     AksNotifyWeakFreed(obj);
                     if (obj->invalidated) {
                         // Arena-freed: items and typename already freed in arena_free.
@@ -1251,6 +1597,11 @@ AKSValue ValArrStack(VMTask *task, int cap) {
     arr->parent = ValNull();
     arr->arena = NULL;
     arr->detached = NULL;
+    arr->gc_refs = 0;
+    arr->gc_color = 0;
+    arr->gc_tracked = 0;
+    arr->gc_prev = NULL;
+    arr->gc_next = NULL;
     if (gAksAsanActive) AksSanUnquarantinePtr(arr);
     AtomicIncrement(&gactivearrs);
     return ((uint64_t)0xFFF5 << 48) | ((uintptr_t)arr & 0x0000FFFFFFFFFFFFULL);
@@ -1278,6 +1629,11 @@ AKSValue ValStructStack(VMTask *task, const char *typename) {
     obj->invalidated = 0;
     obj->isstack = 1;
     obj->arena = NULL;
+    obj->gc_refs = 0;
+    obj->gc_color = 0;
+    obj->gc_tracked = 0;
+    obj->gc_prev = NULL;
+    obj->gc_next = NULL;
     if (gAksAsanActive) AksSanUnquarantinePtr(obj);
     AtomicIncrement(&gactivestructs);
     return ((uint64_t)0xFFF6 << 48) | ((uintptr_t)obj & 0x0000FFFFFFFFFFFFULL);

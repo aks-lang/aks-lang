@@ -469,7 +469,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
                             snprintf(buf, sizeof(buf), "TypeError: cannot assign type '%s' to variable of type '%s'", actualtype, expectedtype);
                             CompAppendUnionDetails(buf, sizeof(buf), expectedtype);
                             CompError(c, n->line, buf);
-                        } else if (strchr(expectedtype, '{')) {
+                        } else if (CompIsRefType(c, expectedtype)) {
                             CompChkRefConst(c, expectedtype, n->line, n->assign.value);
                         }
                     }
@@ -481,19 +481,18 @@ void CompEmitExpr(Compiler *c, Node *n) {
                 int slot = CompResolveLocal(c, target->sval);
                 if (slot >= 0) {
                     const char *expectedtype = c->current->locals[slot].typename;
-                    if (strchr(expectedtype, '{')) {
-                        char basetype[128], varname[128], condstr[512];
-                        if (CompParseRefParts(expectedtype, basetype, varname, condstr)) {
-                            if (strncmp(varname, "_narrow_", 8) == 0) {
-                                CompSafeCopy(c->current->locals[slot].typename,
-                                             sizeof(c->current->locals[slot].typename),
-                                             basetype);
-                                expectedtype = c->current->locals[slot].typename;
-                            }
+                    SType *expst = StypeResolve(c, expectedtype);
+                    if (expst && expst->kind == STYPE_REFINEMENT) {
+                        if (strncmp(expst->ref_var, "_narrow_", 8) == 0 && expst->inner && expst->inner->name[0]) {
+                            CompSafeCopy(c->current->locals[slot].typename,
+                                         sizeof(c->current->locals[slot].typename),
+                                         expst->inner->name);
+                            expectedtype = c->current->locals[slot].typename;
+                            expst = StypeResolve(c, expectedtype);
                         }
-                    }
-                    if (strchr(expectedtype, '{')) {
-                        CompEmitRefCheck(c, expectedtype, n->line, n->assign.value);
+                        if (expst && expst->kind == STYPE_REFINEMENT) {
+                            CompEmitRefCheck(c, expectedtype, n->line, n->assign.value);
+                        }
                     }
                     if (strchr(expectedtype, '&')) {
                         int tid = AddStr(c, expectedtype);
@@ -619,7 +618,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
                                 snprintf(buf, sizeof(buf), "TypeError: argument %d of call to '%s' expects type '%s', got '%s'", i + 1, fn->name, expected, actual);
                                 CompAppendUnionDetails(buf, sizeof(buf), expected);
                                 CompError(c, n->line, buf);
-                            } else if (strchr(expected, '{')) {
+                            } else if (CompIsRefType(c, expected)) {
                                 CompChkRefConst(c, expected, n->line, n->call.args[i]);
                             }
                         }

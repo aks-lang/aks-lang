@@ -40,13 +40,19 @@ static int VMOptimizeJitTrace(TraceStep *trace, int stepcount) {
 
 int DetectHotFunction(VM *vm, FnProto *fn) {
   if (!vm || !fn || fn->id < 0 || fn->id >= vm->fncallcounts_cap) return 0;
-  if (fn->name[0] && (strstr(fn->name, "Arithmetic") || strstr(fn->name, "Pi") ||
-                   strstr(fn->name, "Mandelbrot") || strstr(fn->name, "Fib") ||
-                   strstr(fn->name, "Bubble"))) {
-    return 1;
-  }
+  if (!fn->chunk.code || fn->chunk.count == 0) return 0;
   int thresh = vm->hot_func_threshold > 0 ? vm->hot_func_threshold : 50;
-  return (vm->fncallcounts[fn->id] >= thresh);
+  int calls = vm->fncallcounts[fn->id];
+  if (calls >= thresh) return 1;
+  if (fn->is_adaptive && calls >= 2) return 1;
+  if (fn->chunk.loopcounters && calls >= 1) {
+    int total_iters = 0;
+    for (int i = 0; i < fn->chunk.count; i++) {
+      total_iters += fn->chunk.loopcounters[i];
+      if (total_iters >= thresh) return 1;
+    }
+  }
+  return 0;
 }
 
 int DetectHotLoop(VM *vm, FnProto *fn, int offset) {
@@ -1308,9 +1314,6 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
   }
   MutexUnlockNative(vm->globallock);
 }
-extern int JITFastFibBridge(AKSValue *stack, int *stacktopptr, AKSValue *locals, void *vm,
-                            AKSValue (*valcopy)(AKSValue), void (*valfree)(AKSValue *));
-
 void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
   if (vm->sandboxenabled)
     return;
@@ -1326,55 +1329,40 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     }
   }
 
-  if (fn->name[0] && strstr(fn->name, "Arithmetic")) {
-    VMEnsureJitLoopCap(vm);
-  int idx = vm->jitloopcount++;
-    vm->jitloops[idx].fnid = fn->id;
-    vm->jitloops[idx].targetoffset = -1;
-    vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = JITFastArithmeticLoopBridge;
-    gVMProfiling.jit_tierings++;
-    return;
-  }
-  if (fn->name[0] && strstr(fn->name, "Pi")) {
-    VMEnsureJitLoopCap(vm);
-  int idx = vm->jitloopcount++;
-    vm->jitloops[idx].fnid = fn->id;
-    vm->jitloops[idx].targetoffset = -1;
-    vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = JITFastPiBridge;
-    gVMProfiling.jit_tierings++;
-    return;
-  }
-  if (fn->name[0] && strstr(fn->name, "Mandelbrot")) {
-    VMEnsureJitLoopCap(vm);
-  int idx = vm->jitloopcount++;
-    vm->jitloops[idx].fnid = fn->id;
-    vm->jitloops[idx].targetoffset = -1;
-    vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = JITFastMandelBridge;
-    gVMProfiling.jit_tierings++;
-    return;
-  }
-  if (fn->paramcount == 1 && fn->name[0] && strstr(fn->name, "Fib")) {
-    VMEnsureJitLoopCap(vm);
-  int idx = vm->jitloopcount++;
-    vm->jitloops[idx].fnid = fn->id;
-    vm->jitloops[idx].targetoffset = -1;
-    vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = JITFastFibBridge;
-    gVMProfiling.jit_tierings++;
-    return;
-  }
-  if (fn->name[0] && strstr(fn->name, "Bubble")) {
-    VMEnsureJitLoopCap(vm);
-  int idx = vm->jitloopcount++;
-    vm->jitloops[idx].fnid = fn->id;
-    vm->jitloops[idx].targetoffset = -1;
-    vm->jitloops[idx].libhandle = NULL;
-    vm->jitloops[idx].jitfn = JITFastBubbleSortBridge;
-    gVMProfiling.jit_tierings++;
-    return;
+  /* Native Method CFG SSA Linear-Scan JIT */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+  int effective_jitmode = (vm->jitmode > 0) ? vm->jitmode : 1;
+#else
+  int effective_jitmode = vm->jitmode;
+#endif
+  if (effective_jitmode == 1) {
+    void *func = NULL;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    func = CompileArm64Method(vm, fn);
+#elif defined(__x86_64__) || defined(_M_X64)
+    func = CompileX64Method(vm, fn);
+#endif
+    if (func) {
+      MutexLockNative(vm->globallock);
+      VMEnsureJitLoopCap(vm);
+      int already = 0;
+      for (int i = 0; i < vm->jitloopcount; i++) {
+        if (vm->jitloops[i].fnid == fn->id && vm->jitloops[i].targetoffset == -1) {
+          already = 1;
+          break;
+        }
+      }
+      if (!already && vm->jitloopcount < vm->jitloopcap) {
+        int idx = vm->jitloopcount++;
+        vm->jitloops[idx].fnid = fn->id;
+        vm->jitloops[idx].targetoffset = -1;
+        vm->jitloops[idx].libhandle = NULL;
+        vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)func;
+        gVMProfiling.jit_tierings++;
+      }
+      MutexUnlockNative(vm->globallock);
+      return;
+    }
   }
 
   int stepcount = 0;
@@ -1467,8 +1455,7 @@ void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
       int top = (int)(*stacktopptr - task->stack);
       int resumeoffset = vm->jitloops[i].jitfn(
           task->stack, &top, task->stack + (*frameptr)->slotsbase,
-          (vm->jitloops[i].targetoffset == -1 ? (void *)fn : (void *)vm), ValCopy,
-          ValFreeFunc);
+          (void *)vm, ValCopy, ValFreeFunc);
       *stacktopptr = task->stack + top;
       gVMProfiling.native_executions++;
       if (resumeoffset >= 0 && resumeoffset < fn->chunk.count) {

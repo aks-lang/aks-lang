@@ -31,13 +31,16 @@ typedef enum {
     STYPE_SIMD,      /* f32x4 / i32x8 etc */
     STYPE_TRAIT,     /* dyn Trait */
     STYPE_NEVER,     /* !  -  diverging (return from panic/loop-forever) */
+    STYPE_REFINEMENT /* T {x: pred(x)}  -  first-class refinement predicate AST */
 } STypeKind;
+
+struct Node;
 
 typedef struct SType SType;
 struct SType {
     STypeKind   kind;
     char        name[128];    /* canonical name for struct/enum/generic */
-    SType      *inner;        /* element type: array, ref, Option<T>, Result<T,?> */
+    SType      *inner;        /* element type: array, ref, Option<T>, Result<T,?>, refinement base */
     SType      *inner2;       /* error type for Result<?,E> */
     int         array_len;    /* -1 = dynamic, N >= 0 = fixed */
     SType     **params;       /* fn param types / tuple elems */
@@ -46,6 +49,9 @@ struct SType {
     int         is_copy;      /* 1 = auto-copy (int, float, bool, Copy structs) */
     int         is_const;     /* 1 = const fn (foldable at compile time) */
     int         is_unsafe;    /* 1 = fn declared unsafe */
+    char        ref_var[64];  /* bound variable name for STYPE_REFINEMENT */
+    char       *ref_src;      /* canonical predicate expression string */
+    struct Node *ref_pred;    /* canonical parsed AST predicate for STYPE_REFINEMENT */
     /* Intern identity: two SType* with same kind+name are pointer-equal after interning */
     struct SType *next_intern;  /* GC list: links ALL allocated SType objects for cleanup */
     struct SType *next_bucket;  /* bucket chain: links types in the SAME hash bucket only */
@@ -425,6 +431,8 @@ SType *StypeMakeFn(Compiler *c, SType **params, int pc, SType *ret);
 SType *StypeMakeTuple(Compiler *c, SType **elems, int count);
 SType *StypeMakeOption(Compiler *c, SType *inner);
 SType *StypeMakeResult(Compiler *c, SType *ok, SType *err);
+SType *StypeMakeRefinement(Compiler *c, SType *base, const char *var, const char *cond_str, struct Node *pred_ast);
+int    StypeCheckRefSubsumption(const SType *expected, const SType *actual);
 int    StypeIsCopy(SType *t);
 int    StypeEquals(SType *a, SType *b);
 int    StypeIsCompatible(Compiler *c, SType *expected, SType *actual);

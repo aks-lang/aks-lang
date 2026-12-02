@@ -233,10 +233,7 @@ SType *CompInferExprSType(Compiler *c, Node *expr) {
                 const char *objtype = LegacyTypeNameFromSType(c, CompInferExprSType(c, expr->member.obj));
                 if (objtype) {
                     char cleantype[128];
-                    strncpy(cleantype, objtype, sizeof(cleantype) - 1);
-                    cleantype[sizeof(cleantype) - 1] = '\0';
-                    char *brace = strchr(cleantype, '{');
-                    if (brace) *brace = '\0';
+                    CompRefBaseType(c, objtype, cleantype, sizeof(cleantype));
                     for (int i = 0; i < c->structcount && !res; i++) {
                         if (strcmp(c->structs[i].name, cleantype) == 0) {
                             for (int j = 0; j < c->structs[i].fc; j++) {
@@ -280,7 +277,7 @@ const char *CompInferExprType(Compiler *c, Node *expr) {
         }
         if (raw_t) {
             const char *resolved = CompResolveType(c, raw_t);
-            if (resolved && strchr(resolved, '{')) {
+            if (resolved && CompIsRefType(c, resolved)) {
                 int sid = AddStr(c, resolved);
                 return c->strpool[sid];
             }
@@ -322,7 +319,11 @@ void CompGetNodeStr(Node *n, char *buf, size_t bufsize) {
         char lstr[128], rstr[128];
         CompGetNodeStr(n->binop.left, lstr, sizeof(lstr));
         CompGetNodeStr(n->binop.right, rstr, sizeof(rstr));
-        snprintf(buf, bufsize, "%.48s %.8s %.48s", lstr, n->binop.op ? n->binop.op : "", rstr);
+        if (strcmp(lstr, "?") == 0 || strcmp(rstr, "?") == 0 || strchr(lstr, '?') || strchr(rstr, '?')) {
+            CompSafeCopy(buf, bufsize, "?");
+        } else {
+            snprintf(buf, bufsize, "%.48s %.8s %.48s", lstr, n->binop.op ? n->binop.op : "", rstr);
+        }
     } else {
         CompSafeCopy(buf, bufsize, "?");
     }
@@ -332,16 +333,7 @@ int CompIsNonPrimitiveType(const char *type) {
     if (!type || type[0] == '\0') return 0;
     // extract base type for refinement checks
     char base[128];
-    const char *brace = strchr(type, '{');
-    if (brace) {
-        int len = (int)(brace - type);
-        if (len >= 128) len = 127;
-        strncpy(base, type, len);
-        base[len] = '\0';
-    } else {
-        strncpy(base, type, 127);
-        base[127] = '\0';
-    }
+    CompRefBaseType(NULL, type, base, sizeof(base));
     // trim trailing whitespace
     int blen = (int)strlen(base);
     while (blen > 0 && (base[blen-1] == ' ' || base[blen-1] == '\t')) base[--blen] = '\0';
@@ -380,22 +372,27 @@ static void SplitTypeTopLevel(const char *type, char op, char ***parts, int *cou
     *count = 0;
     
     int depth = 0;
+    int brace_depth = 0;
     const char *start = type;
     const char *p = type;
     while (*p) {
-        if (*p == '<' || *p == '(') depth++;
-        else if (*p == '>' || *p == ')') depth--;
-        else if (*p == op && depth == 0) {
-            size_t len = p - start;
-            char *part = malloc(len + 1);
-            memcpy(part, start, len);
-            part[len] = '\0';
-            if (*count == cap) {
-                cap *= 2;
-                *parts = realloc(*parts, cap * sizeof(char*));
+        if (*p == '{') brace_depth++;
+        else if (*p == '}' && brace_depth > 0) brace_depth--;
+        else if (brace_depth == 0) {
+            if (*p == '<' || *p == '(') depth++;
+            else if ((*p == '>' || *p == ')') && depth > 0) depth--;
+            else if (*p == op && depth == 0) {
+                size_t len = p - start;
+                char *part = malloc(len + 1);
+                memcpy(part, start, len);
+                part[len] = '\0';
+                if (*count == cap) {
+                    cap *= 2;
+                    *parts = realloc(*parts, cap * sizeof(char*));
+                }
+                (*parts)[(*count)++] = part;
+                start = p + 1;
             }
-            (*parts)[(*count)++] = part;
-            start = p + 1;
         }
         p++;
     }
@@ -482,70 +479,37 @@ void CompSubstituteVarWithConst(Node *node, const char *varname, Node *valnode) 
     }
 }
 
-int CompParseRefParts(const char *typename, char *basetype, char *varname, char *condstr);
-
-static int IsRefSubType(const char *expected, const char *actual) {
-    char expbase[128], expvar[128], expcond[512];
-    char actbase[128], actvar[128], actcond[512];
-    if (!CompParseRefParts(expected, expbase, expvar, expcond)) return 0;
-    if (!CompParseRefParts(actual, actbase, actvar, actcond)) return 0;
-    
-    if (strcmp(expbase, actbase) != 0) return 0;
-    
-    int compatible = 0;
-    char expop[16] = "";
-    double expval = 0;
-    char actop[16] = "";
-    double actval = 0;
-    
-    char expcondclean[512];
-    strcpy(expcondclean, expcond);
-    char *p = expcondclean;
-    while (*p == ' ' || *p == '\t') p++;
-    while (isalnum((unsigned char)*p) || *p == '_') p++;
-    while (*p == ' ' || *p == '\t') p++;
-    char *opstart = p;
-    while (*p == '>' || *p == '<' || *p == '=' || *p == '!') p++;
-    int oplen = (int)(p - opstart);
-    if (oplen > 0 && oplen < 16) {
-        strncpy(expop, opstart, oplen);
-        expop[oplen] = '\0';
+int CompIsRefType(Compiler *c, const char *typename) {
+    if (!typename || !*typename) return 0;
+    if (c) {
+        SType *st = StypeResolve(c, typename);
+        if (st) return st->kind == STYPE_REFINEMENT;
     }
-    while (*p == ' ' || *p == '\t') p++;
-    expval = atof(p);
-    
-    char actcondclean[512];
-    strcpy(actcondclean, actcond);
-    p = actcondclean;
-    while (*p == ' ' || *p == '\t') p++;
-    while (isalnum((unsigned char)*p) || *p == '_') p++;
-    while (*p == ' ' || *p == '\t') p++;
-    opstart = p;
-    while (*p == '>' || *p == '<' || *p == '=' || *p == '!') p++;
-    oplen = (int)(p - opstart);
-    if (oplen > 0 && oplen < 16) {
-        strncpy(actop, opstart, oplen);
-        actop[oplen] = '\0';
-    }
-    while (*p == ' ' || *p == '\t') p++;
-    actval = atof(p);
-    
-    int expisgt = (strcmp(expop, ">") == 0 || strcmp(expop, ">=") == 0);
-    int actisgt = (strcmp(actop, ">") == 0 || strcmp(actop, ">=") == 0);
-    int expislt = (strcmp(expop, "<") == 0 || strcmp(expop, "<=") == 0);
-    int actislt = (strcmp(actop, "<") == 0 || strcmp(actop, "<=") == 0);
-    
-    if (expisgt && actisgt) {
-        if (actval >= expval) compatible = 1;
-    } else if (expislt && actislt) {
-        if (actval <= expval) compatible = 1;
-    } else if (strcmp(expop, "==") == 0 && strcmp(actop, "==") == 0) {
-        if (actval == expval) compatible = 1;
-    }
-    return compatible;
+    return strchr(typename, '{') != NULL;
 }
 
+const char *CompRefBaseType(Compiler *c, const char *typename, char *buf, size_t bufsize) {
+    if (!buf || bufsize == 0) return "";
+    buf[0] = '\0';
+    if (!typename || !*typename) return buf;
+    if (c) {
+        SType *st = StypeResolve(c, typename);
+        while (st && st->kind == STYPE_REFINEMENT && st->inner) st = st->inner;
+        if (st && st->name[0]) {
+            CompSafeCopy(buf, bufsize, st->name);
+            return buf;
+        }
+    }
+    CompSafeCopy(buf, bufsize, typename);
+    char *brace = strchr(buf, '{');
+    if (brace) *brace = '\0';
+    return buf;
+}
+
+int CompParseRefParts(const char *typename, char *basetype, char *varname, char *condstr);
+
 int CompParseRefParts(const char *typename, char *basetype, char *varname, char *condstr) {
+    if (!typename) return 0;
     const char *brace = strchr(typename, '{');
     if (!brace) return 0;
     int baselen = (int)(brace - typename);
@@ -569,22 +533,41 @@ int CompParseRefParts(const char *typename, char *basetype, char *varname, char 
     return 1;
 }
 
-void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode) {
+static int ResolveRefAst(Compiler *c, const char *typename, char *varname_out, size_t var_sz,
+                         const char **condstr_out, char *condbuf, size_t cond_sz, Node **ast_out) {
+    SType *rst = c ? StypeResolve(c, typename) : NULL;
+    if (rst && rst->kind == STYPE_REFINEMENT && rst->ref_pred) {
+        CompSafeCopy(varname_out, var_sz, rst->ref_var[0] ? rst->ref_var : "x");
+        *condstr_out = rst->ref_src ? rst->ref_src : "true";
+        *ast_out = NodeCopy(rst->ref_pred);
+        return 1;
+    }
     char basetype[128], varname[128], condstr[512];
-    if (!CompParseRefParts(typename, basetype, varname, condstr)) return;
-    
+    if (!CompParseRefParts(typename, basetype, varname, condstr)) return 0;
     char *condptr = condstr;
     while (*condptr == ' ' || *condptr == '\t') condptr++;
     int clen = (int)strlen(condptr);
     while (clen > 0 && (condptr[clen-1] == ' ' || condptr[clen-1] == '\t')) condptr[--clen] = '\0';
-    
     int parseerr = 0;
     Node *condast = ParseExpr(condptr, &parseerr);
     if (parseerr || !condast) {
         if (condast) NodeFree(condast);
+        return -1;
+    }
+    CompSafeCopy(varname_out, var_sz, varname);
+    CompSafeCopy(condbuf, cond_sz, condptr);
+    *condstr_out = condbuf;
+    *ast_out = condast;
+    return 1;
+}
+
+void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode) {
+    char varname[128], condbuf[512];
+    const char *condptr = NULL;
+    Node *condast = NULL;
+    if (ResolveRefAst(c, typename, varname, sizeof(varname), &condptr, condbuf, sizeof(condbuf), &condast) <= 0) {
         return;
     }
-    
     if (valnode) {
         Node *folded = NodeOpt(NodeCopy(valnode));
         if (folded && (folded->type == NINT || folded->type == NFLOAT || folded->type == NBOOL || folded->type == NSTR)) {
@@ -606,23 +589,13 @@ void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode)
 }
 
 void CompEmitRefCheck(Compiler *c, const char *typename, int line, Node *valnode) {
-    char basetype[128];
-    char varname[128];
-    char condstr[512];
-    if (!CompParseRefParts(typename, basetype, varname, condstr)) {
-        return;
-    }
-    
-    char *condptr = condstr;
-    while (*condptr == ' ' || *condptr == '\t') condptr++;
-    int clen = (int)strlen(condptr);
-    while (clen > 0 && (condptr[clen-1] == ' ' || condptr[clen-1] == '\t')) condptr[--clen] = '\0';
-    
-    int parseerr = 0;
-    Node *condast = ParseExpr(condptr, &parseerr);
-    if (parseerr || !condast) {
+    char varname[128], condbuf[512];
+    const char *condptr = NULL;
+    Node *condast = NULL;
+    int rstat = ResolveRefAst(c, typename, varname, sizeof(varname), &condptr, condbuf, sizeof(condbuf), &condast);
+    if (rstat == 0) return;
+    if (rstat < 0 || !condast) {
         CompError(c, line, "Failed to parse refinement type condition");
-        if (condast) NodeFree(condast);
         return;
     }
     
@@ -876,32 +849,7 @@ static int TypesCompatibleInternal(Compiler *c, const char *expected, const char
         }
     }
     
-    if (strchr(expected, '{') || strchr(actual, '{')) {
-        char expclean[256];
-        char actclean[256];
-        strncpy(expclean, expected, sizeof(expclean) - 1);
-        expclean[sizeof(expclean) - 1] = '\0';
-        char *brace = strchr(expclean, '{');
-        if (brace) *brace = '\0';
-        
-        strncpy(actclean, actual, sizeof(actclean) - 1);
-        actclean[sizeof(actclean) - 1] = '\0';
-        brace = strchr(actclean, '{');
-        if (brace) *brace = '\0';
-        
-        if (!TypesCompatibleInternal(c, expclean, actclean)) {
-            return 0;
-        }
-        
-        if (strchr(expected, '{')) {
-            if (strchr(actual, '{')) {
-                return IsRefSubType(expected, actual);
-            } else {
-                return 1;
-            }
-        }
-        return 1;
-    }
+
     
     char expclean[256];
     char actclean[256];
@@ -1165,16 +1113,19 @@ int CompTypesCompatibleSType(Compiler *c, SType *expected, SType *actual) {
 }
 
 int CompTypesCompatible(Compiler *c, const char *expected, const char *actual) {
-    expected = CompResolveType(c, expected);
-    actual = CompResolveType(c, actual);
-    if (expected && actual && !strchr(expected, '{') && !strchr(actual, '{')) {
-        SType *est = StypeResolve(c, expected);
-        SType *ast = StypeResolve(c, actual);
-        if (est && ast && est->kind == STYPE_ARRAY && ast->kind == STYPE_ARRAY) {
+    SType *est = c ? StypeResolve(c, expected) : NULL;
+    SType *ast = c ? StypeResolve(c, actual) : NULL;
+    if (est && ast) {
+        if (est->kind == STYPE_REFINEMENT || ast->kind == STYPE_REFINEMENT) {
+            return StypeIsCompatible(c, est, ast);
+        }
+        if (est->kind == STYPE_ARRAY && ast->kind == STYPE_ARRAY) {
             return StypeIsCompatible(c, est, ast);
         }
         if (StypeIsCompatible(c, est, ast)) return 1;
     }
+    expected = CompResolveType(c, expected);
+    actual = CompResolveType(c, actual);
     return TypesCompatibleInternal(c, expected, actual);
 }
 

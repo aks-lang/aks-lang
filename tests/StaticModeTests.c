@@ -22,6 +22,7 @@ const char *gProgramName = "aks_static_tests";
 #include "staticcodegen.h"
 #include "wasmcodegen.h"
 #include "nostdcodegen.h"
+#include "spirvcodegen.h"
 #include "bench.h"
 #include "parser.h"
 #include "value.h"
@@ -713,6 +714,90 @@ static void test_aot_mir_codegen(void) {
          cok && aok && has_mir_mod && has_mir && has_loop_cfg);
 }
 
+static void test_mir_aggregate_pointer_backends(void) {
+    int eh = 0;
+    const char *src =
+        "struct Point { x: int, y: int }\n"
+        "fn agg_ops(n: int, s: str): int {\n"
+        "    let mut p = Point { x: 10, y: 20 };\n"
+        "    p.x = p.x + 5;\n"
+        "    let arr = [1, 2, 3];\n"
+        "    arr[1] = 9;\n"
+        "    let mut z = 7;\n"
+        "    let ptr = &mut z;\n"
+        "    *ptr = 11;\n"
+        "    let mut acc = p.x + arr[1] + z + n;\n"
+        "    for (i in 0..3) { acc = acc + i; }\n"
+        "    match (acc) { case 100 => { acc = acc + 1; } else => { acc = acc + 0; } }\n"
+        "    return acc;\n"
+        "}\n";
+    Node *prog = Parse(src, &eh);
+    Compiler *c = make_compiler();
+
+    const char *ll_path = "build/test_mir_agg.ll";
+    const char *c_path = "build/test_mir_agg.c";
+    const char *wat_path = "build/test_mir_agg.wat";
+    int ok_ll = (!eh && prog) ? StaticCodeGenEmit(c, prog, ll_path) : 0;
+    int ll_mir = file_contains(ll_path, "; aksmir-lowered function");
+    int ll_gep = file_contains(ll_path, "getelementptr inbounds");
+
+    int ok_c = (!eh && prog) ? EmitNoStdCModule(c, prog, c_path) : 0;
+    int c_mir = file_contains(c_path, "/* aksmir-lowered function */");
+    int c_sbuf = file_contains(c_path, "sbuf_");
+
+    remove(ll_path);
+    remove(c_path);
+    NodeFree(prog);
+    CompFree(c);
+
+    int eh2 = 0;
+    Node *wprog = Parse(
+        "fn wasm_agg(n: int): int {\n"
+        "    let arr = [4, 5, 6];\n"
+        "    arr[0] = n;\n"
+        "    let mut s = 0;\n"
+        "    let mut i = 0;\n"
+        "    while (i < 3) { s = s + arr[i]; i = i + 1; }\n"
+        "    return s;\n"
+        "}\n",
+        &eh2);
+    Compiler *wc = make_compiler();
+    int ok_wat = (!eh2 && wprog) ? EmitWasmModule(wc, wprog, wat_path) : 0;
+    int wat_mir = file_contains(wat_path, ";; aksmir-lowered function");
+    int wat_cfg = file_contains(wat_path, "br_table");
+    remove(wat_path);
+    NodeFree(wprog);
+    CompFree(wc);
+
+    int eh3 = 0;
+    Node *sprog = Parse(
+        "fn main(buf: [int]): void {\n"
+        "    let mut i = 0;\n"
+        "    if (i < 4) {\n"
+        "        let v = buf[i];\n"
+        "        buf[i] = v + 1;\n"
+        "    }\n"
+        "}\n",
+        &eh3);
+    Compiler *sc = make_compiler();
+    const char *spv_txt = "build/test_mir_spv.spvasm";
+    const char *spv_bin = "build/test_mir_spv.spv";
+    int ok_spv_t = (!eh3 && sprog) ? SpirvCodeGenEmit(sc, sprog, spv_txt) : 0;
+    int spv_mir = file_contains(spv_txt, "; aksmir SSA lowered:");
+    int spv_ac = file_contains(spv_txt, "OpAccessChain");
+    int ok_spv_b = (!eh3 && sprog) ? SpirvCodeGenEmit(sc, sprog, spv_bin) : 0;
+    remove(spv_txt);
+    remove(spv_bin);
+    NodeFree(sprog);
+    CompFree(sc);
+
+    test("MIR backends: LLVM/NoStd/WASM/SPIR-V emit aggregates, pointers, CFGs without scalar fallback",
+         ok_ll && ll_mir && ll_gep &&
+         ok_c && c_mir && c_sbuf &&
+         ok_wat && wat_mir && wat_cfg &&
+         ok_spv_t && spv_mir && spv_ac && ok_spv_b);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -744,6 +829,7 @@ int main(void) {
     test_static_mir_codegen();
     test_nostd_mir_codegen();
     test_aot_mir_codegen();
+    test_mir_aggregate_pointer_backends();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

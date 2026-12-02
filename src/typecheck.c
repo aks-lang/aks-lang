@@ -201,15 +201,11 @@ static SType *ResolveSTypeVar(TypeContext *ctx, SType *t) {
 }
 
 static int UnifySTypes(Compiler *c, TypeContext *ctx, SType *s1, SType *s2, const char *raw1, const char *raw2) {
-    if (c && raw1 && raw2) {
-        const char *r1 = CompResolveType(c, raw1);
-        const char *r2 = CompResolveType(c, raw2);
-        if ((r1 && strchr(r1, '{')) || (r2 && strchr(r2, '{'))) {
-            return CompTypesCompatible(c, raw1, raw2);
-        }
-    }
     s1 = ResolveSTypeVar(ctx, s1 ? s1 : StypeResolve(c, raw1));
     s2 = ResolveSTypeVar(ctx, s2 ? s2 : StypeResolve(c, raw2));
+    if ((s1 && s1->kind == STYPE_REFINEMENT) || (s2 && s2->kind == STYPE_REFINEMENT)) {
+        return StypeIsCompatible(c, s1, s2);
+    }
     if (s1 && s2 && s1->kind == STYPE_ARRAY && s2->kind == STYPE_ARRAY) {
         return StypeIsCompatible(c, s1, s2);
     }
@@ -427,8 +423,11 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 n->stype = vst;
             }
             SetEnvConst(c, env, n->decl.name, isconst);
-            if (decltype && strchr(decltype, '{')) {
-                CompChkRefConst(c, decltype, n->line, n->decl.init);
+            {
+                const char *chkname = (decltype && *decltype) ? decltype : (n->stype && n->stype->name[0] ? n->stype->name : NULL);
+                if (CompIsRefType(c, chkname)) {
+                    CompChkRefConst(c, chkname, n->line, n->decl.init);
+                }
             }
             break;
         }
@@ -454,10 +453,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             char ValKind[128] = "any";
             NodeCheck(c, ctx, n->destructobj.value, env, ValKind, sizeof(ValKind));
             char cleantype[128];
-            strncpy(cleantype, ValKind, sizeof(cleantype) - 1);
-            cleantype[sizeof(cleantype) - 1] = '\0';
-            char *brace = strchr(cleantype, '{');
-            if (brace) *brace = '\0';
+            CompRefBaseType(c, ValKind, cleantype, sizeof(cleantype));
             
             for (int i = 0; i < n->destructobj.count; i++) {
                 char etype[128] = "any";
@@ -603,7 +599,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 }
                 SetEnvMoved(c, env, n->assign.target->sval, 0);
                 const char *expectedtype = GetEnvType(env, n->assign.target->sval);
-                if (expectedtype && strchr(expectedtype, '{')) {
+                if (CompIsRefType(c, expectedtype)) {
                     CompChkRefConst(c, expectedtype, n->line, n->assign.value);
                 }
                 SetEnvSType(c, env, n->assign.target->sval, n->assign.value ? n->assign.value->stype : StypeResolve(c, ValKind), ValKind);
@@ -611,10 +607,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                 char objtype[128] = "any";
                 NodeCheck(c, ctx, n->assign.target->member.obj, env, objtype, sizeof(objtype));
                 char cleantype[128];
-                strncpy(cleantype, objtype, sizeof(cleantype) - 1);
-                cleantype[sizeof(cleantype) - 1] = '\0';
-                char *brace = strchr(cleantype, '{');
-                if (brace) *brace = '\0';
+                CompRefBaseType(c, objtype, cleantype, sizeof(cleantype));
                 
                 const char *fieldname = n->assign.target->member.field;
                 for (int i = 0; i < c->structcount; i++) {
@@ -819,7 +812,8 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                     FnProto *fn = c->fns[fnid];
                     for (int i = 0; i < n->call.argc && i < fn->paramcount; i++) {
                         const char *ptype = fn->paramtypes[i];
-                        if (ptype && strchr(ptype, '{')) {
+                        SType *pst = ptype ? StypeResolve(c, ptype) : NULL;
+                        if ((pst && pst->kind == STYPE_REFINEMENT) || (ptype && strchr(ptype, '{'))) {
                             CompChkRefConst(c, ptype, n->line, n->call.args[i]);
                         }
                     }
@@ -841,10 +835,7 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             char objtype[128] = "";
             NodeCheck(c, ctx, n->member.obj, env, objtype, sizeof(objtype));
             char cleantype[128];
-            strncpy(cleantype, objtype, sizeof(cleantype) - 1);
-            cleantype[sizeof(cleantype) - 1] = '\0';
-            char *brace = strchr(cleantype, '{');
-            if (brace) *brace = '\0';
+            CompRefBaseType(c, objtype, cleantype, sizeof(cleantype));
             const char *field = n->member.field ? n->member.field : "";
             
             for (int i = 0; i < c->structcount; i++) {

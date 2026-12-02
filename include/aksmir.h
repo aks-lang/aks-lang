@@ -69,6 +69,22 @@ typedef enum {
     MIR_STORE,
     MIR_GEP_FIELD,
     MIR_GEP_INDEX,
+    MIR_ADDR_OF,
+    MIR_PTR_LOAD,
+    MIR_PTR_STORE,
+    MIR_STRUCT_INIT,
+    MIR_ARRAY_INIT,
+    MIR_FIELD_STORE,
+    MIR_INDEX_STORE,
+    MIR_CLOSURE,
+    MIR_CALL_INDIRECT,
+    MIR_PRINT,
+    MIR_SPAWN,
+    MIR_AWAIT,
+    MIR_PERFORM,
+    MIR_HANDLE,
+    MIR_RESUME,
+    MIR_THROW,
     MIR_CALL,
     MIR_CAST,
     MIR_PHI,
@@ -84,6 +100,7 @@ typedef struct {
     MIRType ty;
     int lhs;
     int rhs;
+    int val;
     int cond;
     int64_t ival;
     double fval;
@@ -117,6 +134,13 @@ typedef struct {
 
 typedef struct {
     char *name;
+    char **field_names;
+    MIRType *field_types;
+    int field_count;
+} MIRStructDef;
+
+typedef struct {
+    char *name;
     MIRType ret_ty;
     MIRLocal *locals;
     int local_count;
@@ -128,6 +152,9 @@ typedef struct {
     int next_vreg;
     int is_gpu;
     int is_simd;
+    int is_variadic;
+    int is_async;
+    int is_closure;
     int unsupported_nodes;
 } MIRFunc;
 
@@ -135,6 +162,13 @@ typedef struct {
     MIRFunc *funcs;
     int func_count;
     int func_cap;
+    MIRStructDef *structs;
+    int struct_count;
+    int struct_cap;
+    char **fn_names;
+    int fn_name_count;
+    int fn_name_cap;
+    int lambda_counter;
     char **intern_strs;
     int intern_count;
     int intern_cap;
@@ -156,5 +190,7 @@ void MIRDump(const MIRModule *m, FILE *out);
 void MIRFreeModule(MIRModule *m);
 const char *MIRTypeName(MIRTypeKind k);
 const char *MIROpName(MIROp op);
+const MIRStructDef *MIRFindStruct(const MIRModule *m, const char *name);
+int MIRFindFieldIndex(const MIRModule *m, const char *sname, const char *fname, MIRType *out_ty);
 
 #endif

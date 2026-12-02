@@ -356,6 +356,248 @@ SType *StypeMakeResult(Compiler *c, SType *ok, SType *err) {
     return t;
 }
 
+static int StypePredNodeEq(const Node *a, const char *va, const Node *b, const char *vb) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->type != b->type) return 0;
+    switch (a->type) {
+        case NINT:   return a->ival == b->ival;
+        case NFLOAT: return a->fval == b->fval;
+        case NBOOL:  return a->ival == b->ival;
+        case NNULL:  return 1;
+        case NSTR:
+            return (a->sval && b->sval) ? (strcmp(a->sval, b->sval) == 0) : (a->sval == b->sval);
+        case NIDENT: {
+            if (!a->sval || !b->sval) return a->sval == b->sval;
+            int a_is_var = (va && *va && strcmp(a->sval, va) == 0);
+            int b_is_var = (vb && *vb && strcmp(b->sval, vb) == 0);
+            if (a_is_var && b_is_var) return 1;
+            if (a_is_var || b_is_var) return 0;
+            return strcmp(a->sval, b->sval) == 0;
+        }
+        case NUNOP:
+            return (a->unop.op && b->unop.op && strcmp(a->unop.op, b->unop.op) == 0) &&
+                   StypePredNodeEq(a->unop.operand, va, b->unop.operand, vb);
+        case NBINOP:
+            return (a->binop.op && b->binop.op && strcmp(a->binop.op, b->binop.op) == 0) &&
+                   StypePredNodeEq(a->binop.left, va, b->binop.left, vb) &&
+                   StypePredNodeEq(a->binop.right, va, b->binop.right, vb);
+        case NCALL:
+            if (!StypePredNodeEq(a->call.callee, va, b->call.callee, vb)) return 0;
+            if (a->call.argc != b->call.argc) return 0;
+            for (int i = 0; i < a->call.argc; i++) {
+                if (!StypePredNodeEq(a->call.args[i], va, b->call.args[i], vb)) return 0;
+            }
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int StypePredContains(const Node *hay, const char *vhay, const Node *needle, const char *vneedle) {
+    if (!hay || !needle) return 0;
+    if (hay->type == NBINOP && hay->binop.op && strcmp(hay->binop.op, "&&") == 0) {
+        if (StypePredContains(hay->binop.left, vhay, needle, vneedle)) return 1;
+        if (StypePredContains(hay->binop.right, vhay, needle, vneedle)) return 1;
+    }
+    return StypePredNodeEq(hay, vhay, needle, vneedle);
+}
+
+static int StypeEvalConstNum(const Node *n, double *out) {
+    if (!n || !out) return 0;
+    if (n->type == NINT) { *out = (double)n->ival; return 1; }
+    if (n->type == NFLOAT) { *out = n->fval; return 1; }
+    if (n->type == NUNOP && n->unop.op) {
+        double sub = 0.0;
+        if (!StypeEvalConstNum(n->unop.operand, &sub)) return 0;
+        if (strcmp(n->unop.op, "-") == 0) { *out = -sub; return 1; }
+        if (strcmp(n->unop.op, "+") == 0) { *out = sub; return 1; }
+    }
+    if (n->type == NBINOP && n->binop.op) {
+        double l = 0.0, r = 0.0;
+        if (!StypeEvalConstNum(n->binop.left, &l) || !StypeEvalConstNum(n->binop.right, &r)) return 0;
+        if (strcmp(n->binop.op, "+") == 0) { *out = l + r; return 1; }
+        if (strcmp(n->binop.op, "-") == 0) { *out = l - r; return 1; }
+        if (strcmp(n->binop.op, "*") == 0) { *out = l * r; return 1; }
+        if (strcmp(n->binop.op, "/") == 0 && r != 0.0) { *out = l / r; return 1; }
+    }
+    return 0;
+}
+
+typedef struct {
+    int has_lo, lo_inc;
+    double lo;
+    int has_hi, hi_inc;
+    double hi;
+    int has_eq;
+    double eq_val;
+    int has_neq;
+    double neq_vals[16];
+    int neq_count;
+    int only_simple_bounds;
+} StypeRefDomain;
+
+static void StypeExtractDomainRec(const Node *n, const char *var, StypeRefDomain *dom) {
+    if (!n || !dom) { if (dom) dom->only_simple_bounds = 0; return; }
+    if (n->type == NBINOP && n->binop.op && strcmp(n->binop.op, "&&") == 0) {
+        StypeExtractDomainRec(n->binop.left, var, dom);
+        StypeExtractDomainRec(n->binop.right, var, dom);
+        return;
+    }
+    if (n->type == NBINOP && n->binop.op) {
+        const char *op = n->binop.op;
+        const Node *l = n->binop.left;
+        const Node *r = n->binop.right;
+        double val = 0.0;
+        char norm_op[8] = "";
+        if (l && l->type == NIDENT && l->sval && var && strcmp(l->sval, var) == 0 && StypeEvalConstNum(r, &val)) {
+            snprintf(norm_op, sizeof(norm_op), "%s", op);
+        } else if (r && r->type == NIDENT && r->sval && var && strcmp(r->sval, var) == 0 && StypeEvalConstNum(l, &val)) {
+            if (strcmp(op, "<") == 0) snprintf(norm_op, sizeof(norm_op), ">");
+            else if (strcmp(op, "<=") == 0) snprintf(norm_op, sizeof(norm_op), ">=");
+            else if (strcmp(op, ">") == 0) snprintf(norm_op, sizeof(norm_op), "<");
+            else if (strcmp(op, ">=") == 0) snprintf(norm_op, sizeof(norm_op), "<=");
+            else snprintf(norm_op, sizeof(norm_op), "%s", op);
+        }
+        if (norm_op[0]) {
+            if (strcmp(norm_op, ">") == 0) {
+                if (!dom->has_lo || val > dom->lo || (val == dom->lo && dom->lo_inc)) {
+                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 0;
+                }
+                return;
+            } else if (strcmp(norm_op, ">=") == 0) {
+                if (!dom->has_lo || val > dom->lo) {
+                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1;
+                }
+                return;
+            } else if (strcmp(norm_op, "<") == 0) {
+                if (!dom->has_hi || val < dom->hi || (val == dom->hi && dom->hi_inc)) {
+                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 0;
+                }
+                return;
+            } else if (strcmp(norm_op, "<=") == 0) {
+                if (!dom->has_hi || val < dom->hi) {
+                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1;
+                }
+                return;
+            } else if (strcmp(norm_op, "==") == 0) {
+                dom->has_eq = 1; dom->eq_val = val;
+                if (!dom->has_lo || val > dom->lo) { dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1; }
+                if (!dom->has_hi || val < dom->hi) { dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1; }
+                return;
+            } else if (strcmp(norm_op, "!=") == 0) {
+                dom->has_neq = 1;
+                if (dom->neq_count < 16) dom->neq_vals[dom->neq_count++] = val;
+                return;
+            }
+        }
+    }
+    dom->only_simple_bounds = 0;
+}
+
+static int StypeDomainImplies(const StypeRefDomain *act, const StypeRefDomain *exp) {
+    if (!exp->only_simple_bounds) return 0;
+    if (exp->has_lo) {
+        if (!act->has_lo) return 0;
+        if (act->lo < exp->lo) return 0;
+        if (act->lo == exp->lo && !exp->lo_inc && act->lo_inc) return 0;
+    }
+    if (exp->has_hi) {
+        if (!act->has_hi) return 0;
+        if (act->hi > exp->hi) return 0;
+        if (act->hi == exp->hi && !exp->hi_inc && act->hi_inc) return 0;
+    }
+    if (exp->has_eq) {
+        int eq_ok = (act->has_eq && act->eq_val == exp->eq_val) ||
+                    (act->has_lo && act->has_hi && act->lo_inc && act->hi_inc &&
+                     act->lo == exp->eq_val && act->hi == exp->eq_val);
+        if (!eq_ok) return 0;
+    }
+    for (int i = 0; i < exp->neq_count; i++) {
+        double v = exp->neq_vals[i];
+        int excluded = 0;
+        if (act->has_lo && (act->lo > v || (act->lo == v && !act->lo_inc))) excluded = 1;
+        if (act->has_hi && (act->hi < v || (act->hi == v && !act->hi_inc))) excluded = 1;
+        for (int j = 0; j < act->neq_count && !excluded; j++) {
+            if (act->neq_vals[j] == v) excluded = 1;
+        }
+        if (!excluded) return 0;
+    }
+    return 1;
+}
+
+static int StypeCheckExpConjunct(const Node *ec, const char *exp_var, const SType *actual, const StypeRefDomain *act_dom) {
+    if (!ec) return 1;
+    if (ec->type == NBINOP && ec->binop.op && strcmp(ec->binop.op, "&&") == 0) {
+        return StypeCheckExpConjunct(ec->binop.left, exp_var, actual, act_dom) &&
+               StypeCheckExpConjunct(ec->binop.right, exp_var, actual, act_dom);
+    }
+    if (actual->ref_pred && StypePredContains(actual->ref_pred, actual->ref_var, ec, exp_var)) {
+        return 1;
+    }
+    StypeRefDomain exp_dom;
+    memset(&exp_dom, 0, sizeof(exp_dom));
+    exp_dom.only_simple_bounds = 1;
+    StypeExtractDomainRec(ec, exp_var, &exp_dom);
+    if (exp_dom.only_simple_bounds && StypeDomainImplies(act_dom, &exp_dom)) {
+        return 1;
+    }
+    return 0;
+}
+
+int StypeCheckRefSubsumption(const SType *expected, const SType *actual) {
+    if (!expected || expected->kind != STYPE_REFINEMENT) return 1;
+    if (!actual || actual->kind != STYPE_REFINEMENT) return 0;
+    if (!expected->ref_pred) return 1;
+    if (!actual->ref_pred) return 0;
+    if (StypePredNodeEq(expected->ref_pred, expected->ref_var, actual->ref_pred, actual->ref_var)) {
+        return 1;
+    }
+    StypeRefDomain act_dom;
+    memset(&act_dom, 0, sizeof(act_dom));
+    act_dom.only_simple_bounds = 1;
+    StypeExtractDomainRec(actual->ref_pred, actual->ref_var, &act_dom);
+    return StypeCheckExpConjunct(expected->ref_pred, expected->ref_var, actual, &act_dom);
+}
+
+SType *StypeMakeRefinement(Compiler *c, SType *base, const char *var, const char *cond_str, struct Node *pred_ast) {
+    if (!c) {
+        if (pred_ast) NodeFree(pred_ast);
+        return base;
+    }
+    if (!base) base = StypeInternGet(c, STYPE_UNKNOWN, "any");
+    const char *vname = (var && *var) ? var : "x";
+    const char *cstr = (cond_str && *cond_str) ? cond_str : "";
+    char bname[64];
+    StypeName(base, bname, sizeof(bname));
+    char key[128];
+    snprintf(key, sizeof(key), "%.44s{%.24s:%.55s}", bname, vname, cstr);
+    unsigned int idx = StypeHash(STYPE_REFINEMENT, key);
+    for (SType *t = c->stype_intern[idx]; t; t = t->next_bucket) {
+        if (t->kind == STYPE_REFINEMENT && strcmp(t->name, key) == 0 &&
+            t->inner == base && strcmp(t->ref_var, vname) == 0) {
+            if (pred_ast) NodeFree(pred_ast);
+            return t;
+        }
+    }
+    if (!pred_ast && cstr[0] && !strchr(cstr, '?')) {
+        int parseerr = 0;
+        pred_ast = ParseExpr(cstr, &parseerr);
+        if (parseerr && pred_ast) { NodeFree(pred_ast); pred_ast = NULL; }
+    }
+    if (pred_ast) pred_ast = NodeOpt(pred_ast);
+    SType *t = StypeAlloc(c, STYPE_REFINEMENT);
+    t->inner = base;
+    t->is_copy = base->is_copy;
+    snprintf(t->name, sizeof(t->name), "%.127s", key);
+    snprintf(t->ref_var, sizeof(t->ref_var), "%.63s", vname);
+    t->ref_src = cstr[0] ? strdup(cstr) : NULL;
+    t->ref_pred = pred_ast;
+    t->next_bucket = c->stype_intern[idx];
+    c->stype_intern[idx] = t;
+    return t;
+}
+
 int StypeIsCopy(SType *t) {
     if (!t) return 0;
     return t->is_copy;
@@ -391,6 +633,10 @@ int StypeEquals(SType *a, SType *b) {
         }
         return StypeEquals(a->ret, b->ret);
     }
+    if (a->kind == STYPE_REFINEMENT) {
+        return StypeEquals(a->inner, b->inner) &&
+               StypePredNodeEq(a->ref_pred, a->ref_var, b->ref_pred, b->ref_var);
+    }
     if (strcmp(a->name, b->name) != 0) return 0;
     return 1;
 }
@@ -405,6 +651,13 @@ const char *StypeName(SType *t, char *buf, int buflen) {
         case STYPE_NEVER: strncpy(buf, "!", buflen-1); break;
         case STYPE_STR:   strncpy(buf, "str", buflen-1); break;
         case STYPE_TRAIT: snprintf(buf, buflen, "dyn %s", t->name[0] ? t->name : "Trait"); return buf;
+        case STYPE_REFINEMENT: {
+            char bname[64];
+            StypeName(t->inner, bname, sizeof(bname));
+            snprintf(buf, buflen, "%s{%s: %s}", bname, t->ref_var[0] ? t->ref_var : "x",
+                     t->ref_src ? t->ref_src : "true");
+            return buf;
+        }
         case STYPE_UNKNOWN: strncpy(buf, t->name[0] ? t->name : "unknown", buflen-1); break;
         default: strncpy(buf, t->name[0] ? t->name : "?", buflen-1); break;
     }
@@ -418,6 +671,8 @@ void StypeFreeAll(Compiler *c) {
     while (t) {
         next = t->next_intern;
         if (t->params) free(t->params);
+        if (t->ref_src) free(t->ref_src);
+        if (t->ref_pred) NodeFree(t->ref_pred);
         free(t);
         t = next;
     }
@@ -608,22 +863,63 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
     if (!tname || tname[0] == '\0') return StypeInternGet(c, STYPE_UNKNOWN, "");
     const char *tp = tname;
     while (*tp == ' ' || *tp == '\t' || *tp == '\r' || *tp == '\n') tp++;
+    /* Strip trailing top-level !Effect annotations while preserving spaces inside {x: pred} */
+    char tp_buf[512];
+    snprintf(tp_buf, sizeof(tp_buf), "%s", tp);
+    {
+        int bdepth = 0;
+        for (int i = 0; tp_buf[i]; i++) {
+            char ch = tp_buf[i];
+            if (ch == '{' || ch == '<' || ch == '(' || ch == '[') bdepth++;
+            else if ((ch == '}' || ch == '>' || ch == ')' || ch == ']') && bdepth > 0) bdepth--;
+            else if (ch == '!' && bdepth == 0 && i > 0) { tp_buf[i] = '\0'; break; }
+        }
+        int tlen = (int)strlen(tp_buf);
+        while (tlen > 0 && (tp_buf[tlen - 1] == ' ' || tp_buf[tlen - 1] == '\t' ||
+                            tp_buf[tlen - 1] == '\r' || tp_buf[tlen - 1] == '\n')) {
+            tp_buf[--tlen] = '\0';
+        }
+    }
+    tp = tp_buf;
+
+    /* First-class refinement parsing into canonical AST inside SType */
+    if (strchr(tp, '{')) {
+        int bdepth = 0;
+        const char *top_brace = NULL;
+        for (const char *q = tp; *q; q++) {
+            if (*q == '<' || *q == '(' || *q == '[') bdepth++;
+            else if ((*q == '>' || *q == ')' || *q == ']') && bdepth > 0) bdepth--;
+            else if (*q == '{' && bdepth == 0) { top_brace = q; break; }
+        }
+        if (top_brace && top_brace > tp) {
+            char basetype[128], varname[128], condstr[512];
+            if (CompParseRefParts(tp, basetype, varname, condstr)) {
+                int bl = (int)strlen(basetype);
+                while (bl > 0 && (basetype[bl-1] == ' ' || basetype[bl-1] == '\t')) basetype[--bl] = '\0';
+                char *vp = varname;
+                while (*vp == ' ' || *vp == '\t') vp++;
+                int vl = (int)strlen(vp);
+                while (vl > 0 && (vp[vl-1] == ' ' || vp[vl-1] == '\t')) vp[--vl] = '\0';
+                char *cp = condstr;
+                while (*cp == ' ' || *cp == '\t') cp++;
+                int cl = (int)strlen(cp);
+                while (cl > 0 && (cp[cl-1] == ' ' || cp[cl-1] == '\t')) cp[--cl] = '\0';
+                SType *base_st = TyperResolveName(c, basetype);
+                return StypeMakeRefinement(c, base_st, vp, cp, NULL);
+            }
+        }
+    }
+
     int is_dyn_kw = (strncmp(tp, "dyn", 3) == 0 && (tp[3] == ' ' || tp[3] == '\t'));
     char clean[256];
     int cidx = 0;
-    for (int i = 0; tname[i] && cidx < 255; i++) {
-        if (tname[i] != ' ' && tname[i] != '\t' && tname[i] != '\r' && tname[i] != '\n') {
-            clean[cidx++] = tname[i];
+    for (int i = 0; tp[i] && cidx < 255; i++) {
+        if (tp[i] != ' ' && tp[i] != '\t' && tp[i] != '\r' && tp[i] != '\n') {
+            clean[cidx++] = tp[i];
         }
     }
     clean[cidx] = '\0';
     if (clean[0] == '\0') return StypeInternGet(c, STYPE_UNKNOWN, "");
-
-    /* Strip effect annotations like !IO and refinement predicates like {x: x > 0} */
-    char *bang = strchr(clean, '!');
-    if (bang && bang != clean) *bang = '\0';
-    char *brace = strchr(clean, '{');
-    if (brace && brace != clean) *brace = '\0';
 
     if (is_dyn_kw && clean[3] != '\0') {
         return StypeInternGet(c, STYPE_TRAIT, clean + 3);
@@ -778,11 +1074,28 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
             if (strcmp(c->aliases[i].name, clean) == 0) {
                 if (c->aliases[i].isopaque)
                     return StypeInternGet(c, STYPE_STRUCT, clean);
-                char target_buf[256];
+                char target_buf[512];
                 strncpy(target_buf, c->aliases[i].target, sizeof(target_buf)-1);
                 target_buf[sizeof(target_buf)-1] = '\0';
                 char *where_kw = strstr(target_buf, "where");
-                if (where_kw) *where_kw = '\0';
+                if (where_kw) {
+                    *where_kw = '\0';
+                    const char *clause = where_kw + 5;
+                    while (*clause == ' ' || *clause == '\t') clause++;
+                    const char *vp = clause;
+                    while (*clause && *clause != ' ' && *clause != '\t') clause++;
+                    char vname[64] = "x";
+                    if (clause > vp) {
+                        int vl = (int)(clause - vp);
+                        if (vl >= (int)sizeof(vname)) vl = (int)sizeof(vname) - 1;
+                        memcpy(vname, vp, (size_t)vl);
+                        vname[vl] = '\0';
+                    }
+                    char resolved_ref[1280];
+                    snprintf(resolved_ref, sizeof(resolved_ref), "%s{%s: %s %s}",
+                             target_buf, vname, vname, clause);
+                    return TyperResolveName(c, resolved_ref);
+                }
                 return TyperResolveName(c, target_buf);
             }
             int aname_len = (int)strlen(c->aliases[i].name);
@@ -837,26 +1150,42 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
     return StypeInternGet(c, STYPE_GENERIC, clean);
 }
 
-static int StypeHasUnionBar(const SType *t) {
-    return (t && t->name[0] && strchr(t->name, '|') != NULL);
+static int StypeHasTopChar(const SType *t, char sep) {
+    if (!t || !t->name[0]) return 0;
+    if (t->kind == STYPE_REFINEMENT || t->kind == STYPE_FN) return 0;
+    int depth = 0, brace_depth = 0;
+    for (const char *p = t->name; *p; p++) {
+        if (*p == '{') brace_depth++;
+        else if (*p == '}' && brace_depth > 0) brace_depth--;
+        else if (brace_depth == 0) {
+            if (*p == '<' || *p == '(') depth++;
+            else if ((*p == '>' || *p == ')') && depth > 0) depth--;
+            else if (*p == sep && depth == 0) return 1;
+        }
+    }
+    return 0;
 }
 
 static int StypeSplitTopChar(const char *s, char sep, char out[16][128]) {
     if (!s || !*s) return 0;
-    int depth = 0, count = 0;
+    int depth = 0, brace_depth = 0, count = 0;
     const char *start = s;
     for (const char *p = s; *p; p++) {
-        if (*p == '<' || *p == '(' || *p == '{') depth++;
-        else if (*p == '>' || *p == ')' || *p == '}') depth--;
-        else if (*p == sep && depth == 0) {
-            int len = (int)(p - start);
-            if (len > 127) len = 127;
-            if (count < 16 && len > 0) {
-                memcpy(out[count], start, (size_t)len);
-                out[count][len] = '\0';
-                count++;
+        if (*p == '{') brace_depth++;
+        else if (*p == '}' && brace_depth > 0) brace_depth--;
+        else if (brace_depth == 0) {
+            if (*p == '<' || *p == '(') depth++;
+            else if ((*p == '>' || *p == ')') && depth > 0) depth--;
+            else if (*p == sep && depth == 0) {
+                int len = (int)(p - start);
+                if (len > 127) len = 127;
+                if (count < 16 && len > 0) {
+                    memcpy(out[count], start, (size_t)len);
+                    out[count][len] = '\0';
+                    count++;
+                }
+                start = p + 1;
             }
-            start = p + 1;
         }
     }
     int len = (int)strlen(start);
@@ -878,13 +1207,13 @@ static int TyperCheckTraitImpl(Compiler *c, const char *struct_name, const char 
 int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
     if (!expected || !actual) return 1;
     if (expected->kind == STYPE_NEVER || actual->kind == STYPE_NEVER) return 1;
-    if (expected->kind == STYPE_UNKNOWN && !strchr(expected->name, '|') && !strchr(expected->name, '&')) {
+    if (expected->kind == STYPE_UNKNOWN && !StypeHasTopChar(expected, '|') && !StypeHasTopChar(expected, '&')) {
         if (strcmp(expected->name, "null") == 0) {
             return (actual->kind == STYPE_UNKNOWN && (strcmp(actual->name, "null") == 0 || strcmp(actual->name, "any") == 0 || actual->name[0] == '\0'));
         }
         return 1; /* any / unknown */
     }
-    if (actual->kind == STYPE_UNKNOWN && !strchr(actual->name, '|') && !strchr(actual->name, '&')) {
+    if (actual->kind == STYPE_UNKNOWN && !StypeHasTopChar(actual, '|') && !StypeHasTopChar(actual, '&')) {
         return 1; /* any / null literal assignable in gradual mode */
     }
     if ((expected->kind == STYPE_GENERIC && expected->name[0] == '$') ||
@@ -893,7 +1222,7 @@ int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
     }
 
     /* Union/intersection represented via compound SType name */
-    if (StypeHasUnionBar(expected)) {
+    if (StypeHasTopChar(expected, '|')) {
         char parts[16][128];
         int pc = StypeSplitTopChar(expected->name, '|', parts);
         for (int i = 0; i < pc; i++) {
@@ -902,7 +1231,7 @@ int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
         }
         return 0;
     }
-    if (StypeHasUnionBar(actual)) {
+    if (StypeHasTopChar(actual, '|')) {
         char parts[16][128];
         int pc = StypeSplitTopChar(actual->name, '|', parts);
         if (pc == 0) return 0;
@@ -912,7 +1241,7 @@ int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
         }
         return 1;
     }
-    if (expected->name[0] && strchr(expected->name, '&')) {
+    if (StypeHasTopChar(expected, '&')) {
         char parts[16][128];
         int pc = StypeSplitTopChar(expected->name, '&', parts);
         for (int i = 0; i < pc; i++) {
@@ -921,7 +1250,7 @@ int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
         }
         return pc > 0;
     }
-    if (actual->name[0] && strchr(actual->name, '&')) {
+    if (StypeHasTopChar(actual, '&')) {
         char parts[16][128];
         int pc = StypeSplitTopChar(actual->name, '&', parts);
         for (int i = 0; i < pc; i++) {
@@ -932,6 +1261,24 @@ int StypeIsCompatible(Compiler *c, SType *expected, SType *actual) {
     }
 
     if (StypeEquals(expected, actual)) return 1;
+
+    if (expected->kind == STYPE_REFINEMENT && actual->kind == STYPE_REFINEMENT) {
+        if (!StypeIsCompatible(c, expected->inner, actual->inner)) return 0;
+        return StypeCheckRefSubsumption(expected, actual);
+    }
+    if (expected->kind == STYPE_REFINEMENT) {
+        return StypeIsCompatible(c, expected->inner, actual);
+    }
+    if (actual->kind == STYPE_REFINEMENT) {
+        SType *ab = actual->inner;
+        if (strncmp(actual->ref_var, "_narrow_", 8) == 0 && actual->ref_pred &&
+            actual->ref_pred->type == NBINOP && actual->ref_pred->binop.op &&
+            strcmp(actual->ref_pred->binop.op, "!=") == 0 &&
+            actual->ref_pred->binop.right && actual->ref_pred->binop.right->type == NNULL) {
+            ab = StypeNarrowNotNull(c, ab);
+        }
+        return StypeIsCompatible(c, expected, ab);
+    }
 
     if (expected->kind == STYPE_ARRAY && actual->kind == STYPE_ARRAY) {
         if (expected->array_len > 0 && actual->array_len >= 0 && expected->array_len != actual->array_len) return 0;
@@ -1097,6 +1444,13 @@ SType *TyperUnify(Compiler *c, SType *a, SType *b, int line) {
     if (a->kind == STYPE_NEVER) return b;
     if (b->kind == STYPE_NEVER) return a;
     if (StypeEquals(a, b)) return a;
+    if (a->kind == STYPE_REFINEMENT && b->kind == STYPE_REFINEMENT) {
+        SType *base = TyperUnify(c, a->inner, b->inner, line);
+        if (!base) return NULL;
+        return StypeCheckRefSubsumption(a, b) ? a : base;
+    }
+    if (a->kind == STYPE_REFINEMENT) return TyperUnify(c, a->inner, b, line);
+    if (b->kind == STYPE_REFINEMENT) return TyperUnify(c, a, b->inner, line);
     /* Trait object (dyn Trait) conformance check */
     if (a->kind == STYPE_TRAIT && b->kind == STYPE_STRUCT) {
         if (TyperCheckTraitImpl(c, b->name, a->name)) return a;

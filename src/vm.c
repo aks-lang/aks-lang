@@ -2350,7 +2350,12 @@ enter_stack_interpreter: for (;;) {
       if (start > end)
         start = end;
       int length = (int)(end - start);
-      AKSArray *slicearr = malloc(sizeof(AKSArray));
+      AKSArray *slicearr = calloc(1, sizeof(AKSArray));
+      if (!slicearr) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        break;
+      }
       slicearr->refcount = 1;
       slicearr->invalidated = 0;
       slicearr->isstack = 0;
@@ -2362,6 +2367,7 @@ enter_stack_interpreter: for (;;) {
       slicearr->count = length;
       slicearr->capacity = length;
       slicearr->arena = NULL;
+      AksGcRegisterContainer(slicearr, 1);
       ValToArr(arrval)->has_slices = 1;
       AtomicIncrement(&gactivearrs);
       AKSValue sliceval = ((uint64_t)0xFFF5 << 48) |
@@ -2480,6 +2486,7 @@ enter_stack_interpreter: for (;;) {
           a->items[idx] = val;
           stacktop -= 2;
           stacktop[-1] = ValCopy(val);
+          ValFree(&arrval);
           break;
         }
       }

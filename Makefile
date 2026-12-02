@@ -40,6 +40,7 @@ COMMON_SRCS := \
 	src/ast.c \
 	src/aksmir.c \
 	src/compiler.c \
+	src/compiler_stmt.c \
 	src/compiler_expr.c \
 	src/compiler_driver.c \
 	src/ctfe.c \
@@ -60,21 +61,26 @@ COMMON_SRCS := \
 	src/jitqbe.c \
 	src/jitx64.c \
 	src/jitarm64.c \
+	src/jit_regalloc.c \
 	src/learning.c \
 	src/lexer.c \
 	src/parser.c \
+	src/parser_expr.c \
 	src/pkg.c \
 	src/value.c \
 	src/vm.c \
 	src/vm_reg.c \
 	src/vm_runtime.c \
+	src/vm_formats.c \
 	src/vm_loader.c \
 	src/vm_tasks.c \
 	src/vm_jit.c \
 	src/vm_sanitizer.c \
 	src/stdlib_core.c \
 	src/stdlib_collections.c \
+	src/stdlib_strings_json.c \
 	src/stdlib_math_simd.c \
+	src/stdlib_linalg_ode.c \
 	src/stdlib_crypto_db.c \
 	src/stdlib_autodiff.c \
 	src/stdlib_os.c \

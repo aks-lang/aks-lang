@@ -343,6 +343,213 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
     }
 }
 
+static int SpvConstF32(SpirvCtx *ctx, float fv) {
+    int id = SpvId(ctx);
+    uint32_t fbits = 0;
+    memcpy(&fbits, &fv, 4);
+    if (ctx->is_binary) {
+        uint32_t ops[3] = { (uint32_t)ctx->t_f32, (uint32_t)id, fbits };
+        EmitBinOpWords(&ctx->hdr_words, &ctx->hdr_count, &ctx->hdr_cap, SPV_OP_CONSTANT, ops, 3);
+    } else {
+        fprintf(ctx->out, "%%%d = OpConstant %%%d %g\n", id, ctx->t_f32, (double)fv);
+    }
+    return id;
+}
+
+static const MIRFunc *SpvSelectKernelMIR(const MIRModule *mir, const Node *kernel) {
+    if (!mir || mir->func_count <= 0) return NULL;
+    const char *kname = (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.name : NULL;
+    if (kname) {
+        for (int i = 0; i < mir->func_count; i++) {
+            if (mir->funcs[i].name && strcmp(mir->funcs[i].name, kname) == 0 &&
+                mir->funcs[i].block_count > 0 && !mir->funcs[i].unsupported_nodes) {
+                return &mir->funcs[i];
+            }
+        }
+    }
+    for (int i = 0; i < mir->func_count; i++) {
+        if ((mir->funcs[i].is_gpu || mir->funcs[i].is_simd) &&
+            mir->funcs[i].block_count > 0 && !mir->funcs[i].unsupported_nodes) {
+            return &mir->funcs[i];
+        }
+    }
+    return NULL;
+}
+
+static int SpvGetVal(SpirvCtx *ctx, int *spv_id, int nv, int vreg) {
+    if (vreg >= 0 && vreg < nv && spv_id[vreg] > 0) return spv_id[vreg];
+    return SpvConstI32(ctx, 0);
+}
+
+static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
+    if (!ctx || !mfn || mfn->block_count <= 0) return 0;
+    int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
+    int *spv_id = (int *)calloc((size_t)nv, sizeof(int));
+    MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    int *blk_lbl = (int *)calloc((size_t)mfn->block_count, sizeof(int));
+    if (!spv_id || !vty || !blk_lbl) {
+        free(spv_id); free(vty); free(blk_lbl);
+        return 0;
+    }
+    for (int v = 0; v < nv; v++) vty[v] = MIR_TY_I32;
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op != MIR_NOP && in->dst >= 0 && in->dst < nv) {
+                vty[in->dst] = in->ty.kind;
+            }
+        }
+        blk_lbl[b] = (b == 0) ? entry_lbl : SpvId(ctx);
+    }
+
+    int returned = 0;
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        EmitSpvLabel(ctx, blk_lbl[b]);
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->op == MIR_PHI) continue;
+            switch (in->op) {
+                case MIR_CONST_INT:
+                case MIR_CONST_BOOL:
+                    if (in->dst >= 0 && in->dst < nv)
+                        spv_id[in->dst] = SpvConstI32(ctx, (int32_t)in->ival);
+                    break;
+                case MIR_CONST_FLOAT:
+                    if (in->dst >= 0 && in->dst < nv)
+                        spv_id[in->dst] = SpvConstF32(ctx, (float)in->fval);
+                    break;
+                case MIR_CONST_NULL:
+                case MIR_CONST_STR:
+                    if (in->dst >= 0 && in->dst < nv)
+                        spv_id[in->dst] = SpvConstI32(ctx, 0);
+                    break;
+                case MIR_ALLOCA:
+                    if (in->dst >= 0 && in->dst < nv)
+                        spv_id[in->dst] = SpvConstI32(ctx, 0);
+                    break;
+                case MIR_LOAD:
+                    if (in->dst >= 0 && in->dst < nv)
+                        spv_id[in->dst] = SpvGetVal(ctx, spv_id, nv, in->lhs);
+                    break;
+                case MIR_STORE:
+                    if (in->lhs >= 0 && in->lhs < nv)
+                        spv_id[in->lhs] = SpvGetVal(ctx, spv_id, nv, in->rhs);
+                    break;
+                case MIR_GEP_INDEX:
+                    if (in->dst >= 0 && in->dst < nv) {
+                        if (ctx->has_storage_buf && ctx->buf_var_id > 0) {
+                            int idx_id = SpvGetVal(ctx, spv_id, nv, in->rhs);
+                            int zero_id = SpvConstI32(ctx, 0);
+                            int ptr_id = SpvId(ctx);
+                            int val_id = SpvId(ctx);
+                            if (ctx->is_binary) {
+                                uint32_t ac_ops[5] = { (uint32_t)ctx->t_ptr_buf_i32, (uint32_t)ptr_id, (uint32_t)ctx->buf_var_id, (uint32_t)zero_id, (uint32_t)idx_id };
+                                EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_ACCESS_CHAIN, ac_ops, 5);
+                                uint32_t ld_ops[3] = { (uint32_t)ctx->t_i32, (uint32_t)val_id, (uint32_t)ptr_id };
+                                EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_LOAD, ld_ops, 3);
+                            } else {
+                                fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
+                                        ptr_id, ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id, idx_id);
+                                fprintf(ctx->out, "%%%d = OpLoad %%%d %%%d\n", val_id, ctx->t_i32, ptr_id);
+                            }
+                            spv_id[in->dst] = val_id;
+                        } else {
+                            spv_id[in->dst] = SpvConstI32(ctx, 0);
+                        }
+                    }
+                    break;
+                case MIR_INDEX_STORE:
+                    if (ctx->has_storage_buf && ctx->buf_var_id > 0) {
+                        int idx_id = SpvGetVal(ctx, spv_id, nv, in->rhs);
+                        int val_id = SpvGetVal(ctx, spv_id, nv, in->val);
+                        int zero_id = SpvConstI32(ctx, 0);
+                        int ptr_id = SpvId(ctx);
+                        if (ctx->is_binary) {
+                            uint32_t ac_ops[5] = { (uint32_t)ctx->t_ptr_buf_i32, (uint32_t)ptr_id, (uint32_t)ctx->buf_var_id, (uint32_t)zero_id, (uint32_t)idx_id };
+                            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_ACCESS_CHAIN, ac_ops, 5);
+                            uint32_t st_ops[2] = { (uint32_t)ptr_id, (uint32_t)val_id };
+                            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_STORE, st_ops, 2);
+                        } else {
+                            fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
+                                    ptr_id, ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id, idx_id);
+                            fprintf(ctx->out, "OpStore %%%d %%%d\n", ptr_id, val_id);
+                        }
+                    }
+                    break;
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV:
+                case MIR_LT: case MIR_GT: case MIR_EQ: {
+                    int l = SpvGetVal(ctx, spv_id, nv, in->lhs);
+                    int r = SpvGetVal(ctx, spv_id, nv, in->rhs);
+                    int id = SpvId(ctx);
+                    int is_cmp = (in->op == MIR_LT || in->op == MIR_GT || in->op == MIR_EQ);
+                    int res_ty = is_cmp ? ctx->t_bool : ctx->t_i32;
+                    uint16_t spv_op = (in->op == MIR_ADD) ? SPV_OP_IADD :
+                                      (in->op == MIR_SUB) ? SPV_OP_ISUB :
+                                      (in->op == MIR_MUL) ? SPV_OP_IMUL :
+                                      (in->op == MIR_DIV) ? SPV_OP_SDIV :
+                                      (in->op == MIR_LT)  ? SPV_OP_SLESS_THAN :
+                                      (in->op == MIR_GT)  ? SPV_OP_SGREATER_THAN : SPV_OP_IEQUAL;
+                    const char *op_str = (in->op == MIR_ADD) ? "OpIAdd" :
+                                         (in->op == MIR_SUB) ? "OpISub" :
+                                         (in->op == MIR_MUL) ? "OpIMul" :
+                                         (in->op == MIR_DIV) ? "OpSDiv" :
+                                         (in->op == MIR_LT)  ? "OpSLessThan" :
+                                         (in->op == MIR_GT)  ? "OpSGreaterThan" : "OpIEqual";
+                    if (ctx->is_binary) {
+                        uint32_t ops[4] = { (uint32_t)res_ty, (uint32_t)id, (uint32_t)l, (uint32_t)r };
+                        EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, spv_op, ops, 4);
+                    } else {
+                        fprintf(ctx->out, "%%%d = %s %%%d %%%d %%%d\n", id, op_str, res_ty, l, r);
+                    }
+                    if (in->dst >= 0 && in->dst < nv) spv_id[in->dst] = id;
+                    break;
+                }
+                case MIR_BR:
+                    if (in->target_bb >= 0 && in->target_bb < mfn->block_count) {
+                        if (ctx->is_binary) {
+                            uint32_t br = (uint32_t)blk_lbl[in->target_bb];
+                            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_BRANCH, &br, 1);
+                        } else {
+                            fprintf(ctx->out, "OpBranch %%%d\n", blk_lbl[in->target_bb]);
+                        }
+                    }
+                    break;
+                case MIR_CONDBR:
+                    if (in->target_bb >= 0 && in->target_bb < mfn->block_count &&
+                        in->else_bb >= 0 && in->else_bb < mfn->block_count) {
+                        int cond = SpvGetVal(ctx, spv_id, nv, in->cond);
+                        if (ctx->is_binary) {
+                            uint32_t bc_ops[3] = { (uint32_t)cond, (uint32_t)blk_lbl[in->target_bb], (uint32_t)blk_lbl[in->else_bb] };
+                            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_BRANCH_CONDITIONAL, bc_ops, 3);
+                        } else {
+                            fprintf(ctx->out, "OpBranchConditional %%%d %%%d %%%d\n",
+                                    cond, blk_lbl[in->target_bb], blk_lbl[in->else_bb]);
+                        }
+                    }
+                    break;
+                case MIR_RET:
+                    if (ctx->is_binary) EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN, NULL, 0);
+                    else fprintf(ctx->out, "OpReturn\n");
+                    if (b + 1 == mfn->block_count) returned = 1;
+                    break;
+                default:
+                    if (in->dst >= 0 && in->dst < nv) spv_id[in->dst] = SpvConstI32(ctx, 0);
+                    break;
+            }
+        }
+    }
+    if (!returned) {
+        if (ctx->is_binary) EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN, NULL, 0);
+        else fprintf(ctx->out, "OpReturn\n");
+    }
+    free(spv_id);
+    free(vty);
+    free(blk_lbl);
+    return 1;
+}
+
 int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
     (void)c;
     if (!program || !outpath) return 0;
@@ -370,6 +577,13 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
             }
         }
     }
+
+    MIRModule *mir = MIRLowerProgram(program, NULL);
+    MIRPromoteMemToReg(mir);
+    MIRStrengthReduce(mir);
+    MIRConstFoldAndDCE(mir);
+    MIRVerify(mir, stderr);
+    const MIRFunc *mir_kernel = SpvSelectKernelMIR(mir, kernel);
 
     int entry_id = SpvId(&ctx);
     ctx.t_void = SpvId(&ctx);
@@ -417,18 +631,17 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
             fprintf(out, "%%%d = OpVariable %%%d StorageBuffer\n", ctx.buf_var_id, ctx.t_ptr_storage_buf);
         }
         int lbl = SpvId(&ctx);
-        MIRModule *mir = MIRLowerProgram(program, NULL);
-        MIRPromoteMemToReg(mir);
-        MIRStrengthReduce(mir);
-        MIRConstFoldAndDCE(mir);
-        MIRVerify(mir, stderr);
-        fprintf(out, "; aksmir SSA pre-pass: %d function(s)\n", mir ? mir->func_count : 0);
-        MIRFreeModule(mir);
+        fprintf(out, "; aksmir SSA lowered: %d function(s)\n", mir ? mir->func_count : 0);
         fprintf(out, "%%%d = OpFunction %%%d None %%%d\n", entry_id, ctx.t_void, ctx.t_fn_void);
-        fprintf(out, "%%%d = OpLabel\n", lbl);
-        EmitSpvStmt(&ctx, (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.body : program);
-        fprintf(out, "OpReturn\n");
+        if (mir_kernel && SpvEmitMIRFunc(&ctx, mir_kernel, lbl)) {
+            /* emitted from aksmir CFG */
+        } else {
+            fprintf(out, "%%%d = OpLabel\n", lbl);
+            EmitSpvStmt(&ctx, (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.body : program);
+            fprintf(out, "OpReturn\n");
+        }
         fprintf(out, "OpFunctionEnd\n");
+        MIRFreeModule(mir);
         fclose(out);
         return 1;
     }
@@ -479,10 +692,15 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
 
     int lbl = SpvId(&ctx);
     EmitBinOpWords(&ctx.fn_words, &ctx.fn_count, &ctx.fn_cap, SPV_OP_FUNCTION, (uint32_t[]){ (uint32_t)ctx.t_void, (uint32_t)entry_id, 0, (uint32_t)ctx.t_fn_void }, 4);
-    EmitSpvLabel(&ctx, lbl);
-    EmitSpvStmt(&ctx, (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.body : program);
-    EmitBinOpWords(&ctx.fn_words, &ctx.fn_count, &ctx.fn_cap, SPV_OP_RETURN, NULL, 0);
+    if (mir_kernel && SpvEmitMIRFunc(&ctx, mir_kernel, lbl)) {
+        /* emitted from aksmir CFG */
+    } else {
+        EmitSpvLabel(&ctx, lbl);
+        EmitSpvStmt(&ctx, (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN)) ? kernel->fn.body : program);
+        EmitBinOpWords(&ctx.fn_words, &ctx.fn_count, &ctx.fn_cap, SPV_OP_RETURN, NULL, 0);
+    }
     EmitBinOpWords(&ctx.fn_words, &ctx.fn_count, &ctx.fn_cap, SPV_OP_FUNCTION_END, NULL, 0);
+    MIRFreeModule(mir);
 
     /* Write SPIR-V binary header (magic, version 1.3, generator, bound, schema) */
     uint32_t spv_hdr[5] = {
