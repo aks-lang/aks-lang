@@ -28,6 +28,7 @@
 #include "ast.h"
 #include "cross.h"
 #include "jitx64.h"
+#include "jitarm64.h"
 #include "opcode.h"
 #include "parser.h"
 #include "value.h"
