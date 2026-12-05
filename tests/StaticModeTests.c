@@ -253,7 +253,7 @@ static void test_staticcodegen_emit(void) {
     TyperRun(c, prog);
 
     /* Emit IR */
-    const char *outpath = "tests\\static_test_add.ll";
+    const char *outpath = "tests/static_test_add.ll";
     int ok = StaticCodeGenEmit(c, prog, outpath);
     test("Static codegen: emit LLVM IR without error", ok);
 
@@ -268,6 +268,7 @@ static void test_staticcodegen_emit(void) {
         }
         fclose(f);
     }
+    remove(outpath);
     test("Static codegen: IR uses 'add i64' not 'valtype'/'valadd'", has_add && !has_valtype);
 
     NodeFree(prog);
@@ -344,7 +345,7 @@ static void test_staticcodegen_header(void) {
     Compiler *c = make_compiler();
     Node *prog = NodeNew(NPROGRAM, 0);
     prog->block.count = 0; prog->block.stmts = NULL;
-    const char *outpath = "tests\\static_test_header.ll";
+    const char *outpath = "tests/static_test_header.ll";
     int ok = StaticCodeGenEmit(c, prog, outpath);
     /* Check file contains target triple and native type declarations */
     FILE *f = fopen(outpath, "r");
@@ -357,6 +358,7 @@ static void test_staticcodegen_header(void) {
         }
         fclose(f);
     }
+    remove(outpath);
     test("Static codegen: IR header has target triple + aksrt declares",
          ok && has_target && has_declare);
     NodeFree(prog);
