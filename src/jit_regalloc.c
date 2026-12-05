@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "jit_regalloc.h"
+#include "vm_internal.h"
 #include "opcode.h"
 #include <stdlib.h>
 #include <string.h>
@@ -79,9 +80,8 @@ static int JitOpSupported(uint8_t op, FnProto *fn, const DecodedInst *di) {
         case OPRETURN: case OPRETURNVAL:
             return 1;
         case OPCALL:
-            /* Direct self-recursion supported natively within compiled method */
-            return (fn && di && di->slot == fn->id && di->argc == fn->paramcount &&
-                    di->argc <= JIT_MAX_CALL_ARGS);
+            /* Self-recursion emits JIR_CALL_SELF; general calls emit JIR_CALL_FN */
+            return (fn && di && di->slot >= 0 && di->argc <= JIT_MAX_CALL_ARGS);
         default:
             return 0;
     }
@@ -229,6 +229,7 @@ static int JitInstClobbersCallerRegs(const JitIRInst *inst) {
         case JIR_LOADGLOBAL:
         case JIR_STOREGLOBAL:
         case JIR_CALL_SELF:
+        case JIR_CALL_FN:
         case JIR_RELEASE_VAL:
         case JIR_CASTINT:
         case JIR_CASTFLOAT:
@@ -261,6 +262,7 @@ static int JitInstIsOwnedHeap(const JitIRInst *inst) {
         case JIR_ARRGET:
         case JIR_LOADGLOBAL:
         case JIR_CALL_SELF:
+        case JIR_CALL_FN:
             return 1;
         case JIR_ADD:
             return (inst->vtype == JVT_ANY);
@@ -349,6 +351,7 @@ static int JitStackDelta(uint8_t op, int argc, int *pop_out, int *push_out) {
 /* Cytron SSA Construction helpers */
 typedef struct {
     JitMethodSSA *ssa;
+    FnProto *fn;
     int nvars;
     int **dom_children;
     int *dom_child_count;
@@ -570,7 +573,9 @@ static void EmitBlockRename(SsaBuildCtx *ctx, int b) {
             case OPCALL: {
                 ssa->has_calls = 1;
                 int argc = di->argc;
-                JitIRInst ir = JitMakeIR(JIR_CALL_SELF);
+                int is_self = (ctx->fn && di->slot == ctx->fn->id && argc == ctx->fn->paramcount);
+                JitIRInst ir = JitMakeIR(is_self ? JIR_CALL_SELF : JIR_CALL_FN);
+                ir.slot = di->slot;
                 ir.call_argc = argc;
                 for (int a = argc - 1; a >= 0; a--) {
                     ir.call_args[a] = vstack[--sp];
@@ -882,7 +887,7 @@ static void JitComputeLivenessAndIntervals(JitMethodSSA *ssa) {
                 if (inst->src1 >= 0 && inst->src1 < V) tmp[inst->src1 >> 6] |= (1ULL << (inst->src1 & 63));
                 if (inst->src2 >= 0 && inst->src2 < V) tmp[inst->src2 >> 6] |= (1ULL << (inst->src2 & 63));
                 if (inst->src3 >= 0 && inst->src3 < V) tmp[inst->src3 >> 6] |= (1ULL << (inst->src3 & 63));
-                if (inst->kind == JIR_CALL_SELF) {
+                if (inst->kind == JIR_CALL_SELF || inst->kind == JIR_CALL_FN) {
                     for (int a = 0; a < inst->call_argc; a++) {
                         int av = inst->call_args[a];
                         if (av >= 0 && av < V) tmp[av >> 6] |= (1ULL << (av & 63));
@@ -956,7 +961,7 @@ static void JitComputeLivenessAndIntervals(JitMethodSSA *ssa) {
             if (inst->src1 >= 0) EXTEND_INTERVAL(inst->src1, bstart, p, blk->loop_depth);
             if (inst->src2 >= 0) EXTEND_INTERVAL(inst->src2, bstart, p, blk->loop_depth);
             if (inst->src3 >= 0) EXTEND_INTERVAL(inst->src3, bstart, p, blk->loop_depth);
-            if (inst->kind == JIR_CALL_SELF) {
+            if (inst->kind == JIR_CALL_SELF || inst->kind == JIR_CALL_FN) {
                 for (int a = 0; a < inst->call_argc; a++) {
                     EXTEND_INTERVAL(inst->call_args[a], bstart, p, blk->loop_depth);
                 }
@@ -1464,7 +1469,8 @@ static void JitOptimizeMethodSSA(JitMethodSSA *ssa) {
             for (int i = 0; i < blk->inst_count; i++) {
                 JitIRInst *inst = &blk->insts[i];
                 if (inst->kind != JIR_NOP && inst->dst >= 0 && inst->dst < V && !uses[inst->dst] &&
-                    inst->kind != JIR_CALL_SELF && inst->kind != JIR_ARRGET &&
+                    inst->kind != JIR_CALL_SELF && inst->kind != JIR_CALL_FN &&
+                    inst->kind != JIR_ARRGET &&
                     inst->kind != JIR_LOADGLOBAL && inst->kind != JIR_ENTRY_LOCAL) {
                     inst->kind = JIR_NOP;
                     inst->dst = -1;
@@ -1769,6 +1775,7 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
     SsaBuildCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.ssa = ssa;
+    ctx.fn = fn;
     ctx.nvars = nvars;
     ctx.dom_children = dom_ch;
     ctx.dom_child_count = dom_cc;
@@ -2006,4 +2013,98 @@ AKSValue JitMethodBitXor(AKSValue a, AKSValue b) {
 AKSValue JitMethodBitNot(AKSValue a) {
     int64_t ia = ValIsInt(a) ? ValToIntUnchecked(a) : (int64_t)ValToFloat(a);
     return ValInt(~ia);
+}
+
+AKSValue JitMethodCallFn(VM *vm, int64_t fnid, int64_t argc, AKSValue *argv) {
+    if (!vm || fnid < 0 || fnid >= vm->fncount || argc < 0 || argc > JIT_MAX_CALL_ARGS) {
+        return ValNull();
+    }
+    FnProto *callee = vm->fns[fnid];
+    if (!callee) return ValNull();
+
+    if (callee->id >= 0 && callee->id < vm->fncallcounts_cap) {
+        vm->fncallcounts[callee->id]++;
+    }
+
+    if (callee->chunk.count == 0 && !callee->isasync) {
+        VMTask tmp;
+        AKSValue stk[64];
+        memset(&tmp, 0, sizeof(tmp));
+        for (int i = 0; i < (int)argc; i++) stk[i] = ValCopy(argv[i]);
+        tmp.stack = stk;
+        tmp.stackcap = 64;
+        tmp.stacktop = (int)argc;
+        AKSValue *sp = stk + (int)argc;
+        int rc = AksExecuteStdlibHashed(vm, &tmp, callee, callee->name, (int)argc, &sp);
+        if (rc > 0 && sp > stk) {
+            AKSValue ret = *--sp;
+            while (sp > stk) {
+                --sp;
+                ValFree(sp);
+            }
+            return ret;
+        }
+        while (sp > stk) {
+            --sp;
+            ValFree(sp);
+        }
+        return ValNull();
+    }
+
+    if (!callee->isasync && callee->chunk.count > 0 &&
+        callee->paramcount == (int)argc) {
+        VMJitLoopFn jitfn = NULL;
+        MutexLockNative(vm->globallock);
+        for (int i = 0; i < vm->jitloopcount; i++) {
+            if (vm->jitloops[i].fnid == callee->id && vm->jitloops[i].targetoffset == -1) {
+                jitfn = vm->jitloops[i].jitfn;
+                break;
+            }
+        }
+        MutexUnlockNative(vm->globallock);
+        if (!jitfn && !vm->sandboxenabled && DetectHotFunction(vm, callee)) {
+            VMTriggerMethodJIT(vm, vm->maintask, callee);
+            MutexLockNative(vm->globallock);
+            for (int i = 0; i < vm->jitloopcount; i++) {
+                if (vm->jitloops[i].fnid == callee->id && vm->jitloops[i].targetoffset == -1) {
+                    jitfn = vm->jitloops[i].jitfn;
+                    break;
+                }
+            }
+            MutexUnlockNative(vm->globallock);
+        }
+        if (jitfn && callee->localcount <= 60) {
+            AKSValue stk[64];
+            stk[0] = ValNull();
+            for (int i = 0; i < (int)argc; i++) stk[1 + i] = ValCopy(argv[i]);
+            int nloc = callee->localcount > (int)argc ? callee->localcount : (int)argc;
+            for (int i = (int)argc; i < nloc; i++) stk[1 + i] = ValNull();
+            int st = 1 + nloc;
+            jitfn(stk, &st, &stk[1], (void *)vm, ValCopy, ValFreeFunc);
+            gVMProfiling.native_executions++;
+            return stk[0];
+        }
+    }
+
+    VMTask *t = TaskNew(vm, callee, 0);
+    if (!t) return ValNull();
+    if ((int)argc > t->stackcap) {
+        VMStackEnsure(t, (int)argc + 1);
+    }
+    if ((int)argc > t->stacktop) {
+        t->stacktop = (int)argc;
+    }
+    for (int i = 0; i < (int)argc && i < t->stackcap; i++) {
+        ValFree(&t->stack[i]);
+        t->stack[i] = ValCopy(argv[i]);
+    }
+    t->frames[0].argc = (int)argc;
+    while (t->state != 3 && !vm->shouldterminate) {
+        int r = RunTaskSlice(vm, t, 10000);
+        if (r == 2) SleepMs(1);
+        else if (r == 0) break;
+    }
+    AKSValue ret = ValCopy(t->result);
+    TaskReLease(vm, t);
+    return ret;
 }

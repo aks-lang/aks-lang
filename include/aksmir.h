@@ -193,4 +193,10 @@ const char *MIROpName(MIROp op);
 const MIRStructDef *MIRFindStruct(const MIRModule *m, const char *name);
 int MIRFindFieldIndex(const MIRModule *m, const char *sname, const char *fname, MIRType *out_ty);
 
+typedef void (*MIRPhiCopyFn)(void *ctx, MIRTypeKind ty, int dst_vreg, int src_vreg);
+int  MIRIsStandardBackendOp(MIROp op);
+int  MIRValidateBackendFunc(const MIRFunc *mfn);
+void MIRForEachPhiCopyOnEdge(const MIRFunc *mfn, int from_bb, int to_bb,
+                             MIRPhiCopyFn cb, void *ctx);
+
 #endif

@@ -312,6 +312,25 @@ static void X64EmitCall3(JITBuffer *b, void *fnptr, int gpr0, int gpr1, int gpr2
     X64CallAbs(b, fnptr);
 }
 
+static void X64EmitCall4(JITBuffer *b, void *fnptr, int gpr0, int gpr1, int gpr2, int gpr3) {
+    X64Push(b, gpr3);
+    X64Push(b, gpr2);
+    X64Push(b, gpr1);
+    X64Push(b, gpr0);
+#ifdef _WIN32
+    X64Pop(b, 1 /* RCX */);
+    X64Pop(b, 2 /* RDX */);
+    X64Pop(b, 8 /* R8  */);
+    X64Pop(b, 9 /* R9  */);
+#else
+    X64Pop(b, 7 /* RDI */);
+    X64Pop(b, 6 /* RSI */);
+    X64Pop(b, 2 /* RDX */);
+    X64Pop(b, 1 /* RCX */);
+#endif
+    X64CallAbs(b, fnptr);
+}
+
 void *CompileX64Method(VM *vm, FnProto *fn) {
     if (!vm || !fn || !fn->chunk.code || fn->chunk.count <= 0) return NULL;
     JitMethodSSA *ssa = JitCompileMethodSSA(fn, 4, 4);
@@ -328,7 +347,8 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
     lay.valfree_off = -32;
     lay.spill_base_off = -40;
     lay.child_base_off = lay.spill_base_off - ssa->num_spills * 8;
-    int raw_bytes = 40 + (ssa->num_spills + ssa->nlocals) * 8 + 48;
+    int child_slots = (ssa->nlocals > JIT_MAX_CALL_ARGS) ? ssa->nlocals : JIT_MAX_CALL_ARGS;
+    int raw_bytes = 40 + (ssa->num_spills + child_slots) * 8 + 48;
     /* Pushes in internal_entry: Win64 saves rbx,r12,r13,r14,r15,rsi,rdi,rbp (+ret=72 -> %16==8)
      * SysV saves rbx,r12,r13,r14,r15,rbp (+ret=56 -> %16==8). Both need frame_bytes % 16 == 8. */
     lay.frame_bytes = ((raw_bytes + 15) & ~15) + 8;
@@ -658,6 +678,21 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
                     int rel = lay.internal_entry - (buf.size + 5);
                     JITEmitByte(&buf, 0xE8);
                     JITEmitDword(&buf, (uint32_t)(int32_t)rel);
+                    X64StoreVReg(&buf, &lay, ssa, inst->dst, 0 /* RAX */);
+                    break;
+                }
+                case JIR_CALL_FN: {
+                    int nslots = (inst->call_argc > 0) ? inst->call_argc : 1;
+                    int child_start_off = lay.child_base_off - (nslots - 1) * 8;
+                    X64LeaRbp(&buf, 10 /* R10 */, child_start_off);
+                    for (int a = 0; a < inst->call_argc; a++) {
+                        X64LoadVReg(&buf, &lay, ssa, inst->call_args[a], 0);
+                        X64MovMR_Reg(&buf, 10, (int32_t)(a * 8), 0);
+                    }
+                    X64MovRM_Rbp(&buf, 0 /* RAX = vm */, lay.vm_off);
+                    X64MovRI64(&buf, 1 /* RCX = fnid */, (uint64_t)(uint32_t)inst->slot);
+                    X64MovRI64(&buf, 2 /* RDX = argc */, (uint64_t)(uint32_t)inst->call_argc);
+                    X64EmitCall4(&buf, (void *)JitMethodCallFn, 0, 1, 2, 10);
                     X64StoreVReg(&buf, &lay, ssa, inst->dst, 0 /* RAX */);
                     break;
                 }

@@ -58,11 +58,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #define RaiseX(vmptr, msg, ipptr, stptr, frptr, fsptr) \
   do { \
     const char *actual_msg = msg; \
-    if (strcmp(actual_msg, "Standard library call error") == 0 && gStdlibErrorMessage[0]) { \
-      actual_msg = gStdlibErrorMessage; \
+    if (strcmp(actual_msg, "Standard library call error") == 0 && task->stdlib_error_message[0]) { \
+      actual_msg = task->stdlib_error_message; \
     } \
     VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr); \
-    if (gStdlibErrorMessage[0]) gStdlibErrorMessage[0] = '\0'; \
+    if (task->stdlib_error_message[0]) task->stdlib_error_message[0] = '\0'; \
     if (task->state != 3) { \
       if (frame->fn->regcode) { \
         int offset = (int)(ip - frame->fn->chunk.code); \
@@ -1198,6 +1198,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         int targetoffset = target_inst->bytecodeoffset;
         int endoffset = curr_inst->bytecodeoffset;
         if (targetoffset >= 0 && targetoffset < frame->fn->chunk.count) {
+          AksGcCollectIfReady();
           frame->fn->chunk.loopcounters[targetoffset]++;
           if (DetectHotLoop(vm, frame->fn, targetoffset) &&
               !VMHasJITCompiled(frame->fn, targetoffset, vm)) {

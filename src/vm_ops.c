@@ -516,7 +516,6 @@ int gTestMode = 0;
 int gCoverageEnabled = 0;
 int gSanitizeAddress = 0;
 int gSanitizeThread = 0;
-char gStdlibErrorMessage[2048] = {0};
 
 int VMRun(VM *vm) {
   if (vm->fncount == 0) {

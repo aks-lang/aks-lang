@@ -723,54 +723,29 @@ static int WasmCanEmitMIRFunc(const MIRFunc *fn) {
     for (int p = 0; p < fn->param_count && p < fn->local_count; p++) {
         if (!WasmIsSupportedMIRTy(fn->locals[p].ty.kind, 0)) return 0;
     }
+    if (!MIRValidateBackendFunc(fn)) return 0;
     for (int b = 0; b < fn->block_count; b++) {
         const MIRBlock *bb = &fn->blocks[b];
         for (int i = 0; i < bb->inst_count; i++) {
-            const MIRInst *in = &bb->insts[i];
-            if (!WasmIsSupportedMIRTy(in->ty.kind, 1)) return 0;
-            switch (in->op) {
-                case MIR_NOP: case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
-                case MIR_CONST_STR: case MIR_CONST_NULL:
-                case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
-                case MIR_ADDR_OF: case MIR_PTR_LOAD: case MIR_PTR_STORE:
-                case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
-                case MIR_GEP_FIELD: case MIR_GEP_INDEX:
-                case MIR_FIELD_STORE: case MIR_INDEX_STORE:
-                case MIR_CLOSURE: case MIR_CALL_INDIRECT:
-                case MIR_PRINT: case MIR_SPAWN: case MIR_AWAIT:
-                case MIR_PERFORM: case MIR_HANDLE: case MIR_RESUME: case MIR_THROW:
-                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
-                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
-                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
-                case MIR_LOG_AND: case MIR_LOG_OR:
-                case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
-                case MIR_CALL: case MIR_UNREACHABLE:
-                    break;
-                default:
-                    return 0;
-            }
+            if (!WasmIsSupportedMIRTy(bb->insts[i].ty.kind, 1)) return 0;
         }
     }
     return 1;
 }
 
+typedef struct {
+    FILE *f;
+} WasmPhiEmitCtx;
+
+static void WasmEmitPhiCb(void *raw, MIRTypeKind ty, int dst, int src) {
+    (void)ty;
+    WasmPhiEmitCtx *pc = (WasmPhiEmitCtx *)raw;
+    fprintf(pc->f, "      local.get $v%d\n      local.set $v%d\n", src, dst);
+}
+
 static void EmitWasmMIRPhiCopies(FILE *f, const MIRFunc *fn, int from_bb, int to_bb) {
-    if (!fn || to_bb < 0 || to_bb >= fn->block_count) return;
-    const MIRBlock *tbb = &fn->blocks[to_bb];
-    int pred_idx = -1;
-    for (int p = 0; p < tbb->pred_count; p++) {
-        if (tbb->preds[p] == from_bb) { pred_idx = p; break; }
-    }
-    for (int i = 0; i < tbb->inst_count; i++) {
-        const MIRInst *in = &tbb->insts[i];
-        if (in->op == MIR_NOP) continue;
-        if (in->op != MIR_PHI) break;
-        if (in->dst >= 0 && in->argc > 0) {
-            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
-            fprintf(f, "      local.get $v%d\n      local.set $v%d\n", arg_v, in->dst);
-        }
-    }
+    WasmPhiEmitCtx pc = { f };
+    MIRForEachPhiCopyOnEdge(fn, from_bb, to_bb, WasmEmitPhiCb, &pc);
 }
 
 static void EmitWasmMIRCastVal(FILE *f, int vreg, MIRTypeKind from_k, MIRTypeKind to_k) {

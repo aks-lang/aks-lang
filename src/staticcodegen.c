@@ -2025,57 +2025,13 @@ static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn
             return 0;
         }
     }
+    if (!MIRValidateBackendFunc(mfn)) return 0;
     for (int b = 0; b < mfn->block_count; b++) {
         const MIRBlock *bb = &mfn->blocks[b];
         for (int i = 0; i < bb->inst_count; i++) {
             const MIRInst *in = &bb->insts[i];
             if (!ScgIsSupportedMIRTy(in->ty.kind, 1)) return 0;
-            switch (in->op) {
-                case MIR_NOP:
-                case MIR_CONST_INT:
-                case MIR_CONST_FLOAT:
-                case MIR_CONST_BOOL:
-                case MIR_CONST_STR:
-                case MIR_CONST_NULL:
-                case MIR_ALLOCA:
-                case MIR_LOAD:
-                case MIR_STORE:
-                case MIR_ADDR_OF:
-                case MIR_PTR_LOAD:
-                case MIR_PTR_STORE:
-                case MIR_STRUCT_INIT:
-                case MIR_ARRAY_INIT:
-                case MIR_GEP_FIELD:
-                case MIR_GEP_INDEX:
-                case MIR_FIELD_STORE:
-                case MIR_INDEX_STORE:
-                case MIR_PRINT:
-                case MIR_SPAWN:
-                case MIR_AWAIT:
-                case MIR_CLOSURE:
-                case MIR_CALL_INDIRECT:
-                case MIR_PERFORM:
-                case MIR_HANDLE:
-                case MIR_RESUME:
-                case MIR_THROW:
-                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
-                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
-                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
-                case MIR_LOG_AND: case MIR_LOG_OR:
-                case MIR_CAST:
-                case MIR_PHI:
-                case MIR_BR:
-                case MIR_CONDBR:
-                case MIR_RET:
-                case MIR_UNREACHABLE:
-                    break;
-                case MIR_CALL:
-                    if (!in->sval) return 0;
-                    break;
-                default:
-                    return 0;
-            }
+            if (in->op == MIR_CALL && !in->sval) return 0;
         }
     }
     return 1;

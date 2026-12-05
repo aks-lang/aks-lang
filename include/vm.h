@@ -131,6 +131,7 @@ struct VMTask {
     int blockedonstdlib;
     char stdlibname[64];
     int stdlibargc;
+    char stdlib_error_message[2048];
 
     int tracingmode; // =none, 1=recording
     int tracestartoffset;
@@ -524,7 +525,6 @@ extern int gTestMode;
 extern int gCoverageEnabled;
 extern int gSanitizeAddress;
 extern int gSanitizeThread;
-extern char gStdlibErrorMessage[2048];
 
 void DAPInit(int port);
 void DAPCheckDebugger(VM *vm, VMTask *task, CallFrame *frame, int offset);

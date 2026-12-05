@@ -134,12 +134,12 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
   do {                                                                         \
     const char *actual_msg = msg;                                              \
     if (strcmp(actual_msg, "Standard library call error") == 0 &&              \
-        gStdlibErrorMessage[0]) {                                           \
-      actual_msg = gStdlibErrorMessage;                                     \
+        task->stdlib_error_message[0]) {                                     \
+      actual_msg = task->stdlib_error_message;                               \
     }                                                                          \
     VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);              \
-    if (gStdlibErrorMessage[0])                                             \
-      gStdlibErrorMessage[0] = '\0';                                        \
+    if (task->stdlib_error_message[0])                                       \
+      task->stdlib_error_message[0] = '\0';                                  \
     if (task->state != 3) {                                                    \
       if (frame->fn->regcode) {                                                \
         int offset = (int)(ip - frame->fn->chunk.code);                        \

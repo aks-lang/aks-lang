@@ -3,6 +3,20 @@
 All notable changes to **AKS (`aks-lang`)** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versioning tracks [`VERSION`](VERSION).
 
+## [Unreleased]
+
+### Added
+- **General Non-Self Calls in SSA Method JIT (`JIR_CALL_FN`):** Extended CFG SSA Method JIT (`include/jit_regalloc.h`, `src/jit_regalloc.c`, `src/jitx64_method.c`, `src/jitarm64.c`) to lower and execute arbitrary `OPCALL` targets via `JitMethodCallFn` across native stdlib fast paths, JITted callee frames, and register-safe VM slice fallbacks.
+- **SPIR-V SSA `OpPhi` & Extended Lowering:** Upgraded `src/spirvcodegen.c` with `MIRInsertPhis` + `MIRGvn` optimization, entry-hoisted `OpConstant` pre-assignment, true `OpPhi` instructions, and extended ALU/bitwise/compare/cast opcodes without losing loops.
+- **Shared Backend MIR Validation & Phi-Edge Iteration:** Added `MIRIsStandardBackendOp`, `MIRValidateBackendFunc`, and `MIRForEachPhiCopyOnEdge` in `include/aksmir.h` / `src/aksmir.c` and adopted them across `staticcodegen.c`, `nostdcodegen.c`, `wasmcodegen.c`, and `aot_mir.c`.
+
+### Fixed
+- **Register-VM Loop GC Safepoints & Thread-Safe Error State:** Added `AksGcCollectIfReady()` backedge safepoints in `src/vm_reg.c` (`do_regopjmp`, `do_regopjmpiffalse`) and replaced mutable global `gStdlibErrorMessage` with per-`VMTask` `stdlib_error_message` (`include/vm.h`, `src/vm.c`, `src/vm_reg.c`, `src/vm_ops.c`, `src/stdlib_core.c`).
+- **Expression-Position Effect Handling in `aksmir`:** Added `MIRLowerHandle` shared helper and `case NHANDLE:` / `case NRESUME:` expression lowering in `src/aksmir.c`.
+
+### Verified
+- `StaticModeTests` (`40 Passed, 0 Failed`) on Windows MSVC (`/WX`) and Linux GCC (`-Werror`), plus full Windows/Linux test suites, benchmarks (`0 leaks`), Clang builds, and `-D__aarch64__ -Werror` syntax validation.
+
 ## [1.2.5] - 2026-12-05
 
 ### Added

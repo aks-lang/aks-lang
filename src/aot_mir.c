@@ -714,8 +714,8 @@ int AotFindFnIndex(Compiler *c, const char *name) {
 }
 
 int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
-    if (!fn || !mfn || fn->id == 0 || mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
-    if (mfn->is_variadic || mfn->is_async || fn->isasync) return 0;
+    if (!fn || !mfn || fn->id == 0 || mfn->is_variadic || mfn->is_async || fn->isasync) return 0;
+    if (!MIRValidateBackendFunc(mfn)) return 0;
     if (!AotIsExplicitMIRName(fn->rettype, 1)) return 0;
     if (!AotIsSupportedMIRTy(mfn->ret_ty.kind, 1)) return 0;
     if (fn->paramcount != mfn->param_count) return 0;
@@ -726,52 +726,22 @@ int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
     for (int b = 0; b < mfn->block_count; b++) {
         const MIRBlock *bb = &mfn->blocks[b];
         for (int i = 0; i < bb->inst_count; i++) {
-            const MIRInst *in = &bb->insts[i];
-            if (!AotIsSupportedMIRTy(in->ty.kind, 1)) return 0;
-            switch (in->op) {
-                case MIR_NOP:
-                case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
-                case MIR_CONST_STR: case MIR_CONST_NULL:
-                case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
-                case MIR_ADDR_OF: case MIR_PTR_LOAD: case MIR_PTR_STORE:
-                case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
-                case MIR_GEP_FIELD: case MIR_GEP_INDEX:
-                case MIR_FIELD_STORE: case MIR_INDEX_STORE:
-                case MIR_CLOSURE: case MIR_CALL_INDIRECT:
-                case MIR_PRINT: case MIR_SPAWN: case MIR_AWAIT:
-                case MIR_PERFORM: case MIR_HANDLE: case MIR_RESUME: case MIR_THROW:
-                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
-                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
-                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
-                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
-                case MIR_LOG_AND: case MIR_LOG_OR:
-                case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
-                case MIR_CALL: case MIR_UNREACHABLE:
-                    break;
-                default:
-                    return 0;
-            }
+            if (!AotIsSupportedMIRTy(bb->insts[i].ty.kind, 1)) return 0;
         }
     }
     return 1;
 }
 
+typedef struct { FILE *f; } AotPhiEmitCtx;
+
+static void AotEmitPhiCb(void *ctx_ptr, MIRTypeKind ty, int dst_vreg, int src_vreg) {
+    AotPhiEmitCtx *ctx = (AotPhiEmitCtx *)ctx_ptr;
+    fprintf(ctx->f, "    v%d = (%s)v%d;\n", dst_vreg, AotCTypeFromMIR(ty), src_vreg);
+}
+
 static void AotEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb, int to_bb) {
-    if (!mfn || to_bb < 0 || to_bb >= mfn->block_count) return;
-    const MIRBlock *tbb = &mfn->blocks[to_bb];
-    int pred_idx = -1;
-    for (int p = 0; p < tbb->pred_count; p++) {
-        if (tbb->preds[p] == from_bb) { pred_idx = p; break; }
-    }
-    for (int i = 0; i < tbb->inst_count; i++) {
-        const MIRInst *in = &tbb->insts[i];
-        if (in->op == MIR_NOP) continue;
-        if (in->op != MIR_PHI) break;
-        if (in->dst >= 0 && in->argc > 0) {
-            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
-            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(in->ty.kind), arg_v);
-        }
-    }
+    AotPhiEmitCtx ctx = { f };
+    MIRForEachPhiCopyOnEdge(mfn, from_bb, to_bb, AotEmitPhiCb, &ctx);
 }
 
 void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn) {

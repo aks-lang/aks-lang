@@ -45,6 +45,7 @@ typedef enum {
     JIR_LOADGLOBAL,
     JIR_STOREGLOBAL,
     JIR_CALL_SELF,
+    JIR_CALL_FN,
     JIR_RELEASE_VAL,
     JIR_JMP,
     JIR_JIF,
@@ -175,5 +176,6 @@ AKSValue JitMethodBitAnd(AKSValue a, AKSValue b);
 AKSValue JitMethodBitOr(AKSValue a, AKSValue b);
 AKSValue JitMethodBitXor(AKSValue a, AKSValue b);
 AKSValue JitMethodBitNot(AKSValue a);
+AKSValue JitMethodCallFn(VM *vm, int64_t fnid, int64_t argc, AKSValue *argv);
 
 #endif /* JIT_REGALLOC_H */

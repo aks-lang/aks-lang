@@ -26,6 +26,8 @@ const char *gProgramName = "aks_static_tests";
 #include "bench.h"
 #include "parser.h"
 #include "value.h"
+#include "jit_regalloc.h"
+#include "opcode.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -894,6 +896,65 @@ static void test_mir_unified_effects_closures(void) {
          ok_all);
 }
 
+static void test_spirv_mir_phi_loop(void) {
+    const char *src =
+        "fn main(a: int): int {\n"
+        "  let mut i: int = 0;\n"
+        "  let mut acc: int = 0;\n"
+        "  while (i < a) {\n"
+        "    acc = acc + i;\n"
+        "    i = i + 1;\n"
+        "  }\n"
+        "  return acc;\n"
+        "}\n";
+    int eh = 0;
+    Node *prog = Parse(src, &eh);
+    Compiler *c = make_compiler();
+    const char *spv_path = "tests/static_test_spv_phi.spvasm";
+    int ok = (!eh && prog) ? SpirvCodeGenEmit(c, prog, spv_path) : 0;
+    int has_phi = file_contains(spv_path, "OpPhi");
+    int has_cond = file_contains(spv_path, "OpBranchConditional");
+    if (!(!eh && ok && has_phi && has_cond)) {
+        printf("  [diag spv] eh=%d ok=%d has_phi=%d has_cond=%d\n", eh, ok, has_phi, has_cond);
+    }
+    remove(spv_path);
+    CompFree(c);
+    NodeFree(prog);
+    test("SPIR-V MIR: emits OpPhi and OpBranchConditional directly from SSA CFG",
+         !eh && ok && has_phi && has_cond);
+}
+
+static void test_jit_method_general_call(void) {
+    FnProto fn;
+    memset(&fn, 0, sizeof(fn));
+    fn.id = 1;
+    fn.paramcount = 1;
+    fn.localcount = 1;
+    uint8_t code[10] = {
+        OPLOAD, 0, 0,
+        OPCALL, 0, 99, 1,
+        OPRETURNVAL
+    };
+    fn.chunk.code = code;
+    fn.chunk.count = 8;
+
+    JitMethodSSA *ssa = JitCompileMethodSSA(&fn, 4, 4);
+    int found_call_fn = 0;
+    if (ssa) {
+        for (int b = 0; b < ssa->nblocks; b++) {
+            for (int i = 0; i < ssa->blocks[b].inst_count; i++) {
+                if (ssa->blocks[b].insts[i].kind == JIR_CALL_FN &&
+                    ssa->blocks[b].insts[i].slot == 99) {
+                    found_call_fn = 1;
+                }
+            }
+        }
+        JitMethodSSAFree(ssa);
+    }
+    test("JIT Method SSA: supports general non-self OPCALL via JIR_CALL_FN",
+         ssa != NULL && found_call_fn);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -928,6 +989,8 @@ int main(void) {
     test_mir_aggregate_pointer_backends();
     test_incremental_cycle_gc();
     test_mir_unified_effects_closures();
+    test_spirv_mir_phi_loop();
+    test_jit_method_general_call();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

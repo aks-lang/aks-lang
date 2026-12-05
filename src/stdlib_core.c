@@ -802,9 +802,11 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
     fclose(f);
 
     if (strcmp(expected, valstr_data) != 0) {
-      snprintf(gStdlibErrorMessage, sizeof(gStdlibErrorMessage),
-               "Snapshot Mismatch for '%s':\nExpected: %s\nActual  : %s",
-               snapname, expected, valstr_data);
+      if (task) {
+        snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+                 "Snapshot Mismatch for '%s':\nExpected: %s\nActual  : %s",
+                 snapname, expected, valstr_data);
+      }
       free(expected);
       ValFree(&valstr_obj);
       ValFree(&value);

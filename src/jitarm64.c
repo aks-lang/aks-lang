@@ -1037,7 +1037,8 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
     lay.valfree_off = 16;
     lay.spill_base_off = 32;
     lay.child_base_off = lay.spill_base_off + ssa->num_spills * 8;
-    int raw_bytes = lay.child_base_off + ssa->nlocals * 8 + 16;
+    int child_slots = (ssa->nlocals > JIT_MAX_CALL_ARGS) ? ssa->nlocals : JIT_MAX_CALL_ARGS;
+    int raw_bytes = lay.child_base_off + child_slots * 8 + 16;
     lay.frame_bytes = (raw_bytes + 15) & ~15;
 
     /* ---- Entry offset 0: VM JIT ABI wrapper ----
@@ -1328,6 +1329,24 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
                         int dw = (lay.internal_entry - buf.size) / 4;
                         JITArm64Emit32(&buf, 0x94000000 | (dw & 0x03FFFFFF));
                     }
+                    Arm64StoreVReg(&buf, &lay, ssa, inst->dst, 0);
+                    break;
+                case JIR_CALL_FN:
+                    for (int a = 0; a < inst->call_argc; a++) {
+                        Arm64LoadVReg(&buf, &lay, ssa, inst->call_args[a], 0);
+                        Arm64EmitStrSpOff(&buf, 0, lay.child_base_off + a * 8);
+                    }
+                    if (lay.child_base_off < 4096) {
+                        Arm64EmitAddImm12(&buf, 3 /* X3 = argv */, 31, lay.child_base_off);
+                    } else {
+                        EmitMovImm64(&buf, 16, (uint64_t)lay.child_base_off);
+                        JITArm64Emit32(&buf, 0x910003F1); /* MOV X17, SP */
+                        JITArm64Emit32(&buf, 0x8B100223); /* ADD X3, X17, X16 */
+                    }
+                    Arm64EmitLdrSpOff(&buf, 0 /* X0 = vm */, lay.vm_off);
+                    EmitMovImm64(&buf, 1 /* X1 = fnid */, (uint64_t)(uint32_t)inst->slot);
+                    EmitMovImm64(&buf, 2 /* X2 = argc */, (uint64_t)(uint32_t)inst->call_argc);
+                    Arm64CallAbs(&buf, (void *)JitMethodCallFn);
                     Arm64StoreVReg(&buf, &lay, ssa, inst->dst, 0);
                     break;
                 case JIR_JMP:
