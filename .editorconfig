@@ -1,0 +1,34 @@
+root = true
+
+[*]
+charset = utf-8
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{c,h,cpp,hpp}]
+indent_style = space
+indent_size = 2
+
+[*.{js,ts,json,yml,yaml,aks}]
+indent_style = space
+indent_size = 2
+
+[*.{sh,py}]
+end_of_line = lf
+indent_style = space
+indent_size = 4
+
+[*.bat]
+end_of_line = crlf
+
+[Makefile]
+end_of_line = lf
+indent_style = tab
+
+[{CMakeLists.txt,Dockerfile}]
+end_of_line = lf
+indent_style = space
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false

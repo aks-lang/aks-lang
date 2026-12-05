@@ -4,35 +4,33 @@
 FROM ubuntu:24.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
-    clang \
-    git \
-    libssl-dev \
+    liburing-dev \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /build
+WORKDIR /src
 COPY . .
-
-RUN bash build.sh && cp /build/aks /build/aks_bin && mv /build/aks_bin /build/aks
+RUN bash build.sh
 
 FROM ubuntu:24.04
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    curl \
+    liburing2 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash aksuser
 USER aksuser
 WORKDIR /home/aksuser
 
-COPY --from=builder /build/aks /usr/local/bin/aks
+COPY --from=builder /src/build/aks /usr/local/bin/aks
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8000/health || exit 1
+  CMD curl -fsS http://localhost:8000/health || exit 1
 
 ENTRYPOINT ["aks", "playground", "8000"]
-

@@ -1,14 +1,15 @@
 # The AKS Programming Language
 
-[![Build & Test](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20%7C%20macOS-blue.svg)]()
-[![Engine](https://img.shields.io/badge/engine-VM%20%2B%20JIT%20%2B%20LLVM%20AOT-purple.svg)]()
-[![Coverage](https://img.shields.io/badge/tests-100%25%20verified-success.svg)]()
+[![AKS Matrix CI/CD](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml)
+[![AKS CI](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml)
+[![Version](https://img.shields.io/badge/version-v1.2.5-informational.svg)](VERSION)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20ARM64-blue.svg)](#quick-start)
+[![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
 [![License](https://img.shields.io/badge/license-Strict%20Proprietary%20%28All%20Rights%20Reserved%29-red.svg)](LICENSE)
 
-**AKS** is a high-performance, strongly typed systems and application programming language engineered from first principles for extreme hardware throughput, deterministic memory safety, and modern developer ergonomics.
+**AKS** is a high-performance, strongly typed systems and application programming language engineered from first principles for predictable hardware throughput, static and runtime memory safety, and modern developer ergonomics.
 
-Combining the expressiveness of modern high-level languages with the mechanical sympathy and predictable execution of low-level systems programming, AKS delivers zero-cost abstractions, fearless concurrency, and an industry-leading suite of built-in developer education and onboarding tools.
+Combining high-level expressiveness with systems-level mechanical sympathy, AKS delivers a multi-tier execution engine (stack/register VM, x86-64/ARM64 SSA JIT, and `aksmir`-driven AOT backends) alongside a self-contained toolchain in a single zero-dependency native binary.
 
 ---
 
@@ -29,29 +30,33 @@ Combining the expressiveness of modern high-level languages with the mechanical 
   - [11. Terminal & HTML Syntax Highlighter (`aks highlight`)](#11-terminal--html-syntax-highlighter-aks-highlight)
 - [Modern Language Showcase](#modern-language-showcase)
 - [Quick Start](#quick-start)
+- [Repository Layout & Documentation](#repository-layout--documentation)
 - [Developer Tooling & CLI Reference](#developer-tooling--cli-reference)
 - [The AKS Textbook & Documentation](#the-aks-textbook--documentation)
+- [Contributing, Security & Changelog](#contributing-security--changelog)
 - [Copyright & License](#copyright--license)
 
 ---
 
 ## Architectural Highlights
 
-- **Multi-Tier Execution Pipeline**:
-  - High-throughput stack/register hybrid bytecode Virtual Machine with runtime inline caching.
-  - In-memory dynamic tracing JIT compiler (`--jit`) featuring hot-loop backedge counters and call-site tiering.
-  - Ahead-of-Time static compilation directly to optimized LLVM IR (`compile-llvm`), native executables (`compile-exe`), standalone C (`compile-aot`), freestanding bare-metal kernels (`compile-nostd`), and WebAssembly text format (`wasm`).
-- **Deterministic Memory Model Without Garbage Collection**:
+- **Multi-Tier Execution & Compilation Pipeline**:
+  - Hybrid stack/register bytecode Virtual Machine with inline caching and async `io_uring`/IOCP I/O integration.
+  - Two-tier native JIT (`--jit`) combining hot-loop trace compilation with CFG Cytron SSA method compilation (`JitOptimizeMethodSSA`, linear-scan register allocation) on x86-64 and ARM64.
+  - Mid-level SSA IR (`aksmir`) with `mem2reg`, dominators, LICM, GVN, leaf inlining, and loop vectorization targeting LLVM IR (`compile-llvm`), standalone C99 (`compile-exe`, `compile-aot`), freestanding kernels (`compile-nostd`), WebAssembly/WASI (`wasm`), MLIR dialects, and SPIR-V.
+- **Hybrid Deterministic & Cycle-Safe Memory Model**:
   - Affine borrow checker with non-lexical lifetimes and zero-overhead move semantics.
-  - Explicit region scopes (`region (r) { ... }`) with bump arena allocation and instant reset (`r.Reset()`).
-  - Guaranteed scope-exit cleanup via `defer` and transactional error unwinding via `errdefer`.
-  - Resource Acquisition Is Initialization (RAII) with deterministic `Drop` lifecycle hooks.
+  - Explicit region scopes (`region (r) { ... }`) with bump arena allocation and `O(1)` reset (`r.Reset()`).
+  - Guaranteed scope-exit cleanup via `defer`, transactional error unwinding via `errdefer`, and deterministic `Drop` lifecycle hooks.
+  - Atomic reference counting paired with an incremental Bacon-Rajan suspect-root cycle collector and built-in ASan/TSan instrumentation (`--sanitize=address,thread`).
 - **Dual-Mode Static & Dynamic Typing**:
-  - Rapid prototyping with dynamic typing, transitioning seamlessly to strict static verification (`--strict-types`).
-  - Full Hindley-Milner type inference, incremental signature caching (`--incremental`), algebraic data types, and contract verification (`requires` / `ensures`).
+  - Seamless transition from rapid dynamic scripting to strict static verification (`--strict-types`).
+  - Hindley-Milner inference, AST refinement predicates (`{...}`), incremental signature caching (`--incremental`), algebraic data types, dependent array shapes, and contract checks (`requires` / `ensures`).
 - **Hardware Acceleration & Concurrency**:
   - 256-bit AVX/AVX2 vector acceleration, native unboxed vector primitives (`Vec2`, `Vec3`, `Vec4`), and component swizzling (`.xyzw`).
-  - Shared-nothing Actor model (`actor`, `Spawn`, `Send`, `Call`), lightweight green fibers, and lock-free concurrency primitives (Treiber stacks, MPSC queues, work-stealing deques, and hazard pointers).
+  - Shared-nothing Actor model (`actor`, `Spawn`, `Send`, `Call`), structured concurrency (`nursery`), green fibers, channels/select, and lock-free primitives (Treiber stacks, MPSC queues, work-stealing deques, hazard pointers).
+
+> See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full compiler, MIR, JIT, and runtime module breakdown.
 
 ---
 
@@ -465,31 +470,72 @@ let res = broadcast(bot as dyn Greeter, "World"); // "Hello, World!"
 
 ## Quick Start
 
-### Prerequisites & Source Build
+### Clone the Repository
 
-AKS is self-contained with minimal external dependencies. On Windows x64 with MSVC installed:
-
-```cmd
-# Clone repository
+```bash
 git clone https://github.com/aks-lang/aks-lang.git
 cd aks-lang
-
-# Build compiler, VM, LSP daemon, formatter, and linter
-build.bat
 ```
 
-This generates:
-- `aks.exe`: Primary compiler, runtime engine, and development CLI.
-- `aksls.exe`: Language Server Protocol (LSP) server for VS Code / editors.
-- `aksfmt.exe`: Deterministic code formatter.
-- `akslint.exe`: Static analyzer and linter.
-- `aks.dll`: Shared dynamic library for C/C++ embedding.
-
-### Running the Verification Suite
+### Windows x64 (MSVC)
 
 ```cmd
+build.bat
+build\tests\StaticModeTests.exe
 test.bat
 ```
+
+### Linux x64 (GCC / Clang / Make / CMake)
+
+```bash
+# Ubuntu / Debian build prerequisites
+sudo apt-get update && sudo apt-get install -y gcc clang make cmake liburing-dev
+
+# Build compiler, VM, LSP, formatter, linter, and libaks.so
+bash build.sh
+bash test.sh
+
+# Or build with Make / CMake
+make -j4
+cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release && cmake --build build-cmake --parallel
+```
+
+### macOS ARM64 (Apple Clang)
+
+```bash
+CC=clang bash build.sh
+./build/aks --version
+./build/tests/TestProtocols
+```
+
+### Docker
+
+```bash
+docker build -t aksruntime:latest .
+docker run --rm aksruntime:latest --version
+```
+
+Generated artifacts in `build/`:
+- `aks.exe` / `aks`: Primary compiler, VM/JIT runtime, and CLI toolchain.
+- `aksls.exe` / `aksls`: Native Language Server Protocol (LSP) daemon.
+- `aksfmt.exe` / `aksfmt`: Deterministic source formatter.
+- `akslint.exe` / `akslint`: Static analyzer and linter.
+- `aks.dll` / `libaks.so` / `libaks.dylib`: Shared embeddable runtime library.
+
+---
+
+## Repository Layout & Documentation
+
+| Path | Description |
+| :--- | :--- |
+| [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, stdlib, and CLI toolchain (`84` files, all $\le 3,500$ LOC) |
+| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, and platform abstraction headers (`40` files) |
+| [`tests/`](tests/) | Native C unit/protocol tests (`StaticModeTests.c`, `TestProtocols.c`) and AKS regression suites |
+| [`book/`](book/) | Complete 20-chapter technical reference book and appendices ([Master Index](book/README.md)) |
+| [`editors/`](editors/) | Official VS Code extension (`LSP` + `DAP`) and Neovim Lua plugin |
+| [`tree-sitter-aks/`](tree-sitter-aks/) | Tree-sitter grammar and syntax highlighting queries |
+| [`deploy/`](deploy/) | Playground container configuration ([deployment guide](docs/playground-deploy.md)) |
+| [`scripts/`](scripts/) | Semantic version management automation (`bump_version.py`, `bump_version.bat`) |
 
 ---
 
@@ -559,6 +605,16 @@ The repository includes a complete 20-chapter technical textbook located in the 
 - [Appendix C: Compiler Flags & CLI Diagnostics](book/Appendix%20C%20-%20Compiler%20Flags,%20CLI%20Options%20and%20Diagnostics%20Reference.md)
 
 Consolidated edition: [The AKS Book (Complete)](book/The%20AKS%20Book.md)
+
+---
+
+## Contributing, Security & Changelog
+
+- [Architecture Overview](ARCHITECTURE.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ---
 

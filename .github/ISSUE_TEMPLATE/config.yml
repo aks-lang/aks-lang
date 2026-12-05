@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: AKS Technical Documentation
+    url: https://github.com/aks-lang/aks-lang/blob/main/book/README.md
+    about: Browse the 20-chapter language guide, CLI reference, and standard library documentation.
+  - name: Security Advisories
+    url: https://github.com/aks-lang/aks-lang/blob/main/SECURITY.md
+    about: Review security policies and report vulnerabilities privately.

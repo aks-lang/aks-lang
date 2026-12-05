@@ -5,6 +5,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     gcc \
+    liburing-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -19,13 +20,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     ca-certificates \
+    liburing2 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /src/aks /usr/local/bin/aks
-COPY --from=builder /src/aksls /usr/local/bin/aksls
-COPY --from=builder /src/aksfmt /usr/local/bin/aksfmt
-COPY --from=builder /src/akslint /usr/local/bin/akslint
-COPY --from=builder /src/libaks.so /usr/local/lib/libaks.so
+COPY --from=builder /src/build/aks /usr/local/bin/aks
+COPY --from=builder /src/build/aksls /usr/local/bin/aksls
+COPY --from=builder /src/build/aksfmt /usr/local/bin/aksfmt
+COPY --from=builder /src/build/akslint /usr/local/bin/akslint
+COPY --from=builder /src/build/libaks.so /usr/local/lib/libaks.so
 RUN ldconfig
 
 WORKDIR /workspace

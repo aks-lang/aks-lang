@@ -1,0 +1,30 @@
+name: Feature Request
+description: Propose a language feature, compiler pass, backend target, or tooling enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Language & Type System
+        - Compiler & Optimizer (aksmir / Backends)
+        - VM / JIT Runtime
+        - Standard Library
+        - Tooling (LSP / DAP / Package Manager / CLI)
+        - Documentation & Examples
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem Statement & Proposal
+      description: Describe what use case is missing and the proposed design or syntax.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Existing workarounds or alternative designs considered.

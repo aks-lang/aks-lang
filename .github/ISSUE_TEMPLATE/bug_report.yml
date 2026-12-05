@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a compiler, VM/JIT runtime, backend, or tooling defect
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue. Please provide minimal reproduction details so maintainers can verify it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: AKS Version
+      description: Output of `aks --version` or commit SHA
+      placeholder: "1.2.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & Compiler
+      options:
+        - Windows x64 (MSVC)
+        - Linux x64 (GCC)
+        - Linux x64 (Clang)
+        - macOS ARM64 (Apple Clang)
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Frontend / Lexer / Parser
+        - Type Checker / Borrow Checker / Effects
+        - MIR / AOT / LLVM / WASM / MLIR / SPIR-V
+        - VM / Register VM / JIT (x64 / ARM64)
+        - Standard Library / Runtime / GC
+        - LSP / DAP / Formatter / Linter / CLI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproducible Example
+      description: Command run and minimal `.aks` snippet or build steps
+      render: aks
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
