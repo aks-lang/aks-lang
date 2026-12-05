@@ -2575,6 +2575,9 @@ Compiler *CompNew(void) {
     CompNewFn(c, "PhysVal");
     CompNewFn(c, "EinsteinSum");
     CompNewFn(c, "EinsumC");
+    CompNewFn(c, "MirInverseSolve");
+    CompNewFn(c, "AutoParBench");
+    CompNewFn(c, "CapsuleForkCompare");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

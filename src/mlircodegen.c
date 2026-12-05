@@ -88,7 +88,7 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
             int first_phi = 1;
             for (int i = 0; i < bb->inst_count; i++) {
                 const MIRInst *in = &bb->insts[i];
-                if (in->op == MIR_NOP) continue;
+                if (in->op == MIR_NOP || in->op == MIR_ASSUME) continue;
                 if (in->op != MIR_PHI) break;
                 if (in->dst >= 0) {
                     fprintf(ctx->out, "%s%%v%d: %s", first_phi ? "(" : ", ", in->dst, MlirTypeStr(in->ty.kind));
@@ -101,7 +101,7 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
         int param_idx = 0;
         for (int i = 0; i < bb->inst_count; i++) {
             const MIRInst *in = &bb->insts[i];
-            if (in->op == MIR_NOP) continue;
+            if (in->op == MIR_NOP || in->op == MIR_ASSUME) continue;
             const char *ity = MlirTypeStr(in->ty.kind);
             int is_fp = (in->ty.kind == MIR_TY_F64);
             if (in->dst >= 0 && in->dst < fn->next_vreg && vreg_is_float) {

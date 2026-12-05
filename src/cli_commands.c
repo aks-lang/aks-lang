@@ -1376,14 +1376,14 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
         } else if (strcmp(argv[i], "--cross-target") == 0 && i + 1 < argc) {
             gCrossTarget = argv[i+1];
             i++;
-        } else if (strncmp(argv[i], "--target=", 9) == 0) {
+        } else if (strncmp(argv[i], "--target=", 9) == 0 && !(argc >= 2 && strcmp(argv[1], "inverse") == 0)) {
             const char *val = argv[i] + 9;
             if (strcmp(val, "c") == 0 || strcmp(val, "wasm") == 0 || strcmp(val, "run") == 0) {
                 gcompiletarget = val;
             } else {
                 gCrossTarget = val;
             }
-        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc && !(argc >= 2 && strcmp(argv[1], "inverse") == 0)) {
             const char *val = argv[i+1];
             if (strcmp(val, "c") == 0 || strcmp(val, "wasm") == 0 || strcmp(val, "run") == 0) {
                 gcompiletarget = val;
@@ -1403,9 +1403,6 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
             i++;
         } else if (strcmp(argv[i], "--pgo-use") == 0 && i + 1 < argc) {
             gPgoUse = argv[i+1];
-            i++;
-        } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
-            gcompiletarget = argv[i+1];
             i++;
         } else {
             argv[writeidx++] = argv[i];

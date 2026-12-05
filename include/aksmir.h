@@ -87,6 +87,7 @@ typedef enum {
     MIR_THROW,
     MIR_CALL,
     MIR_CAST,
+    MIR_ASSUME,
     MIR_PHI,
     MIR_BR,
     MIR_CONDBR,

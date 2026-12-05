@@ -481,7 +481,7 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
 
         for (int i = 0; i < bb->inst_count; i++) {
             const MIRInst *in = &bb->insts[i];
-            if (in->op == MIR_NOP || in->op == MIR_PHI ||
+            if (in->op == MIR_NOP || in->op == MIR_ASSUME || in->op == MIR_PHI ||
                 in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL ||
                 in->op == MIR_CONST_FLOAT || in->op == MIR_CONST_NULL ||
                 in->op == MIR_CONST_STR) continue;

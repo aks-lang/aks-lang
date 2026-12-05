@@ -122,6 +122,14 @@ call tests\PackagingTest.bat || exit /b 1
 echo Running tools tests
 call tests\TestTools.bat || exit /b 1
 
+echo Running MIR Optimization and Runtime Verification Tests
+build\tests\StaticModeTests.exe || exit /b 1
+build\aks.exe run tests\TestMirPasses.aks || exit /b 1
+build\aks.exe egraph tests\TestMirPasses.aks || exit /b 1
+build\aks.exe inverse tests\TestMirPasses.aks --fn quad_fn --target 25.0 --init 3.0,1.0 || exit /b 1
+build\aks.exe offload tests\TestMirPasses.aks --fn loop_kernel -o build\test_mir.spv || exit /b 1
+del /f /q build\test_mir.spv 2>nul
+
 echo Running Editor Protocol tests (LSP and DAP)
 build\tests\TestProtocols.exe || exit /b 1
 

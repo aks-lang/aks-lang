@@ -8,6 +8,9 @@
 #include "vm.h"
 #include "value.h"
 #include "compiler.h"
+#include "effect_replay.h"
+
+static AksEffectCapsule *GDapCapsule = NULL;
 
 // Global DAP state
 int GDapActive = 0;
@@ -914,7 +917,46 @@ static void HandleDAPRequest(JsonValue *Req) {
         strcat(Body, "\"}");
         DAPSendResponse(Id, "readMemory", Body);
     }
+    else if (strcmp(command, "aks/capsuleRecord") == 0) {
+        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        const char *op = Arguments ? JSONGetStr(Arguments, "op") : "tick";
+        int64_t val = Arguments ? (int64_t)JSONGetInt(Arguments, "val", 0) : 0;
+        int line = Arguments ? JSONGetInt(Arguments, "line", 0) : 0;
+        int seq = AksCapsuleRecordInt(GDapCapsule, AKS_EVT_EFFECT_RESUME, op ? op : "tick", line, val);
+        char Body[256];
+        snprintf(Body, sizeof(Body), "{\"seq\":%d,\"count\":%d}", seq, GDapCapsule ? GDapCapsule->count : 0);
+        DAPSendResponse(Id, "aks/capsuleRecord", Body);
+    }
+    else if (strcmp(command, "aks/timelineFork") == 0) {
+        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        int split_idx = Arguments ? JSONGetInt(Arguments, "splitIndex", 0) : 0;
+        int64_t ov = Arguments ? (int64_t)JSONGetInt(Arguments, "overrideVal", 0) : 0;
+        AksEffectCapsule *forked = AksCapsuleForkAt(GDapCapsule, split_idx, GDapCapsule->timeline_id + 1, ov);
+        AksTimelineDiff diff = AksCapsuleCompare(GDapCapsule, forked);
+        char Body[256];
+        snprintf(Body, sizeof(Body),
+                 "{\"forked\":%s,\"timelineId\":%d,\"firstDiffIndex\":%d,\"diffCount\":%d}",
+                 forked ? "true" : "false",
+                 forked ? forked->timeline_id : -1,
+                 diff.first_diff_idx,
+                 diff.diff_count);
+        AksCapsuleFree(forked);
+        DAPSendResponse(Id, "aks/timelineFork", Body);
+    }
+    else if (strcmp(command, "aks/exportCapsule") == 0) {
+        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        const char *path = Arguments ? JSONGetStr(Arguments, "path") : "build/session.akscap";
+        int saved = AksCapsuleSave(GDapCapsule, path ? path : "build/session.akscap");
+        char Body[256];
+        snprintf(Body, sizeof(Body), "{\"saved\":%s,\"count\":%d}",
+                 saved ? "true" : "false", GDapCapsule ? GDapCapsule->count : 0);
+        DAPSendResponse(Id, "aks/exportCapsule", Body);
+    }
     else if (strcmp(command, "disconnect") == 0) {
+        if (GDapCapsule) {
+            AksCapsuleFree(GDapCapsule);
+            GDapCapsule = NULL;
+        }
         DAPSendResponse(Id, "disconnect", "{}");
         GDapActive = 0;
         GDapPaused = 0;

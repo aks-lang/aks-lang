@@ -905,6 +905,7 @@ void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *
                     else fprintf(f, "    v%d = 0;\n", in->dst);
                     break;
                 }
+                case MIR_ASSUME:
                 case MIR_HANDLE:
                 case MIR_SPAWN:
                 case MIR_AWAIT:

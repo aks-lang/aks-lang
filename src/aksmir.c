@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "aksmir.h"
+#include "mir_egraph.h"
+#include "mir_verify_opt.h"
 #include "typer.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,6 +168,8 @@ const char *MIROpName(MIROp op) {
     return "call";
   case MIR_CAST:
     return "cast";
+  case MIR_ASSUME:
+    return "assume";
   case MIR_PHI:
     return "phi";
   case MIR_BR:
@@ -2006,6 +2010,19 @@ static MIRFunc *MIRLowerFnWithCaptures(MIRModule *m, Node *fn_node, void *typer,
       pty.kind = MIR_TY_I64;
     MIRAddLocal(&b, fn_node->fn.pnames[i], pty, 1, fn_node->line);
   }
+  if (fn_node->fn.requires && fn_node->fn.req_count > 0) {
+    for (int r = 0; r < fn_node->fn.req_count; r++) {
+      if (!fn_node->fn.requires[r])
+        continue;
+      int cond_v = MIRLowerExpr(&b, fn_node->fn.requires[r], NULL);
+      if (cond_v >= 0) {
+        MIRInst *ai =
+            MIREmitRaw(&b, MIR_ASSUME, MIRMkTy(MIR_TY_VOID), fn_node->line);
+        if (ai)
+          ai->cond = cond_v;
+      }
+    }
+  }
 
   MIRLowerStmt(&b, fn_node->fn.body);
   if (!fn->blocks[b.cur_bb].terminated) {
@@ -2856,7 +2873,9 @@ void MIRRunStandardPasses(MIRModule *m) {
   MIRPromoteMemToReg(m);
   MIRLoopInvariantHoist(m);
   MIRGvn(m);
+  MIREGraphOptimize(m, NULL);
   MIRStrengthReduce(m);
+  MIRPropagateProofsAndElide(m, NULL);
   MIRConstFoldAndDCE(m);
 }
 
@@ -3038,7 +3057,7 @@ int MIRIsStandardBackendOp(MIROp op) {
     case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
     case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
     case MIR_LOG_AND: case MIR_LOG_OR:
-    case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
+    case MIR_CAST: case MIR_ASSUME: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
     case MIR_CALL: case MIR_UNREACHABLE:
       return 1;
     default:

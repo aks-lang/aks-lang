@@ -239,6 +239,8 @@ int   VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopp
 void  VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset);
 void  VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn, int startoffset, int targetoffset, TraceStep *trace, int stepcount);
 void  VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn);
+int   VMJitTryEvolveMethod(VM *vm, FnProto *fn, const AKSValue *sample_args, int argc,
+                           double *base_ns_out, double *evolved_ns_out);
 int   VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm);
 void  VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn, int targetoffset,
                            AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr, uint8_t **ipptr);

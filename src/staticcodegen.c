@@ -2478,6 +2478,7 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                     break;
                 }
                 case MIR_HANDLE:
+                case MIR_ASSUME:
                     break;
                 case MIR_PERFORM:
                 case MIR_RESUME:

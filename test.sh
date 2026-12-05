@@ -174,6 +174,13 @@ printf 'fn greet() { print("hi"); }\n' > sample_doc.aks
 ./build/aks help >/dev/null
 rm -f sample_temp.* sample_doc.*
 
+echo "Running MIR Optimization and Runtime Verification Tests..."
+./build/aks run tests/TestMirPasses.aks
+./build/aks egraph tests/TestMirPasses.aks
+./build/aks inverse tests/TestMirPasses.aks --fn quad_fn --target 25.0 --init 3.0,1.0
+./build/aks offload tests/TestMirPasses.aks --fn loop_kernel -o build/test_mir.spv
+rm -f build/test_mir.spv
+
 echo "Running Editor Protocol tests (LSP and DAP)..."
 ./build/tests/TestProtocols
 

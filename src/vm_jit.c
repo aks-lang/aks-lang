@@ -1,5 +1,8 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "bench.h"
+
+extern int gAksJitExtraOptPasses;
 
 extern void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset,
                              TraceStep *trace, int stepcount, int startdepth);
@@ -1431,6 +1434,71 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
 
   VMTriggerTracingJIT(vm, task, fn, 0, -1, trace, stepcount);
   free(trace);
+}
+
+static double BenchMethodJitKernel(VM *vm, VMJitLoopFn jitfn, int nlocals,
+                                   const AKSValue *sample_args, int argc) {
+  AKSValue stack[128];
+  AKSValue locals[64];
+  int max_loc = (nlocals < 64) ? nlocals : 64;
+  const int iters = 1024;
+  BenchStart("jit_evolve");
+  for (int it = 0; it < iters; it++) {
+    memset(locals, 0, (size_t)max_loc * sizeof(AKSValue));
+    for (int a = 0; a < argc && a < max_loc; a++) locals[a] = ValCopy(sample_args[a]);
+    int top = 0;
+    jitfn(stack, &top, locals, (void *)vm, ValCopy, ValFreeFunc);
+    while (top > 0) ValFree(&stack[--top]);
+    for (int l = 0; l < max_loc; l++) ValFree(&locals[l]);
+  }
+  BenchResult br = BenchEnd("jit_evolve", (uint64_t)iters);
+  return br.ns_per_op;
+}
+
+int VMJitTryEvolveMethod(VM *vm, FnProto *fn, const AKSValue *sample_args, int argc,
+                         double *base_ns_out, double *evolved_ns_out) {
+  if (!vm || !fn || vm->sandboxenabled || !fn->chunk.code || fn->chunk.count == 0) return 0;
+  VMTriggerMethodJIT(vm, NULL, fn);
+
+  int slot_idx = -1;
+  VMJitLoopFn base_fn = NULL;
+  for (int i = 0; i < vm->jitloopcount; i++) {
+    if (vm->jitloops[i].fnid == fn->id && vm->jitloops[i].targetoffset == -1) {
+      slot_idx = i;
+      base_fn = vm->jitloops[i].jitfn;
+      break;
+    }
+  }
+  if (slot_idx < 0 || !base_fn) return 0;
+
+  double base_ns = BenchMethodJitKernel(vm, base_fn, fn->localcount, sample_args, argc);
+  if (base_ns_out) *base_ns_out = base_ns;
+
+  void *cand_raw = NULL;
+  gAksJitExtraOptPasses = 2;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  cand_raw = CompileArm64Method(vm, fn);
+#elif defined(__x86_64__) || defined(_M_X64)
+  cand_raw = CompileX64Method(vm, fn);
+#endif
+  gAksJitExtraOptPasses = 0;
+
+  if (!cand_raw) {
+    if (evolved_ns_out) *evolved_ns_out = base_ns;
+    return 0;
+  }
+
+  VMJitLoopFn cand_fn = (VMJitLoopFn)(intptr_t)cand_raw;
+  double cand_ns = BenchMethodJitKernel(vm, cand_fn, fn->localcount, sample_args, argc);
+  if (evolved_ns_out) *evolved_ns_out = cand_ns;
+
+  if (cand_ns < base_ns) {
+    MutexLockNative(vm->globallock);
+    vm->jitloops[slot_idx].jitfn = cand_fn;
+    MutexUnlockNative(vm->globallock);
+    return 1;
+  }
+  return 0;
 }
 
 int VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm) {

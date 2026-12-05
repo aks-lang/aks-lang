@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 /* Required by learning.c which is linked into the test binary */
 const char *gProgramName = "aks_static_tests";
@@ -23,6 +24,13 @@ const char *gProgramName = "aks_static_tests";
 #include "wasmcodegen.h"
 #include "nostdcodegen.h"
 #include "spirvcodegen.h"
+#include "mir_verify_opt.h"
+#include "mir_egraph.h"
+#include "mir_autodiff.h"
+#include "mir_offload.h"
+#include "effect_replay.h"
+#include "mir_autopar.h"
+#include "vm_internal.h"
 #include "bench.h"
 #include "parser.h"
 #include "value.h"
@@ -955,6 +963,197 @@ static void test_jit_method_general_call(void) {
          ssa != NULL && found_call_fn);
 }
 
+static void test_proof_erased_requires_elision(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn safe_inc(x: int): int requires x >= 5 {\n"
+        "  if (x < 0) {\n"
+        "    return -999;\n"
+        "  }\n"
+        "  return x + 1;\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIRProofStats stats = {0};
+    int ok_verify = 0;
+    if (mir) {
+        MIRPromoteMemToReg(mir);
+        MIRPropagateProofsAndElide(mir, &stats);
+        ok_verify = MIRVerify(mir, stderr);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+    test("Proof-Erased Verification: requires(x>=5) proves (x<0) false and folds dead branch",
+         !eh && stats.assumptions_consumed >= 1 && stats.checks_elided >= 1 &&
+         stats.branches_folded >= 1 && ok_verify);
+}
+
+static void test_egraph_superoptimizer(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn dist_factor(a: int, b: int, c: int): int {\n"
+        "  let p1 = a * b;\n"
+        "  let p2 = a * c;\n"
+        "  let s = p1 + p2;\n"
+        "  return (s * 1) + 0;\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIREGraphStats eg = {0};
+    int ok_verify = 0;
+    if (mir) {
+        MIRPromoteMemToReg(mir);
+        MIREGraphOptimize(mir, &eg);
+        ok_verify = MIRVerify(mir, stderr);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+    test("E-Graph Superoptimizer: congruence closure + distributivity factoring eliminates redundant ops",
+         !eh && eg.merges_performed > 0 && eg.nodes_eliminated >= 2 && ok_verify);
+}
+
+static void test_inverse_jit_autodiff_solver(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn quad(x: float, y: float): float {\n"
+        "  return (x * x) + (y * y);\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    double solved[2] = {0.0, 0.0};
+    MIRInverseReport rep = {0};
+    int ok_verify = 0;
+    int ok_solve = 0;
+    if (mir) {
+        MIRFunc *gf = MIRBuildAdjointFunc(mir, "quad", "quad__grad");
+        ok_verify = (gf != NULL) && MIRVerify(mir, stderr);
+        double init_p[2] = { 3.0, 1.0 };
+        ok_solve = MIRSolveInverse(mir, "quad", 25.0, init_p, 2, 300, 1e-7, solved, &rep);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+    test("Inverse JIT: synthesizes MIR adjoint & solves nonlinear quadratic target to <1e-6",
+         !eh && ok_verify && ok_solve && rep.converged && rep.abs_error < 1e-6);
+}
+
+static void test_offload_roofline_and_spirv(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn vec_loop(buf: [int]): int {\n"
+        "  let mut s = 0;\n"
+        "  let mut i = 0;\n"
+        "  while (i < 16) {\n"
+        "    s = s + (buf[i] * 2) + 1;\n"
+        "    i = i + 1;\n"
+        "  }\n"
+        "  return s;\n"
+        "}\n",
+        &eh);
+    Compiler *c = make_compiler();
+    const char *spv_path = "build/test_offload.spv";
+    MIROffloadReport rep = {0};
+    int ok = (!eh && prog) ? MIRMaterializeOffloadKernel(c, prog, "vec_loop", spv_path, NULL, 65536, &rep) : 0;
+    remove(spv_path);
+    CompFree(c);
+    NodeFree(prog);
+    test("Roofline GPU Offload: analyzes loop intensity, targets GPU_SPIRV, emits valid SPIR-V",
+         !eh && ok && rep.pure_kernel && rep.has_loop && rep.alu_ops >= 3 &&
+         rep.recommended == AKS_OFFLOAD_GPU_SPIRV && rep.spirv_magic == 0x07230203u &&
+         rep.spirv_bytes >= 20);
+}
+
+static void test_effect_replay_multiverse_fork(void) {
+    AksEffectCapsule *cap = AksCapsuleCreate(1);
+    AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "Eff.Ping", 10, 100);
+    AksCapsuleRecordInt(cap, AKS_EVT_RANDOM, "std.rand", 12, 42);
+    AksCapsuleRecordInt(cap, AKS_EVT_CLOCK, "std.clock", 15, 777);
+    AksCapsuleRecordInt(cap, AKS_EVT_IO, "io.read", 18, 99);
+    const char *cpath = "build/test_replay.akscap";
+    int saved = AksCapsuleSave(cap, cpath);
+    AksEffectCapsule *loaded = AksCapsuleLoad(cpath);
+    remove(cpath);
+
+    int64_t r0 = 0, r1 = 0, r2 = 0;
+    int ok_replay = 0;
+    if (loaded) {
+        AksCapsuleRewind(loaded, 0);
+        ok_replay = AksCapsuleReplayNextInt(loaded, &r0) &&
+                    AksCapsuleReplayNextInt(loaded, &r1) &&
+                    AksCapsuleReplayNextInt(loaded, &r2) &&
+                    r0 == 100 && r1 == 42 && r2 == 777;
+    }
+
+    AksEffectCapsule *forked = AksCapsuleForkAt(cap, 2, 2, 12345);
+    AksTimelineDiff diff = AksCapsuleCompare(cap, forked);
+    AksCapsuleFree(forked);
+    AksCapsuleFree(loaded);
+    AksCapsuleFree(cap);
+    test("Multiverse Effect Capsule: saves/replays .akscap and forks counterfactual timeline",
+         saved && ok_replay && diff.first_diff_idx == 2 && diff.diff_count >= 1);
+}
+
+static double test_autopar_slice_cb(int64_t start, int64_t end, void *userdata) {
+    (void)userdata;
+    double acc = 0.0;
+    for (int64_t i = start; i < end; i++) acc += (double)(i * 3 + 1);
+    return acc;
+}
+
+static void test_autopar_prover_and_threads(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn par_sum(n: int): int {\n"
+        "  let mut s = 0;\n"
+        "  let mut i = 0;\n"
+        "  while (i < n) {\n"
+        "    s = s + i;\n"
+        "    i = i + 1;\n"
+        "  }\n"
+        "  return s;\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIRAutoParReport rep = {0};
+    if (mir) {
+        MIRRunStandardPasses(mir);
+        MIRAnalyzeLoopParallelism(mir, "par_sum", &rep);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+
+    const int64_t N = 100000;
+    double seq_sum = test_autopar_slice_cb(0, N, NULL);
+    double par_sum = 0.0;
+    int threads_used = AksAutoParExecute(N, test_autopar_slice_cb, NULL, 4, &par_sum);
+    test("Borrow-Proven AutoPar: proves loop safety & matches sequential reduction across threads",
+         !eh && rep.parallelizable_loops >= 1 && rep.is_parallel_safe &&
+         threads_used >= 2 && fabs(par_sum - seq_sum) < 1e-6);
+}
+
+static void test_jit_self_evolve(void) {
+    VM *vm = VMNew();
+    FnProto fn;
+    memset(&fn, 0, sizeof(fn));
+    fn.id = 777;
+    fn.paramcount = 0;
+    fn.localcount = 2;
+    uint8_t code[20] = {
+        OPPUSHINT, 0, 0, 0, 0, 0, 0, 0, 6,
+        OPPUSHINT, 0, 0, 0, 0, 0, 0, 0, 7,
+        OPMUL,
+        OPRETURNVAL
+    };
+    fn.chunk.code = code;
+    fn.chunk.count = 20;
+
+    double base_ns = -1.0, cand_ns = -1.0;
+    VMJitTryEvolveMethod(vm, &fn, NULL, 0, &base_ns, &cand_ns);
+    int has_jit = VMHasJITCompiled(&fn, -1, vm);
+    VMFree(vm);
+    test("Self-Evolving Method JIT: profiles baseline vs multi-pass candidate natively",
+         has_jit && base_ns >= 0.0 && cand_ns >= 0.0);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -991,6 +1190,13 @@ int main(void) {
     test_mir_unified_effects_closures();
     test_spirv_mir_phi_loop();
     test_jit_method_general_call();
+    test_proof_erased_requires_elision();
+    test_egraph_superoptimizer();
+    test_inverse_jit_autodiff_solver();
+    test_offload_roofline_and_spirv();
+    test_effect_replay_multiverse_fork();
+    test_autopar_prover_and_threads();
+    test_jit_self_evolve();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

@@ -1,0 +1,60 @@
+// Integration tests for MIR optimization passes, adjoint inverse solver, deterministic replay capsules, and loop parallelism
+
+fn kernel_sum(a: int, b: int, c: int): int requires a >= 0 {
+    let p1 = a * b;
+    let p2 = a * c;
+    let s = p1 + p2;
+    if (a < 0) {
+        return -1;
+    }
+    return (s * 1) + 0;
+}
+
+fn quad_fn(x: float, y: float): float {
+    return (x * x) + (y * y);
+}
+
+fn loop_kernel(n: int): int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = acc + (i * 2) + 1;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn test_mir_inverse_solve_builtin() {
+    let code = "fn quad(x: float, y: float): float { return (x * x) + (y * y); }\n";
+    let res = MirInverseSolve(code, "quad", 25.0, [3.0, 1.0]);
+    if (res[0] != true) { panic("MirInverseSolve failed to converge"); }
+    if (res[1] >= 0.0001) { panic("MirInverseSolve error too high"); }
+    print("  [AKS] MirInverseSolve converged, err=");
+    print(res[1]);
+}
+
+fn test_autopar_builtin() {
+    let res = AutoParBench(10000, 4);
+    if (res[0] != 49995000.0) { panic("AutoParBench sum mismatch"); }
+    if (res[1] < 1) { panic("AutoParBench thread count invalid"); }
+    print("  [AKS] AutoParBench parallel sum=");
+    print(res[0]);
+}
+
+fn test_capsule_fork_builtin() {
+    let diff = CapsuleForkCompare([10, 20, 30, 40], 2, 999);
+    if (diff[0] != 2) { panic("CapsuleForkCompare diff index mismatch"); }
+    if (diff[1] < 1) { panic("CapsuleForkCompare diff count mismatch"); }
+    print("  [AKS] CapsuleForkCompare first_diff=");
+    print(diff[0]);
+}
+
+print("Running MIR Passes & Runtime Integration Suite...");
+let k = kernel_sum(3, 4, 5);
+if (k != 27) { panic("kernel_sum mismatch"); }
+let lk = loop_kernel(10);
+if (lk != 100) { panic("loop_kernel mismatch"); }
+test_mir_inverse_solve_builtin();
+test_autopar_builtin();
+test_capsule_fork_builtin();
+print("All MIR Passes & Runtime Tests Passed!");

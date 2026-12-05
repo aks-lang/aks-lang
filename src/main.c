@@ -36,6 +36,12 @@
 #include "bench.h"
 #include "direct_linker.h"
 #include "mlircodegen.h"
+#include "aksmir.h"
+#include "mir_egraph.h"
+#include "mir_verify_opt.h"
+#include "mir_autodiff.h"
+#include "mir_offload.h"
+#include "mir_autopar.h"
 #include "version.h"
 
 #include <time.h>
@@ -631,8 +637,28 @@ static void PrintUsage(const char *programname) {
     printf("\nArchitecture & Multi-Target Codegen:\n");
     printf("  %s compile-llvm <file.aks> [-o <out.ll>]        Compile source to target-optimized LLVM IR\n", programname);
     printf("  %s compile-mlir <file.aks> [-o <out.mlir>]      Compile source to multi-dialect MLIR\n", programname);
+    printf("  %s egraph <file.aks>                            Run E-Graph saturation & proof-erased MIR passes\n", programname);
+    printf("  %s inverse <file.aks> --fn <name> --target <y>  Synthesize MIR adjoint & solve inverse parameters\n", programname);
+    printf("  %s offload <file.aks> [--fn <name>] [-o <spv>]  Analyze Roofline CPU/GPU morphing & emit SPIR-V\n", programname);
     printf("  %s cc [args...]                                 Embedded C/C++ cross-compiler driver\n", programname);
     printf("  %s targets                                      List supported cross-compilation targets\n", programname);
+}
+
+static Node *CliParseSourceFile(const char *srcfile) {
+    char *rawsource = ReadFileToStr(srcfile);
+    if (!rawsource) {
+        fprintf(stderr, "Error: Could not read '%s'\n", srcfile);
+        return NULL;
+    }
+    int parseError = 0;
+    Node *ast = Parse(rawsource, &parseError);
+    free(rawsource);
+    if (parseError || !ast) {
+        if (ast) NodeFree(ast);
+        fprintf(stderr, "Error: Parse failed for '%s'\n", srcfile);
+        return NULL;
+    }
+    return ast;
 }
 
 static const char *RegOpName(int op) {
@@ -2063,6 +2089,121 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: MLIR codegen failed for '%s'\n", srcfile);
                 return 1;
             }
+        } else if (strcmp(command, "egraph") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "Usage: %s egraph <file.aks> [--dump]\n", argv[0]);
+                return 1;
+            }
+            const char *srcfile = argv[2];
+            int dump_ir = (argc > 3 && strcmp(argv[3], "--dump") == 0);
+            Node *ast = CliParseSourceFile(srcfile);
+            if (!ast) return 1;
+            MIRModule *mir = MIRLowerProgram(ast, NULL);
+            NodeFree(ast);
+            if (!mir) {
+                fprintf(stderr, "Error: MIR lowering failed for '%s'\n", srcfile);
+                return 1;
+            }
+            MIRInlineSmallLeafFuncs(mir);
+            MIRPromoteMemToReg(mir);
+            MIRLoopInvariantHoist(mir);
+            MIRGvn(mir);
+            MIREGraphStats eg_stats = {0};
+            MIREGraphOptimize(mir, &eg_stats);
+            MIRStrengthReduce(mir);
+            MIRProofStats pf_stats = {0};
+            MIRPropagateProofsAndElide(mir, &pf_stats);
+            MIRConstFoldAndDCE(mir);
+            int verified = MIRVerify(mir, stderr);
+            printf("[egraph+proofs] funcs=%d blocks_opt=%d eclasses=%d merges=%d nodes_elim=%d "
+                   "assumes=%d checks_elided=%d branches_folded=%d consts_proven=%d verify=%s\n",
+                   mir->func_count, eg_stats.blocks_optimized, eg_stats.eclasses_created,
+                   eg_stats.merges_performed, eg_stats.nodes_eliminated,
+                   pf_stats.assumptions_consumed, pf_stats.checks_elided,
+                   pf_stats.branches_folded, pf_stats.constants_proven,
+                   verified ? "OK" : "FAIL");
+            if (dump_ir) MIRDump(mir, stdout);
+            MIRFreeModule(mir);
+            return verified ? 0 : 1;
+        } else if (strcmp(command, "inverse") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "Usage: %s inverse <file.aks> --fn <name> --target <val> [--init <csv>]\n", argv[0]);
+                return 1;
+            }
+            const char *srcfile = argv[2];
+            const char *fn_name = NULL;
+            double target = 0.0;
+            double init_p[16] = { 1.0, 1.0, 1.0, 1.0 };
+            int p_cnt = 1;
+            int has_init = 0;
+            for (int i = 3; i < argc; i++) {
+                if (strcmp(argv[i], "--fn") == 0 && i + 1 < argc) fn_name = argv[++i];
+                else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) target = strtod(argv[++i], NULL);
+                else if (strcmp(argv[i], "--init") == 0 && i + 1 < argc) {
+                    const char *s = argv[++i];
+                    has_init = 1;
+                    p_cnt = 0;
+                    while (*s && p_cnt < 16) {
+                        char *endp = NULL;
+                        init_p[p_cnt++] = strtod(s, &endp);
+                        if (endp == s) break;
+                        s = (*endp == ',') ? (endp + 1) : endp;
+                    }
+                    if (p_cnt <= 0) p_cnt = 1;
+                }
+            }
+            Node *ast = CliParseSourceFile(srcfile);
+            if (!ast) return 1;
+            MIRModule *mir = MIRLowerProgram(ast, NULL);
+            NodeFree(ast);
+            if (!mir) return 1;
+            if (!fn_name && mir->func_count > 0) fn_name = mir->funcs[0].name;
+            for (int f = 0; !has_init && fn_name && f < mir->func_count; f++) {
+                if (mir->funcs[f].name && strcmp(mir->funcs[f].name, fn_name) == 0 &&
+                    mir->funcs[f].param_count > 0) {
+                    p_cnt = mir->funcs[f].param_count;
+                    if (p_cnt > 16) p_cnt = 16;
+                    break;
+                }
+            }
+            double solved[16] = {0};
+            MIRInverseReport rep;
+            int ok = MIRSolveInverse(mir, fn_name, target, init_p, p_cnt, 500, 1e-7, solved, &rep);
+            printf("[inverse] fn=%s converged=%d iters=%d initial=%.6g final=%.8g target=%.8g abs_err=%.3e params=[",
+                   fn_name ? fn_name : "?", rep.converged, rep.iterations, rep.initial_val,
+                   rep.final_val, rep.target_val, rep.abs_error);
+            for (int k = 0; k < p_cnt; k++) printf("%s%.8g", k ? ", " : "", solved[k]);
+            printf("]\n");
+            MIRFreeModule(mir);
+            return ok ? 0 : 1;
+        } else if (strcmp(command, "offload") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "Usage: %s offload <file.aks> [--fn <name>] [--trips <n>] [-o <out.spv>]\n", argv[0]);
+                return 1;
+            }
+            const char *srcfile = argv[2];
+            const char *fn_name = "*";
+            const char *spv_out = NULL;
+            int64_t trips = 65536;
+            for (int i = 3; i < argc; i++) {
+                if (strcmp(argv[i], "--fn") == 0 && i + 1 < argc) fn_name = argv[++i];
+                else if (strcmp(argv[i], "--trips") == 0 && i + 1 < argc) trips = strtoll(argv[++i], NULL, 10);
+                else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) spv_out = argv[++i];
+            }
+            Node *ast = CliParseSourceFile(srcfile);
+            if (!ast) return 1;
+            Compiler *sc = CompNew();
+            MIROffloadReport rep;
+            int ok = MIRMaterializeOffloadKernel(sc, ast, fn_name, spv_out, NULL, trips, &rep);
+            NodeFree(ast);
+            CompFree(sc);
+            const char *tname = (rep.recommended == AKS_OFFLOAD_GPU_SPIRV) ? "GPU_SPIRV" :
+                                (rep.recommended == AKS_OFFLOAD_CPU_SIMD_JIT ? "CPU_SIMD_JIT" : "CPU_SCALAR");
+            printf("[offload] pure=%d loop=%d alu=%d mem=%d intensity=%.3f trips=%lld target=%s vk_loader=%d devices=%d (%s) spv_bytes=%zu\n",
+                   rep.pure_kernel, rep.has_loop, rep.alu_ops, rep.mem_ops,
+                   rep.arithmetic_intensity, (long long)rep.estimated_trips, tname,
+                   rep.vk_loader_present, rep.vk_device_count, rep.device_name, rep.spirv_bytes);
+            return ok ? 0 : 1;
         } else if (strcmp(command, "cc") == 0) {
             if (argc < 3 || (argc == 3 && (strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0))) {
                 printf("AKS Embedded C/C++ Cross-Compiler Driver (aks cc)\n");

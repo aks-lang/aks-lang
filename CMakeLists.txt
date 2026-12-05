@@ -105,6 +105,12 @@ set(AKS_COMMON_SRCS
   src/bench.c
   src/direct_linker.c
   src/diagnostic.c
+  src/mir_verify_opt.c
+  src/mir_egraph.c
+  src/mir_autodiff.c
+  src/mir_offload.c
+  src/effect_replay.c
+  src/mir_autopar.c
 )
 
 add_library(aks_common OBJECT ${AKS_COMMON_SRCS})

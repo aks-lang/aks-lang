@@ -1038,6 +1038,7 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int ta
                     break;
                 }
                 case MIR_PRINT:
+                case MIR_ASSUME:
                 case MIR_HANDLE:
                 case MIR_SPAWN:
                 case MIR_AWAIT:

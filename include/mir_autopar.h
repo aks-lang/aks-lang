@@ -1,0 +1,23 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#ifndef MIR_AUTOPAR_H
+#define MIR_AUTOPAR_H
+
+#include "aksmir.h"
+#include <stdint.h>
+
+typedef struct {
+    int loops_analyzed;
+    int parallelizable_loops;
+    int reduction_loops;
+    int disjoint_store_loops;
+    int is_parallel_safe;
+} MIRAutoParReport;
+
+typedef double (*AksAutoParSliceFn)(int64_t start, int64_t end, void *userdata);
+
+int MIRAnalyzeLoopParallelism(const MIRModule *m, const char *fn_name, MIRAutoParReport *rep_out);
+int AksAutoParDetectThreads(void);
+int AksAutoParExecute(int64_t total_iters, AksAutoParSliceFn slice_fn, void *userdata,
+                      int requested_threads, double *out_total_reduce);
+
+#endif

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+int gAksJitExtraOptPasses = 0;
+
 typedef struct {
     int ip;
     uint8_t op;
@@ -1301,6 +1303,144 @@ static int JitIsPureBinarySSA(JitIRKind k, int *is_comm) {
     }
 }
 
+static void JitRangeFoldSSA(JitMethodSSA *ssa) {
+    if (!ssa || ssa->nvregs <= 0 || ssa->n_rpo <= 0) return;
+    int V = ssa->nvregs;
+    int B = ssa->nblocks;
+    int64_t *vmin = (int64_t *)malloc((size_t)(B * V) * sizeof(int64_t));
+    int64_t *vmax = (int64_t *)malloc((size_t)(B * V) * sizeof(int64_t));
+    JitIRInst **defs = (JitIRInst **)calloc((size_t)V, sizeof(JitIRInst *));
+    if (!vmin || !vmax || !defs) {
+        free(vmin); free(vmax); free(defs);
+        return;
+    }
+    const int64_t LIM = (1LL << 58);
+    for (int i = 0; i < B * V; i++) { vmin[i] = -LIM; vmax[i] = LIM; }
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+        for (int i = 0; i < blk->inst_count; i++) {
+            JitIRInst *in = &blk->insts[i];
+            if (in->kind != JIR_NOP && in->dst >= 0 && in->dst < V) defs[in->dst] = in;
+        }
+    }
+
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        int b = ssa->rpo_order[r];
+        JitCfgBlock *blk = &ssa->blocks[b];
+        int64_t *lo = &vmin[b * V];
+        int64_t *hi = &vmax[b * V];
+        if (blk->pred_count == 1) {
+            int pb = blk->preds[0];
+            memcpy(lo, &vmin[pb * V], (size_t)V * sizeof(int64_t));
+            memcpy(hi, &vmax[pb * V], (size_t)V * sizeof(int64_t));
+            const JitCfgBlock *pblk = &ssa->blocks[pb];
+            if (pblk->inst_count > 0) {
+                const JitIRInst *term = &pblk->insts[pblk->inst_count - 1];
+                if (term->kind == JIR_JIF && term->src1 >= 0 && term->src1 < V && defs[term->src1]) {
+                    const JitIRInst *cd = defs[term->src1];
+                    int truth = (b == term->target_blk) ? 1 : ((b == term->target_blk2) ? 0 : -1);
+                    if (truth >= 0 && cd->src1 >= 0 && cd->src1 < V && cd->src2 >= 0 && cd->src2 < V) {
+                        JitIRKind ck = cd->kind;
+                        if (!truth) {
+                            if (ck == JIR_LT) ck = JIR_GTE;
+                            else if (ck == JIR_LTE) ck = JIR_GT;
+                            else if (ck == JIR_GT) ck = JIR_LTE;
+                            else if (ck == JIR_GTE) ck = JIR_LT;
+                            else if (ck == JIR_EQ) ck = JIR_NEQ;
+                            else if (ck == JIR_NEQ) ck = JIR_EQ;
+                            else ck = JIR_NOP;
+                        }
+                        int l = cd->src1, r2 = cd->src2;
+                        if (ck == JIR_LT)  { if (hi[r2] - 1 < hi[l]) hi[l] = hi[r2] - 1; if (lo[l] + 1 > lo[r2]) lo[r2] = lo[l] + 1; }
+                        if (ck == JIR_LTE) { if (hi[r2] < hi[l]) hi[l] = hi[r2]; if (lo[l] > lo[r2]) lo[r2] = lo[l]; }
+                        if (ck == JIR_GT)  { if (lo[r2] + 1 > lo[l]) lo[l] = lo[r2] + 1; if (hi[l] - 1 < hi[r2]) hi[r2] = hi[l] - 1; }
+                        if (ck == JIR_GTE) { if (lo[r2] > lo[l]) lo[l] = lo[r2]; if (hi[l] < hi[r2]) hi[r2] = hi[l]; }
+                        if (ck == JIR_EQ)  {
+                            if (lo[r2] > lo[l]) lo[l] = lo[r2];
+                            if (hi[r2] < hi[l]) hi[l] = hi[r2];
+                            lo[r2] = lo[l];
+                            hi[r2] = hi[l];
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < blk->inst_count; i++) {
+            JitIRInst *in = &blk->insts[i];
+            if (in->kind == JIR_NOP) continue;
+            if ((in->kind == JIR_CONST_INT || in->kind == JIR_CONST_BOOL) && in->dst >= 0 && in->dst < V) {
+                int64_t cv = (in->kind == JIR_CONST_BOOL) ? (in->ival ? 1 : 0) : in->ival;
+                lo[in->dst] = cv;
+                hi[in->dst] = cv;
+            } else if (in->kind == JIR_ADD && in->dst >= 0 && in->src1 >= 0 && in->src2 >= 0 &&
+                       lo[in->src1] > -LIM && hi[in->src1] < LIM && lo[in->src2] > -LIM && hi[in->src2] < LIM) {
+                lo[in->dst] = lo[in->src1] + lo[in->src2];
+                hi[in->dst] = hi[in->src1] + hi[in->src2];
+            } else if (in->kind == JIR_SUB && in->dst >= 0 && in->src1 >= 0 && in->src2 >= 0 &&
+                       lo[in->src1] > -LIM && hi[in->src1] < LIM && lo[in->src2] > -LIM && hi[in->src2] < LIM) {
+                lo[in->dst] = lo[in->src1] - hi[in->src2];
+                hi[in->dst] = hi[in->src1] - lo[in->src2];
+            } else if ((in->kind == JIR_LT || in->kind == JIR_LTE || in->kind == JIR_GT ||
+                        in->kind == JIR_GTE || in->kind == JIR_EQ || in->kind == JIR_NEQ) &&
+                       in->dst >= 0 && in->src1 >= 0 && in->src2 >= 0) {
+                int64_t llo = lo[in->src1], lhi = hi[in->src1], rlo = lo[in->src2], rhi = hi[in->src2];
+                int tv = -1;
+                if (llo > -LIM && lhi < LIM && rlo > -LIM && rhi < LIM) {
+                    if (in->kind == JIR_LT)  { if (lhi < rlo) tv = 1; else if (llo >= rhi) tv = 0; }
+                    if (in->kind == JIR_LTE) { if (lhi <= rlo) tv = 1; else if (llo > rhi) tv = 0; }
+                    if (in->kind == JIR_GT)  { if (llo > rhi) tv = 1; else if (lhi <= rlo) tv = 0; }
+                    if (in->kind == JIR_GTE) { if (llo >= rhi) tv = 1; else if (lhi < rlo) tv = 0; }
+                    if (in->kind == JIR_EQ)  { if (llo == lhi && rlo == rhi && llo == rlo) tv = 1; else if (lhi < rlo || rhi < llo) tv = 0; }
+                    if (in->kind == JIR_NEQ) { if (lhi < rlo || rhi < llo) tv = 1; else if (llo == lhi && rlo == rhi && llo == rlo) tv = 0; }
+                }
+                if (tv >= 0) {
+                    in->kind = JIR_CONST_BOOL;
+                    in->ival = tv;
+                    in->src1 = -1;
+                    in->src2 = -1;
+                    lo[in->dst] = tv;
+                    hi[in->dst] = tv;
+                }
+            } else if (in->kind == JIR_JIF && in->src1 >= 0 && in->src1 < V &&
+                       lo[in->src1] == hi[in->src1] && lo[in->src1] > -LIM && hi[in->src1] < LIM) {
+                int take_true = (lo[in->src1] != 0);
+                int keep = take_true ? in->target_blk : in->target_blk2;
+                int drop = take_true ? in->target_blk2 : in->target_blk;
+                in->kind = JIR_JMP;
+                in->target_blk = keep;
+                in->target_blk2 = -1;
+                in->src1 = -1;
+                blk->succs[0] = keep;
+                blk->succ_count = 1;
+                if (drop >= 0 && drop < B && drop != keep) {
+                    JitCfgBlock *db = &ssa->blocks[drop];
+                    int pw = 0;
+                    for (int p = 0; p < db->pred_count; p++) {
+                        if (db->preds[p] != b) db->preds[pw++] = db->preds[p];
+                    }
+                    db->pred_count = pw;
+                    for (int j = 0; j < db->inst_count; j++) {
+                        JitIRInst *pi = &db->insts[j];
+                        if (pi->kind != JIR_PHI) break;
+                        int w = 0;
+                        for (int k = 0; k < pi->phi_count; k++) {
+                            if (pi->phi_preds[k] != b) {
+                                pi->phi_preds[w] = pi->phi_preds[k];
+                                pi->phi_args[w] = pi->phi_args[k];
+                                w++;
+                            }
+                        }
+                        pi->phi_count = w;
+                    }
+                }
+            }
+        }
+    }
+    free(vmin);
+    free(vmax);
+    free(defs);
+}
+
 static void JitCompactNoOpsSSA(JitMethodSSA *ssa) {
     for (int r = 0; r < ssa->n_rpo; r++) {
         JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
@@ -1441,6 +1581,8 @@ static void JitOptimizeMethodSSA(JitMethodSSA *ssa) {
         }
         free(gtbl);
     }
+
+    JitRangeFoldSSA(ssa);
 
     /* 4. Dead Code Elimination (pure SSA definitions with 0 uses) */
     for (int iter = 0; iter < 4; iter++) {
@@ -1822,6 +1964,11 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
     }
 
     JitOptimizeMethodSSA(ssa);
+    if (gAksJitExtraOptPasses > 0) {
+        for (int p = 0; p < gAksJitExtraOptPasses && p < 3; p++) {
+            JitOptimizeMethodSSA(ssa);
+        }
+    }
     JitPropagateValTypes(ssa);
     JitComputeLivenessAndIntervals(ssa);
     if (ssa->has_heap_ops) {

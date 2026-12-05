@@ -1607,6 +1607,7 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                     break;
                 }
                 case MIR_PRINT:
+                case MIR_ASSUME:
                 case MIR_HANDLE:
                 case MIR_SPAWN:
                 case MIR_AWAIT:

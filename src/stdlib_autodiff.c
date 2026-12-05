@@ -1,7 +1,21 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "parser.h"
+#include "mir_autodiff.h"
+#include "mir_autopar.h"
+#include "effect_replay.h"
 
-/* Reverse-mode automatic differentiation computational graph and tape engine */
+static double StdAutoParSumSlice(int64_t start, int64_t end, void *userdata) {
+  (void)userdata;
+  double acc = 0.0;
+  for (int64_t i = start; i < end; i++) {
+    acc += (double)i;
+  }
+  return acc;
+}
+
+int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
+                          AKSValue **stacktopptr);
 
 typedef struct {
   int id;
@@ -1969,5 +1983,86 @@ int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
 
 #undef PUSH
 #undef POP
+  if (strcmp(name, "MirInverseSolve") == 0 && argc >= 4) {
+    AKSValue src_v = (*stacktopptr)[-4];
+    AKSValue fn_v = (*stacktopptr)[-3];
+    AKSValue tgt_v = (*stacktopptr)[-2];
+    AKSValue init_v = (*stacktopptr)[-1];
+    *stacktopptr -= 4;
+    const char *src = (ValKind(src_v) == VALSTR && ValToStrPtr(src_v)) ? ValToStrPtr(src_v)->data : "";
+    const char *fn_name = (ValKind(fn_v) == VALSTR && ValToStrPtr(fn_v)) ? ValToStrPtr(fn_v)->data : "";
+    double target = (ValKind(tgt_v) == VALFLOAT) ? ValToFloat(tgt_v) : (double)ValToInt(tgt_v);
+    double init_p[16] = {0}, out_p[16] = {0};
+    int pcnt = 0;
+    if (ValKind(init_v) == VALARR) {
+      AKSArray *ia = ValToArr(init_v);
+      pcnt = (ia->count < 16) ? ia->count : 16;
+      for (int i = 0; i < pcnt; i++) {
+        init_p[i] = (ValKind(ia->items[i]) == VALFLOAT) ? ValToFloat(ia->items[i]) : (double)ValToInt(ia->items[i]);
+      }
+    }
+    int perr = 0;
+    Node *prog = Parse(src, &perr);
+    MIRModule *mir = (!perr && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIRInverseReport rep = {0};
+    int ok = (mir && pcnt > 0) ? MIRSolveInverse(mir, fn_name, target, init_p, pcnt, 400, 1e-7, out_p, &rep) : 0;
+    if (mir) MIRFreeModule(mir);
+    if (prog) NodeFree(prog);
+    ValFree(&src_v); ValFree(&fn_v); ValFree(&tgt_v); ValFree(&init_v);
+    AKSValue res = ValArr(pcnt + 2);
+    AKSArray *ra = ValToArr(res);
+    ra->items[0] = ValBool(ok);
+    ra->items[1] = ValFloat(rep.abs_error);
+    for (int i = 0; i < pcnt; i++) ra->items[2 + i] = ValFloat(out_p[i]);
+    ra->count = pcnt + 2;
+    *(*stacktopptr)++ = res;
+    return 1;
+  }
+
+  if (strcmp(name, "CapsuleForkCompare") == 0 && argc >= 3) {
+    AKSValue arr_v = (*stacktopptr)[-3];
+    AKSValue split_v = (*stacktopptr)[-2];
+    AKSValue ov_v = (*stacktopptr)[-1];
+    *stacktopptr -= 3;
+    AksEffectCapsule *cap = AksCapsuleCreate(1);
+    if (ValKind(arr_v) == VALARR && cap) {
+      AKSArray *a = ValToArr(arr_v);
+      for (int i = 0; i < a->count; i++) {
+        AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "step", i + 1, ValToInt(a->items[i]));
+      }
+    }
+    int split_idx = (int)ValToInt(split_v);
+    int64_t ov = ValToInt(ov_v);
+    AksEffectCapsule *forked = AksCapsuleForkAt(cap, split_idx, 2, ov);
+    AksTimelineDiff diff = AksCapsuleCompare(cap, forked);
+    AksCapsuleFree(forked);
+    AksCapsuleFree(cap);
+    ValFree(&arr_v); ValFree(&split_v); ValFree(&ov_v);
+    AKSValue res = ValArr(2);
+    AKSArray *ra = ValToArr(res);
+    ra->items[0] = ValInt(diff.first_diff_idx);
+    ra->items[1] = ValInt(diff.diff_count);
+    ra->count = 2;
+    *(*stacktopptr)++ = res;
+    return 1;
+  }
+
+  if (strcmp(name, "AutoParBench") == 0 && argc >= 2) {
+    AKSValue cnt_v = (*stacktopptr)[-2];
+    AKSValue th_v = (*stacktopptr)[-1];
+    *stacktopptr -= 2;
+    int64_t count = ValToInt(cnt_v);
+    int threads = (int)ValToInt(th_v);
+    ValFree(&cnt_v); ValFree(&th_v);
+    double sum = 0.0;
+    int used_th = AksAutoParExecute(count, StdAutoParSumSlice, NULL, threads, &sum);
+    AKSValue res = ValArr(2);
+    AKSArray *ra = ValToArr(res);
+    ra->items[0] = ValFloat(sum);
+    ra->items[1] = ValInt(used_th);
+    ra->count = 2;
+    *(*stacktopptr)++ = res;
+    return 1;
+  }
   return 0;
 }
