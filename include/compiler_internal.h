@@ -3,6 +3,7 @@
 #define COMPILER_INTERNAL_H
 
 #include "compiler.h"
+#include "aksmir.h"
 #include "ast.h"
 #include "value.h"
 #include "opcode.h"
@@ -121,5 +122,18 @@ void EmitStructTraitMetadata(Compiler *c, int tmpslot, CompilerStruct *s, int li
 void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *failcount);
 void EmitStructMetadata(Compiler *c, Node *n);
 int MatchPatternMatchesVariant(Node *pat, const char *variant);
+
+/* AOT MIR & runtime helper emission (src/aot_mir.c) */
+int AotGetInstrLen(uint8_t op, uint8_t *ip);
+int AotGetStackEffect(uint8_t op, uint8_t *ip);
+const char *AotCTypeFromMIR(MIRTypeKind k);
+void AotEmitStdlibHelpers(FILE *f);
+void AotEmitStdlibBenchmarks(FILE *f);
+void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels);
+const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name);
+int AotFindFnIndex(Compiler *c, const char *name);
+int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn);
+void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn);
+void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath);
 
 #endif

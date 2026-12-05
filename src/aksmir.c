@@ -65,98 +65,156 @@ const char *MIRTypeName(MIRTypeKind k) {
 }
 
 const char *MIROpName(MIROp op) {
-    switch (op) {
-        case MIR_NOP:         return "nop";
-        case MIR_CONST_INT:   return "const.i64";
-        case MIR_CONST_FLOAT: return "const.f64";
-        case MIR_CONST_BOOL:  return "const.i1";
-        case MIR_CONST_STR:   return "const.str";
-        case MIR_CONST_NULL:  return "const.null";
-        case MIR_ADD:         return "add";
-        case MIR_SUB:         return "sub";
-        case MIR_MUL:         return "mul";
-        case MIR_DIV:         return "div";
-        case MIR_MOD:         return "mod";
-        case MIR_NEG:         return "neg";
-        case MIR_NOT:         return "not";
-        case MIR_BITNOT:      return "bitnot";
-        case MIR_SHL:         return "shl";
-        case MIR_SHR:         return "shr";
-        case MIR_AND:         return "and";
-        case MIR_OR:          return "or";
-        case MIR_XOR:         return "xor";
-        case MIR_EQ:          return "eq";
-        case MIR_NEQ:         return "neq";
-        case MIR_LT:          return "lt";
-        case MIR_GT:          return "gt";
-        case MIR_LTE:         return "lte";
-        case MIR_GTE:         return "gte";
-        case MIR_LOG_AND:     return "log_and";
-        case MIR_LOG_OR:      return "log_or";
-        case MIR_ALLOCA:      return "alloca";
-        case MIR_LOAD:        return "load";
-        case MIR_STORE:       return "store";
-        case MIR_GEP_FIELD:   return "gep.field";
-        case MIR_GEP_INDEX:   return "gep.index";
-        case MIR_ADDR_OF:     return "addr_of";
-        case MIR_PTR_LOAD:    return "ptr.load";
-        case MIR_PTR_STORE:   return "ptr.store";
-        case MIR_STRUCT_INIT: return "struct.init";
-        case MIR_ARRAY_INIT:  return "array.init";
-        case MIR_FIELD_STORE: return "field.store";
-        case MIR_INDEX_STORE: return "index.store";
-        case MIR_CLOSURE:     return "closure";
-        case MIR_CALL_INDIRECT: return "call.indirect";
-        case MIR_PRINT:       return "print";
-        case MIR_SPAWN:       return "spawn";
-        case MIR_AWAIT:       return "await";
-        case MIR_PERFORM:     return "perform";
-        case MIR_HANDLE:      return "handle";
-        case MIR_RESUME:      return "resume";
-        case MIR_THROW:       return "throw";
-        case MIR_CALL:        return "call";
-        case MIR_CAST:        return "cast";
-        case MIR_PHI:         return "phi";
-        case MIR_BR:          return "br";
-        case MIR_CONDBR:      return "condbr";
-        case MIR_RET:         return "ret";
-        case MIR_UNREACHABLE: return "unreachable";
-        default:              return "unknown";
-    }
+  switch (op) {
+  case MIR_NOP:
+    return "nop";
+  case MIR_CONST_INT:
+    return "const.i64";
+  case MIR_CONST_FLOAT:
+    return "const.f64";
+  case MIR_CONST_BOOL:
+    return "const.i1";
+  case MIR_CONST_STR:
+    return "const.str";
+  case MIR_CONST_NULL:
+    return "const.null";
+  case MIR_ADD:
+    return "add";
+  case MIR_SUB:
+    return "sub";
+  case MIR_MUL:
+    return "mul";
+  case MIR_DIV:
+    return "div";
+  case MIR_MOD:
+    return "mod";
+  case MIR_NEG:
+    return "neg";
+  case MIR_NOT:
+    return "not";
+  case MIR_BITNOT:
+    return "bitnot";
+  case MIR_SHL:
+    return "shl";
+  case MIR_SHR:
+    return "shr";
+  case MIR_AND:
+    return "and";
+  case MIR_OR:
+    return "or";
+  case MIR_XOR:
+    return "xor";
+  case MIR_EQ:
+    return "eq";
+  case MIR_NEQ:
+    return "neq";
+  case MIR_LT:
+    return "lt";
+  case MIR_GT:
+    return "gt";
+  case MIR_LTE:
+    return "lte";
+  case MIR_GTE:
+    return "gte";
+  case MIR_LOG_AND:
+    return "log_and";
+  case MIR_LOG_OR:
+    return "log_or";
+  case MIR_ALLOCA:
+    return "alloca";
+  case MIR_LOAD:
+    return "load";
+  case MIR_STORE:
+    return "store";
+  case MIR_GEP_FIELD:
+    return "gep.field";
+  case MIR_GEP_INDEX:
+    return "gep.index";
+  case MIR_ADDR_OF:
+    return "addr_of";
+  case MIR_PTR_LOAD:
+    return "ptr.load";
+  case MIR_PTR_STORE:
+    return "ptr.store";
+  case MIR_STRUCT_INIT:
+    return "struct.init";
+  case MIR_ARRAY_INIT:
+    return "array.init";
+  case MIR_FIELD_STORE:
+    return "field.store";
+  case MIR_INDEX_STORE:
+    return "index.store";
+  case MIR_CLOSURE:
+    return "closure";
+  case MIR_CALL_INDIRECT:
+    return "call.indirect";
+  case MIR_PRINT:
+    return "print";
+  case MIR_SPAWN:
+    return "spawn";
+  case MIR_AWAIT:
+    return "await";
+  case MIR_PERFORM:
+    return "perform";
+  case MIR_HANDLE:
+    return "handle";
+  case MIR_RESUME:
+    return "resume";
+  case MIR_THROW:
+    return "throw";
+  case MIR_CALL:
+    return "call";
+  case MIR_CAST:
+    return "cast";
+  case MIR_PHI:
+    return "phi";
+  case MIR_BR:
+    return "br";
+  case MIR_CONDBR:
+    return "condbr";
+  case MIR_RET:
+    return "ret";
+  case MIR_UNREACHABLE:
+    return "unreachable";
+  default:
+    return "unknown";
+  }
 }
 
 static MIRType MIRTypeFromName(MIRModule *m, const char *tname) {
-    MIRType t;
-    memset(&t, 0, sizeof(t));
-    if (!tname || !*tname || strcmp(tname, "void") == 0) {
-        t.kind = MIR_TY_VOID;
-        return t;
-    }
-    if (strcmp(tname, "int") == 0 || strcmp(tname, "i64") == 0 || strcmp(tname, "int64") == 0) {
-        t.kind = MIR_TY_I64;
-    } else if (strcmp(tname, "i32") == 0 || strcmp(tname, "int32") == 0) {
-        t.kind = MIR_TY_I32;
-    } else if (strcmp(tname, "float") == 0 || strcmp(tname, "f64") == 0 || strcmp(tname, "double") == 0) {
-        t.kind = MIR_TY_F64;
-    } else if (strcmp(tname, "bool") == 0 || strcmp(tname, "i1") == 0) {
-        t.kind = MIR_TY_I1;
-    } else if (strcmp(tname, "str") == 0 || strcmp(tname, "string") == 0) {
-        t.kind = MIR_TY_STR;
-    } else if (strcmp(tname, "vec4f") == 0 || strcmp(tname, "float4") == 0) {
-        t.kind = MIR_TY_VEC4F;
-        t.vec_len = 4;
-    } else if (strcmp(tname, "ptr") == 0 || tname[0] == '*' || tname[0] == '&') {
-        t.kind = MIR_TY_PTR;
-        t.name = MirIntern(m, tname);
-    } else if (strchr(tname, '[')) {
-        t.kind = MIR_TY_ARRAY;
-        t.name = MirIntern(m, tname);
-    } else {
-        t.kind = MIR_TY_STRUCT;
-        t.name = MirIntern(m, tname);
-    }
+  MIRType t;
+  memset(&t, 0, sizeof(t));
+  if (!tname || !*tname || strcmp(tname, "void") == 0) {
+    t.kind = MIR_TY_VOID;
     return t;
   }
+  if (strcmp(tname, "int") == 0 || strcmp(tname, "i64") == 0 ||
+      strcmp(tname, "int64") == 0) {
+    t.kind = MIR_TY_I64;
+  } else if (strcmp(tname, "i32") == 0 || strcmp(tname, "int32") == 0) {
+    t.kind = MIR_TY_I32;
+  } else if (strcmp(tname, "float") == 0 || strcmp(tname, "f64") == 0 ||
+             strcmp(tname, "double") == 0) {
+    t.kind = MIR_TY_F64;
+  } else if (strcmp(tname, "bool") == 0 || strcmp(tname, "i1") == 0) {
+    t.kind = MIR_TY_I1;
+  } else if (strcmp(tname, "str") == 0 || strcmp(tname, "string") == 0) {
+    t.kind = MIR_TY_STR;
+  } else if (strcmp(tname, "vec4f") == 0 || strcmp(tname, "float4") == 0) {
+    t.kind = MIR_TY_VEC4F;
+    t.vec_len = 4;
+  } else if (strcmp(tname, "ptr") == 0 || tname[0] == '*' || tname[0] == '&') {
+    t.kind = MIR_TY_PTR;
+    t.name = MirIntern(m, tname);
+  } else if (strchr(tname, '[')) {
+    t.kind = MIR_TY_ARRAY;
+    t.name = MirIntern(m, tname);
+  } else {
+    t.kind = MIR_TY_STRUCT;
+    t.name = MirIntern(m, tname);
+  }
+  return t;
+}
 
 static MIRType MIRTypeFromNode(MIRModule *m, Node *n, void *typer) {
   (void)typer;
@@ -166,39 +224,75 @@ static MIRType MIRTypeFromNode(MIRModule *m, Node *n, void *typer) {
     t.kind = MIR_TY_VOID;
     return t;
   }
-    if (n->stype) {
-        SType *st = n->stype;
-        while (st && st->kind == STYPE_REFINEMENT && st->inner) st = st->inner;
-        switch (st->kind) {
-            case STYPE_INT:    t.kind = MIR_TY_I64; return t;
-            case STYPE_FLOAT:  t.kind = MIR_TY_F64; return t;
-            case STYPE_BOOL:   t.kind = MIR_TY_I1; return t;
-            case STYPE_STR:    t.kind = MIR_TY_STR; return t;
-            case STYPE_VOID:   t.kind = MIR_TY_VOID; return t;
-            case STYPE_PTR:
-            case STYPE_REF:
-            case STYPE_MUTREF:
-            case STYPE_FN:     t.kind = MIR_TY_PTR; return t;
-            case STYPE_ARRAY:
-            case STYPE_TUPLE:  t.kind = MIR_TY_ARRAY; return t;
-            case STYPE_STRUCT: t.kind = MIR_TY_STRUCT; t.name = MirIntern(m, st->name); return t;
-            default: break;
-        }
+  if (n->stype) {
+    SType *st = n->stype;
+    while (st && st->kind == STYPE_REFINEMENT && st->inner)
+      st = st->inner;
+    switch (st->kind) {
+    case STYPE_INT:
+      t.kind = MIR_TY_I64;
+      return t;
+    case STYPE_FLOAT:
+      t.kind = MIR_TY_F64;
+      return t;
+    case STYPE_BOOL:
+      t.kind = MIR_TY_I1;
+      return t;
+    case STYPE_STR:
+      t.kind = MIR_TY_STR;
+      return t;
+    case STYPE_VOID:
+      t.kind = MIR_TY_VOID;
+      return t;
+    case STYPE_PTR:
+    case STYPE_REF:
+    case STYPE_MUTREF:
+    case STYPE_FN:
+      t.kind = MIR_TY_PTR;
+      return t;
+    case STYPE_ARRAY:
+    case STYPE_TUPLE:
+      t.kind = MIR_TY_ARRAY;
+      return t;
+    case STYPE_STRUCT:
+      t.kind = MIR_TY_STRUCT;
+      t.name = MirIntern(m, st->name);
+      return t;
+    default:
+      break;
     }
-    switch (n->type) {
-        case NINT:        t.kind = MIR_TY_I64; return t;
-        case NFLOAT:      t.kind = MIR_TY_F64; return t;
-        case NBOOL:       t.kind = MIR_TY_I1; return t;
-        case NSTR:        t.kind = MIR_TY_STR; return t;
-        case NNULL:
-        case NREF:
-        case NMUTREF:
-        case NFNDECL:     t.kind = MIR_TY_PTR; return t;
-        case NARRLIT:
-        case NTUPLE:      t.kind = MIR_TY_ARRAY; return t;
-        case NSTRUCTINIT: t.kind = MIR_TY_STRUCT; t.name = MirIntern(m, n->structinit.typename); return t;
-        default:          t.kind = MIR_TY_I64; return t;
-    }
+  }
+  switch (n->type) {
+  case NINT:
+    t.kind = MIR_TY_I64;
+    return t;
+  case NFLOAT:
+    t.kind = MIR_TY_F64;
+    return t;
+  case NBOOL:
+    t.kind = MIR_TY_I1;
+    return t;
+  case NSTR:
+    t.kind = MIR_TY_STR;
+    return t;
+  case NNULL:
+  case NREF:
+  case NMUTREF:
+  case NFNDECL:
+    t.kind = MIR_TY_PTR;
+    return t;
+  case NARRLIT:
+  case NTUPLE:
+    t.kind = MIR_TY_ARRAY;
+    return t;
+  case NSTRUCTINIT:
+    t.kind = MIR_TY_STRUCT;
+    t.name = MirIntern(m, n->structinit.typename);
+    return t;
+  default:
+    t.kind = MIR_TY_I64;
+    return t;
+  }
 }
 
 typedef struct {
@@ -214,94 +308,114 @@ typedef struct {
   MIRLoopCtx *loops;
   int loop_depth;
   int loop_cap;
-    Node *defers[64];
-    int defer_count;
+  Node *defers[64];
+  int defer_count;
 } MIRBuilder;
 
 const MIRStructDef *MIRFindStruct(const MIRModule *m, const char *name) {
-    if (!m || !name) return NULL;
-    for (int i = 0; i < m->struct_count; i++) {
-        if (m->structs[i].name && strcmp(m->structs[i].name, name) == 0) {
-            return &m->structs[i];
-        }
-    }
+  if (!m || !name)
     return NULL;
+  for (int i = 0; i < m->struct_count; i++) {
+    if (m->structs[i].name && strcmp(m->structs[i].name, name) == 0) {
+      return &m->structs[i];
+    }
+  }
+  return NULL;
 }
 
-int MIRFindFieldIndex(const MIRModule *m, const char *sname, const char *fname, MIRType *out_ty) {
-    if (!m || !fname) return -1;
-    if (sname && sname[0]) {
-        const MIRStructDef *sd = MIRFindStruct(m, sname);
-        if (sd) {
-            for (int i = 0; i < sd->field_count; i++) {
-                if (sd->field_names[i] && strcmp(sd->field_names[i], fname) == 0) {
-                    if (out_ty) *out_ty = sd->field_types[i];
-                    return i;
-                }
-            }
-        }
-    }
-    for (int s = 0; s < m->struct_count; s++) {
-        const MIRStructDef *sd = &m->structs[s];
-        for (int i = 0; i < sd->field_count; i++) {
-            if (sd->field_names[i] && strcmp(sd->field_names[i], fname) == 0) {
-                if (out_ty) *out_ty = sd->field_types[i];
-                return i;
-            }
-        }
-    }
+int MIRFindFieldIndex(const MIRModule *m, const char *sname, const char *fname,
+                      MIRType *out_ty) {
+  if (!m || !fname)
     return -1;
+  if (sname && sname[0]) {
+    const MIRStructDef *sd = MIRFindStruct(m, sname);
+    if (sd) {
+      for (int i = 0; i < sd->field_count; i++) {
+        if (sd->field_names[i] && strcmp(sd->field_names[i], fname) == 0) {
+          if (out_ty)
+            *out_ty = sd->field_types[i];
+          return i;
+        }
+      }
+    }
+  }
+  for (int s = 0; s < m->struct_count; s++) {
+    const MIRStructDef *sd = &m->structs[s];
+    for (int i = 0; i < sd->field_count; i++) {
+      if (sd->field_names[i] && strcmp(sd->field_names[i], fname) == 0) {
+        if (out_ty)
+          *out_ty = sd->field_types[i];
+        return i;
+      }
+    }
+  }
+  return -1;
 }
 
 static void MIRRegisterStruct(MIRModule *m, Node *st_node) {
-    if (!m || !st_node || st_node->type != NSTRUCTDECL || !st_node->strct.name) return;
-    if (MIRFindStruct(m, st_node->strct.name)) return;
-    if (m->struct_count >= m->struct_cap) {
-        int nc = m->struct_cap ? m->struct_cap * 2 : 16;
-        MIRStructDef *ns = (MIRStructDef *)realloc(m->structs, (size_t)nc * sizeof(MIRStructDef));
-        if (!ns) return;
-        memset(ns + m->struct_cap, 0, (size_t)(nc - m->struct_cap) * sizeof(MIRStructDef));
-        m->structs = ns;
-        m->struct_cap = nc;
+  if (!m || !st_node || st_node->type != NSTRUCTDECL || !st_node->strct.name)
+    return;
+  if (MIRFindStruct(m, st_node->strct.name))
+    return;
+  if (m->struct_count >= m->struct_cap) {
+    int nc = m->struct_cap ? m->struct_cap * 2 : 16;
+    MIRStructDef *ns =
+        (MIRStructDef *)realloc(m->structs, (size_t)nc * sizeof(MIRStructDef));
+    if (!ns)
+      return;
+    memset(ns + m->struct_cap, 0,
+           (size_t)(nc - m->struct_cap) * sizeof(MIRStructDef));
+    m->structs = ns;
+    m->struct_cap = nc;
+  }
+  MIRStructDef *sd = &m->structs[m->struct_count++];
+  memset(sd, 0, sizeof(*sd));
+  sd->name = MirStrdup(st_node->strct.name);
+  sd->field_count = st_node->strct.fc;
+  if (sd->field_count > 0) {
+    sd->field_names = (char **)calloc((size_t)sd->field_count, sizeof(char *));
+    sd->field_types =
+        (MIRType *)calloc((size_t)sd->field_count, sizeof(MIRType));
+    for (int i = 0; i < sd->field_count; i++) {
+      sd->field_names[i] =
+          MirStrdup((st_node->strct.fnames && st_node->strct.fnames[i])
+                        ? st_node->strct.fnames[i]
+                        : "f");
+      sd->field_types[i] = (st_node->strct.ftypes && st_node->strct.ftypes[i])
+                               ? MIRTypeFromName(m, st_node->strct.ftypes[i])
+                               : MIRMkTy(MIR_TY_I64);
+      if (sd->field_types[i].kind == MIR_TY_VOID)
+        sd->field_types[i].kind = MIR_TY_I64;
     }
-    MIRStructDef *sd = &m->structs[m->struct_count++];
-    memset(sd, 0, sizeof(*sd));
-    sd->name = MirStrdup(st_node->strct.name);
-    sd->field_count = st_node->strct.fc;
-    if (sd->field_count > 0) {
-        sd->field_names = (char **)calloc((size_t)sd->field_count, sizeof(char *));
-        sd->field_types = (MIRType *)calloc((size_t)sd->field_count, sizeof(MIRType));
-        for (int i = 0; i < sd->field_count; i++) {
-            sd->field_names[i] = MirStrdup((st_node->strct.fnames && st_node->strct.fnames[i]) ? st_node->strct.fnames[i] : "f");
-            sd->field_types[i] = (st_node->strct.ftypes && st_node->strct.ftypes[i])
-                                 ? MIRTypeFromName(m, st_node->strct.ftypes[i])
-                                 : MIRMkTy(MIR_TY_I64);
-            if (sd->field_types[i].kind == MIR_TY_VOID) sd->field_types[i].kind = MIR_TY_I64;
-        }
-    }
+  }
 }
 
 static void MIRRegisterFnName(MIRModule *m, const char *name) {
-    if (!m || !name || !name[0]) return;
-    for (int i = 0; i < m->fn_name_count; i++) {
-        if (strcmp(m->fn_names[i], name) == 0) return;
-    }
-    if (m->fn_name_count >= m->fn_name_cap) {
-        int nc = m->fn_name_cap ? m->fn_name_cap * 2 : 32;
-        char **na = (char **)realloc(m->fn_names, (size_t)nc * sizeof(char *));
-        if (!na) return;
-        m->fn_names = na;
-        m->fn_name_cap = nc;
-    }
-    m->fn_names[m->fn_name_count++] = MirStrdup(name);
+  if (!m || !name || !name[0])
+    return;
+  for (int i = 0; i < m->fn_name_count; i++) {
+    if (strcmp(m->fn_names[i], name) == 0)
+      return;
+  }
+  if (m->fn_name_count >= m->fn_name_cap) {
+    int nc = m->fn_name_cap ? m->fn_name_cap * 2 : 32;
+    char **na = (char **)realloc(m->fn_names, (size_t)nc * sizeof(char *));
+    if (!na)
+      return;
+    m->fn_names = na;
+    m->fn_name_cap = nc;
+  }
+  m->fn_names[m->fn_name_count++] = MirStrdup(name);
 }
 
 static int MIRIsKnownFnName(const MIRModule *m, const char *name) {
-    if (!m || !name) return 0;
-    for (int i = 0; i < m->fn_name_count; i++) {
-        if (strcmp(m->fn_names[i], name) == 0) return 1;
-    }
+  if (!m || !name)
     return 0;
+  for (int i = 0; i < m->fn_name_count; i++) {
+    if (strcmp(m->fn_names[i], name) == 0)
+      return 1;
+  }
+  return 0;
 }
 
 static int MIRNewBlock(MIRFunc *fn, const char *label) {
@@ -344,33 +458,35 @@ static void MIRBlockAddEdge(MIRFunc *fn, int from_bb, int to_bb) {
 }
 
 static MIRInst *MIREmitRaw(MIRBuilder *b, MIROp op, MIRType ty, int line) {
-    MIRBlock *bb = &b->fn->blocks[b->cur_bb];
-    if (bb->inst_count >= bb->inst_cap) {
-        int nc = bb->inst_cap ? bb->inst_cap * 2 : 16;
-        MIRInst *ni = (MIRInst *)realloc(bb->insts, (size_t)nc * sizeof(MIRInst));
-        if (!ni) return NULL;
-        memset(ni + bb->inst_cap, 0, (size_t)(nc - bb->inst_cap) * sizeof(MIRInst));
-        bb->insts = ni;
-        bb->inst_cap = nc;
-    }
-    MIRInst *inst = &bb->insts[bb->inst_count++];
-    memset(inst, 0, sizeof(*inst));
-    inst->op = op;
-    inst->ty = ty;
-    inst->dst = (ty.kind != MIR_TY_VOID && op != MIR_STORE && op != MIR_PTR_STORE &&
-                 op != MIR_FIELD_STORE && op != MIR_INDEX_STORE && op != MIR_PRINT &&
-                 op != MIR_THROW && op != MIR_RESUME && op != MIR_BR &&
-                 op != MIR_CONDBR && op != MIR_RET && op != MIR_UNREACHABLE)
-                    ? b->fn->next_vreg++
-                    : -1;
-    inst->lhs = -1;
-    inst->rhs = -1;
-    inst->val = -1;
-    inst->cond = -1;
-    inst->target_bb = -1;
-    inst->else_bb = -1;
-    inst->line = line;
-    return inst;
+  MIRBlock *bb = &b->fn->blocks[b->cur_bb];
+  if (bb->inst_count >= bb->inst_cap) {
+    int nc = bb->inst_cap ? bb->inst_cap * 2 : 16;
+    MIRInst *ni = (MIRInst *)realloc(bb->insts, (size_t)nc * sizeof(MIRInst));
+    if (!ni)
+      return NULL;
+    memset(ni + bb->inst_cap, 0, (size_t)(nc - bb->inst_cap) * sizeof(MIRInst));
+    bb->insts = ni;
+    bb->inst_cap = nc;
+  }
+  MIRInst *inst = &bb->insts[bb->inst_count++];
+  memset(inst, 0, sizeof(*inst));
+  inst->op = op;
+  inst->ty = ty;
+  inst->dst =
+      (ty.kind != MIR_TY_VOID && op != MIR_STORE && op != MIR_PTR_STORE &&
+       op != MIR_FIELD_STORE && op != MIR_INDEX_STORE && op != MIR_PRINT &&
+       op != MIR_THROW && op != MIR_RESUME && op != MIR_BR &&
+       op != MIR_CONDBR && op != MIR_RET && op != MIR_UNREACHABLE)
+          ? b->fn->next_vreg++
+          : -1;
+  inst->lhs = -1;
+  inst->rhs = -1;
+  inst->val = -1;
+  inst->cond = -1;
+  inst->target_bb = -1;
+  inst->else_bb = -1;
+  inst->line = line;
+  return inst;
 }
 
 static int MIRAddLocal(MIRBuilder *b, const char *name, MIRType ty,
@@ -455,86 +571,100 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty);
 static void MIRLowerStmt(MIRBuilder *b, Node *n);
 static MIRFunc *MIRLowerFnWithCaptures(MIRModule *m, Node *fn_node, void *typer,
                                        const char *override_name,
-                                       char **cap_names, MIRType *cap_types, int cap_count);
+                                       char **cap_names, MIRType *cap_types,
+                                       int cap_count);
 
-static void MIRCollectIdentsRec(Node *n, MIRBuilder *outer,
-                                char ***names, MIRType **tys, int *cnt, int *cap) {
-    if (!n) return;
-    switch (n->type) {
-        case NIDENT:
-            if (n->sval) {
-                MIRType lty;
-                if (MIRFindLocal(outer, n->sval, &lty) >= 0) {
-                    int seen = 0;
-                    for (int i = 0; i < *cnt; i++) {
-                        if (strcmp((*names)[i], n->sval) == 0) { seen = 1; break; }
-                    }
-                    if (!seen) {
-                        if (*cnt >= *cap) {
-                            int nc = *cap ? *cap * 2 : 8;
-                            char **nn = (char **)realloc(*names, (size_t)nc * sizeof(char *));
-                            MIRType *nt = (MIRType *)realloc(*tys, (size_t)nc * sizeof(MIRType));
-                            if (!nn || !nt) return;
-                            *names = nn; *tys = nt; *cap = nc;
-                        }
-                        (*names)[*cnt] = n->sval;
-                        (*tys)[*cnt] = lty;
-                        (*cnt)++;
-                    }
-                }
-            }
+static void MIRCollectIdentsRec(Node *n, MIRBuilder *outer, char ***names,
+                                MIRType **tys, int *cnt, int *cap) {
+  if (!n)
+    return;
+  switch (n->type) {
+  case NIDENT:
+    if (n->sval) {
+      MIRType lty;
+      if (MIRFindLocal(outer, n->sval, &lty) >= 0) {
+        int seen = 0;
+        for (int i = 0; i < *cnt; i++) {
+          if (strcmp((*names)[i], n->sval) == 0) {
+            seen = 1;
             break;
-        case NBLOCK: case NPROGRAM:
-            for (int i = 0; i < n->block.count; i++)
-                MIRCollectIdentsRec(n->block.stmts[i], outer, names, tys, cnt, cap);
-            break;
-        case NVARDECL: case NCONSTDECL:
-            MIRCollectIdentsRec(n->decl.init, outer, names, tys, cnt, cap);
-            break;
-        case NBINOP:
-            MIRCollectIdentsRec(n->binop.left, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->binop.right, outer, names, tys, cnt, cap);
-            break;
-        case NUNOP:
-            MIRCollectIdentsRec(n->unop.operand, outer, names, tys, cnt, cap);
-            break;
-        case NASSIGN:
-            MIRCollectIdentsRec(n->assign.target, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->assign.value, outer, names, tys, cnt, cap);
-            break;
-        case NRETURN: case NEXPRSTMT: case NPRINT:
-            MIRCollectIdentsRec(n->single.expr, outer, names, tys, cnt, cap);
-            break;
-        case NIF:
-            MIRCollectIdentsRec(n->ifn.cond, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->ifn.then, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->ifn.els, outer, names, tys, cnt, cap);
-            break;
-        case NWHILE:
-            MIRCollectIdentsRec(n->whilen.cond, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->whilen.body, outer, names, tys, cnt, cap);
-            break;
-        case NCALL:
-            MIRCollectIdentsRec(n->call.callee, outer, names, tys, cnt, cap);
-            for (int i = 0; i < n->call.argc; i++)
-                MIRCollectIdentsRec(n->call.args[i], outer, names, tys, cnt, cap);
-            break;
-        case NINDEX:
-            MIRCollectIdentsRec(n->index.arr, outer, names, tys, cnt, cap);
-            MIRCollectIdentsRec(n->index.idx, outer, names, tys, cnt, cap);
-            break;
-        case NMEMBER:
-            MIRCollectIdentsRec(n->member.obj, outer, names, tys, cnt, cap);
-            break;
-        case NCAST:
-            MIRCollectIdentsRec(n->cast.expr, outer, names, tys, cnt, cap);
-            break;
-        case NREF: case NMUTREF:
-            MIRCollectIdentsRec(n->refnode.expr, outer, names, tys, cnt, cap);
-            break;
-        default:
-            break;
+          }
+        }
+        if (!seen) {
+          if (*cnt >= *cap) {
+            int nc = *cap ? *cap * 2 : 8;
+            char **nn = (char **)realloc(*names, (size_t)nc * sizeof(char *));
+            MIRType *nt =
+                (MIRType *)realloc(*tys, (size_t)nc * sizeof(MIRType));
+            if (!nn || !nt)
+              return;
+            *names = nn;
+            *tys = nt;
+            *cap = nc;
+          }
+          (*names)[*cnt] = n->sval;
+          (*tys)[*cnt] = lty;
+          (*cnt)++;
+        }
+      }
     }
+    break;
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < n->block.count; i++)
+      MIRCollectIdentsRec(n->block.stmts[i], outer, names, tys, cnt, cap);
+    break;
+  case NVARDECL:
+  case NCONSTDECL:
+    MIRCollectIdentsRec(n->decl.init, outer, names, tys, cnt, cap);
+    break;
+  case NBINOP:
+    MIRCollectIdentsRec(n->binop.left, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->binop.right, outer, names, tys, cnt, cap);
+    break;
+  case NUNOP:
+    MIRCollectIdentsRec(n->unop.operand, outer, names, tys, cnt, cap);
+    break;
+  case NASSIGN:
+    MIRCollectIdentsRec(n->assign.target, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->assign.value, outer, names, tys, cnt, cap);
+    break;
+  case NRETURN:
+  case NEXPRSTMT:
+  case NPRINT:
+    MIRCollectIdentsRec(n->single.expr, outer, names, tys, cnt, cap);
+    break;
+  case NIF:
+    MIRCollectIdentsRec(n->ifn.cond, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->ifn.then, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->ifn.els, outer, names, tys, cnt, cap);
+    break;
+  case NWHILE:
+    MIRCollectIdentsRec(n->whilen.cond, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->whilen.body, outer, names, tys, cnt, cap);
+    break;
+  case NCALL:
+    MIRCollectIdentsRec(n->call.callee, outer, names, tys, cnt, cap);
+    for (int i = 0; i < n->call.argc; i++)
+      MIRCollectIdentsRec(n->call.args[i], outer, names, tys, cnt, cap);
+    break;
+  case NINDEX:
+    MIRCollectIdentsRec(n->index.arr, outer, names, tys, cnt, cap);
+    MIRCollectIdentsRec(n->index.idx, outer, names, tys, cnt, cap);
+    break;
+  case NMEMBER:
+    MIRCollectIdentsRec(n->member.obj, outer, names, tys, cnt, cap);
+    break;
+  case NCAST:
+    MIRCollectIdentsRec(n->cast.expr, outer, names, tys, cnt, cap);
+    break;
+  case NREF:
+  case NMUTREF:
+    MIRCollectIdentsRec(n->refnode.expr, outer, names, tys, cnt, cap);
+    break;
+  default:
+    break;
+  }
 }
 
 static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
@@ -550,488 +680,626 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
   *out_ty = ty;
 
   switch (n->type) {
-    case NINT: {
-      MIRInst *i = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
-      if (i)
-        i->ival = n->ival;
-      return i ? i->dst : -1;
-    }
-    case NFLOAT: {
-      MIRInst *i = MIREmitRaw(b, MIR_CONST_FLOAT, ty, n->line);
-      if (i)
-        i->fval = n->fval;
-      return i ? i->dst : -1;
-    }
-        case NBOOL: {
-            MIRInst *i = MIREmitRaw(b, MIR_CONST_BOOL, ty, n->line);
-            if (i) i->ival = n->ival ? 1 : 0;
-            return i ? i->dst : -1;
-        }
-        case NSTR: {
-            MIRType sty = MIRMkTy(MIR_TY_STR);
-            *out_ty = sty;
-            MIRInst *i = MIREmitRaw(b, MIR_CONST_STR, sty, n->line);
-            if (i) i->sval = MirStrdup(n->sval);
-            return i ? i->dst : -1;
-        }
-        case NNULL: {
-            MIRType pty = MIRMkTy(MIR_TY_PTR);
-            *out_ty = pty;
-            MIRInst *i = MIREmitRaw(b, MIR_CONST_NULL, pty, n->line);
-            return i ? i->dst : -1;
-        }
-        case NIDENT: {
-            MIRType lty;
-            int ptr = MIRFindLocal(b, n->sval, &lty);
-            if (ptr >= 0) {
-                *out_ty = lty;
-                MIRInst *ld = MIREmitRaw(b, MIR_LOAD, lty, n->line);
-                if (ld) ld->lhs = ptr;
-                return ld ? ld->dst : -1;
-            }
-            if (n->sval && MIRIsKnownFnName(b->mod, n->sval)) {
-                MIRType pty = MIRMkTy(MIR_TY_PTR);
-                *out_ty = pty;
-                MIRInst *cl = MIREmitRaw(b, MIR_CLOSURE, pty, n->line);
-                if (cl) cl->sval = MirStrdup(n->sval);
-                return cl ? cl->dst : -1;
-            }
-            b->fn->unsupported_nodes++;
-            MIRInst *c = MIREmitRaw(b, MIR_CONST_NULL, ty, n->line);
-            if (c) c->sval = MirStrdup(n->sval);
-            return c ? c->dst : -1;
-        }
-        case NREF:
-        case NMUTREF: {
-            MIRType pty = MIRMkTy(MIR_TY_PTR);
-            *out_ty = pty;
-            Node *inner = n->refnode.expr;
-            if (inner && inner->type == NIDENT && inner->sval) {
-                MIRType lty;
-                int slot = MIRFindLocal(b, inner->sval, &lty);
-                if (slot >= 0) {
-                    MIRInst *ao = MIREmitRaw(b, MIR_ADDR_OF, pty, n->line);
-                    if (ao) ao->lhs = slot;
-                    return ao ? ao->dst : -1;
-                }
-            }
-            int iv = MIRLowerExpr(b, inner, NULL);
-            MIRInst *ao = MIREmitRaw(b, MIR_ADDR_OF, pty, n->line);
-            if (ao) ao->lhs = iv;
-            return ao ? ao->dst : -1;
-        }
-        case NUNOP: {
-            MIRType oty;
-            int operand = MIRLowerExpr(b, n->unop.operand, &oty);
-            if (n->unop.op && strcmp(n->unop.op, "*") == 0) {
-                MIRType rty = (ty.kind != MIR_TY_PTR && ty.kind != MIR_TY_VOID) ? ty : MIRMkTy(MIR_TY_I64);
-                *out_ty = rty;
-                MIRInst *pl = MIREmitRaw(b, MIR_PTR_LOAD, rty, n->line);
-                if (pl) pl->lhs = operand;
-                return pl ? pl->dst : -1;
-            }
-            MIROp op = MIR_NEG;
-            if (n->unop.op && strcmp(n->unop.op, "!") == 0) {
-                op = MIR_NOT;
-                oty.kind = MIR_TY_I1;
-            } else if (n->unop.op && strcmp(n->unop.op, "~") == 0) {
-                op = MIR_BITNOT;
-            }
-            *out_ty = oty;
-            MIRInst *i = MIREmitRaw(b, op, oty, n->line);
-            if (i) i->lhs = operand;
-            return i ? i->dst : -1;
-        }
-        case NBINOP: {
-            MIRType lty, rty;
-            int lhs = MIRLowerExpr(b, n->binop.left, &lty);
-            int rhs = MIRLowerExpr(b, n->binop.right, &rty);
-            MIROp op = MapBinOp(n->binop.op);
-            MIRType res_ty = lty;
-            if (op >= MIR_EQ && op <= MIR_LOG_OR) {
-                res_ty.kind = MIR_TY_I1;
-            } else if (lty.kind == MIR_TY_F64 || rty.kind == MIR_TY_F64) {
-                res_ty.kind = MIR_TY_F64;
-            }
-            *out_ty = res_ty;
-            MIRInst *i = MIREmitRaw(b, op, res_ty, n->line);
-            if (i) { i->lhs = lhs; i->rhs = rhs; }
-            return i ? i->dst : -1;
-        }
-        case NCALL: {
-            int *argv = NULL;
-            if (n->call.argc > 0) {
-                argv = (int *)malloc((size_t)n->call.argc * sizeof(int));
-                for (int a = 0; a < n->call.argc; a++) {
-                    argv[a] = MIRLowerExpr(b, n->call.args[a], NULL);
-                }
-            }
-            if (n->call.callee && n->call.callee->type == NIDENT && n->call.callee->sval &&
-                MIRFindLocal(b, n->call.callee->sval, NULL) < 0) {
-                MIRInst *i = MIREmitRaw(b, MIR_CALL, ty, n->line);
-                if (i) {
-                    i->sval = MirStrdup(n->call.callee->sval);
-                    i->args = argv;
-                    i->argc = n->call.argc;
-                } else {
-                    free(argv);
-                }
-                return i ? i->dst : -1;
-            }
-            int fptr = MIRLowerExpr(b, n->call.callee, NULL);
-            MIRInst *ci = MIREmitRaw(b, MIR_CALL_INDIRECT, ty, n->line);
-            if (ci) {
-                ci->lhs = fptr;
-                ci->args = argv;
-                ci->argc = n->call.argc;
-            } else {
-                free(argv);
-            }
-            return ci ? ci->dst : -1;
-        }
-        case NSTRUCTINIT: {
-            const char *sname = n->structinit.typename ? n->structinit.typename : "";
-            const MIRStructDef *sd = MIRFindStruct(b->mod, sname);
-            int fc = sd ? (sd->field_count > 0 ? sd->field_count : 1) : (n->structinit.fc > 0 ? n->structinit.fc : 1);
-            int *argv = (int *)calloc((size_t)fc, sizeof(int));
-            for (int f = 0; f < fc; f++) argv[f] = -1;
-            if (sd && sd->field_count > 0) {
-                for (int i = 0; i < n->structinit.fc; i++) {
-                    int val_v = MIRLowerExpr(b, n->structinit.fvals[i], NULL);
-                    int fidx = i;
-                    if (n->structinit.fnames && n->structinit.fnames[i]) {
-                        for (int k = 0; k < sd->field_count; k++) {
-                            if (sd->field_names[k] && strcmp(sd->field_names[k], n->structinit.fnames[i]) == 0) {
-                                fidx = k; break;
-                            }
-                        }
-                    }
-                    if (fidx >= 0 && fidx < fc) argv[fidx] = val_v;
-                }
-                for (int f = 0; f < fc; f++) {
-                    if (argv[f] < 0) {
-                        MIRInst *z = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
-                        if (z) z->ival = 0;
-                        argv[f] = z ? z->dst : 0;
-                    }
-                }
-            } else {
-                for (int i = 0; i < n->structinit.fc && i < fc; i++) {
-                    argv[i] = MIRLowerExpr(b, n->structinit.fvals[i], NULL);
-                }
-            }
-            MIRType sty = MIRMkTy(MIR_TY_STRUCT);
-            sty.name = MirIntern(b->mod, sname);
-            *out_ty = sty;
-            MIRInst *si = MIREmitRaw(b, MIR_STRUCT_INIT, sty, n->line);
-            if (si) {
-                si->sval = MirStrdup(sname);
-                si->args = argv;
-                si->argc = fc;
-            } else {
-                free(argv);
-            }
-            return si ? si->dst : -1;
-        }
-        case NARRLIT:
-        case NTUPLE: {
-            int cnt = (n->type == NARRLIT) ? n->arrlit.count : n->tuple.count;
-            Node **elems = (n->type == NARRLIT) ? n->arrlit.elems : n->tuple.elems;
-            int *argv = NULL;
-            if (cnt > 0) {
-                argv = (int *)malloc((size_t)cnt * sizeof(int));
-                for (int k = 0; k < cnt; k++) {
-                    argv[k] = MIRLowerExpr(b, elems[k], NULL);
-                }
-            }
-            MIRType aty = MIRMkTy(MIR_TY_ARRAY);
-            *out_ty = aty;
-            MIRInst *ai = MIREmitRaw(b, MIR_ARRAY_INIT, aty, n->line);
-            if (ai) {
-                ai->args = argv;
-                ai->argc = cnt;
-            } else {
-                free(argv);
-            }
-            return ai ? ai->dst : -1;
-        }
-        case NINDEX: {
-            MIRType aty;
-            int arr = MIRLowerExpr(b, n->index.arr, &aty);
-            int idx = MIRLowerExpr(b, n->index.idx, NULL);
-            MIRType ety = ty;
-            if (n->index.arr && n->index.arr->stype && n->index.arr->stype->inner) {
-                Node fake = {0};
-                fake.stype = n->index.arr->stype->inner;
-                ety = MIRTypeFromNode(b->mod, &fake, b->typer);
-            }
-            *out_ty = ety;
-            MIRInst *gep = MIREmitRaw(b, MIR_GEP_INDEX, ety, n->line);
-            if (gep) { gep->lhs = arr; gep->rhs = idx; }
-            return gep ? gep->dst : -1;
-        }
-        case NMEMBER: {
-            MIRType oty;
-            int obj = MIRLowerExpr(b, n->member.obj, &oty);
-            MIRType fty = ty;
-            const char *sname = oty.name ? oty.name :
-                ((n->member.obj && n->member.obj->stype && n->member.obj->stype->name[0]) ? n->member.obj->stype->name : NULL);
-            int fidx = MIRFindFieldIndex(b->mod, sname, n->member.field, &fty);
-            if (fidx >= 0 && fty.kind != MIR_TY_VOID) {
-                *out_ty = fty;
-            }
-            MIRInst *gep = MIREmitRaw(b, MIR_GEP_FIELD, *out_ty, n->line);
-            if (gep) {
-                gep->lhs = obj;
-                gep->sval = MirStrdup(n->member.field);
-                gep->ival = fidx >= 0 ? fidx : 0;
-            }
-            return gep ? gep->dst : -1;
-        }
-        case NFNDECL: {
-            char lname[64];
-            if (n->fn.name && n->fn.name[0]) {
-                snprintf(lname, sizeof(lname), "%s", n->fn.name);
-            } else {
-                snprintf(lname, sizeof(lname), "__mir_lambda_%d", b->mod->lambda_counter++);
-            }
-            char **cap_names = NULL;
-            MIRType *cap_types = NULL;
-            int cap_cnt = 0, cap_cap = 0;
-            MIRCollectIdentsRec(n->fn.body, b, &cap_names, &cap_types, &cap_cnt, &cap_cap);
-            int *cap_vregs = NULL;
-            if (cap_cnt > 0) {
-                cap_vregs = (int *)malloc((size_t)cap_cnt * sizeof(int));
-                for (int c = 0; c < cap_cnt; c++) {
-                    int slot = MIRFindLocal(b, cap_names[c], NULL);
-                    MIRInst *ld = MIREmitRaw(b, MIR_LOAD, cap_types[c], n->line);
-                    if (ld) ld->lhs = slot;
-                    cap_vregs[c] = ld ? ld->dst : -1;
-                }
-            }
-            MIRLowerFnWithCaptures(b->mod, n, b->typer, lname, cap_names, cap_types, cap_cnt);
-            free(cap_names);
-            free(cap_types);
-            MIRType pty = MIRMkTy(MIR_TY_PTR);
-            *out_ty = pty;
-            MIRInst *cl = MIREmitRaw(b, MIR_CLOSURE, pty, n->line);
-            if (cl) {
-                cl->sval = MirStrdup(lname);
-                cl->args = cap_vregs;
-                cl->argc = cap_cnt;
-            } else {
-                free(cap_vregs);
-            }
-            return cl ? cl->dst : -1;
-        }
-        case NSPAWN: {
-            int task_fn = MIRLowerExpr(b, n->spawnn.expr, NULL);
-            MIRType rty = MIRMkTy(MIR_TY_I64);
-            *out_ty = rty;
-            MIRInst *sp = MIREmitRaw(b, MIR_SPAWN, rty, n->line);
-            if (sp) sp->lhs = task_fn;
-            return sp ? sp->dst : -1;
-        }
-        case NAWAIT: {
-            int task = MIRLowerExpr(b, n->awaitn.expr, NULL);
-            MIRType rty = (ty.kind != MIR_TY_VOID) ? ty : MIRMkTy(MIR_TY_I64);
-            *out_ty = rty;
-            MIRInst *aw = MIREmitRaw(b, MIR_AWAIT, rty, n->line);
-            if (aw) aw->lhs = task;
-            return aw ? aw->dst : -1;
-        }
-        case NPERFORM: {
-            int *argv = NULL;
-            if (n->performn.argcount > 0) {
-                argv = (int *)malloc((size_t)n->performn.argcount * sizeof(int));
-                for (int a = 0; a < n->performn.argcount; a++) {
-                    argv[a] = MIRLowerExpr(b, n->performn.args[a], NULL);
-                }
-            }
-            MIRType rty = (ty.kind != MIR_TY_VOID) ? ty : MIRMkTy(MIR_TY_I64);
-            *out_ty = rty;
-            char effop[128];
-            snprintf(effop, sizeof(effop), "%s.%s",
-                     n->performn.effectname ? n->performn.effectname : "",
-                     n->performn.opname ? n->performn.opname : "");
-            MIRInst *pf = MIREmitRaw(b, MIR_PERFORM, rty, n->line);
-            if (pf) {
-                pf->sval = MirStrdup(effop);
-                pf->args = argv;
-                pf->argc = n->performn.argcount;
-            } else {
-                free(argv);
-            }
-            return pf ? pf->dst : -1;
-        }
-        case NTERNARY: {
-            int cval = MIRLowerExpr(b, n->ternary.cond, NULL);
-            int tbb = MIRNewBlock(b->fn, "tern_t");
-            int fbb = MIRNewBlock(b->fn, "tern_f");
-            int mbb = MIRNewBlock(b->fn, "tern_m");
-            int res_slot = MIRAddLocal(b, "__tern", ty, 0, n->line);
-            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
-            if (cbr) { cbr->cond = cval; cbr->target_bb = tbb; cbr->else_bb = fbb; }
-            b->fn->blocks[b->cur_bb].terminated = 1;
-            MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
-            MIRBlockAddEdge(b->fn, b->cur_bb, fbb);
-
-      b->cur_bb = tbb;
-      int tv = MIRLowerExpr(b, n->ternary.tval, NULL);
-      MIRInst *st1 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-      if (st1) {
-        st1->lhs = res_slot;
-        st1->rhs = tv;
-      }
-      MIRInst *br1 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-      if (br1)
-        br1->target_bb = mbb;
-      b->fn->blocks[b->cur_bb].terminated = 1;
-      MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
-
-      b->cur_bb = fbb;
-      int fv = MIRLowerExpr(b, n->ternary.fval, NULL);
-      MIRInst *st2 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-      if (st2) {
-        st2->lhs = res_slot;
-        st2->rhs = fv;
-      }
-      MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-      if (br2)
-        br2->target_bb = mbb;
-      b->fn->blocks[b->cur_bb].terminated = 1;
-      MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
-
-      b->cur_bb = mbb;
-      MIRInst *ld = MIREmitRaw(b, MIR_LOAD, ty, n->line);
+  case NINT: {
+    MIRInst *i = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
+    if (i)
+      i->ival = n->ival;
+    return i ? i->dst : -1;
+  }
+  case NFLOAT: {
+    MIRInst *i = MIREmitRaw(b, MIR_CONST_FLOAT, ty, n->line);
+    if (i)
+      i->fval = n->fval;
+    return i ? i->dst : -1;
+  }
+  case NBOOL: {
+    MIRInst *i = MIREmitRaw(b, MIR_CONST_BOOL, ty, n->line);
+    if (i)
+      i->ival = n->ival ? 1 : 0;
+    return i ? i->dst : -1;
+  }
+  case NSTR: {
+    MIRType sty = MIRMkTy(MIR_TY_STR);
+    *out_ty = sty;
+    MIRInst *i = MIREmitRaw(b, MIR_CONST_STR, sty, n->line);
+    if (i)
+      i->sval = MirStrdup(n->sval);
+    return i ? i->dst : -1;
+  }
+  case NNULL: {
+    MIRType pty = MIRMkTy(MIR_TY_PTR);
+    *out_ty = pty;
+    MIRInst *i = MIREmitRaw(b, MIR_CONST_NULL, pty, n->line);
+    return i ? i->dst : -1;
+  }
+  case NIDENT: {
+    MIRType lty;
+    int ptr = MIRFindLocal(b, n->sval, &lty);
+    if (ptr >= 0) {
+      *out_ty = lty;
+      MIRInst *ld = MIREmitRaw(b, MIR_LOAD, lty, n->line);
       if (ld)
-        ld->lhs = res_slot;
+        ld->lhs = ptr;
       return ld ? ld->dst : -1;
     }
-        case NINC:
-        case NDEC: {
-            if (n->incdec.expr && n->incdec.expr->type == NIDENT && n->incdec.expr->sval) {
-                MIRType lty;
-                int ptr = MIRFindLocal(b, n->incdec.expr->sval, &lty);
-                if (ptr >= 0) {
-                    *out_ty = lty;
-                    MIRInst *ld = MIREmitRaw(b, MIR_LOAD, lty, n->line);
-                    if (ld) ld->lhs = ptr;
-                    int cur = ld ? ld->dst : -1;
-                    MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
-                    if (one) one->ival = 1;
-                    int one_v = one ? one->dst : -1;
-                    MIRInst *upd = MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, lty, n->line);
-                    if (upd) { upd->lhs = cur; upd->rhs = one_v; }
-                    int upd_v = upd ? upd->dst : -1;
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (st) { st->lhs = ptr; st->rhs = upd_v; }
-                    return cur;
-                }
-            }
-            if (n->incdec.expr && n->incdec.expr->type == NINDEX) {
-                MIRType aty;
-                int arr = MIRLowerExpr(b, n->incdec.expr->index.arr, &aty);
-                int idx = MIRLowerExpr(b, n->incdec.expr->index.idx, NULL);
-                MIRInst *cur_i = MIREmitRaw(b, MIR_GEP_INDEX, ty, n->line);
-                if (cur_i) { cur_i->lhs = arr; cur_i->rhs = idx; }
-                int cur = cur_i ? cur_i->dst : -1;
-                MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
-                if (one) one->ival = 1;
-                MIRInst *upd = MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, ty, n->line);
-                if (upd) { upd->lhs = cur; upd->rhs = one ? one->dst : -1; }
-                MIRInst *st = MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (st) { st->lhs = arr; st->rhs = idx; st->val = upd ? upd->dst : -1; }
-                return cur;
-            }
-            if (n->incdec.expr && n->incdec.expr->type == NMEMBER) {
-                MIRType oty;
-                int obj = MIRLowerExpr(b, n->incdec.expr->member.obj, &oty);
-                const char *sname = oty.name ? oty.name : NULL;
-                int fidx = MIRFindFieldIndex(b->mod, sname, n->incdec.expr->member.field, NULL);
-                MIRInst *cur_i = MIREmitRaw(b, MIR_GEP_FIELD, ty, n->line);
-                if (cur_i) {
-                    cur_i->lhs = obj;
-                    cur_i->sval = MirStrdup(n->incdec.expr->member.field);
-                    cur_i->ival = fidx >= 0 ? fidx : 0;
-                }
-                int cur = cur_i ? cur_i->dst : -1;
-                MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
-                if (one) one->ival = 1;
-                MIRInst *upd = MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, ty, n->line);
-                if (upd) { upd->lhs = cur; upd->rhs = one ? one->dst : -1; }
-                MIRInst *fs = MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (fs) {
-                    fs->lhs = obj;
-                    fs->rhs = upd ? upd->dst : -1;
-                    fs->sval = MirStrdup(n->incdec.expr->member.field);
-                    fs->ival = fidx >= 0 ? fidx : 0;
-                }
-                return cur;
-            }
-            b->fn->unsupported_nodes++;
-            MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
-            return c ? c->dst : -1;
-        }
-        case NASSIGN: {
-            if (n->assign.target && n->assign.target->type == NIDENT && n->assign.target->sval) {
-                MIRType lty;
-                int ptr = MIRFindLocal(b, n->assign.target->sval, &lty);
-                if (ptr >= 0) {
-                    MIRType vt = lty;
-                    int val = MIRLowerExpr(b, n->assign.value, &vt);
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (st) { st->lhs = ptr; st->rhs = val; }
-                    *out_ty = lty;
-                    return val;
-                }
-            } else if (n->assign.target && n->assign.target->type == NMEMBER) {
-                MIRType oty, vt;
-                int obj = MIRLowerExpr(b, n->assign.target->member.obj, &oty);
-                int val = MIRLowerExpr(b, n->assign.value, &vt);
-                const char *sname = oty.name ? oty.name :
-                    ((n->assign.target->member.obj && n->assign.target->member.obj->stype &&
-                      n->assign.target->member.obj->stype->name[0])
-                         ? n->assign.target->member.obj->stype->name : NULL);
-                int fidx = MIRFindFieldIndex(b->mod, sname, n->assign.target->member.field, NULL);
-                MIRInst *fs = MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (fs) {
-                    fs->lhs = obj;
-                    fs->rhs = val;
-                    fs->sval = MirStrdup(n->assign.target->member.field);
-                    fs->ival = fidx >= 0 ? fidx : 0;
-                }
-                *out_ty = vt;
-                return val;
-            } else if (n->assign.target && n->assign.target->type == NINDEX) {
-                MIRType vt;
-                int arr = MIRLowerExpr(b, n->assign.target->index.arr, NULL);
-                int idx = MIRLowerExpr(b, n->assign.target->index.idx, NULL);
-                int val = MIRLowerExpr(b, n->assign.value, &vt);
-                MIRInst *is = MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (is) { is->lhs = arr; is->rhs = idx; is->val = val; }
-                *out_ty = vt;
-                return val;
-            } else if (n->assign.target && n->assign.target->type == NUNOP &&
-                       n->assign.target->unop.op && strcmp(n->assign.target->unop.op, "*") == 0) {
-                MIRType vt;
-                int ptr = MIRLowerExpr(b, n->assign.target->unop.operand, NULL);
-                int val = MIRLowerExpr(b, n->assign.value, &vt);
-                MIRInst *ps = MIREmitRaw(b, MIR_PTR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (ps) { ps->lhs = ptr; ps->rhs = val; }
-                *out_ty = vt;
-                return val;
-            }
-            b->fn->unsupported_nodes++;
-            MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
-            return c ? c->dst : -1;
-        }
-        default: {
-            b->fn->unsupported_nodes++;
-            MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
-            return c ? c->dst : -1;
-        }
+    if (n->sval && MIRIsKnownFnName(b->mod, n->sval)) {
+      MIRType pty = MIRMkTy(MIR_TY_PTR);
+      *out_ty = pty;
+      MIRInst *cl = MIREmitRaw(b, MIR_CLOSURE, pty, n->line);
+      if (cl)
+        cl->sval = MirStrdup(n->sval);
+      return cl ? cl->dst : -1;
     }
+    b->fn->unsupported_nodes++;
+    MIRInst *c = MIREmitRaw(b, MIR_CONST_NULL, ty, n->line);
+    if (c)
+      c->sval = MirStrdup(n->sval);
+    return c ? c->dst : -1;
+  }
+  case NREF:
+  case NMUTREF: {
+    MIRType pty = MIRMkTy(MIR_TY_PTR);
+    *out_ty = pty;
+    Node *inner = n->refnode.expr;
+    if (inner && inner->type == NIDENT && inner->sval) {
+      MIRType lty;
+      int slot = MIRFindLocal(b, inner->sval, &lty);
+      if (slot >= 0) {
+        MIRInst *ao = MIREmitRaw(b, MIR_ADDR_OF, pty, n->line);
+        if (ao)
+          ao->lhs = slot;
+        return ao ? ao->dst : -1;
+      }
+    }
+    int iv = MIRLowerExpr(b, inner, NULL);
+    MIRInst *ao = MIREmitRaw(b, MIR_ADDR_OF, pty, n->line);
+    if (ao)
+      ao->lhs = iv;
+    return ao ? ao->dst : -1;
+  }
+  case NUNOP: {
+    MIRType oty;
+    int operand = MIRLowerExpr(b, n->unop.operand, &oty);
+    if (n->unop.op && strcmp(n->unop.op, "*") == 0) {
+      MIRType rty = (ty.kind != MIR_TY_PTR && ty.kind != MIR_TY_VOID)
+                        ? ty
+                        : MIRMkTy(MIR_TY_I64);
+      *out_ty = rty;
+      MIRInst *pl = MIREmitRaw(b, MIR_PTR_LOAD, rty, n->line);
+      if (pl)
+        pl->lhs = operand;
+      return pl ? pl->dst : -1;
+    }
+    MIROp op = MIR_NEG;
+    if (n->unop.op && strcmp(n->unop.op, "!") == 0) {
+      op = MIR_NOT;
+      oty.kind = MIR_TY_I1;
+    } else if (n->unop.op && strcmp(n->unop.op, "~") == 0) {
+      op = MIR_BITNOT;
+    }
+    *out_ty = oty;
+    MIRInst *i = MIREmitRaw(b, op, oty, n->line);
+    if (i)
+      i->lhs = operand;
+    return i ? i->dst : -1;
+  }
+  case NBINOP: {
+    MIRType lty, rty;
+    int lhs = MIRLowerExpr(b, n->binop.left, &lty);
+    int rhs = MIRLowerExpr(b, n->binop.right, &rty);
+    MIROp op = MapBinOp(n->binop.op);
+    MIRType res_ty = lty;
+    if (op >= MIR_EQ && op <= MIR_LOG_OR) {
+      res_ty.kind = MIR_TY_I1;
+    } else if (lty.kind == MIR_TY_F64 || rty.kind == MIR_TY_F64) {
+      res_ty.kind = MIR_TY_F64;
+    }
+    *out_ty = res_ty;
+    MIRInst *i = MIREmitRaw(b, op, res_ty, n->line);
+    if (i) {
+      i->lhs = lhs;
+      i->rhs = rhs;
+    }
+    return i ? i->dst : -1;
+  }
+  case NCALL: {
+    int *argv = NULL;
+    if (n->call.argc > 0) {
+      argv = (int *)malloc((size_t)n->call.argc * sizeof(int));
+      for (int a = 0; a < n->call.argc; a++) {
+        argv[a] = MIRLowerExpr(b, n->call.args[a], NULL);
+      }
+    }
+    if (n->call.callee && n->call.callee->type == NIDENT &&
+        n->call.callee->sval &&
+        MIRFindLocal(b, n->call.callee->sval, NULL) < 0) {
+      MIRInst *i = MIREmitRaw(b, MIR_CALL, ty, n->line);
+      if (i) {
+        i->sval = MirStrdup(n->call.callee->sval);
+        i->args = argv;
+        i->argc = n->call.argc;
+      } else {
+        free(argv);
+      }
+      return i ? i->dst : -1;
+    }
+    int fptr = MIRLowerExpr(b, n->call.callee, NULL);
+    MIRInst *ci = MIREmitRaw(b, MIR_CALL_INDIRECT, ty, n->line);
+    if (ci) {
+      ci->lhs = fptr;
+      ci->args = argv;
+      ci->argc = n->call.argc;
+    } else {
+      free(argv);
+    }
+    return ci ? ci->dst : -1;
+  }
+  case NSTRUCTINIT: {
+    const char *sname = n->structinit.typename ? n->structinit.typename : "";
+    const MIRStructDef *sd = MIRFindStruct(b->mod, sname);
+    int fc = sd ? (sd->field_count > 0 ? sd->field_count : 1)
+                : (n->structinit.fc > 0 ? n->structinit.fc : 1);
+    int *argv = (int *)calloc((size_t)fc, sizeof(int));
+    for (int f = 0; f < fc; f++)
+      argv[f] = -1;
+    if (sd && sd->field_count > 0) {
+      for (int i = 0; i < n->structinit.fc; i++) {
+        int val_v = MIRLowerExpr(b, n->structinit.fvals[i], NULL);
+        int fidx = i;
+        if (n->structinit.fnames && n->structinit.fnames[i]) {
+          for (int k = 0; k < sd->field_count; k++) {
+            if (sd->field_names[k] &&
+                strcmp(sd->field_names[k], n->structinit.fnames[i]) == 0) {
+              fidx = k;
+              break;
+            }
+          }
+        }
+        if (fidx >= 0 && fidx < fc)
+          argv[fidx] = val_v;
+      }
+      for (int f = 0; f < fc; f++) {
+        if (argv[f] < 0) {
+          MIRInst *z =
+              MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+          if (z)
+            z->ival = 0;
+          argv[f] = z ? z->dst : 0;
+        }
+      }
+    } else {
+      for (int i = 0; i < n->structinit.fc && i < fc; i++) {
+        argv[i] = MIRLowerExpr(b, n->structinit.fvals[i], NULL);
+      }
+    }
+    MIRType sty = MIRMkTy(MIR_TY_STRUCT);
+    sty.name = MirIntern(b->mod, sname);
+    *out_ty = sty;
+    MIRInst *si = MIREmitRaw(b, MIR_STRUCT_INIT, sty, n->line);
+    if (si) {
+      si->sval = MirStrdup(sname);
+      si->args = argv;
+      si->argc = fc;
+    } else {
+      free(argv);
+    }
+    return si ? si->dst : -1;
+  }
+  case NARRLIT:
+  case NTUPLE: {
+    int cnt = (n->type == NARRLIT) ? n->arrlit.count : n->tuple.count;
+    Node **elems = (n->type == NARRLIT) ? n->arrlit.elems : n->tuple.elems;
+    int *argv = NULL;
+    if (cnt > 0) {
+      argv = (int *)malloc((size_t)cnt * sizeof(int));
+      for (int k = 0; k < cnt; k++) {
+        argv[k] = MIRLowerExpr(b, elems[k], NULL);
+      }
+    }
+    MIRType aty = MIRMkTy(MIR_TY_ARRAY);
+    *out_ty = aty;
+    MIRInst *ai = MIREmitRaw(b, MIR_ARRAY_INIT, aty, n->line);
+    if (ai) {
+      ai->args = argv;
+      ai->argc = cnt;
+    } else {
+      free(argv);
+    }
+    return ai ? ai->dst : -1;
+  }
+  case NINDEX: {
+    MIRType aty;
+    int arr = MIRLowerExpr(b, n->index.arr, &aty);
+    int idx = MIRLowerExpr(b, n->index.idx, NULL);
+    MIRType ety = ty;
+    if (n->index.arr && n->index.arr->stype && n->index.arr->stype->inner) {
+      Node fake = {0};
+      fake.stype = n->index.arr->stype->inner;
+      ety = MIRTypeFromNode(b->mod, &fake, b->typer);
+    }
+    *out_ty = ety;
+    MIRInst *gep = MIREmitRaw(b, MIR_GEP_INDEX, ety, n->line);
+    if (gep) {
+      gep->lhs = arr;
+      gep->rhs = idx;
+    }
+    return gep ? gep->dst : -1;
+  }
+  case NMEMBER: {
+    MIRType oty;
+    int obj = MIRLowerExpr(b, n->member.obj, &oty);
+    MIRType fty = ty;
+    const char *sname = oty.name ? oty.name
+                                 : ((n->member.obj && n->member.obj->stype &&
+                                     n->member.obj->stype->name[0])
+                                        ? n->member.obj->stype->name
+                                        : NULL);
+    int fidx = MIRFindFieldIndex(b->mod, sname, n->member.field, &fty);
+    if (fidx >= 0 && fty.kind != MIR_TY_VOID) {
+      *out_ty = fty;
+    }
+    MIRInst *gep = MIREmitRaw(b, MIR_GEP_FIELD, *out_ty, n->line);
+    if (gep) {
+      gep->lhs = obj;
+      gep->sval = MirStrdup(n->member.field);
+      gep->ival = fidx >= 0 ? fidx : 0;
+    }
+    return gep ? gep->dst : -1;
+  }
+  case NFNDECL: {
+    char lname[64];
+    if (n->fn.name && n->fn.name[0]) {
+      snprintf(lname, sizeof(lname), "%s", n->fn.name);
+    } else {
+      snprintf(lname, sizeof(lname), "__mir_lambda_%d",
+               b->mod->lambda_counter++);
+    }
+    char **cap_names = NULL;
+    MIRType *cap_types = NULL;
+    int cap_cnt = 0, cap_cap = 0;
+    MIRCollectIdentsRec(n->fn.body, b, &cap_names, &cap_types, &cap_cnt,
+                        &cap_cap);
+    int *cap_vregs = NULL;
+    if (cap_cnt > 0) {
+      cap_vregs = (int *)malloc((size_t)cap_cnt * sizeof(int));
+      for (int c = 0; c < cap_cnt; c++) {
+        int slot = MIRFindLocal(b, cap_names[c], NULL);
+        MIRInst *ld = MIREmitRaw(b, MIR_LOAD, cap_types[c], n->line);
+        if (ld)
+          ld->lhs = slot;
+        cap_vregs[c] = ld ? ld->dst : -1;
+      }
+    }
+    MIRLowerFnWithCaptures(b->mod, n, b->typer, lname, cap_names, cap_types,
+                           cap_cnt);
+    free(cap_names);
+    free(cap_types);
+    MIRType pty = MIRMkTy(MIR_TY_PTR);
+    *out_ty = pty;
+    MIRInst *cl = MIREmitRaw(b, MIR_CLOSURE, pty, n->line);
+    if (cl) {
+      cl->sval = MirStrdup(lname);
+      cl->args = cap_vregs;
+      cl->argc = cap_cnt;
+    } else {
+      free(cap_vregs);
+    }
+    return cl ? cl->dst : -1;
+  }
+  case NSPAWN: {
+    int task_fn = MIRLowerExpr(b, n->spawnn.expr, NULL);
+    MIRType rty = MIRMkTy(MIR_TY_I64);
+    *out_ty = rty;
+    MIRInst *sp = MIREmitRaw(b, MIR_SPAWN, rty, n->line);
+    if (sp)
+      sp->lhs = task_fn;
+    return sp ? sp->dst : -1;
+  }
+  case NAWAIT: {
+    int task = MIRLowerExpr(b, n->awaitn.expr, NULL);
+    MIRType rty = (ty.kind != MIR_TY_VOID) ? ty : MIRMkTy(MIR_TY_I64);
+    *out_ty = rty;
+    MIRInst *aw = MIREmitRaw(b, MIR_AWAIT, rty, n->line);
+    if (aw)
+      aw->lhs = task;
+    return aw ? aw->dst : -1;
+  }
+  case NPERFORM: {
+    int *argv = NULL;
+    if (n->performn.argcount > 0) {
+      argv = (int *)malloc((size_t)n->performn.argcount * sizeof(int));
+      for (int a = 0; a < n->performn.argcount; a++) {
+        argv[a] = MIRLowerExpr(b, n->performn.args[a], NULL);
+      }
+    }
+    MIRType rty = (ty.kind != MIR_TY_VOID) ? ty : MIRMkTy(MIR_TY_I64);
+    *out_ty = rty;
+    char effop[128];
+    snprintf(effop, sizeof(effop), "%s.%s",
+             n->performn.effectname ? n->performn.effectname : "",
+             n->performn.opname ? n->performn.opname : "");
+    MIRInst *pf = MIREmitRaw(b, MIR_PERFORM, rty, n->line);
+    if (pf) {
+      pf->sval = MirStrdup(effop);
+      pf->args = argv;
+      pf->argc = n->performn.argcount;
+    } else {
+      free(argv);
+    }
+    return pf ? pf->dst : -1;
+  }
+  case NHANDLE: {
+    MIRInst *hinst = MIREmitRaw(b, MIR_HANDLE, MIRMkTy(MIR_TY_VOID), n->line);
+    if (hinst) hinst->ival = n->handlen.count;
+    int end_bb = MIRNewBlock(b->fn, "handle_end");
+    int res_v = n->handlen.body ? MIRLowerExpr(b, n->handlen.body, out_ty) : -1;
+    if (!b->fn->blocks[b->cur_bb].terminated) {
+      MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (br) br->target_bb = end_bb;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
+    }
+    for (int h = 0; h < n->handlen.count; h++) {
+      if (n->handlen.handlers && n->handlen.handlers[h]) {
+        int hbb = MIRNewBlock(b->fn, "handle_arm");
+        b->cur_bb = hbb;
+        MIRLowerStmt(b, n->handlen.handlers[h]);
+        if (!b->fn->blocks[b->cur_bb].terminated) {
+          MIRInst *hbr = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+          if (hbr) hbr->target_bb = end_bb;
+          b->fn->blocks[b->cur_bb].terminated = 1;
+          MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
+        }
+      }
+    }
+    b->cur_bb = end_bb;
+    return res_v;
+  }
+  case NRESUME: {
+    int rv = n->single.expr ? MIRLowerExpr(b, n->single.expr, out_ty) : -1;
+    MIRType rty = (rv >= 0 && out_ty->kind != MIR_TY_VOID) ? *out_ty : MIRMkTy(MIR_TY_I64);
+    *out_ty = rty;
+    MIRInst *ri = MIREmitRaw(b, MIR_RESUME, rty, n->line);
+    if (ri) ri->lhs = rv;
+    return ri ? ri->dst : -1;
+  }
+  case NTHROW: {
+    int ev = n->throwstmt.expr ? MIRLowerExpr(b, n->throwstmt.expr, NULL) : -1;
+    MIRInst *ti = MIREmitRaw(b, MIR_THROW, MIRMkTy(MIR_TY_VOID), n->line);
+    if (ti) ti->lhs = ev;
+    return -1;
+  }
+  case NTERNARY: {
+    int cval = MIRLowerExpr(b, n->ternary.cond, NULL);
+    int tbb = MIRNewBlock(b->fn, "tern_t");
+    int fbb = MIRNewBlock(b->fn, "tern_f");
+    int mbb = MIRNewBlock(b->fn, "tern_m");
+    int res_slot = MIRAddLocal(b, "__tern", ty, 0, n->line);
+    MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
+    if (cbr) {
+      cbr->cond = cval;
+      cbr->target_bb = tbb;
+      cbr->else_bb = fbb;
+    }
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
+    MIRBlockAddEdge(b->fn, b->cur_bb, fbb);
+
+    b->cur_bb = tbb;
+    int tv = MIRLowerExpr(b, n->ternary.tval, NULL);
+    MIRInst *st1 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+    if (st1) {
+      st1->lhs = res_slot;
+      st1->rhs = tv;
+    }
+    MIRInst *br1 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+    if (br1)
+      br1->target_bb = mbb;
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
+
+    b->cur_bb = fbb;
+    int fv = MIRLowerExpr(b, n->ternary.fval, NULL);
+    MIRInst *st2 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+    if (st2) {
+      st2->lhs = res_slot;
+      st2->rhs = fv;
+    }
+    MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+    if (br2)
+      br2->target_bb = mbb;
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    MIRBlockAddEdge(b->fn, b->cur_bb, mbb);
+
+    b->cur_bb = mbb;
+    MIRInst *ld = MIREmitRaw(b, MIR_LOAD, ty, n->line);
+    if (ld)
+      ld->lhs = res_slot;
+    return ld ? ld->dst : -1;
+  }
+  case NINC:
+  case NDEC: {
+    if (n->incdec.expr && n->incdec.expr->type == NIDENT &&
+        n->incdec.expr->sval) {
+      MIRType lty;
+      int ptr = MIRFindLocal(b, n->incdec.expr->sval, &lty);
+      if (ptr >= 0) {
+        *out_ty = lty;
+        MIRInst *ld = MIREmitRaw(b, MIR_LOAD, lty, n->line);
+        if (ld)
+          ld->lhs = ptr;
+        int cur = ld ? ld->dst : -1;
+        MIRInst *one =
+            MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+        if (one)
+          one->ival = 1;
+        int one_v = one ? one->dst : -1;
+        MIRInst *upd =
+            MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, lty, n->line);
+        if (upd) {
+          upd->lhs = cur;
+          upd->rhs = one_v;
+        }
+        int upd_v = upd ? upd->dst : -1;
+        MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+        if (st) {
+          st->lhs = ptr;
+          st->rhs = upd_v;
+        }
+        case NCAST: {
+            MIRType sty;
+            int val = MIRLowerExpr(b, n->cast.expr, &sty);
+            MIRType tty = n->cast.targettype ? MIRTypeFromName(b->mod, n->cast.targettype) : ty;
+            if (tty.kind == MIR_TY_VOID) tty = ty;
+            *out_ty = tty;
+            MIRInst *ci = MIREmitRaw(b, MIR_CAST, tty, n->line);
+            if (ci) ci->lhs = val;
+            return ci ? ci->dst : -1;
+        }
+        return cur;
+      }
+    }
+    if (n->incdec.expr && n->incdec.expr->type == NINDEX) {
+      MIRType aty;
+      int arr = MIRLowerExpr(b, n->incdec.expr->index.arr, &aty);
+      int idx = MIRLowerExpr(b, n->incdec.expr->index.idx, NULL);
+      MIRInst *cur_i = MIREmitRaw(b, MIR_GEP_INDEX, ty, n->line);
+      if (cur_i) {
+        cur_i->lhs = arr;
+        cur_i->rhs = idx;
+      }
+      int cur = cur_i ? cur_i->dst : -1;
+      MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+      if (one)
+        one->ival = 1;
+      MIRInst *upd =
+          MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, ty, n->line);
+      if (upd) {
+        upd->lhs = cur;
+        upd->rhs = one ? one->dst : -1;
+      }
+      MIRInst *st =
+          MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (st) {
+        st->lhs = arr;
+        st->rhs = idx;
+        st->val = upd ? upd->dst : -1;
+      }
+      return cur;
+    }
+    if (n->incdec.expr && n->incdec.expr->type == NMEMBER) {
+      MIRType oty;
+      int obj = MIRLowerExpr(b, n->incdec.expr->member.obj, &oty);
+      const char *sname = oty.name ? oty.name : NULL;
+      int fidx =
+          MIRFindFieldIndex(b->mod, sname, n->incdec.expr->member.field, NULL);
+      MIRInst *cur_i = MIREmitRaw(b, MIR_GEP_FIELD, ty, n->line);
+      if (cur_i) {
+        cur_i->lhs = obj;
+        cur_i->sval = MirStrdup(n->incdec.expr->member.field);
+        cur_i->ival = fidx >= 0 ? fidx : 0;
+      }
+      int cur = cur_i ? cur_i->dst : -1;
+      MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+      if (one)
+        one->ival = 1;
+      MIRInst *upd =
+          MIREmitRaw(b, (n->type == NINC) ? MIR_ADD : MIR_SUB, ty, n->line);
+      if (upd) {
+        upd->lhs = cur;
+        upd->rhs = one ? one->dst : -1;
+      }
+      MIRInst *fs =
+          MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (fs) {
+        fs->lhs = obj;
+        fs->rhs = upd ? upd->dst : -1;
+        fs->sval = MirStrdup(n->incdec.expr->member.field);
+        fs->ival = fidx >= 0 ? fidx : 0;
+      }
+      return cur;
+    }
+    b->fn->unsupported_nodes++;
+    MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
+    return c ? c->dst : -1;
+  }
+  case NASSIGN: {
+    if (n->assign.target && n->assign.target->type == NIDENT &&
+        n->assign.target->sval) {
+      MIRType lty;
+      int ptr = MIRFindLocal(b, n->assign.target->sval, &lty);
+      if (ptr >= 0) {
+        MIRType vt = lty;
+        int val = MIRLowerExpr(b, n->assign.value, &vt);
+        MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+        if (st) {
+          st->lhs = ptr;
+          st->rhs = val;
+        }
+        *out_ty = lty;
+        return val;
+      }
+    } else if (n->assign.target && n->assign.target->type == NMEMBER) {
+      MIRType oty, vt;
+      int obj = MIRLowerExpr(b, n->assign.target->member.obj, &oty);
+      int val = MIRLowerExpr(b, n->assign.value, &vt);
+      const char *sname = oty.name
+                              ? oty.name
+                              : ((n->assign.target->member.obj &&
+                                  n->assign.target->member.obj->stype &&
+                                  n->assign.target->member.obj->stype->name[0])
+                                     ? n->assign.target->member.obj->stype->name
+                                     : NULL);
+      int fidx = MIRFindFieldIndex(b->mod, sname,
+                                   n->assign.target->member.field, NULL);
+      MIRInst *fs =
+          MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (fs) {
+        fs->lhs = obj;
+        fs->rhs = val;
+        fs->sval = MirStrdup(n->assign.target->member.field);
+        fs->ival = fidx >= 0 ? fidx : 0;
+      }
+      *out_ty = vt;
+      return val;
+    } else if (n->assign.target && n->assign.target->type == NINDEX) {
+      MIRType vt;
+      int arr = MIRLowerExpr(b, n->assign.target->index.arr, NULL);
+      int idx = MIRLowerExpr(b, n->assign.target->index.idx, NULL);
+      int val = MIRLowerExpr(b, n->assign.value, &vt);
+      MIRInst *is =
+          MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (is) {
+        is->lhs = arr;
+        is->rhs = idx;
+        is->val = val;
+      }
+      *out_ty = vt;
+      return val;
+    } else if (n->assign.target && n->assign.target->type == NUNOP &&
+               n->assign.target->unop.op &&
+               strcmp(n->assign.target->unop.op, "*") == 0) {
+      MIRType vt;
+      int ptr = MIRLowerExpr(b, n->assign.target->unop.operand, NULL);
+      int val = MIRLowerExpr(b, n->assign.value, &vt);
+      MIRInst *ps = MIREmitRaw(b, MIR_PTR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (ps) {
+        ps->lhs = ptr;
+        ps->rhs = val;
+      }
+      *out_ty = vt;
+      return val;
+    }
+    b->fn->unsupported_nodes++;
+    MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
+    return c ? c->dst : -1;
+  }
+  default: {
+    b->fn->unsupported_nodes++;
+    MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
+    return c ? c->dst : -1;
+  }
+  }
 }
 
 static void MIRPushLoop(MIRBuilder *b, int brk, int cont) {
@@ -1050,115 +1318,146 @@ static void MIRPushLoop(MIRBuilder *b, int brk, int cont) {
 }
 
 static void MIREmitDefers(MIRBuilder *b, int bottom) {
-    for (int i = b->defer_count - 1; i >= bottom; i--) {
-        if (b->defers[i] && !b->fn->blocks[b->cur_bb].terminated) {
-            MIRLowerStmt(b, b->defers[i]);
-        }
+  for (int i = b->defer_count - 1; i >= bottom; i--) {
+    if (b->defers[i] && !b->fn->blocks[b->cur_bb].terminated) {
+      MIRLowerStmt(b, b->defers[i]);
     }
+  }
 }
 
 static void MIRLowerStmt(MIRBuilder *b, Node *n) {
-    if (!n || b->fn->blocks[b->cur_bb].terminated) return;
-    switch (n->type) {
-        case NBLOCK: {
-            int saved_defers = b->defer_count;
-            for (int i = 0; i < n->block.count; i++) {
-                MIRLowerStmt(b, n->block.stmts[i]);
-                if (b->fn->blocks[b->cur_bb].terminated) break;
-            }
-            if (!b->fn->blocks[b->cur_bb].terminated && b->defer_count > saved_defers) {
-                MIREmitDefers(b, saved_defers);
-            }
-            b->defer_count = saved_defers;
-            break;
+  if (!n || b->fn->blocks[b->cur_bb].terminated)
+    return;
+  switch (n->type) {
+  case NBLOCK: {
+    int saved_defers = b->defer_count;
+    for (int i = 0; i < n->block.count; i++) {
+      MIRLowerStmt(b, n->block.stmts[i]);
+      if (b->fn->blocks[b->cur_bb].terminated)
+        break;
+    }
+    if (!b->fn->blocks[b->cur_bb].terminated && b->defer_count > saved_defers) {
+      MIREmitDefers(b, saved_defers);
+    }
+    b->defer_count = saved_defers;
+    break;
+  }
+  case NVARDECL:
+  case NCONSTDECL: {
+    MIRType ty = n->decl.tname
+                     ? MIRTypeFromName(b->mod, n->decl.tname)
+                     : MIRTypeFromNode(b->mod, n->decl.init, b->typer);
+    if (ty.kind == MIR_TY_VOID)
+      ty.kind = MIR_TY_I64;
+    int ptr = MIRAddLocal(b, n->decl.name, ty, 0, n->line);
+    if (n->decl.init) {
+      int v = MIRLowerExpr(b, n->decl.init, NULL);
+      MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (st) {
+        st->lhs = ptr;
+        st->rhs = v;
+      }
+    }
+    break;
+  }
+  case NASSIGN: {
+    if (n->assign.target && n->assign.target->type == NIDENT) {
+      MIRType lty;
+      int ptr = MIRFindLocal(b, n->assign.target->sval, &lty);
+      int v = MIRLowerExpr(b, n->assign.value, NULL);
+      if (ptr >= 0) {
+        MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+        if (st) {
+          st->lhs = ptr;
+          st->rhs = v;
         }
-        case NVARDECL:
-        case NCONSTDECL: {
-            MIRType ty = n->decl.tname ? MIRTypeFromName(b->mod, n->decl.tname) : MIRTypeFromNode(b->mod, n->decl.init, b->typer);
-            if (ty.kind == MIR_TY_VOID) ty.kind = MIR_TY_I64;
-            int ptr = MIRAddLocal(b, n->decl.name, ty, 0, n->line);
-            if (n->decl.init) {
-                int v = MIRLowerExpr(b, n->decl.init, NULL);
-                MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (st) { st->lhs = ptr; st->rhs = v; }
-            }
-            break;
-        }
-        case NASSIGN: {
-            if (n->assign.target && n->assign.target->type == NIDENT) {
-                MIRType lty;
-                int ptr = MIRFindLocal(b, n->assign.target->sval, &lty);
-                int v = MIRLowerExpr(b, n->assign.value, NULL);
-                if (ptr >= 0) {
-                    MIRInst *st = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (st) { st->lhs = ptr; st->rhs = v; }
-                } else {
-                    b->fn->unsupported_nodes++;
-                }
-            } else if (n->assign.target && n->assign.target->type == NMEMBER) {
-                MIRType oty;
-                int obj = MIRLowerExpr(b, n->assign.target->member.obj, &oty);
-                int v = MIRLowerExpr(b, n->assign.value, NULL);
-                const char *sname = oty.name ? oty.name :
-                    ((n->assign.target->member.obj && n->assign.target->member.obj->stype &&
-                      n->assign.target->member.obj->stype->name[0])
-                         ? n->assign.target->member.obj->stype->name : NULL);
-                int fidx = MIRFindFieldIndex(b->mod, sname, n->assign.target->member.field, NULL);
-                MIRInst *fs = MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (fs) {
-                    fs->lhs = obj;
-                    fs->rhs = v;
-                    fs->sval = MirStrdup(n->assign.target->member.field);
-                    fs->ival = fidx >= 0 ? fidx : 0;
-                }
-            } else if (n->assign.target && n->assign.target->type == NINDEX) {
-                int arr = MIRLowerExpr(b, n->assign.target->index.arr, NULL);
-                int idx = MIRLowerExpr(b, n->assign.target->index.idx, NULL);
-                int v = MIRLowerExpr(b, n->assign.value, NULL);
-                MIRInst *is = MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (is) { is->lhs = arr; is->rhs = idx; is->val = v; }
-            } else if (n->assign.target && n->assign.target->type == NUNOP &&
-                       n->assign.target->unop.op && strcmp(n->assign.target->unop.op, "*") == 0) {
-                int ptr = MIRLowerExpr(b, n->assign.target->unop.operand, NULL);
-                int v = MIRLowerExpr(b, n->assign.value, NULL);
-                MIRInst *ps = MIREmitRaw(b, MIR_PTR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (ps) { ps->lhs = ptr; ps->rhs = v; }
-            } else {
-                b->fn->unsupported_nodes++;
-                MIRLowerExpr(b, n->assign.value, NULL);
-            }
-            break;
-        }
-        case NINC:
-        case NDEC:
-            MIRLowerExpr(b, n, NULL);
-            break;
-        case NEXPRSTMT:
-            MIRLowerExpr(b, n->single.expr, NULL);
-            break;
-        case NRETURN: {
-            MIRType rty = MIRMkTy(MIR_TY_VOID);
-            int val = n->single.expr ? MIRLowerExpr(b, n->single.expr, &rty) : -1;
-            if (b->fn->ret_ty.kind == MIR_TY_VOID && val >= 0 && rty.kind != MIR_TY_VOID) {
-                b->fn->ret_ty = rty;
-            }
-            MIREmitDefers(b, 0);
-            MIRInst *r = MIREmitRaw(b, MIR_RET, MIRMkTy(MIR_TY_VOID), n->line);
-            if (r) r->lhs = val;
-            b->fn->blocks[b->cur_bb].terminated = 1;
-            break;
-        }
-        case NIF: {
-            int cval = MIRLowerExpr(b, n->ifn.cond, NULL);
-            int tbb = MIRNewBlock(b->fn, "if_then");
-            int fbb = n->ifn.els ? MIRNewBlock(b->fn, "if_else") : -1;
-            int mbb = MIRNewBlock(b->fn, "if_end");
-            int else_target = (fbb >= 0) ? fbb : mbb;
-            MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
-            if (cbr) { cbr->cond = cval; cbr->target_bb = tbb; cbr->else_bb = else_target; }
-            b->fn->blocks[b->cur_bb].terminated = 1;
-            MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
-            MIRBlockAddEdge(b->fn, b->cur_bb, else_target);
+      } else {
+        b->fn->unsupported_nodes++;
+      }
+    } else if (n->assign.target && n->assign.target->type == NMEMBER) {
+      MIRType oty;
+      int obj = MIRLowerExpr(b, n->assign.target->member.obj, &oty);
+      int v = MIRLowerExpr(b, n->assign.value, NULL);
+      const char *sname = oty.name
+                              ? oty.name
+                              : ((n->assign.target->member.obj &&
+                                  n->assign.target->member.obj->stype &&
+                                  n->assign.target->member.obj->stype->name[0])
+                                     ? n->assign.target->member.obj->stype->name
+                                     : NULL);
+      int fidx = MIRFindFieldIndex(b->mod, sname,
+                                   n->assign.target->member.field, NULL);
+      MIRInst *fs =
+          MIREmitRaw(b, MIR_FIELD_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (fs) {
+        fs->lhs = obj;
+        fs->rhs = v;
+        fs->sval = MirStrdup(n->assign.target->member.field);
+        fs->ival = fidx >= 0 ? fidx : 0;
+      }
+    } else if (n->assign.target && n->assign.target->type == NINDEX) {
+      int arr = MIRLowerExpr(b, n->assign.target->index.arr, NULL);
+      int idx = MIRLowerExpr(b, n->assign.target->index.idx, NULL);
+      int v = MIRLowerExpr(b, n->assign.value, NULL);
+      MIRInst *is =
+          MIREmitRaw(b, MIR_INDEX_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (is) {
+        is->lhs = arr;
+        is->rhs = idx;
+        is->val = v;
+      }
+    } else if (n->assign.target && n->assign.target->type == NUNOP &&
+               n->assign.target->unop.op &&
+               strcmp(n->assign.target->unop.op, "*") == 0) {
+      int ptr = MIRLowerExpr(b, n->assign.target->unop.operand, NULL);
+      int v = MIRLowerExpr(b, n->assign.value, NULL);
+      MIRInst *ps = MIREmitRaw(b, MIR_PTR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (ps) {
+        ps->lhs = ptr;
+        ps->rhs = v;
+      }
+    } else {
+      b->fn->unsupported_nodes++;
+      MIRLowerExpr(b, n->assign.value, NULL);
+    }
+    break;
+  }
+  case NINC:
+  case NDEC:
+    MIRLowerExpr(b, n, NULL);
+    break;
+  case NEXPRSTMT:
+    MIRLowerExpr(b, n->single.expr, NULL);
+    break;
+  case NRETURN: {
+    MIRType rty = MIRMkTy(MIR_TY_VOID);
+    int val = n->single.expr ? MIRLowerExpr(b, n->single.expr, &rty) : -1;
+    if (b->fn->ret_ty.kind == MIR_TY_VOID && val >= 0 &&
+        rty.kind != MIR_TY_VOID) {
+      b->fn->ret_ty = rty;
+    }
+    MIREmitDefers(b, 0);
+    MIRInst *r = MIREmitRaw(b, MIR_RET, MIRMkTy(MIR_TY_VOID), n->line);
+    if (r)
+      r->lhs = val;
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    break;
+  }
+  case NIF: {
+    int cval = MIRLowerExpr(b, n->ifn.cond, NULL);
+    int tbb = MIRNewBlock(b->fn, "if_then");
+    int fbb = n->ifn.els ? MIRNewBlock(b->fn, "if_else") : -1;
+    int mbb = MIRNewBlock(b->fn, "if_end");
+    int else_target = (fbb >= 0) ? fbb : mbb;
+    MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
+    if (cbr) {
+      cbr->cond = cval;
+      cbr->target_bb = tbb;
+      cbr->else_bb = else_target;
+    }
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    MIRBlockAddEdge(b->fn, b->cur_bb, tbb);
+    MIRBlockAddEdge(b->fn, b->cur_bb, else_target);
 
     b->cur_bb = tbb;
     MIRLowerStmt(b, n->ifn.then);
@@ -1252,143 +1551,177 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
       MIRBlockAddEdge(b->fn, hbb, bbb);
     }
 
-            MIRPushLoop(b, ebb, pbb);
-            b->cur_bb = bbb;
-            MIRLowerStmt(b, n->forn.body);
-            if (!b->fn->blocks[b->cur_bb].terminated) {
-                MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (br2) br2->target_bb = pbb;
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, b->cur_bb, pbb);
-            }
-            b->cur_bb = pbb;
-            if (n->forn.post) MIRLowerExpr(b, n->forn.post, NULL);
-            MIRInst *br3 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-            if (br3) br3->target_bb = hbb;
-            b->fn->blocks[b->cur_bb].terminated = 1;
-            MIRBlockAddEdge(b->fn, pbb, hbb);
-            b->loop_depth--;
-            b->cur_bb = ebb;
-            break;
+    MIRPushLoop(b, ebb, pbb);
+    b->cur_bb = bbb;
+    MIRLowerStmt(b, n->forn.body);
+    if (!b->fn->blocks[b->cur_bb].terminated) {
+      MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (br2)
+        br2->target_bb = pbb;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, pbb);
+    }
+    b->cur_bb = pbb;
+    if (n->forn.post)
+      MIRLowerExpr(b, n->forn.post, NULL);
+    MIRInst *br3 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+    if (br3)
+      br3->target_bb = hbb;
+    b->fn->blocks[b->cur_bb].terminated = 1;
+    MIRBlockAddEdge(b->fn, pbb, hbb);
+    b->loop_depth--;
+    b->cur_bb = ebb;
+    break;
+  }
+  case NBREAK:
+    if (b->loop_depth > 0) {
+      int target = b->loops[b->loop_depth - 1].break_bb;
+      MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (br)
+        br->target_bb = target;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, target);
+    }
+    break;
+  case NCONTINUE:
+    if (b->loop_depth > 0) {
+      int target = b->loops[b->loop_depth - 1].continue_bb;
+      MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (br)
+        br->target_bb = target;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, target);
+    }
+    break;
+  case NDEFER:
+  case NERRDEFER:
+    if (b->defer_count < 64 && n->single.expr) {
+      b->defers[b->defer_count++] = n->single.expr;
+    }
+    break;
+  case NUNSAFE:
+    if (n->single.expr)
+      MIRLowerStmt(b, n->single.expr);
+    break;
+  case NPRINT: {
+    int pv = n->single.expr ? MIRLowerExpr(b, n->single.expr, NULL) : -1;
+    MIRInst *pi = MIREmitRaw(b, MIR_PRINT, MIRMkTy(MIR_TY_VOID), n->line);
+    if (pi)
+      pi->lhs = pv;
+    break;
+  }
+  case NTHROW: {
+    int ev = n->throwstmt.expr ? MIRLowerExpr(b, n->throwstmt.expr, NULL) : -1;
+    MIRInst *ti = MIREmitRaw(b, MIR_THROW, MIRMkTy(MIR_TY_VOID), n->line);
+    if (ti)
+      ti->lhs = ev;
+    break;
+  }
+  case NRESUME: {
+    int rv = n->single.expr ? MIRLowerExpr(b, n->single.expr, NULL) : -1;
+    MIRInst *ri = MIREmitRaw(b, MIR_RESUME, MIRMkTy(MIR_TY_VOID), n->line);
+    if (ri)
+      ri->lhs = rv;
+    break;
+  }
+  case NMATCH: {
+    int scr = MIRLowerExpr(b, n->match.expr, NULL);
+    int end_bb = MIRNewBlock(b->fn, "match_end");
+    int next_chk_bb = -1;
+    for (int i = 0; i < n->match.count; i++) {
+      Node *pat = n->match.patterns ? n->match.patterns[i] : NULL;
+      int is_wild = (!pat || (pat->type == NIDENT && pat->sval &&
+                              strcmp(pat->sval, "_") == 0));
+      int arm_bb = MIRNewBlock(b->fn, "match_arm");
+      int fall_bb =
+          (i + 1 < n->match.count) ? MIRNewBlock(b->fn, "match_next") : end_bb;
+      if (is_wild && (!n->match.guards || !n->match.guards[i])) {
+        MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+        if (br)
+          br->target_bb = arm_bb;
+        b->fn->blocks[b->cur_bb].terminated = 1;
+        MIRBlockAddEdge(b->fn, b->cur_bb, arm_bb);
+      } else {
+        int pval = MIRLowerExpr(b, pat, NULL);
+        MIRInst *cmp = MIREmitRaw(b, MIR_EQ, MIRMkTy(MIR_TY_I1), n->line);
+        if (cmp) {
+          cmp->lhs = scr;
+          cmp->rhs = pval;
         }
-        case NBREAK:
-            if (b->loop_depth > 0) {
-                int target = b->loops[b->loop_depth - 1].break_bb;
-                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (br) br->target_bb = target;
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, b->cur_bb, target);
-            }
-            break;
-        case NCONTINUE:
-            if (b->loop_depth > 0) {
-                int target = b->loops[b->loop_depth - 1].continue_bb;
-                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (br) br->target_bb = target;
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, b->cur_bb, target);
-            }
-            break;
-        case NDEFER:
-        case NERRDEFER:
-            if (b->defer_count < 64 && n->single.expr) {
-                b->defers[b->defer_count++] = n->single.expr;
-            }
-            break;
-        case NUNSAFE:
-            if (n->single.expr) MIRLowerStmt(b, n->single.expr);
-            break;
-        case NPRINT: {
-            int pv = n->single.expr ? MIRLowerExpr(b, n->single.expr, NULL) : -1;
-            MIRInst *pi = MIREmitRaw(b, MIR_PRINT, MIRMkTy(MIR_TY_VOID), n->line);
-            if (pi) pi->lhs = pv;
-            break;
+        MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
+        if (cbr) {
+          cbr->cond = cmp ? cmp->dst : -1;
+          cbr->target_bb = arm_bb;
+          cbr->else_bb = fall_bb;
         }
-        case NTHROW: {
-            int ev = n->throwstmt.expr ? MIRLowerExpr(b, n->throwstmt.expr, NULL) : -1;
-            MIRInst *ti = MIREmitRaw(b, MIR_THROW, MIRMkTy(MIR_TY_VOID), n->line);
-            if (ti) ti->lhs = ev;
-            break;
-        }
-        case NRESUME: {
-            int rv = n->single.expr ? MIRLowerExpr(b, n->single.expr, NULL) : -1;
-            MIRInst *ri = MIREmitRaw(b, MIR_RESUME, MIRMkTy(MIR_TY_VOID), n->line);
-            if (ri) ri->lhs = rv;
-            break;
-        }
-        case NMATCH: {
-            int scr = MIRLowerExpr(b, n->match.expr, NULL);
-            int end_bb = MIRNewBlock(b->fn, "match_end");
-            int next_chk_bb = -1;
-            for (int i = 0; i < n->match.count; i++) {
-                Node *pat = n->match.patterns ? n->match.patterns[i] : NULL;
-                int is_wild = (!pat || (pat->type == NIDENT && pat->sval && strcmp(pat->sval, "_") == 0));
-                int arm_bb = MIRNewBlock(b->fn, "match_arm");
-                int fall_bb = (i + 1 < n->match.count) ? MIRNewBlock(b->fn, "match_next") : end_bb;
-                if (is_wild && (!n->match.guards || !n->match.guards[i])) {
-                    MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (br) br->target_bb = arm_bb;
-                    b->fn->blocks[b->cur_bb].terminated = 1;
-                    MIRBlockAddEdge(b->fn, b->cur_bb, arm_bb);
-                } else {
-                    int pval = MIRLowerExpr(b, pat, NULL);
-                    MIRInst *cmp = MIREmitRaw(b, MIR_EQ, MIRMkTy(MIR_TY_I1), n->line);
-                    if (cmp) { cmp->lhs = scr; cmp->rhs = pval; }
-                    MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (cbr) { cbr->cond = cmp ? cmp->dst : -1; cbr->target_bb = arm_bb; cbr->else_bb = fall_bb; }
-                    b->fn->blocks[b->cur_bb].terminated = 1;
-                    MIRBlockAddEdge(b->fn, b->cur_bb, arm_bb);
-                    MIRBlockAddEdge(b->fn, b->cur_bb, fall_bb);
-                }
-                b->cur_bb = arm_bb;
-                if (n->match.bodies && n->match.bodies[i]) {
-                    MIRLowerStmt(b, n->match.bodies[i]);
-                }
-                if (!b->fn->blocks[b->cur_bb].terminated) {
-                    MIRInst *ebr = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                    if (ebr) ebr->target_bb = end_bb;
-                    b->fn->blocks[b->cur_bb].terminated = 1;
-                    MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
-                }
-                next_chk_bb = fall_bb;
-                b->cur_bb = next_chk_bb;
-                if (is_wild) break;
-            }
-            if (!b->fn->blocks[b->cur_bb].terminated && b->cur_bb != end_bb) {
-                MIRInst *ebr = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (ebr) ebr->target_bb = end_bb;
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
-            }
-            b->cur_bb = end_bb;
-            break;
-        }
-        case NFORIN: {
-            if (n->forin.iter && n->forin.iter->type == NRANGE && n->forin.var) {
-                int sv = MIRLowerExpr(b, n->forin.iter->range.start, NULL);
-                int ev = MIRLowerExpr(b, n->forin.iter->range.end, NULL);
-                int ivar = MIRAddLocal(b, n->forin.var, MIRMkTy(MIR_TY_I64), 0, n->line);
-                MIRInst *st0 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
-                if (st0) { st0->lhs = ivar; st0->rhs = sv; }
-                int hbb = MIRNewBlock(b->fn, "forin_hdr");
-                int bbb = MIRNewBlock(b->fn, "forin_body");
-                int pbb = MIRNewBlock(b->fn, "forin_post");
-                int ebb = MIRNewBlock(b->fn, "forin_exit");
-                MIRInst *br0 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (br0) br0->target_bb = hbb;
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
+        b->fn->blocks[b->cur_bb].terminated = 1;
+        MIRBlockAddEdge(b->fn, b->cur_bb, arm_bb);
+        MIRBlockAddEdge(b->fn, b->cur_bb, fall_bb);
+      }
+      b->cur_bb = arm_bb;
+      if (n->match.bodies && n->match.bodies[i]) {
+        MIRLowerStmt(b, n->match.bodies[i]);
+      }
+      if (!b->fn->blocks[b->cur_bb].terminated) {
+        MIRInst *ebr = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+        if (ebr)
+          ebr->target_bb = end_bb;
+        b->fn->blocks[b->cur_bb].terminated = 1;
+        MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
+      }
+      next_chk_bb = fall_bb;
+      b->cur_bb = next_chk_bb;
+      if (is_wild)
+        break;
+    }
+    if (!b->fn->blocks[b->cur_bb].terminated && b->cur_bb != end_bb) {
+      MIRInst *ebr = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (ebr)
+        ebr->target_bb = end_bb;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, end_bb);
+    }
+    b->cur_bb = end_bb;
+    break;
+  }
+  case NFORIN: {
+    if (n->forin.iter && n->forin.iter->type == NRANGE && n->forin.var) {
+      int sv = MIRLowerExpr(b, n->forin.iter->range.start, NULL);
+      int ev = MIRLowerExpr(b, n->forin.iter->range.end, NULL);
+      int ivar = MIRAddLocal(b, n->forin.var, MIRMkTy(MIR_TY_I64), 0, n->line);
+      MIRInst *st0 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+      if (st0) {
+        st0->lhs = ivar;
+        st0->rhs = sv;
+      }
+      int hbb = MIRNewBlock(b->fn, "forin_hdr");
+      int bbb = MIRNewBlock(b->fn, "forin_body");
+      int pbb = MIRNewBlock(b->fn, "forin_post");
+      int ebb = MIRNewBlock(b->fn, "forin_exit");
+      MIRInst *br0 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (br0)
+        br0->target_bb = hbb;
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
 
-                b->cur_bb = hbb;
-                MIRInst *ld = MIREmitRaw(b, MIR_LOAD, MIRMkTy(MIR_TY_I64), n->line);
-                if (ld) ld->lhs = ivar;
-                MIRInst *cmp = MIREmitRaw(b, MIR_LT, MIRMkTy(MIR_TY_I1), n->line);
-                if (cmp) { cmp->lhs = ld ? ld->dst : -1; cmp->rhs = ev; }
-                MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
-                if (cbr) { cbr->cond = cmp ? cmp->dst : -1; cbr->target_bb = bbb; cbr->else_bb = ebb; }
-                b->fn->blocks[b->cur_bb].terminated = 1;
-                MIRBlockAddEdge(b->fn, hbb, bbb);
-                MIRBlockAddEdge(b->fn, hbb, ebb);
+      b->cur_bb = hbb;
+      MIRInst *ld = MIREmitRaw(b, MIR_LOAD, MIRMkTy(MIR_TY_I64), n->line);
+      if (ld)
+        ld->lhs = ivar;
+      MIRInst *cmp = MIREmitRaw(b, MIR_LT, MIRMkTy(MIR_TY_I1), n->line);
+      if (cmp) {
+        cmp->lhs = ld ? ld->dst : -1;
+        cmp->rhs = ev;
+      }
+      MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
+      if (cbr) {
+        cbr->cond = cmp ? cmp->dst : -1;
+        cbr->target_bb = bbb;
+        cbr->else_bb = ebb;
+      }
+      b->fn->blocks[b->cur_bb].terminated = 1;
+      MIRBlockAddEdge(b->fn, hbb, bbb);
+      MIRBlockAddEdge(b->fn, hbb, ebb);
 
                 MIRPushLoop(b, ebb, pbb);
                 b->cur_bb = bbb;
@@ -1414,14 +1747,119 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
                 MIRBlockAddEdge(b->fn, pbb, hbb);
                 b->loop_depth--;
                 b->cur_bb = ebb;
+            } else if (n->forin.iter && n->forin.var) {
+                MIRType aty;
+                int arrv = MIRLowerExpr(b, n->forin.iter, &aty);
+                int *largs = (int *)malloc(sizeof(int));
+                if (largs) largs[0] = arrv;
+                MIRInst *lcall = MIREmitRaw(b, MIR_CALL, MIRMkTy(MIR_TY_I64), n->line);
+                if (lcall) {
+                    lcall->sval = MirStrdup("len");
+                    lcall->args = largs;
+                    lcall->argc = 1;
+                } else {
+                    free(largs);
+                }
+                int len_v = lcall ? lcall->dst : -1;
+                int idx_slot = MIRAddLocal(b, "__forin_idx", MIRMkTy(MIR_TY_I64), 0, n->line);
+                int evar = MIRAddLocal(b, n->forin.var, MIRMkTy(MIR_TY_I64), 0, n->line);
+                MIRInst *z = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+                if (z) z->ival = 0;
+                MIRInst *st0 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+                if (st0) { st0->lhs = idx_slot; st0->rhs = z ? z->dst : -1; }
+                int hbb = MIRNewBlock(b->fn, "forin_hdr");
+                int bbb = MIRNewBlock(b->fn, "forin_body");
+                int pbb = MIRNewBlock(b->fn, "forin_post");
+                int ebb = MIRNewBlock(b->fn, "forin_exit");
+                MIRInst *br0 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+                if (br0) br0->target_bb = hbb;
+                b->fn->blocks[b->cur_bb].terminated = 1;
+                MIRBlockAddEdge(b->fn, b->cur_bb, hbb);
+
+                b->cur_bb = hbb;
+                MIRInst *ld = MIREmitRaw(b, MIR_LOAD, MIRMkTy(MIR_TY_I64), n->line);
+                if (ld) ld->lhs = idx_slot;
+                MIRInst *cmp = MIREmitRaw(b, MIR_LT, MIRMkTy(MIR_TY_I1), n->line);
+                if (cmp) { cmp->lhs = ld ? ld->dst : -1; cmp->rhs = len_v; }
+                MIRInst *cbr = MIREmitRaw(b, MIR_CONDBR, MIRMkTy(MIR_TY_VOID), n->line);
+                if (cbr) { cbr->cond = cmp ? cmp->dst : -1; cbr->target_bb = bbb; cbr->else_bb = ebb; }
+                b->fn->blocks[b->cur_bb].terminated = 1;
+                MIRBlockAddEdge(b->fn, hbb, bbb);
+                MIRBlockAddEdge(b->fn, hbb, ebb);
+
+                MIRPushLoop(b, ebb, pbb);
+                b->cur_bb = bbb;
+                MIRInst *ild = MIREmitRaw(b, MIR_LOAD, MIRMkTy(MIR_TY_I64), n->line);
+                if (ild) ild->lhs = idx_slot;
+                MIRInst *gep = MIREmitRaw(b, MIR_GEP_INDEX, MIRMkTy(MIR_TY_I64), n->line);
+                if (gep) { gep->lhs = arrv; gep->rhs = ild ? ild->dst : -1; }
+                MIRInst *est = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+                if (est) { est->lhs = evar; est->rhs = gep ? gep->dst : -1; }
+                MIRLowerStmt(b, n->forin.body);
+                if (!b->fn->blocks[b->cur_bb].terminated) {
+                    MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+                    if (br2) br2->target_bb = pbb;
+                    b->fn->blocks[b->cur_bb].terminated = 1;
+                    MIRBlockAddEdge(b->fn, b->cur_bb, pbb);
+                }
+                b->cur_bb = pbb;
+                MIRInst *ld2 = MIREmitRaw(b, MIR_LOAD, MIRMkTy(MIR_TY_I64), n->line);
+                if (ld2) ld2->lhs = idx_slot;
+                MIRInst *one = MIREmitRaw(b, MIR_CONST_INT, MIRMkTy(MIR_TY_I64), n->line);
+                if (one) one->ival = 1;
+                MIRInst *inc = MIREmitRaw(b, MIR_ADD, MIRMkTy(MIR_TY_I64), n->line);
+                if (inc) { inc->lhs = ld2 ? ld2->dst : -1; inc->rhs = one ? one->dst : -1; }
+                MIRInst *st1 = MIREmitRaw(b, MIR_STORE, MIRMkTy(MIR_TY_VOID), n->line);
+                if (st1) { st1->lhs = idx_slot; st1->rhs = inc ? inc->dst : -1; }
+                MIRInst *br3 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+                if (br3) br3->target_bb = hbb;
+                b->fn->blocks[b->cur_bb].terminated = 1;
+                MIRBlockAddEdge(b->fn, pbb, hbb);
+                b->loop_depth--;
+                b->cur_bb = ebb;
             } else {
                 b->fn->unsupported_nodes++;
             }
             break;
         }
-        case NASM:
-        case NTRYCATCH:
+        case NREGION:
+            if (n->region.body) MIRLowerStmt(b, n->region.body);
+            break;
+        case NNURSERY:
+            if (n->nursery.body) MIRLowerStmt(b, n->nursery.body);
+            break;
+        case NATOMIC:
+            if (n->atomicn.body) MIRLowerStmt(b, n->atomicn.body);
+            break;
+        case NTRYCATCH: {
+            int catch_bb = MIRNewBlock(b->fn, "try_catch");
+            int fin_bb = MIRNewBlock(b->fn, "try_end");
+            if (n->trycatch.tryblock) MIRLowerStmt(b, n->trycatch.tryblock);
+            if (!b->fn->blocks[b->cur_bb].terminated) {
+                MIRInst *br = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+                if (br) br->target_bb = fin_bb;
+                b->fn->blocks[b->cur_bb].terminated = 1;
+                MIRBlockAddEdge(b->fn, b->cur_bb, fin_bb);
+            }
+            b->cur_bb = catch_bb;
+            if (n->trycatch.errvar) {
+                MIRAddLocal(b, n->trycatch.errvar, MIRMkTy(MIR_TY_STR), 0, n->line);
+            }
+            if (n->trycatch.catchblock) MIRLowerStmt(b, n->trycatch.catchblock);
+            if (!b->fn->blocks[b->cur_bb].terminated) {
+                MIRInst *br2 = MIREmitRaw(b, MIR_BR, MIRMkTy(MIR_TY_VOID), n->line);
+                if (br2) br2->target_bb = fin_bb;
+                b->fn->blocks[b->cur_bb].terminated = 1;
+                MIRBlockAddEdge(b->fn, b->cur_bb, fin_bb);
+            }
+            b->cur_bb = fin_bb;
+            if (n->trycatch.finallyblock) MIRLowerStmt(b, n->trycatch.finallyblock);
+            break;
+        }
         case NHANDLE:
+            MIRLowerExpr(b, n, NULL);
+            break;
+        case NASM:
             b->fn->unsupported_nodes++;
             break;
         default: {
@@ -1440,32 +1878,38 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
 
 static MIRFunc *MIRLowerFnWithCaptures(MIRModule *m, Node *fn_node, void *typer,
                                        const char *override_name,
-                                       char **cap_names, MIRType *cap_types, int cap_count) {
-    if (!fn_node || (fn_node->type != NFNDECL && fn_node->type != NGPUFN)) return NULL;
-    if (m->func_count >= m->func_cap) {
-        int nc = m->func_cap ? m->func_cap * 2 : 16;
-        MIRFunc *nf = (MIRFunc *)realloc(m->funcs, (size_t)nc * sizeof(MIRFunc));
-        if (!nf) return NULL;
-        memset(nf + m->func_cap, 0, (size_t)(nc - m->func_cap) * sizeof(MIRFunc));
-        m->funcs = nf;
-        m->func_cap = nc;
-    }
-    MIRFunc *fn = &m->funcs[m->func_count++];
-    memset(fn, 0, sizeof(*fn));
-    const char *fname = override_name ? override_name : (fn_node->fn.name ? fn_node->fn.name : "anon");
-    fn->name = MirStrdup(fname);
-    fn->ret_ty = MIRTypeFromName(m, fn_node->fn.ret);
-    if (!fn_node->fn.ret && fn_node->stype && fn_node->stype->kind == STYPE_FN && fn_node->stype->ret) {
-        Node fake = {0};
-        fake.stype = fn_node->stype->ret;
-        fn->ret_ty = MIRTypeFromNode(m, &fake, typer);
-    }
-    fn->param_count = cap_count + fn_node->fn.pc;
-    fn->is_simd = fn_node->fn.is_simd;
-    fn->is_gpu = (fn_node->type == NGPUFN);
-    fn->is_variadic = fn_node->fn.isvariadic;
-    fn->is_async = fn_node->fn.isasync;
-    fn->is_closure = (override_name != NULL);
+                                       char **cap_names, MIRType *cap_types,
+                                       int cap_count) {
+  if (!fn_node || (fn_node->type != NFNDECL && fn_node->type != NGPUFN))
+    return NULL;
+  if (m->func_count >= m->func_cap) {
+    int nc = m->func_cap ? m->func_cap * 2 : 16;
+    MIRFunc *nf = (MIRFunc *)realloc(m->funcs, (size_t)nc * sizeof(MIRFunc));
+    if (!nf)
+      return NULL;
+    memset(nf + m->func_cap, 0, (size_t)(nc - m->func_cap) * sizeof(MIRFunc));
+    m->funcs = nf;
+    m->func_cap = nc;
+  }
+  MIRFunc *fn = &m->funcs[m->func_count++];
+  memset(fn, 0, sizeof(*fn));
+  const char *fname = override_name
+                          ? override_name
+                          : (fn_node->fn.name ? fn_node->fn.name : "anon");
+  fn->name = MirStrdup(fname);
+  fn->ret_ty = MIRTypeFromName(m, fn_node->fn.ret);
+  if (!fn_node->fn.ret && fn_node->stype && fn_node->stype->kind == STYPE_FN &&
+      fn_node->stype->ret) {
+    Node fake = {0};
+    fake.stype = fn_node->stype->ret;
+    fn->ret_ty = MIRTypeFromNode(m, &fake, typer);
+  }
+  fn->param_count = cap_count + fn_node->fn.pc;
+  fn->is_simd = fn_node->fn.is_simd;
+  fn->is_gpu = (fn_node->type == NGPUFN);
+  fn->is_variadic = fn_node->fn.isvariadic;
+  fn->is_async = fn_node->fn.isasync;
+  fn->is_closure = (override_name != NULL);
 
   MIRBuilder b;
   memset(&b, 0, sizeof(b));
@@ -1474,9 +1918,9 @@ static MIRFunc *MIRLowerFnWithCaptures(MIRModule *m, Node *fn_node, void *typer,
   b.typer = typer;
   b.cur_bb = MIRNewBlock(fn, "entry");
 
-    for (int c = 0; c < cap_count; c++) {
-        MIRAddLocal(&b, cap_names[c], cap_types[c], 1, fn_node->line);
-    }
+  for (int c = 0; c < cap_count; c++) {
+    MIRAddLocal(&b, cap_names[c], cap_types[c], 1, fn_node->line);
+  }
   for (int i = 0; i < fn_node->fn.pc; i++) {
     MIRType pty = (fn_node->fn.ptypes && fn_node->fn.ptypes[i])
                       ? MIRTypeFromName(m, fn_node->fn.ptypes[i])
@@ -1486,76 +1930,88 @@ static MIRFunc *MIRLowerFnWithCaptures(MIRModule *m, Node *fn_node, void *typer,
     MIRAddLocal(&b, fn_node->fn.pnames[i], pty, 1, fn_node->line);
   }
 
-    MIRLowerStmt(&b, fn_node->fn.body);
-    if (!fn->blocks[b.cur_bb].terminated) {
-        MIREmitDefers(&b, 0);
-        MIRInst *ret = MIREmitRaw(&b, MIR_RET, MIRMkTy(MIR_TY_VOID), fn_node->line);
-        if (ret) ret->lhs = -1;
-        fn->blocks[b.cur_bb].terminated = 1;
-    }
-    free(b.loops);
-    return fn;
+  MIRLowerStmt(&b, fn_node->fn.body);
+  if (!fn->blocks[b.cur_bb].terminated) {
+    MIREmitDefers(&b, 0);
+    MIRInst *ret = MIREmitRaw(&b, MIR_RET, MIRMkTy(MIR_TY_VOID), fn_node->line);
+    if (ret)
+      ret->lhs = -1;
+    fn->blocks[b.cur_bb].terminated = 1;
+  }
+  free(b.loops);
+  return fn;
 }
 
 static void MIRLowerFn(MIRModule *m, Node *fn_node, void *typer) {
-    MIRLowerFnWithCaptures(m, fn_node, typer, NULL, NULL, NULL, 0);
+  MIRLowerFnWithCaptures(m, fn_node, typer, NULL, NULL, NULL, 0);
 }
 
 static void MIRPreRegisterDecls(MIRModule *m, Node *prog) {
-    if (!prog) return;
-    if (prog->type == NPROGRAM || prog->type == NBLOCK) {
-        for (int i = 0; i < prog->block.count; i++) {
-            MIRPreRegisterDecls(m, prog->block.stmts[i]);
-        }
-    } else if (prog->type == NSTRUCTDECL) {
-        MIRRegisterStruct(m, prog);
-    } else if ((prog->type == NFNDECL || prog->type == NGPUFN) && prog->fn.name) {
-        MIRRegisterFnName(m, prog->fn.name);
-    } else if (prog->type == NMODULE && prog->single.expr) {
-        MIRPreRegisterDecls(m, prog->single.expr);
+  if (!prog)
+    return;
+  if (prog->type == NPROGRAM || prog->type == NBLOCK) {
+    for (int i = 0; i < prog->block.count; i++) {
+      MIRPreRegisterDecls(m, prog->block.stmts[i]);
     }
+  } else if (prog->type == NSTRUCTDECL) {
+    MIRRegisterStruct(m, prog);
+  } else if ((prog->type == NFNDECL || prog->type == NGPUFN) && prog->fn.name) {
+    MIRRegisterFnName(m, prog->fn.name);
+  } else if (prog->type == NMODULE && prog->single.expr) {
+    MIRPreRegisterDecls(m, prog->single.expr);
+  }
 }
 
 static void MIRLowerProgramNode(MIRModule *m, Node *prog, void *typer) {
-    if (!prog) return;
-    if (prog->type == NPROGRAM || prog->type == NBLOCK) {
-        for (int i = 0; i < prog->block.count; i++) {
-            Node *st = prog->block.stmts[i];
-            if (!st) continue;
-            if (st->type == NFNDECL || st->type == NGPUFN) {
-                MIRLowerFn(m, st, typer);
-            } else if (st->type == NMODULE && st->single.expr) {
-                MIRLowerProgramNode(m, st->single.expr, typer);
-            }
-        }
-    } else if (prog->type == NFNDECL || prog->type == NGPUFN) {
-        MIRLowerFn(m, prog, typer);
-    } else if (prog->type == NMODULE && prog->single.expr) {
-        MIRLowerProgramNode(m, prog->single.expr, typer);
+  if (!prog)
+    return;
+  if (prog->type == NPROGRAM || prog->type == NBLOCK) {
+    for (int i = 0; i < prog->block.count; i++) {
+      Node *st = prog->block.stmts[i];
+      if (!st)
+        continue;
+      if (st->type == NFNDECL || st->type == NGPUFN) {
+        MIRLowerFn(m, st, typer);
+      } else if (st->type == NMODULE && st->single.expr) {
+        MIRLowerProgramNode(m, st->single.expr, typer);
+      }
     }
+  } else if (prog->type == NFNDECL || prog->type == NGPUFN) {
+    MIRLowerFn(m, prog, typer);
+  } else if (prog->type == NMODULE && prog->single.expr) {
+    MIRLowerProgramNode(m, prog->single.expr, typer);
+  }
 }
 
 MIRModule *MIRLowerProgram(Node *prog, void *typer) {
-    MIRModule *m = (MIRModule *)calloc(1, sizeof(MIRModule));
-    if (!m || !prog) return m;
-    MIRPreRegisterDecls(m, prog);
-    MIRLowerProgramNode(m, prog, typer);
+  MIRModule *m = (MIRModule *)calloc(1, sizeof(MIRModule));
+  if (!m || !prog)
     return m;
+  MIRPreRegisterDecls(m, prog);
+  MIRLowerProgramNode(m, prog, typer);
+  return m;
 }
 
-static void MIRRewriteVregUsesInBlock(MIRBlock *bb, int start_idx, int old_v, int new_v) {
-    for (int i = start_idx; i < bb->inst_count; i++) {
-        MIRInst *in = &bb->insts[i];
-        if (in->op == MIR_NOP) continue;
-        if (in->lhs == old_v) in->lhs = new_v;
-        if (in->rhs == old_v) in->rhs = new_v;
-        if (in->val == old_v) in->val = new_v;
-        if (in->cond == old_v) in->cond = new_v;
-        for (int a = 0; a < in->argc; a++) {
-            if (in->args[a] == old_v) in->args[a] = new_v;
-        }
+static void MIRRewriteVregUsesInBlock(MIRBlock *bb, int start_idx, int old_v,
+                                      int new_v) {
+  for (int i = start_idx; i < bb->inst_count; i++) {
+    MIRInst *in = &bb->insts[i];
+    if (in->op == MIR_NOP)
+      continue;
+    if (in->lhs == old_v)
+      in->lhs = new_v;
+    if (in->rhs == old_v)
+      in->rhs = new_v;
+    if (in->val == old_v)
+      in->val = new_v;
+    if (in->cond == old_v)
+      in->cond = new_v;
+    for (int a = 0; a < in->argc; a++) {
+      if (in->args[a] == old_v)
+        in->args[a] = new_v;
     }
   }
+}
 
 static void MIRRewriteVregUsesInFunc(MIRFunc *fn, int old_v, int new_v) {
   for (int b = 0; b < fn->block_count; b++) {
@@ -1564,75 +2020,87 @@ static void MIRRewriteVregUsesInFunc(MIRFunc *fn, int old_v, int new_v) {
 }
 
 void MIRPromoteMemToReg(MIRModule *m) {
-    if (!m) return;
-    for (int f = 0; f < m->func_count; f++) {
-        MIRFunc *fn = &m->funcs[f];
-        if (fn->next_vreg <= 0) continue;
-        int *last_val = (int *)malloc((size_t)fn->next_vreg * sizeof(int));
-        int *is_param_alloca = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
-        int *has_load = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
-        int *is_escaped = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
-        if (!last_val || !is_param_alloca || !has_load || !is_escaped) {
-            free(last_val); free(is_param_alloca); free(has_load); free(is_escaped);
-            continue;
-        }
-        for (int l = 0; l < fn->local_count && l < fn->param_count; l++) {
-            if (fn->locals[l].alloca_val >= 0 && fn->locals[l].alloca_val < fn->next_vreg) {
-                is_param_alloca[fn->locals[l].alloca_val] = 1;
-            }
-        }
-        /* Mark all address-taken or aggregate-referenced slots so SROA preserves them */
-        for (int b = 0; b < fn->block_count; b++) {
-            const MIRBlock *bb = &fn->blocks[b];
-            for (int i = 0; i < bb->inst_count; i++) {
-                const MIRInst *in = &bb->insts[i];
-                if (in->op == MIR_ADDR_OF || in->op == MIR_GEP_FIELD || in->op == MIR_GEP_INDEX ||
-                    in->op == MIR_PTR_LOAD || in->op == MIR_PTR_STORE ||
-                    in->op == MIR_FIELD_STORE || in->op == MIR_INDEX_STORE) {
-                    if (in->lhs >= 0 && in->lhs < fn->next_vreg) {
-                        has_load[in->lhs] = 1;
-                        is_escaped[in->lhs] = 1;
-                    }
-                }
-            }
-        }
-        for (int b = 0; b < fn->block_count; b++) {
-            MIRBlock *bb = &fn->blocks[b];
-            for (int v = 0; v < fn->next_vreg; v++) last_val[v] = -1;
-            for (int i = 0; i < bb->inst_count; i++) {
-                MIRInst *in = &bb->insts[i];
-                if (in->op == MIR_NOP) continue;
-                if (in->op == MIR_STORE && in->lhs >= 0 && in->lhs < fn->next_vreg) {
-                    last_val[in->lhs] = in->rhs;
-                } else if (in->op == MIR_LOAD && in->lhs >= 0 && in->lhs < fn->next_vreg) {
-                    if (last_val[in->lhs] >= 0 && in->dst >= 0 && !is_escaped[in->lhs]) {
-                        int rep = last_val[in->lhs];
-                        MIRRewriteVregUsesInFunc(fn, in->dst, rep);
-                        in->op = MIR_NOP;
-                    } else {
-                        has_load[in->lhs] = 1;
-                        if (in->dst >= 0) last_val[in->lhs] = in->dst;
-                    }
-                }
-            }
-        }
-        for (int b = 0; b < fn->block_count; b++) {
-            MIRBlock *bb = &fn->blocks[b];
-            for (int i = 0; i < bb->inst_count; i++) {
-                MIRInst *in = &bb->insts[i];
-                if ((in->op == MIR_STORE && in->lhs >= 0 && in->lhs < fn->next_vreg &&
-                     !is_param_alloca[in->lhs] && !has_load[in->lhs]) ||
-                    (in->op == MIR_ALLOCA && in->dst >= 0 && in->dst < fn->next_vreg &&
-                     !is_param_alloca[in->dst] && !has_load[in->dst])) {
-                    in->op = MIR_NOP;
-                }
-            }
-        }
-        free(last_val);
-        free(is_param_alloca);
-        free(has_load);
-        free(is_escaped);
+  if (!m)
+    return;
+  for (int f = 0; f < m->func_count; f++) {
+    MIRFunc *fn = &m->funcs[f];
+    if (fn->next_vreg <= 0)
+      continue;
+    int *last_val = (int *)malloc((size_t)fn->next_vreg * sizeof(int));
+    int *is_param_alloca = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+    int *has_load = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+    int *is_escaped = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+    if (!last_val || !is_param_alloca || !has_load || !is_escaped) {
+      free(last_val);
+      free(is_param_alloca);
+      free(has_load);
+      free(is_escaped);
+      continue;
     }
+    for (int l = 0; l < fn->local_count && l < fn->param_count; l++) {
+      if (fn->locals[l].alloca_val >= 0 &&
+          fn->locals[l].alloca_val < fn->next_vreg) {
+        is_param_alloca[fn->locals[l].alloca_val] = 1;
+      }
+    }
+    /* Mark all address-taken or aggregate-referenced slots so SROA preserves
+     * them */
+    for (int b = 0; b < fn->block_count; b++) {
+      const MIRBlock *bb = &fn->blocks[b];
+      for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        if (in->op == MIR_ADDR_OF || in->op == MIR_GEP_FIELD ||
+            in->op == MIR_GEP_INDEX || in->op == MIR_PTR_LOAD ||
+            in->op == MIR_PTR_STORE || in->op == MIR_FIELD_STORE ||
+            in->op == MIR_INDEX_STORE) {
+          if (in->lhs >= 0 && in->lhs < fn->next_vreg) {
+            has_load[in->lhs] = 1;
+            is_escaped[in->lhs] = 1;
+          }
+        }
+      }
+    }
+    for (int b = 0; b < fn->block_count; b++) {
+      MIRBlock *bb = &fn->blocks[b];
+      for (int v = 0; v < fn->next_vreg; v++)
+        last_val[v] = -1;
+      for (int i = 0; i < bb->inst_count; i++) {
+        MIRInst *in = &bb->insts[i];
+        if (in->op == MIR_NOP)
+          continue;
+        if (in->op == MIR_STORE && in->lhs >= 0 && in->lhs < fn->next_vreg) {
+          last_val[in->lhs] = in->rhs;
+        } else if (in->op == MIR_LOAD && in->lhs >= 0 &&
+                   in->lhs < fn->next_vreg) {
+          if (last_val[in->lhs] >= 0 && in->dst >= 0 && !is_escaped[in->lhs]) {
+            int rep = last_val[in->lhs];
+            MIRRewriteVregUsesInFunc(fn, in->dst, rep);
+            in->op = MIR_NOP;
+          } else {
+            has_load[in->lhs] = 1;
+            if (in->dst >= 0)
+              last_val[in->lhs] = in->dst;
+          }
+        }
+      }
+    }
+    for (int b = 0; b < fn->block_count; b++) {
+      MIRBlock *bb = &fn->blocks[b];
+      for (int i = 0; i < bb->inst_count; i++) {
+        MIRInst *in = &bb->insts[i];
+        if ((in->op == MIR_STORE && in->lhs >= 0 && in->lhs < fn->next_vreg &&
+             !is_param_alloca[in->lhs] && !has_load[in->lhs]) ||
+            (in->op == MIR_ALLOCA && in->dst >= 0 && in->dst < fn->next_vreg &&
+             !is_param_alloca[in->dst] && !has_load[in->dst])) {
+          in->op = MIR_NOP;
+        }
+      }
+    }
+    free(last_val);
+    free(is_param_alloca);
+    free(has_load);
+    free(is_escaped);
+  }
 }
 
 static int MIRIntersect(const int *idom, int b1, int b2) {
@@ -1861,28 +2329,36 @@ void MIRGvn(MIRModule *m) {
   }
 }
 
-static const MIRFunc *MIRFindLeafCandidate(const MIRModule *m, const char *name, const MIRFunc *caller) {
-    if (!m || !name) return NULL;
-    for (int f = 0; f < m->func_count; f++) {
-        const MIRFunc *fn = &m->funcs[f];
-        if (fn == caller || !fn->name || strcmp(fn->name, name) != 0) continue;
-        if (fn->block_count != 1 || fn->blocks[0].inst_count > 24 || fn->next_vreg <= 0) continue;
-        int ok = 1;
-        const MIRBlock *bb = &fn->blocks[0];
-        for (int i = 0; i < bb->inst_count; i++) {
-            MIROp op = bb->insts[i].op;
-            if (op == MIR_CALL || op == MIR_CALL_INDIRECT || op == MIR_BR || op == MIR_CONDBR ||
-                op == MIR_PHI || op == MIR_ADDR_OF || op == MIR_PTR_LOAD || op == MIR_PTR_STORE ||
-                op == MIR_STRUCT_INIT || op == MIR_ARRAY_INIT || op == MIR_GEP_FIELD || op == MIR_GEP_INDEX ||
-                op == MIR_FIELD_STORE || op == MIR_INDEX_STORE || op == MIR_CLOSURE ||
-                op == MIR_PRINT || op == MIR_SPAWN || op == MIR_AWAIT || op == MIR_PERFORM ||
-                op == MIR_HANDLE || op == MIR_RESUME || op == MIR_THROW) {
-                ok = 0;
-                break;
-            }
-        }
-        if (ok) return fn;
+static const MIRFunc *MIRFindLeafCandidate(const MIRModule *m, const char *name,
+                                           const MIRFunc *caller) {
+  if (!m || !name)
+    return NULL;
+  for (int f = 0; f < m->func_count; f++) {
+    const MIRFunc *fn = &m->funcs[f];
+    if (fn == caller || !fn->name || strcmp(fn->name, name) != 0)
+      continue;
+    if (fn->block_count != 1 || fn->blocks[0].inst_count > 24 ||
+        fn->next_vreg <= 0)
+      continue;
+    int ok = 1;
+    const MIRBlock *bb = &fn->blocks[0];
+    for (int i = 0; i < bb->inst_count; i++) {
+      MIROp op = bb->insts[i].op;
+      if (op == MIR_CALL || op == MIR_CALL_INDIRECT || op == MIR_BR ||
+          op == MIR_CONDBR || op == MIR_PHI || op == MIR_ADDR_OF ||
+          op == MIR_PTR_LOAD || op == MIR_PTR_STORE || op == MIR_STRUCT_INIT ||
+          op == MIR_ARRAY_INIT || op == MIR_GEP_FIELD || op == MIR_GEP_INDEX ||
+          op == MIR_FIELD_STORE || op == MIR_INDEX_STORE || op == MIR_CLOSURE ||
+          op == MIR_PRINT || op == MIR_SPAWN || op == MIR_AWAIT ||
+          op == MIR_PERFORM || op == MIR_HANDLE || op == MIR_RESUME ||
+          op == MIR_THROW) {
+        ok = 0;
+        break;
+      }
     }
+    if (ok)
+      return fn;
+  }
   return NULL;
 }
 
@@ -2040,66 +2516,76 @@ void MIRInsertPhis(MIRModule *m) {
       }
     }
 
-        for (int b = 0; b < fn->block_count; b++) {
-            MIRBlock *bb = &fn->blocks[b];
-            if (bb->pred_count < 2) continue;
-            for (int l = 0; l < fn->local_count; l++) {
-                int incoming_cnt = 0;
-                int distinct = 0;
-                int first_v = -1;
-                for (int p = 0; p < bb->pred_count; p++) {
-                    int pb = bb->preds[p];
-                    if (pb >= 0 && pb < fn->block_count) {
-                        int v = out_val[pb * fn->local_count + l];
-                        if (v >= 0) {
-                            incoming_cnt++;
-                            if (first_v < 0) first_v = v;
-                            else if (v != first_v) distinct = 1;
-                        }
-                    }
-                }
-                if (incoming_cnt >= 2 && distinct) {
-                    if (bb->inst_count >= bb->inst_cap) {
-                        int nc = bb->inst_cap ? bb->inst_cap * 2 : 16;
-                        MIRInst *ni = (MIRInst *)realloc(bb->insts, (size_t)nc * sizeof(MIRInst));
-                        if (!ni) continue;
-                        memset(ni + bb->inst_cap, 0, (size_t)(nc - bb->inst_cap) * sizeof(MIRInst));
-                        bb->insts = ni;
-                        bb->inst_cap = nc;
-                    }
-                    memmove(&bb->insts[1], &bb->insts[0], (size_t)bb->inst_count * sizeof(MIRInst));
-                    bb->inst_count++;
-                    MIRInst *phi = &bb->insts[0];
-                    memset(phi, 0, sizeof(*phi));
-                    phi->op = MIR_PHI;
-                    phi->dst = fn->next_vreg++;
-                    phi->ty = fn->locals[l].ty;
-                    phi->lhs = -1;
-                    phi->rhs = -1;
-                    phi->val = -1;
-                    phi->cond = -1;
-                    phi->target_bb = -1;
-                    phi->else_bb = -1;
-                    phi->argc = bb->pred_count;
-                    phi->args = (int *)malloc((size_t)bb->pred_count * sizeof(int));
-                    for (int p = 0; p < bb->pred_count; p++) {
-                        int pb = bb->preds[p];
-                        int v = (pb >= 0 && pb < fn->block_count) ? out_val[pb * fn->local_count + l] : -1;
-                        phi->args[p] = (v >= 0) ? v : first_v;
-                    }
-                    int phi_dst = phi->dst;
-                    int alloca_v = fn->locals[l].alloca_val;
-                    for (int k = 1; k < bb->inst_count; k++) {
-                        MIRInst *ki = &bb->insts[k];
-                        if (ki->op == MIR_STORE && ki->lhs == alloca_v) break;
-                        if (ki->op == MIR_LOAD && ki->lhs == alloca_v && ki->dst >= 0) {
-                            MIRRewriteVregUsesInFunc(fn, ki->dst, phi_dst);
-                            ki->op = MIR_NOP;
-                        }
-                    }
-                }
+    for (int b = 0; b < fn->block_count; b++) {
+      MIRBlock *bb = &fn->blocks[b];
+      if (bb->pred_count < 2)
+        continue;
+      for (int l = 0; l < fn->local_count; l++) {
+        int incoming_cnt = 0;
+        int distinct = 0;
+        int first_v = -1;
+        for (int p = 0; p < bb->pred_count; p++) {
+          int pb = bb->preds[p];
+          if (pb >= 0 && pb < fn->block_count) {
+            int v = out_val[pb * fn->local_count + l];
+            if (v >= 0) {
+              incoming_cnt++;
+              if (first_v < 0)
+                first_v = v;
+              else if (v != first_v)
+                distinct = 1;
             }
           }
+        }
+        if (incoming_cnt >= 2 && distinct) {
+          if (bb->inst_count >= bb->inst_cap) {
+            int nc = bb->inst_cap ? bb->inst_cap * 2 : 16;
+            MIRInst *ni =
+                (MIRInst *)realloc(bb->insts, (size_t)nc * sizeof(MIRInst));
+            if (!ni)
+              continue;
+            memset(ni + bb->inst_cap, 0,
+                   (size_t)(nc - bb->inst_cap) * sizeof(MIRInst));
+            bb->insts = ni;
+            bb->inst_cap = nc;
+          }
+          memmove(&bb->insts[1], &bb->insts[0],
+                  (size_t)bb->inst_count * sizeof(MIRInst));
+          bb->inst_count++;
+          MIRInst *phi = &bb->insts[0];
+          memset(phi, 0, sizeof(*phi));
+          phi->op = MIR_PHI;
+          phi->dst = fn->next_vreg++;
+          phi->ty = fn->locals[l].ty;
+          phi->lhs = -1;
+          phi->rhs = -1;
+          phi->val = -1;
+          phi->cond = -1;
+          phi->target_bb = -1;
+          phi->else_bb = -1;
+          phi->argc = bb->pred_count;
+          phi->args = (int *)malloc((size_t)bb->pred_count * sizeof(int));
+          for (int p = 0; p < bb->pred_count; p++) {
+            int pb = bb->preds[p];
+            int v = (pb >= 0 && pb < fn->block_count)
+                        ? out_val[pb * fn->local_count + l]
+                        : -1;
+            phi->args[p] = (v >= 0) ? v : first_v;
+          }
+          int phi_dst = phi->dst;
+          int alloca_v = fn->locals[l].alloca_val;
+          for (int k = 1; k < bb->inst_count; k++) {
+            MIRInst *ki = &bb->insts[k];
+            if (ki->op == MIR_STORE && ki->lhs == alloca_v)
+              break;
+            if (ki->op == MIR_LOAD && ki->lhs == alloca_v && ki->dst >= 0) {
+              MIRRewriteVregUsesInFunc(fn, ki->dst, phi_dst);
+              ki->op = MIR_NOP;
+            }
+          }
+        }
+      }
+    }
     free(out_val);
   }
 }
@@ -2175,72 +2661,111 @@ void MIRConstFoldAndDCE(MIRModule *m) {
       free(uses);
       continue;
     }
-        for (int b = 0; b < fn->block_count; b++) {
-            MIRBlock *bb = &fn->blocks[b];
-            for (int i = 0; i < bb->inst_count; i++) {
-                MIRInst *in = &bb->insts[i];
-                if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
-                    if (in->dst >= 0 && in->dst < fn->next_vreg) {
-                        is_const_i[in->dst] = 1;
-                        const_i[in->dst] = in->ival;
-                    }
-                } else if (in->lhs >= 0 && in->rhs >= 0 &&
-                           in->lhs < fn->next_vreg && in->rhs < fn->next_vreg &&
-                           is_const_i[in->lhs] && is_const_i[in->rhs]) {
-                    int64_t a = const_i[in->lhs], c = const_i[in->rhs], res = 0;
-                    int folded = 1;
-                    switch (in->op) {
-                        case MIR_ADD: res = a + c; break;
-                        case MIR_SUB: res = a - c; break;
-                        case MIR_MUL: res = a * c; break;
-                        case MIR_DIV: if (c != 0) res = a / c; else folded = 0; break;
-                        case MIR_MOD: if (c != 0) res = a % c; else folded = 0; break;
-                        case MIR_EQ:  res = (a == c); break;
-                        case MIR_NEQ: res = (a != c); break;
-                        case MIR_LT:  res = (a < c); break;
-                        case MIR_GT:  res = (a > c); break;
-                        case MIR_LTE: res = (a <= c); break;
-                        case MIR_GTE: res = (a >= c); break;
-                        default: folded = 0; break;
-                    }
-                    if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
-                        in->op = (in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
-                        in->ival = res;
-                        in->lhs = -1;
-                        in->rhs = -1;
-                        is_const_i[in->dst] = 1;
-                        const_i[in->dst] = res;
-                    }
-                } else if (in->op == MIR_CONDBR && in->cond >= 0 && in->cond < fn->next_vreg && is_const_i[in->cond]) {
-                    in->op = MIR_BR;
-                    in->target_bb = const_i[in->cond] ? in->target_bb : in->else_bb;
-                    in->else_bb = -1;
-                    in->cond = -1;
-                }
-            }
-            for (int i = 0; i < bb->inst_count; i++) {
-                MIRInst *in = &bb->insts[i];
-                if (in->lhs >= 0 && in->lhs < fn->next_vreg) uses[in->lhs]++;
-                if (in->rhs >= 0 && in->rhs < fn->next_vreg) uses[in->rhs]++;
-                if (in->val >= 0 && in->val < fn->next_vreg) uses[in->val]++;
-                if (in->cond >= 0 && in->cond < fn->next_vreg) uses[in->cond]++;
-                for (int a = 0; a < in->argc; a++) {
-                    if (in->args[a] >= 0 && in->args[a] < fn->next_vreg) uses[in->args[a]]++;
-                }
-            }
+    for (int b = 0; b < fn->block_count; b++) {
+      MIRBlock *bb = &fn->blocks[b];
+      for (int i = 0; i < bb->inst_count; i++) {
+        MIRInst *in = &bb->insts[i];
+        if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
+          if (in->dst >= 0 && in->dst < fn->next_vreg) {
+            is_const_i[in->dst] = 1;
+            const_i[in->dst] = in->ival;
+          }
+        } else if (in->lhs >= 0 && in->rhs >= 0 && in->lhs < fn->next_vreg &&
+                   in->rhs < fn->next_vreg && is_const_i[in->lhs] &&
+                   is_const_i[in->rhs]) {
+          int64_t a = const_i[in->lhs], c = const_i[in->rhs], res = 0;
+          int folded = 1;
+          switch (in->op) {
+          case MIR_ADD:
+            res = a + c;
+            break;
+          case MIR_SUB:
+            res = a - c;
+            break;
+          case MIR_MUL:
+            res = a * c;
+            break;
+          case MIR_DIV:
+            if (c != 0)
+              res = a / c;
+            else
+              folded = 0;
+            break;
+          case MIR_MOD:
+            if (c != 0)
+              res = a % c;
+            else
+              folded = 0;
+            break;
+          case MIR_EQ:
+            res = (a == c);
+            break;
+          case MIR_NEQ:
+            res = (a != c);
+            break;
+          case MIR_LT:
+            res = (a < c);
+            break;
+          case MIR_GT:
+            res = (a > c);
+            break;
+          case MIR_LTE:
+            res = (a <= c);
+            break;
+          case MIR_GTE:
+            res = (a >= c);
+            break;
+          default:
+            folded = 0;
+            break;
+          }
+          if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
+            in->op =
+                (in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
+            in->ival = res;
+            in->lhs = -1;
+            in->rhs = -1;
+            is_const_i[in->dst] = 1;
+            const_i[in->dst] = res;
+          }
+        } else if (in->op == MIR_CONDBR && in->cond >= 0 &&
+                   in->cond < fn->next_vreg && is_const_i[in->cond]) {
+          in->op = MIR_BR;
+          in->target_bb = const_i[in->cond] ? in->target_bb : in->else_bb;
+          in->else_bb = -1;
+          in->cond = -1;
         }
-        for (int b = 0; b < fn->block_count; b++) {
-            MIRBlock *bb = &fn->blocks[b];
-            for (int i = 0; i < bb->inst_count; i++) {
-                MIRInst *in = &bb->insts[i];
-                if (in->op != MIR_NOP && in->dst >= 0 && in->dst < fn->next_vreg && uses[in->dst] == 0 &&
-                    in->op != MIR_ALLOCA && in->op != MIR_CALL && in->op != MIR_CALL_INDIRECT &&
-                    in->op != MIR_SPAWN && in->op != MIR_AWAIT && in->op != MIR_PERFORM &&
-                    in->op != MIR_STRUCT_INIT && in->op != MIR_ARRAY_INIT && in->op != MIR_CLOSURE) {
-                    in->op = MIR_NOP;
-                }
-            }
+      }
+      for (int i = 0; i < bb->inst_count; i++) {
+        MIRInst *in = &bb->insts[i];
+        if (in->lhs >= 0 && in->lhs < fn->next_vreg)
+          uses[in->lhs]++;
+        if (in->rhs >= 0 && in->rhs < fn->next_vreg)
+          uses[in->rhs]++;
+        if (in->val >= 0 && in->val < fn->next_vreg)
+          uses[in->val]++;
+        if (in->cond >= 0 && in->cond < fn->next_vreg)
+          uses[in->cond]++;
+        for (int a = 0; a < in->argc; a++) {
+          if (in->args[a] >= 0 && in->args[a] < fn->next_vreg)
+            uses[in->args[a]]++;
         }
+      }
+    }
+    for (int b = 0; b < fn->block_count; b++) {
+      MIRBlock *bb = &fn->blocks[b];
+      for (int i = 0; i < bb->inst_count; i++) {
+        MIRInst *in = &bb->insts[i];
+        if (in->op != MIR_NOP && in->dst >= 0 && in->dst < fn->next_vreg &&
+            uses[in->dst] == 0 && in->op != MIR_ALLOCA && in->op != MIR_CALL &&
+            in->op != MIR_CALL_INDIRECT && in->op != MIR_SPAWN &&
+            in->op != MIR_AWAIT && in->op != MIR_PERFORM &&
+            in->op != MIR_STRUCT_INIT && in->op != MIR_ARRAY_INIT &&
+            in->op != MIR_CLOSURE) {
+          in->op = MIR_NOP;
+        }
+      }
+    }
     free(is_const_i);
     free(const_i);
     free(uses);
@@ -2322,50 +2847,57 @@ void MIRDump(const MIRModule *m, FILE *out) {
               fn->locals[p].name ? fn->locals[p].name : "arg",
               MIRTypeName(fn->locals[p].ty.kind));
     }
-        fprintf(out, ") -> %s {\n", MIRTypeName(fn->ret_ty.kind));
-        for (int b = 0; b < fn->block_count; b++) {
-            const MIRBlock *bb = &fn->blocks[b];
-            fprintf(out, "  %s:\n", bb->label);
-            for (int i = 0; i < bb->inst_count; i++) {
-                const MIRInst *in = &bb->insts[i];
-                if (in->op == MIR_NOP) continue;
-                fprintf(out, "    ");
-                if (in->dst >= 0) fprintf(out, "%%%d = ", in->dst);
-                fprintf(out, "%s", MIROpName(in->op));
-                if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
-                    fprintf(out, " %lld", (long long)in->ival);
-                } else if (in->op == MIR_CONST_FLOAT) {
-                    fprintf(out, " %g", in->fval);
-                } else if (in->op == MIR_CONST_STR && in->sval) {
-                    fprintf(out, " \"%s\"", in->sval);
-                } else if (in->op == MIR_PHI) {
-                    fprintf(out, " [");
-                    for (int a = 0; a < in->argc; a++) {
-                        fprintf(out, "%s%%%d", a ? ", " : "", in->args[a]);
-                    }
-                    fprintf(out, "]");
-                } else if (in->op == MIR_CALL) {
-                    fprintf(out, " @%s(", in->sval ? in->sval : "unknown");
-                    for (int a = 0; a < in->argc; a++) {
-                        fprintf(out, "%s%%%d", a ? ", " : "", in->args[a]);
-                    }
-                    fprintf(out, ")");
-                } else if (in->op == MIR_BR) {
-                    fprintf(out, " bb%d", in->target_bb);
-                } else if (in->op == MIR_CONDBR) {
-                    fprintf(out, " %%%d, bb%d, bb%d", in->cond, in->target_bb, in->else_bb);
-                } else if (in->op == MIR_RET) {
-                    if (in->lhs >= 0) fprintf(out, " %%%d", in->lhs);
-                } else {
-                    if (in->lhs >= 0) fprintf(out, " %%%d", in->lhs);
-                    if (in->rhs >= 0) fprintf(out, ", %%%d", in->rhs);
-                    if (in->val >= 0) fprintf(out, ", %%%d", in->val);
-                }
-                fprintf(out, " : %s\n", MIRTypeName(in->ty.kind));
-            }
+    fprintf(out, ") -> %s {\n", MIRTypeName(fn->ret_ty.kind));
+    for (int b = 0; b < fn->block_count; b++) {
+      const MIRBlock *bb = &fn->blocks[b];
+      fprintf(out, "  %s:\n", bb->label);
+      for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        if (in->op == MIR_NOP)
+          continue;
+        fprintf(out, "    ");
+        if (in->dst >= 0)
+          fprintf(out, "%%%d = ", in->dst);
+        fprintf(out, "%s", MIROpName(in->op));
+        if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
+          fprintf(out, " %lld", (long long)in->ival);
+        } else if (in->op == MIR_CONST_FLOAT) {
+          fprintf(out, " %g", in->fval);
+        } else if (in->op == MIR_CONST_STR && in->sval) {
+          fprintf(out, " \"%s\"", in->sval);
+        } else if (in->op == MIR_PHI) {
+          fprintf(out, " [");
+          for (int a = 0; a < in->argc; a++) {
+            fprintf(out, "%s%%%d", a ? ", " : "", in->args[a]);
+          }
+          fprintf(out, "]");
+        } else if (in->op == MIR_CALL) {
+          fprintf(out, " @%s(", in->sval ? in->sval : "unknown");
+          for (int a = 0; a < in->argc; a++) {
+            fprintf(out, "%s%%%d", a ? ", " : "", in->args[a]);
+          }
+          fprintf(out, ")");
+        } else if (in->op == MIR_BR) {
+          fprintf(out, " bb%d", in->target_bb);
+        } else if (in->op == MIR_CONDBR) {
+          fprintf(out, " %%%d, bb%d, bb%d", in->cond, in->target_bb,
+                  in->else_bb);
+        } else if (in->op == MIR_RET) {
+          if (in->lhs >= 0)
+            fprintf(out, " %%%d", in->lhs);
+        } else {
+          if (in->lhs >= 0)
+            fprintf(out, " %%%d", in->lhs);
+          if (in->rhs >= 0)
+            fprintf(out, ", %%%d", in->rhs);
+          if (in->val >= 0)
+            fprintf(out, ", %%%d", in->val);
         }
-        fprintf(out, "}\n\n");
+        fprintf(out, " : %s\n", MIRTypeName(in->ty.kind));
+      }
     }
+    fprintf(out, "}\n\n");
+  }
 }
 
 void MIRFreeModule(MIRModule *m) {

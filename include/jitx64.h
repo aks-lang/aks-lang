@@ -34,4 +34,28 @@ void *GetJITCompiledFn(VM *vm, FnProto *fn, int targetoffset);
 // Load and relocate trace from cache
 void *LoadX64TraceFromCache(const char *cachefile, int *outsize);
 
+// Shared JIT memory & runtime helpers (src/jitx64.c <-> src/jitx64_method.c)
+void *JITAllocExecMem(int size);
+void JITMarkExecMem(void *ptr, int size);
+AKSValue JITHelperAdd(AKSValue a, AKSValue b);
+AKSValue JITHelperSub(AKSValue a, AKSValue b);
+AKSValue JITHelperMul(AKSValue a, AKSValue b);
+AKSValue JITHelperDiv(AKSValue a, AKSValue b);
+AKSValue JITHelperMod(AKSValue a, AKSValue b);
+AKSValue JITHelperShl(AKSValue a, AKSValue b);
+AKSValue JITHelperShr(AKSValue a, AKSValue b);
+AKSValue JITHelperBitAnd(AKSValue a, AKSValue b);
+AKSValue JITHelperBitOr(AKSValue a, AKSValue b);
+AKSValue JITHelperBitXor(AKSValue a, AKSValue b);
+AKSValue JITHelperBitNot(AKSValue a);
+AKSValue JITHelperInc(AKSValue a);
+AKSValue JITHelperDec(AKSValue a);
+AKSValue JITHelperLt(AKSValue a, AKSValue b);
+AKSValue JITHelperGt(AKSValue a, AKSValue b);
+AKSValue JITHelperEq(AKSValue a, AKSValue b);
+AKSValue JITHelperLte(AKSValue a, AKSValue b);
+AKSValue JITHelperGte(AKSValue a, AKSValue b);
+AKSValue JITHelperNeq(AKSValue a, AKSValue b);
+int JITHelperIsTruthy(AKSValue v);
+
 #endif

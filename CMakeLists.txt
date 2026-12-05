@@ -39,7 +39,9 @@ set(AKS_COMMON_SRCS
   src/bind.c
   src/dap.c
   src/aot.c
+  src/aot_mir.c
   src/ast.c
+  src/ast_opt.c
   src/aksmir.c
   src/compiler.c
   src/compiler_stmt.c
@@ -59,9 +61,11 @@ set(AKS_COMMON_SRCS
   src/mlircodegen.c
   src/cross.c
   src/crypto_custom.c
+  src/crypto_custom_ext.c
   src/jitllvm.c
   src/jitqbe.c
   src/jitx64.c
+  src/jitx64_method.c
   src/jitarm64.c
   src/jit_regalloc.c
   src/learning.c
@@ -71,6 +75,7 @@ set(AKS_COMMON_SRCS
   src/pkg.c
   src/value.c
   src/vm.c
+  src/vm_ops.c
   src/vm_reg.c
   src/vm_runtime.c
   src/vm_formats.c
@@ -84,10 +89,13 @@ set(AKS_COMMON_SRCS
   src/stdlib_math_simd.c
   src/stdlib_linalg_ode.c
   src/stdlib_crypto_db.c
+  src/stdlib_db.c
   src/stdlib_autodiff.c
   src/stdlib_os.c
   src/stdlib_os_sys.c
+  src/stdlib_os_ipc.c
   src/stdlib_os_ext.c
+  src/stdlib_os_ext2.c
   src/stdlib_net.c
   src/stdlib_dispatch.c
   src/typer.c

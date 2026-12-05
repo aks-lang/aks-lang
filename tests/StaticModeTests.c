@@ -798,6 +798,100 @@ static void test_mir_aggregate_pointer_backends(void) {
          ok_spv_t && spv_mir && spv_ac && ok_spv_b);
 }
 
+static void test_incremental_cycle_gc(void) {
+    int base_arrs = gactivearrs;
+    AKSValue live[200];
+    for (int i = 0; i < 200; i++) {
+        live[i] = ValArr(2);
+        AKSArray *la = ValToArr(live[i]);
+        la->items[0] = ValInt(i);
+        la->count = 1;
+    }
+    for (int c = 0; c < 150; c++) {
+        AKSValue a = ValArr(1);
+        AKSValue b = ValArr(1);
+        AKSArray *aa = ValToArr(a);
+        AKSArray *ba = ValToArr(b);
+        aa->items[0] = ValCopy(b);
+        aa->count = 1;
+        ba->items[0] = ValCopy(a);
+        ba->count = 1;
+        ValFree(&a);
+        ValFree(&b);
+    }
+    AksCollectCycles();
+    int after_gc = gactivearrs;
+    int live_ok = (live[0] != 0 && ValToIntUnchecked(ValToArr(live[42])->items[0]) == 42);
+    for (int i = 0; i < 200; i++) {
+        ValFree(&live[i]);
+    }
+    test("Incremental cycle GC: reclaims cyclic pairs while keeping live arrays untouched",
+         live_ok && after_gc == base_arrs + 200 && gactivearrs == base_arrs);
+}
+
+static void test_mir_unified_effects_closures(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "effect Eff { fn Ping() -> int; }\n"
+        "fn helper(x: int): int { return x + 10; }\n"
+        "fn use_all(arr: [int]): int {\n"
+        "  let mut acc = 0;\n"
+        "  for (v in arr) { acc = acc + v; }\n"
+        "  let f = helper;\n"
+        "  let r = f(acc);\n"
+        "  let y = (r + 1) as int;\n"
+        "  return y;\n"
+        "}\n"
+        "fn eff_test(): int {\n"
+        "  let v = handle (perform Eff.Ping()) with {\n"
+        "    Eff.Ping() => { return resume(42); }\n"
+        "  };\n"
+        "  return v;\n"
+        "}\n"
+        "fn main(): int {\n"
+        "  let xs = [1, 2, 3];\n"
+        "  return use_all(xs) + eff_test();\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    int no_unsup = (mir != NULL && mir->func_count >= 4);
+    if (mir) {
+        MIRRunStandardPasses(mir);
+        for (int i = 0; i < mir->func_count; i++) {
+            if (mir->funcs[i].unsupported_nodes != 0) {
+                printf("  [diag] fn '%s' unsupported_nodes=%d\n",
+                       mir->funcs[i].name ? mir->funcs[i].name : "?",
+                       mir->funcs[i].unsupported_nodes);
+                no_unsup = 0;
+            }
+        }
+        MIRFreeModule(mir);
+    }
+    const char *ll_path = "build/test_mir_unified.ll";
+    const char *wat_path = "build/test_mir_unified.wat";
+    Compiler *c1 = make_compiler();
+    int ok_ll = (!eh && prog) ? StaticCodeGenEmit(c1, prog, ll_path) : 0;
+    int has_call_ind = file_contains(ll_path, "call i64 %");
+    remove(ll_path);
+    CompFree(c1);
+
+    Compiler *c2 = make_compiler();
+    int ok_wat = (!eh && prog) ? EmitWasmModule(c2, prog, wat_path) : 0;
+    int has_wasm_tbl = file_contains(wat_path, "(table ");
+    int has_wasm_ind = file_contains(wat_path, "call_indirect");
+    remove(wat_path);
+    CompFree(c2);
+
+    int ok_all = (!eh && prog && no_unsup && ok_ll && has_call_ind && ok_wat && has_wasm_tbl && has_wasm_ind);
+    if (!ok_all) {
+        printf("  [diag] eh=%d prog=%p no_unsup=%d ok_ll=%d has_call_ind=%d ok_wat=%d tbl=%d ind=%d\n",
+               eh, (void *)prog, no_unsup, ok_ll, has_call_ind, ok_wat, has_wasm_tbl, has_wasm_ind);
+    }
+    NodeFree(prog);
+    test("Unified MIR: closures/for-in/cast/effects lower with 0 unsupported nodes and emit LLVM+WASM call_indirect",
+         ok_all);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -830,6 +924,8 @@ int main(void) {
     test_nostd_mir_codegen();
     test_aot_mir_codegen();
     test_mir_aggregate_pointer_backends();
+    test_incremental_cycle_gc();
+    test_mir_unified_effects_closures();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

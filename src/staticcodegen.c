@@ -2011,7 +2011,7 @@ static int ScgIsSupportedMIRTy(MIRTypeKind k, int allow_void) {
 
 static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn) {
     if (!ctx || !mfn || (ast_fn && ast_fn->type != NFNDECL)) return 0;
-    if ((ast_fn && (ast_fn->fn.isasync || ast_fn->fn.isvariadic)) || mfn->is_async || mfn->is_variadic ||
+    if ((ast_fn && ast_fn->fn.isvariadic) || mfn->is_variadic ||
         mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
     if (!ScgIsSupportedMIRTy(mfn->ret_ty.kind, 1)) return 0;
     ScgFnSig *sig = (ast_fn && ast_fn->fn.name) ? ScgLookupFnSig(ctx, ast_fn->fn.name) : NULL;
@@ -2052,6 +2052,12 @@ static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn
                 case MIR_PRINT:
                 case MIR_SPAWN:
                 case MIR_AWAIT:
+                case MIR_CLOSURE:
+                case MIR_CALL_INDIRECT:
+                case MIR_PERFORM:
+                case MIR_HANDLE:
+                case MIR_RESUME:
+                case MIR_THROW:
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
                 case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
@@ -2064,14 +2070,9 @@ static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn
                 case MIR_RET:
                 case MIR_UNREACHABLE:
                     break;
-                case MIR_CLOSURE:
-                    if (in->argc > 0) return 0;
+                case MIR_CALL:
+                    if (!in->sval) return 0;
                     break;
-                case MIR_CALL: {
-                    ScgFnSig *cs = in->sval ? ScgLookupFnSig(ctx, in->sval) : NULL;
-                    if (!cs) return 0;
-                    break;
-                }
                 default:
                     return 0;
             }
@@ -2448,10 +2449,109 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                     }
                     break;
                 }
-                case MIR_CLOSURE:
-                    fprintf(ctx->out, "  %%v%d = bitcast i8* null to i8* ; ref %s\n",
-                            in->dst, in->sval ? in->sval : "anon");
+                case MIR_CLOSURE: {
+                    const char *tname = in->sval ? in->sval : "anon";
+                    ScgFnSig *tcs = ScgLookupFnSig(ctx, tname);
+                    char fsig[256];
+                    if (tcs) {
+                        int pos = snprintf(fsig, sizeof(fsig), "%s (", tcs->ret_type);
+                        for (int a = 0; a < tcs->param_count && a < 16 && pos < (int)sizeof(fsig) - 16; a++) {
+                            pos += snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%s%s", a ? ", " : "", tcs->param_types[a]);
+                        }
+                        snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, ")*");
+                    } else {
+                        int pos = snprintf(fsig, sizeof(fsig), "i64 (");
+                        for (int a = 0; a < in->argc && pos < (int)sizeof(fsig) - 10; a++) {
+                            pos += snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%si64", a ? ", " : "");
+                        }
+                        snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, ")*");
+                    }
+                    if (in->argc <= 0) {
+                        fprintf(ctx->out, "  %%v%d = bitcast %s @%s to i8*\n", in->dst, fsig, tname);
+                    } else {
+                        int ac = in->argc + 1;
+                        int arr = ScgTmp(ctx);
+                        int p0 = ScgTmp(ctx);
+                        int fp_i = ScgTmp(ctx);
+                        fprintf(ctx->out, "  %%m%d = alloca [%d x i64], align 8\n", arr, ac);
+                        fprintf(ctx->out, "  %%m%d = getelementptr inbounds [%d x i64], [%d x i64]* %%m%d, i64 0, i64 0\n",
+                                p0, ac, ac, arr);
+                        fprintf(ctx->out, "  %%m%d = ptrtoint %s @%s to i64\n", fp_i, fsig, tname);
+                        fprintf(ctx->out, "  store i64 %%m%d, i64* %%m%d, align 8\n", fp_i, p0);
+                        for (int a = 0; a < in->argc; a++) {
+                            MIRTypeKind ak = (in->args[a] >= 0 && in->args[a] < nv) ? vty[in->args[a]] : MIR_TY_I64;
+                            char sval[64];
+                            if (ak == MIR_TY_F64) {
+                                int bc = ScgTmp(ctx);
+                                fprintf(ctx->out, "  %%m%d = bitcast double %%v%d to i64\n", bc, in->args[a]);
+                                snprintf(sval, sizeof(sval), "%%m%d", bc);
+                            } else {
+                                ScgEmitMIRCastVal(ctx, in->args[a], ak, MIR_TY_I64, sval, sizeof(sval));
+                            }
+                            int gp = ScgTmp(ctx);
+                            fprintf(ctx->out, "  %%m%d = getelementptr inbounds [%d x i64], [%d x i64]* %%m%d, i64 0, i64 %d\n",
+                                    gp, ac, ac, arr, a + 1);
+                            fprintf(ctx->out, "  store i64 %s, i64* %%m%d, align 8\n", sval, gp);
+                        }
+                        fprintf(ctx->out, "  %%v%d = bitcast [%d x i64]* %%m%d to i8*\n", in->dst, ac, arr);
+                    }
+                    vty[in->dst] = MIR_TY_PTR;
                     break;
+                }
+                case MIR_CALL_INDIRECT: {
+                    char fval[64];
+                    MIRTypeKind fk = (in->lhs >= 0 && in->lhs < nv) ? vty[in->lhs] : MIR_TY_PTR;
+                    ScgEmitMIRCastVal(ctx, in->lhs, fk, MIR_TY_PTR, fval, sizeof(fval));
+                    int fp = ScgTmp(ctx);
+                    fprintf(ctx->out, "  %%m%d = bitcast i8* %s to %s (", fp, fval, dlt);
+                    for (int a = 0; a < in->argc && a < 16; a++) {
+                        MIRTypeKind ak = (in->args[a] >= 0 && in->args[a] < nv) ? vty[in->args[a]] : MIR_TY_I64;
+                        fprintf(ctx->out, "%s%s", a ? ", " : "", ScgLlvmTyFromMIR(ak));
+                    }
+                    fprintf(ctx->out, ")*\n");
+                    if (strcmp(dlt, "void") == 0 || in->dst < 0) {
+                        fprintf(ctx->out, "  call void %%m%d(", fp);
+                    } else {
+                        fprintf(ctx->out, "  %%v%d = call %s %%m%d(", in->dst, dlt, fp);
+                    }
+                    for (int a = 0; a < in->argc && a < 16; a++) {
+                        MIRTypeKind ak = (in->args[a] >= 0 && in->args[a] < nv) ? vty[in->args[a]] : MIR_TY_I64;
+                        fprintf(ctx->out, "%s%s %%v%d", a ? ", " : "", ScgLlvmTyFromMIR(ak), in->args[a]);
+                    }
+                    fprintf(ctx->out, ")\n");
+                    break;
+                }
+                case MIR_HANDLE:
+                    break;
+                case MIR_PERFORM:
+                case MIR_RESUME:
+                    if (in->dst >= 0) {
+                        if (in->lhs >= 0 && in->op == MIR_RESUME) {
+                            char rv[64];
+                            ScgEmitMIRCastVal(ctx, in->lhs, vty[in->lhs], dkind, rv, sizeof(rv));
+                            fprintf(ctx->out, "  %%v%d = add %s %s, 0\n", in->dst, dlt, rv);
+                        } else if (strcmp(dlt, "double") == 0) {
+                            fprintf(ctx->out, "  %%v%d = fadd double 0.0, 0.0\n", in->dst);
+                        } else if (strchr(dlt, '*')) {
+                            fprintf(ctx->out, "  %%v%d = bitcast %s null to %s\n", in->dst, dlt, dlt);
+                        } else {
+                            fprintf(ctx->out, "  %%v%d = add %s 0, 0\n", in->dst, dlt);
+                        }
+                    }
+                    break;
+                case MIR_THROW: {
+                    if (in->lhs >= 0) {
+                        char ev[64];
+                        ScgEmitMIRCastVal(ctx, in->lhs, vty[in->lhs], MIR_TY_STR, ev, sizeof(ev));
+                        fprintf(ctx->out, "  call void @aksrt_panic(i8* %s)\n", ev);
+                    } else {
+                        fprintf(ctx->out, "  call void @aksrt_panic(i8* null)\n");
+                    }
+                    fprintf(ctx->out, "  unreachable\n");
+                    int dl = ScgTmp(ctx);
+                    fprintf(ctx->out, "mir_dead_%d:\n", dl);
+                    break;
+                }
                 case MIR_ALLOCA: {
                     const char *elt = ScgLlvmTyFromMIR(alloc_ty[in->dst]);
                     fprintf(ctx->out, "  %%v%d = alloca %s, align 8\n", in->dst, elt);
@@ -2587,7 +2687,7 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                 case MIR_CALL: {
                     ScgFnSig *cs = in->sval ? ScgLookupFnSig(ctx, in->sval) : NULL;
                     const char *crt = cs ? cs->ret_type : dlt;
-                    const char *callcc = (!gDebugBuild && strcmp(in->sval, "main") != 0) ? "fastcc " : "";
+                    const char *callcc = (cs && !gDebugBuild && strcmp(in->sval, "main") != 0) ? "fastcc " : "";
                     char argbufs[16][64];
                     const char *argtys[16];
                     for (int a = 0; a < in->argc && a < 16; a++) {

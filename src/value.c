@@ -330,8 +330,19 @@ AKSValue ValStr(const char *s) {
     return ValStrLen(s, s ? (int)strlen(s) : 0);
 }
 
+#define GC_BLACK  0
+#define GC_GRAY   1
+#define GC_WHITE  2
+#define GC_PURPLE 3
+#define AKS_GC_SUSPECT_THRESHOLD 512
+
 static AKSArray *g_gc_arr_head = NULL;
 static AKSStruct *g_gc_obj_head = NULL;
+static void **g_gc_roots = NULL;
+static int *g_gc_root_kinds = NULL;
+static int g_gc_root_count = 0;
+static int g_gc_root_cap = 0;
+static volatile int g_gc_collecting = 0;
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_gc_cs;
@@ -383,11 +394,22 @@ void AksGcRegisterContainer(void *ptr, int kind) {
     GcUnlock();
 }
 
+static void GcRemoveFromRootsLocked(void *ptr) {
+    for (int i = g_gc_root_count - 1; i >= 0; i--) {
+        if (g_gc_roots[i] == ptr) {
+            g_gc_roots[i] = g_gc_roots[g_gc_root_count - 1];
+            g_gc_root_kinds[i] = g_gc_root_kinds[g_gc_root_count - 1];
+            g_gc_root_count--;
+        }
+    }
+}
+
 void AksGcUnregisterContainer(void *ptr, int kind) {
     if (!ptr) return;
     GcLock();
     if (kind == 1) {
         AKSArray *a = (AKSArray *)ptr;
+        if (a->gc_color == GC_PURPLE) GcRemoveFromRootsLocked(a);
         if (a->gc_tracked == 1) {
             AKSArray *prev = (AKSArray *)a->gc_prev;
             AKSArray *next = (AKSArray *)a->gc_next;
@@ -395,11 +417,13 @@ void AksGcUnregisterContainer(void *ptr, int kind) {
             else if (g_gc_arr_head == a) g_gc_arr_head = next;
             if (next) next->gc_prev = prev;
             a->gc_tracked = 0;
+            a->gc_color = GC_BLACK;
             a->gc_prev = NULL;
             a->gc_next = NULL;
         }
     } else if (kind == 2) {
         AKSStruct *o = (AKSStruct *)ptr;
+        if (o->gc_color == GC_PURPLE) GcRemoveFromRootsLocked(o);
         if (o->gc_tracked == 2) {
             AKSStruct *prev = (AKSStruct *)o->gc_prev;
             AKSStruct *next = (AKSStruct *)o->gc_next;
@@ -407,10 +431,52 @@ void AksGcUnregisterContainer(void *ptr, int kind) {
             else if (g_gc_obj_head == o) g_gc_obj_head = next;
             if (next) next->gc_prev = prev;
             o->gc_tracked = 0;
+            o->gc_color = GC_BLACK;
             o->gc_prev = NULL;
             o->gc_next = NULL;
         }
     }
+    GcUnlock();
+}
+
+void AksGcRecordSuspect(void *ptr, int kind) {
+    if (!ptr) return;
+    GcLock();
+    if (kind == 1) {
+        AKSArray *a = (AKSArray *)ptr;
+        if (a->gc_tracked != 1 || a->gc_color == GC_PURPLE || a->invalidated) {
+            GcUnlock();
+            return;
+        }
+        a->gc_color = GC_PURPLE;
+    } else if (kind == 2) {
+        AKSStruct *o = (AKSStruct *)ptr;
+        if (o->gc_tracked != 2 || o->gc_color == GC_PURPLE || o->invalidated) {
+            GcUnlock();
+            return;
+        }
+        o->gc_color = GC_PURPLE;
+    } else {
+        GcUnlock();
+        return;
+    }
+    if (g_gc_root_count >= g_gc_root_cap) {
+        int nc = g_gc_root_cap ? g_gc_root_cap * 2 : 256;
+        void **np = (void **)realloc(g_gc_roots, (size_t)nc * sizeof(void *));
+        int *nk = (int *)realloc(g_gc_root_kinds, (size_t)nc * sizeof(int));
+        if (!np || !nk) {
+            if (np) g_gc_roots = np;
+            if (nk) g_gc_root_kinds = nk;
+            GcUnlock();
+            return;
+        }
+        g_gc_roots = np;
+        g_gc_root_kinds = nk;
+        g_gc_root_cap = nc;
+    }
+    g_gc_roots[g_gc_root_count] = ptr;
+    g_gc_root_kinds[g_gc_root_count] = kind;
+    g_gc_root_count++;
     GcUnlock();
 }
 
@@ -637,10 +703,10 @@ static inline void GcTrialDecVal(AKSValue v) {
     ValType t = ValKind(v);
     if (t == VALARR || t == VALTUPLE) {
         AKSArray *ca = ValToArr(v);
-        if (ca && ca->gc_tracked == 1) ca->gc_refs--;
+        if (ca && ca->gc_tracked == 1 && ca->gc_color == GC_GRAY) ca->gc_refs--;
     } else if (t == VALSTRUCT) {
         AKSStruct *co = ValToObj(v);
-        if (co && co->gc_tracked == 2) co->gc_refs--;
+        if (co && co->gc_tracked == 2 && co->gc_color == GC_GRAY) co->gc_refs--;
     } else if (t == VALBOUNDMETHOD) {
         AKSBoundMethod *bm = ValToBoundMethod(v);
         if (bm && bm->receiver && bm->refcount == 1) GcTrialDecVal(*bm->receiver);
@@ -674,106 +740,159 @@ static void GcWorkPush(GcWorkList *wl, void *ptr, int kind) {
     wl->count++;
 }
 
-static void GcMarkVal(GcWorkList *wl, AKSValue v) {
+static void GcVisitColorVal(GcWorkList *wl, AKSValue v, int target_color, int init_refs) {
     ValType t = ValKind(v);
     if (t == VALARR || t == VALTUPLE) {
         AKSArray *ca = ValToArr(v);
-        if (ca && ca->gc_tracked == 1 && ca->gc_color == 0) {
-            ca->gc_color = 1;
+        if (ca && ca->gc_tracked == 1 && ca->gc_color != target_color && !ca->invalidated) {
+            if (init_refs) ca->gc_refs = ca->refcount;
+            ca->gc_color = target_color;
             GcWorkPush(wl, ca, 1);
         }
     } else if (t == VALSTRUCT) {
         AKSStruct *co = ValToObj(v);
-        if (co && co->gc_tracked == 2 && co->gc_color == 0) {
-            co->gc_color = 1;
+        if (co && co->gc_tracked == 2 && co->gc_color != target_color && !co->invalidated) {
+            if (init_refs) co->gc_refs = co->refcount;
+            co->gc_color = target_color;
             GcWorkPush(wl, co, 2);
         }
     } else if (t == VALBOUNDMETHOD) {
         AKSBoundMethod *bm = ValToBoundMethod(v);
-        if (bm && bm->receiver) GcMarkVal(wl, *bm->receiver);
+        if (bm && bm->receiver) GcVisitColorVal(wl, *bm->receiver, target_color, init_refs);
+    }
+}
+
+static void GcVisitChildren(void *ptr, int kind, GcWorkList *wl, int target_color, int init_refs, int trial_dec) {
+    if (kind == 1) {
+        AKSArray *a = (AKSArray *)ptr;
+        if (a->invalidated) return;
+        if (a->isslice) {
+            if (trial_dec) GcTrialDecVal(a->parent);
+            else GcVisitColorVal(wl, a->parent, target_color, init_refs);
+        } else {
+            for (int i = 0; i < a->count; i++) {
+                if (trial_dec) GcTrialDecVal(a->items[i]);
+                else GcVisitColorVal(wl, a->items[i], target_color, init_refs);
+            }
+        }
+        for (AKSDetachedBuffer *d = a->detached; d; d = d->next) {
+            for (int i = 0; i < d->count; i++) {
+                if (trial_dec) GcTrialDecVal(d->items[i]);
+                else GcVisitColorVal(wl, d->items[i], target_color, init_refs);
+            }
+        }
+    } else {
+        AKSStruct *o = (AKSStruct *)ptr;
+        if (o->invalidated) return;
+        for (int i = 0; i < o->fieldcount; i++) {
+            if (trial_dec) GcTrialDecVal(o->fieldvals[i]);
+            else GcVisitColorVal(wl, o->fieldvals[i], target_color, init_refs);
+        }
+    }
+}
+
+void AksGcCollectIfReady(void) {
+    if (g_gc_root_count >= AKS_GC_SUSPECT_THRESHOLD && !g_gc_collecting) {
+        AksCollectCycles();
     }
 }
 
 void AksCollectCycles(void) {
     for (int pass = 0; pass < 8; pass++) {
         GcLock();
-        if (!g_gc_arr_head && !g_gc_obj_head) {
+        if (g_gc_collecting || g_gc_root_count == 0) {
             GcUnlock();
             return;
         }
-        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
-            a->gc_refs = a->refcount;
-            a->gc_color = 0;
-        }
-        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
-            o->gc_refs = o->refcount;
-            o->gc_color = 0;
-        }
-        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
-            if (a->invalidated) continue;
-            if (a->isslice) {
-                GcTrialDecVal(a->parent);
-            } else {
-                for (int i = 0; i < a->count; i++) GcTrialDecVal(a->items[i]);
-            }
-            for (AKSDetachedBuffer *d = a->detached; d; d = d->next) {
-                for (int i = 0; i < d->count; i++) GcTrialDecVal(d->items[i]);
-            }
-        }
-        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
-            if (o->invalidated) continue;
-            for (int i = 0; i < o->fieldcount; i++) GcTrialDecVal(o->fieldvals[i]);
-        }
+        g_gc_collecting = 1;
 
-        GcWorkList wl = { NULL, NULL, 0, 0 };
-        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
-            if (a->gc_refs > 0) {
-                a->gc_color = 1;
-                GcWorkPush(&wl, a, 1);
-            }
-        }
-        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
-            if (o->gc_refs > 0) {
-                o->gc_color = 1;
-                GcWorkPush(&wl, o, 2);
-            }
-        }
-        while (wl.count > 0) {
-            wl.count--;
-            void *ptr = wl.ptrs[wl.count];
-            int kind = wl.kinds[wl.count];
+        /* Phase 1: Collect reachable subgraph from purple suspect roots only: O(suspects) */
+        GcWorkList subgraph = { NULL, NULL, 0, 0 };
+        for (int r = 0; r < g_gc_root_count; r++) {
+            void *ptr = g_gc_roots[r];
+            int kind = g_gc_root_kinds[r];
             if (kind == 1) {
                 AKSArray *a = (AKSArray *)ptr;
-                if (!a->invalidated) {
-                    if (a->isslice) {
-                        GcMarkVal(&wl, a->parent);
-                    } else {
-                        for (int i = 0; i < a->count; i++) GcMarkVal(&wl, a->items[i]);
-                    }
-                    for (AKSDetachedBuffer *d = a->detached; d; d = d->next) {
-                        for (int i = 0; i < d->count; i++) GcMarkVal(&wl, d->items[i]);
-                    }
+                if (a && a->gc_tracked == 1 && a->gc_color == GC_PURPLE && !a->invalidated) {
+                    a->gc_color = GC_GRAY;
+                    a->gc_refs = a->refcount;
+                    GcWorkPush(&subgraph, a, 1);
                 }
-            } else {
+            } else if (kind == 2) {
                 AKSStruct *o = (AKSStruct *)ptr;
-                if (!o->invalidated) {
-                    for (int i = 0; i < o->fieldcount; i++) GcMarkVal(&wl, o->fieldvals[i]);
+                if (o && o->gc_tracked == 2 && o->gc_color == GC_PURPLE && !o->invalidated) {
+                    o->gc_color = GC_GRAY;
+                    o->gc_refs = o->refcount;
+                    GcWorkPush(&subgraph, o, 2);
                 }
             }
         }
-        free(wl.ptrs);
-        free(wl.kinds);
+        g_gc_root_count = 0;
 
+        for (int i = 0; i < subgraph.count; i++) {
+            GcVisitChildren(subgraph.ptrs[i], subgraph.kinds[i], &subgraph, GC_GRAY, 1, 0);
+        }
+
+        if (subgraph.count == 0) {
+            free(subgraph.ptrs);
+            free(subgraph.kinds);
+            g_gc_collecting = 0;
+            GcUnlock();
+            return;
+        }
+
+        /* Phase 2: Trial-decrement internal edges strictly inside gray subgraph */
+        for (int i = 0; i < subgraph.count; i++) {
+            GcVisitChildren(subgraph.ptrs[i], subgraph.kinds[i], NULL, 0, 0, 1);
+        }
+
+        /* Phase 3: ScanBlack all nodes still referenced externally (gc_refs > 0) */
+        GcWorkList black_wl = { NULL, NULL, 0, 0 };
+        for (int i = 0; i < subgraph.count; i++) {
+            if (subgraph.kinds[i] == 1) {
+                AKSArray *a = (AKSArray *)subgraph.ptrs[i];
+                if (a->gc_refs > 0 && a->gc_color == GC_GRAY) {
+                    a->gc_color = GC_BLACK;
+                    GcWorkPush(&black_wl, a, 1);
+                }
+            } else {
+                AKSStruct *o = (AKSStruct *)subgraph.ptrs[i];
+                if (o->gc_refs > 0 && o->gc_color == GC_GRAY) {
+                    o->gc_color = GC_BLACK;
+                    GcWorkPush(&black_wl, o, 2);
+                }
+            }
+        }
+        for (int i = 0; i < black_wl.count; i++) {
+            GcVisitChildren(black_wl.ptrs[i], black_wl.kinds[i], &black_wl, GC_BLACK, 0, 0);
+        }
+        free(black_wl.ptrs);
+        free(black_wl.kinds);
+
+        /* Phase 4: Remaining GC_GRAY nodes in subgraph are unreachable cyclic garbage (GC_WHITE) */
         GcWorkList garbage = { NULL, NULL, 0, 0 };
-        for (AKSArray *a = g_gc_arr_head; a; a = (AKSArray *)a->gc_next) {
-            if (a->gc_color == 0) GcWorkPush(&garbage, a, 1);
+        for (int i = 0; i < subgraph.count; i++) {
+            if (subgraph.kinds[i] == 1) {
+                AKSArray *a = (AKSArray *)subgraph.ptrs[i];
+                if (a->gc_color == GC_GRAY) {
+                    a->gc_color = GC_WHITE;
+                    GcWorkPush(&garbage, a, 1);
+                }
+            } else {
+                AKSStruct *o = (AKSStruct *)subgraph.ptrs[i];
+                if (o->gc_color == GC_GRAY) {
+                    o->gc_color = GC_WHITE;
+                    GcWorkPush(&garbage, o, 2);
+                }
+            }
         }
-        for (AKSStruct *o = g_gc_obj_head; o; o = (AKSStruct *)o->gc_next) {
-            if (o->gc_color == 0) GcWorkPush(&garbage, o, 2);
-        }
+        free(subgraph.ptrs);
+        free(subgraph.kinds);
+
         if (garbage.count == 0) {
             free(garbage.ptrs);
             free(garbage.kinds);
+            g_gc_collecting = 0;
             GcUnlock();
             return;
         }
@@ -787,6 +906,7 @@ void AksCollectCycles(void) {
                 else if (g_gc_arr_head == a) g_gc_arr_head = next;
                 if (next) next->gc_prev = prev;
                 a->gc_tracked = 0;
+                a->gc_color = GC_BLACK;
                 a->gc_prev = NULL;
                 a->gc_next = NULL;
             } else {
@@ -798,10 +918,12 @@ void AksCollectCycles(void) {
                 else if (g_gc_obj_head == o) g_gc_obj_head = next;
                 if (next) next->gc_prev = prev;
                 o->gc_tracked = 0;
+                o->gc_color = GC_BLACK;
                 o->gc_prev = NULL;
                 o->gc_next = NULL;
             }
         }
+        g_gc_collecting = 0;
         GcUnlock();
 
         for (int i = 0; i < garbage.count; i++) {
@@ -870,6 +992,16 @@ void AksCollectCycles(void) {
         }
         free(garbage.ptrs);
         free(garbage.kinds);
+        GcLock();
+        g_gc_collecting = 0;
+        if (g_gc_root_count == 0 && !g_gc_arr_head && !g_gc_obj_head) {
+            free(g_gc_roots);
+            free(g_gc_root_kinds);
+            g_gc_roots = NULL;
+            g_gc_root_kinds = NULL;
+            g_gc_root_cap = 0;
+        }
+        GcUnlock();
     }
 }
 
@@ -948,6 +1080,8 @@ void ValFreeFunc(AKSValue *v) {
                         }
                         AtomicDecrement(&gactivearrs);
                     }
+                } else if (arr->gc_tracked == 1) {
+                    AksGcRecordSuspect(arr, 1);
                 }
             }
             break;
@@ -987,6 +1121,8 @@ void ValFreeFunc(AKSValue *v) {
                         }
                         AtomicDecrement(&gactivestructs);
                     }
+                } else if (obj->gc_tracked == 2) {
+                    AksGcRecordSuspect(obj, 2);
                 }
             }
             break;

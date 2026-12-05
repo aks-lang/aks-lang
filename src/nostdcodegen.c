@@ -1436,6 +1436,9 @@ static int NostdCanEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *as
                 case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
                 case MIR_GEP_FIELD: case MIR_GEP_INDEX:
                 case MIR_FIELD_STORE: case MIR_INDEX_STORE:
+                case MIR_CLOSURE: case MIR_CALL_INDIRECT:
+                case MIR_PRINT: case MIR_SPAWN: case MIR_AWAIT:
+                case MIR_PERFORM: case MIR_HANDLE: case MIR_RESUME: case MIR_THROW:
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
                 case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
@@ -1445,7 +1448,7 @@ static int NostdCanEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *as
                 case MIR_UNREACHABLE:
                     break;
                 case MIR_CALL:
-                    if (!in->sval || !NostdHasFnSig(ctx, in->sval)) return 0;
+                    if (!in->sval) return 0;
                     break;
                 default:
                     return 0;
@@ -1607,6 +1610,47 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                 case MIR_INDEX_STORE:
                     fprintf(f, "    ((int64_t *)(uintptr_t)v%d)[v%d] = (int64_t)v%d;\n",
                             in->lhs, in->rhs, in->val);
+                    break;
+                case MIR_CLOSURE:
+                    fprintf(f, "    v%d = (%s)(uintptr_t)&%s;\n",
+                            in->dst, NostdCTyFromMIR(vty[in->dst]), in->sval ? in->sval : "0");
+                    break;
+                case MIR_CALL_INDIRECT: {
+                    const char *rt = NostdCTyFromMIR(vty[in->dst]);
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        fprintf(f, "    v%d = ((%s (*)(", in->dst, rt);
+                    } else {
+                        fprintf(f, "    ((void (*)(");
+                    }
+                    for (int a = 0; a < in->argc; a++) {
+                        MIRTypeKind ak = (in->args[a] >= 0 && in->args[a] < nv) ? vty[in->args[a]] : MIR_TY_I64;
+                        fprintf(f, "%s%s", a ? ", " : "", NostdCTyFromMIR(ak));
+                    }
+                    if (in->argc == 0) fprintf(f, "void");
+                    fprintf(f, "))(uintptr_t)v%d)(", in->lhs);
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "%sv%d", a ? ", " : "", in->args[a]);
+                    }
+                    fprintf(f, ");\n");
+                    break;
+                }
+                case MIR_PRINT:
+                case MIR_HANDLE:
+                case MIR_SPAWN:
+                case MIR_AWAIT:
+                case MIR_PERFORM:
+                case MIR_RESUME:
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        if (in->op == MIR_RESUME && in->lhs >= 0) {
+                            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, NostdCTyFromMIR(vty[in->dst]), in->lhs);
+                        } else {
+                            fprintf(f, "    v%d = 0;\n", in->dst);
+                        }
+                    }
+                    break;
+                case MIR_THROW:
+                    fprintf(f, "    return%s;\n", strcmp(ast_ret, "void") == 0 ? "" : " 0");
+                    has_term = 1;
                     break;
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:

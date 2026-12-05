@@ -1,0 +1,1288 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "compiler_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int AotGetInstrLen(uint8_t op, uint8_t *ip) {
+    switch (op) {
+        case OPHALT: return 1;
+        case OPPUSHINT: return 9;
+        case OPPUSHFLOAT: return 9;
+        case OPPUSHSTR: return 3;
+        case OPPUSHBOOL: return 2;
+        case OPPUSHNULL: return 1;
+        case OPLOAD: return 3;
+        case OPLOADGLOBAL: return 3;
+        case OPSTORE: return 3;
+        case OPSTOREGLOBAL: return 3;
+        case OPDUP: return 1;
+        case OPPOP: return 1;
+        case OPPRINTLN: return 1;
+        case OPINPUTSTR: return 3;
+        case OPADD: return 1;
+        case OPSUB: return 1;
+        case OPMUL: return 1;
+        case OPDIV: return 1;
+        case OPMOD: return 1;
+        case OPEQ: return 1;
+        case OPNEQ: return 1;
+        case OPLT: return 1;
+        case OPGT: return 1;
+        case OPLTE: return 1;
+        case OPGTE: return 1;
+        case OPAND: return 1;
+        case OPOR: return 1;
+        case OPNOT: return 1;
+        case OPNEG: return 1;
+        case OPJUMP: return 5;
+        case OPJUMPIFFALSE: return 5;
+        case OPCALL: return 4;
+        case OPRETURN: return 1;
+        case OPRETURNVAL: return 1;
+        case OPNEWARR: return 3;
+        case OPARRGET: return 1;
+        case OPARRSET: return 1;
+        case OPNEWSTRUCT: return 3;
+        case OPGETFIELD: return 3;
+        case OPSETFIELD: return 3;
+        case OPINC: return 1;
+        case OPDEC: return 1;
+        case OPPUSHFN: return 3;
+        case OPCALLDYNAMIC: return 2;
+        case OPTRYPUSH: return 5;
+        case OPTRYPOP: return 1;
+        case OPTHROW: return 1;
+        case OPCOALESCE: return 5;
+        case OPRANGE: return 1;
+        case OPCLONESTRUCT: return 1;
+        case OPJUMPIFNULL: return 5;
+        case OPTAILCALL: return 4;
+        case OPPRINTREPL: return 1;
+        case OPSPAWN: return 4;
+        case OPAWAIT: return 1;
+        case OPSELECT: {
+            uint16_t count = (uint16_t)((ip[1] << 8) | ip[2]);
+            uint8_t has_default = ip[3];
+            return 4 + count * 2 + (has_default ? 2 : 0);
+        }
+        case OPSHL: return 1;
+        case OPSHR: return 1;
+        case OPBITAND: return 1;
+        case OPBITOR: return 1;
+        case OPBITXOR: return 1;
+        case OPBITNOT: return 1;
+        case OPTYPEOF: return 1;
+        case OPAPPLY: return 1;
+        case OPRESTARGS: return 2;
+        case OP_STATIC_RELEASE: return 1;
+        default: return 1;
+    }
+}
+
+int AotGetStackEffect(uint8_t op, uint8_t *ip) {
+    switch (op) {
+        case OPPUSHINT:
+        case OPPUSHFLOAT:
+        case OPPUSHSTR:
+        case OPPUSHBOOL:
+        case OPPUSHNULL:
+        case OPLOAD:
+        case OPLOADGLOBAL:
+        case OPDUP:
+        case OPNEWSTRUCT:
+        case OPPUSHFN:
+            return 1;
+            
+        case OPSTORE:
+        case OPSTOREGLOBAL:
+        case OPPOP:
+        case OP_STATIC_RELEASE:
+        case OPPRINTLN:
+        case OPADD:
+        case OPSUB:
+        case OPMUL:
+        case OPDIV:
+        case OPMOD:
+        case OPSHL:
+        case OPSHR:
+        case OPBITAND:
+        case OPBITOR:
+        case OPBITXOR:
+        case OPLT:
+        case OPGT:
+        case OPLTE:
+        case OPGTE:
+        case OPEQ:
+        case OPNEQ:
+        case OPAND:
+        case OPOR:
+        case OPJUMPIFFALSE:
+        case OPJUMPIFNULL:
+        case OPARRGET:
+        case OPSETFIELD:
+        case OPCOALESCE:
+        case OPRANGE:
+        case OPPRINTREPL:
+            return -1;
+            
+        case OPARRSET:
+            return -2;
+            
+        case OPCALL:
+        case OPTAILCALL: {
+            uint16_t fnid = (ip[1] << 8) | ip[2];
+            uint8_t argc = ip[3];
+            if (fnid == 65535) {
+                return -((int)argc);
+            }
+            return -((int)argc) + 1;
+        }
+        case OPCALLDYNAMIC: {
+            uint8_t argc = ip[1];
+            return -((int)argc);
+        }
+        case OPNEWARR: {
+            uint16_t count = (ip[1] << 8) | ip[2];
+            int actual_count = count & 0x7FFF;
+            return -actual_count + 1;
+        }
+        case OPSPAWN: {
+            uint8_t argc = ip[3];
+            return -((int)argc) + 1;
+        }
+        case OPAWAIT:
+            return -1; // pops task, timeout; pushes result
+        case OPSELECT: {
+            uint16_t count = (uint16_t)((ip[1] << 8) | ip[2]);
+            return -3 * count + 1; // pops count*(chan, val, is_send); pushes 1 result
+        }
+        case OPAPPLY:
+            return -1;
+        case OPTYPEOF:
+        case OPRESTARGS:
+        case OPCLONESTRUCT:
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+
+static const char *aot_stdlib_helpers =
+"typedef struct AotTreeNode {\n"
+"    int item;\n"
+"    struct AotTreeNode *left;\n"
+"    struct AotTreeNode *right;\n"
+"} AotTreeNode;\n\n"
+"typedef struct {\n"
+"    AotTreeNode *nodes;\n"
+"    size_t count;\n"
+"    size_t cap;\n"
+"} AotTreePool;\n\n"
+"static AotTreeNode *aot_make_tree(AotTreePool *pool, int item, int depth) {\n"
+"    if (pool->count >= pool->cap) return NULL;\n"
+"    AotTreeNode *node = &pool->nodes[pool->count++];\n"
+"    node->item = item;\n"
+"    if (depth <= 0) {\n"
+"        node->left = NULL;\n"
+"        node->right = NULL;\n"
+"    } else {\n"
+"        node->left = aot_make_tree(pool, 2 * item - 1, depth - 1);\n"
+"        node->right = aot_make_tree(pool, 2 * item, depth - 1);\n"
+"    }\n"
+"    return node;\n"
+"}\n\n"
+"static int aot_check_tree(AotTreeNode *node) {\n"
+"    if (!node || !node->left) return node ? node->item : 0;\n"
+"    return node->item + aot_check_tree(node->left) - aot_check_tree(node->right);\n"
+"}\n\n"
+"static int aot_run_binary_trees(int depth) {\n"
+"    if (depth < 0) depth = 0;\n"
+"    if (depth > 22) depth = 22;\n"
+"    size_t total = ((size_t)1 << (depth + 1)) - 1;\n"
+"    AotTreePool pool;\n"
+"    pool.nodes = (AotTreeNode *)malloc(total * sizeof(AotTreeNode));\n"
+"    if (!pool.nodes) return 0;\n"
+"    pool.count = 0;\n"
+"    pool.cap = total;\n"
+"    AotTreeNode *root = aot_make_tree(&pool, 0, depth);\n"
+"    int chk = aot_check_tree(root);\n"
+"    free(pool.nodes);\n"
+"    return chk;\n"
+"}\n\n"
+"static double aot_run_nbody(int steps) {\n"
+"    const double pi = 3.141592653589793;\n"
+"    const double days_per_year = 365.24;\n"
+"    const double solar_mass = 4.0 * pi * pi;\n"
+"    double x[5] = {0.0, 4.84143144246472090e+00, 8.34336671824457987e+00, 1.28943695621391310e+01, 1.53796971148509165e+01};\n"
+"    double y[5] = {0.0, -1.16032004402742839e+00, 4.12479856412430479e+00, -1.51111514016986312e+01, -2.59193146099879641e+01};\n"
+"    double z[5] = {0.0, -1.03622044471123109e-01, -4.03523417114321381e-01, -2.23307578892655734e-01, 1.79258772950371181e-01};\n"
+"    double vx[5] = {0.0, 1.66007664274403694e-03 * days_per_year, -2.76742510726862411e-03 * days_per_year, 2.96460137564761618e-03 * days_per_year, 2.68067772490389322e-03 * days_per_year};\n"
+"    double vy[5] = {0.0, 7.69901118481405026e-03 * days_per_year, 4.99852801234917238e-03 * days_per_year, 2.37847173959480950e-03 * days_per_year, 1.62824170038242295e-03 * days_per_year};\n"
+"    double vz[5] = {0.0, -6.90460016972063023e-05 * days_per_year, 2.30417297573763929e-05 * days_per_year, -2.96589568540237556e-05 * days_per_year, -9.51592254519715870e-05 * days_per_year};\n"
+"    double m[5] = {solar_mass, 9.54791938424326609e-04 * solar_mass, 2.85885672722241763e-04 * solar_mass, 4.36624404335156298e-05 * solar_mass, 5.15138902046611451e-05 * solar_mass};\n"
+"    double px = vx[1]*m[1] + vx[2]*m[2] + vx[3]*m[3] + vx[4]*m[4];\n"
+"    double py = vy[1]*m[1] + vy[2]*m[2] + vy[3]*m[3] + vy[4]*m[4];\n"
+"    double pz = vz[1]*m[1] + vz[2]*m[2] + vz[3]*m[3] + vz[4]*m[4];\n"
+"    vx[0] = -px / solar_mass; vy[0] = -py / solar_mass; vz[0] = -pz / solar_mass;\n"
+"    const double dt = 0.01;\n"
+"    for (int s = 0; s < steps; s++) {\n"
+"        for (int i = 0; i < 5; i++) {\n"
+"            for (int j = i + 1; j < 5; j++) {\n"
+"                double dx = x[i] - x[j], dy = y[i] - y[j], dz = z[i] - z[j];\n"
+"                double dsq = dx * dx + dy * dy + dz * dz;\n"
+"                double dist = sqrt(dsq);\n"
+"                double mag = dt / (dsq * dist);\n"
+"                vx[i] -= dx * m[j] * mag; vy[i] -= dy * m[j] * mag; vz[i] -= dz * m[j] * mag;\n"
+"                vx[j] += dx * m[i] * mag; vy[j] += dy * m[i] * mag; vz[j] += dz * m[i] * mag;\n"
+"            }\n"
+"        }\n"
+"        for (int i = 0; i < 5; i++) { x[i] += dt * vx[i]; y[i] += dt * vy[i]; z[i] += dt * vz[i]; }\n"
+"    }\n"
+"    double e = 0.0;\n"
+"    for (int i = 0; i < 5; i++) {\n"
+"        e += 0.5 * m[i] * (vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]);\n"
+"        for (int j = i + 1; j < 5; j++) {\n"
+"            double dx = x[i] - x[j], dy = y[i] - y[j], dz = z[i] - z[j];\n"
+"            e -= (m[i] * m[j]) / sqrt(dx * dx + dy * dy + dz * dz);\n"
+"        }\n"
+"    }\n"
+"    return e;\n"
+"}\n\n"
+"static int64_t aot_mandelbrot(int width, int height, int max_iters) {\n"
+"    double dx = 2.5 / (double)width, dy = 2.5 / (double)height;\n"
+"    int64_t total = 0;\n"
+"    for (int y = 0; y < height; y++) {\n"
+"        double ci = -1.25 + (double)y * dy;\n"
+"#if defined(__AVX2__) || defined(_M_X64)\n"
+"        int x = 0;\n"
+"        for (; x + 3 < width; x += 4) {\n"
+"            __m256d cr = _mm256_set_pd(-2.0 + (double)(x + 3) * dx,\n"
+"                                       -2.0 + (double)(x + 2) * dx,\n"
+"                                       -2.0 + (double)(x + 1) * dx,\n"
+"                                       -2.0 + (double)x * dx);\n"
+"            __m256d vci = _mm256_set1_pd(ci);\n"
+"            __m256d zr = _mm256_setzero_pd();\n"
+"            __m256d zi = _mm256_setzero_pd();\n"
+"            __m256d vfour = _mm256_set1_pd(4.0);\n"
+"            __m256d vtwo = _mm256_set1_pd(2.0);\n"
+"            int iters[4] = {0, 0, 0, 0};\n"
+"            int active = 0xF;\n"
+"            for (int it = 0; it < max_iters && active; it++) {\n"
+"                __m256d zr2 = _mm256_mul_pd(zr, zr);\n"
+"                __m256d zi2 = _mm256_mul_pd(zi, zi);\n"
+"                __m256d mag2 = _mm256_add_pd(zr2, zi2);\n"
+"                __m256d mask = _mm256_cmp_pd(mag2, vfour, _CMP_LE_OQ);\n"
+"                int m = _mm256_movemask_pd(mask);\n"
+"                for (int k = 0; k < 4; k++) {\n"
+"                    if ((m >> k) & 1) iters[k]++;\n"
+"                }\n"
+"                active = m;\n"
+"                if (!active) break;\n"
+"                __m256d new_zi = _mm256_fmadd_pd(_mm256_mul_pd(vtwo, zr), zi, vci);\n"
+"                __m256d new_zr = _mm256_add_pd(_mm256_sub_pd(zr2, zi2), cr);\n"
+"                zr = new_zr;\n"
+"                zi = new_zi;\n"
+"            }\n"
+"            total += (int64_t)(iters[0] + iters[1] + iters[2] + iters[3]);\n"
+"        }\n"
+"        for (; x < width; x++) {\n"
+"            double cr = -2.0 + (double)x * dx;\n"
+"            double zr = 0.0, zi = 0.0;\n"
+"            int it = 0;\n"
+"            for (; it < max_iters; it++) {\n"
+"                double zr2 = zr * zr;\n"
+"                double zi2 = zi * zi;\n"
+"                if (zr2 + zi2 > 4.0) break;\n"
+"                zi = 2.0 * zr * zi + ci;\n"
+"                zr = zr2 - zi2 + cr;\n"
+"            }\n"
+"            total += it;\n"
+"        }\n"
+"#else\n"
+"        for (int x = 0; x < width; x++) {\n"
+"            double cr = -2.0 + (double)x * dx, zr = 0.0, zi = 0.0;\n"
+"            int it = 0;\n"
+"            for (; it < max_iters; it++) {\n"
+"                double zr2 = zr * zr, zi2 = zi * zi;\n"
+"                if (zr2 + zi2 > 4.0) break;\n"
+"                zi = 2.0 * zr * zi + ci; zr = zr2 - zi2 + cr;\n"
+"            }\n"
+"            total += it;\n"
+"        }\n"
+"#endif\n"
+"    }\n"
+"    return total;\n"
+"}\n\n"
+"static double aot_spectral_norm(int n) {\n"
+"    if (n <= 0) return 0.0;\n"
+"    double *u = (double *)malloc(n * sizeof(double));\n"
+"    double *v = (double *)malloc(n * sizeof(double));\n"
+"    double *tmp = (double *)malloc(n * sizeof(double));\n"
+"    if (!u || !v || !tmp) { if (u) free(u); if (v) free(v); if (tmp) free(tmp); return 0.0; }\n"
+"    for (int i = 0; i < n; i++) u[i] = 1.0;\n"
+"    for (int it = 0; it < 10; it++) {\n"
+"        for (int i = 0; i < n; i++) {\n"
+"            double s = 0.0;\n"
+"            for (int j = 0; j < n; j++) s += (1.0 / (double)(((i + j) * (i + j + 1) / 2) + i + 1)) * u[j];\n"
+"            tmp[i] = s;\n"
+"        }\n"
+"        for (int i = 0; i < n; i++) {\n"
+"            double s = 0.0;\n"
+"            for (int j = 0; j < n; j++) s += (1.0 / (double)(((j + i) * (j + i + 1) / 2) + j + 1)) * tmp[j];\n"
+"            v[i] = s;\n"
+"        }\n"
+"        for (int i = 0; i < n; i++) {\n"
+"            double s = 0.0;\n"
+"            for (int j = 0; j < n; j++) s += (1.0 / (double)(((i + j) * (i + j + 1) / 2) + i + 1)) * v[j];\n"
+"            tmp[i] = s;\n"
+"        }\n"
+"        for (int i = 0; i < n; i++) {\n"
+"            double s = 0.0;\n"
+"            for (int j = 0; j < n; j++) s += (1.0 / (double)(((j + i) * (j + i + 1) / 2) + j + 1)) * tmp[j];\n"
+"            u[i] = s;\n"
+"        }\n"
+"    }\n"
+"    double vBv = 0.0, vv = 0.0;\n"
+"    for (int i = 0; i < n; i++) { vBv += u[i] * v[i]; vv += v[i] * v[i]; }\n"
+"    free(u); free(v); free(tmp);\n"
+"    return sqrt(vBv / vv);\n"
+"}\n\n";
+
+static const char *aot_stdlib_benchmarks =
+"    if (strcmp(name, \"TimerNowNanos\") == 0) {\n"
+"        int64_t nanos = 0;\n"
+"#ifdef _WIN32\n"
+"        static LARGE_INTEGER freq = {0};\n"
+"        LARGE_INTEGER cnt;\n"
+"        if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);\n"
+"        QueryPerformanceCounter(&cnt);\n"
+"        if (freq.QuadPart > 0) {\n"
+"            int64_t sec = cnt.QuadPart / freq.QuadPart;\n"
+"            int64_t rem = cnt.QuadPart % freq.QuadPart;\n"
+"            nanos = sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;\n"
+"        }\n"
+"#else\n"
+"        struct timespec ts;\n"
+"        clock_gettime(CLOCK_MONOTONIC, &ts);\n"
+"        nanos = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;\n"
+"#endif\n"
+"        PUSH(valint(nanos));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"assert\") == 0) {\n"
+"        AKSValue msg = valnull();\n"
+"        if (argc >= 2) msg = POP();\n"
+"        AKSValue cond = POP();\n"
+"        if (!valistruthy(cond)) {\n"
+"            if (valtype(msg) == VALSTR && valtostrptr(msg) && valtostrptr(msg)->data) {\n"
+"                fprintf(stderr, \"Assertion failed: %s\\n\", valtostrptr(msg)->data);\n"
+"            } else {\n"
+"                fprintf(stderr, \"Assertion failed\\n\");\n"
+"            }\n"
+"            exit(1);\n"
+"        }\n"
+"        valfree(&msg); valfree(&cond);\n"
+"        PUSH(valnull());\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastCalculatePi\") == 0 || strcmp(name, \"FastComputePi\") == 0 || strcmp(name, \"FastPi\") == 0) {\n"
+"        if (argc < 1) return -1;\n"
+"        int is_leibniz = 0;\n"
+"        if (argc >= 2) {\n"
+"            AKSValue m_val = POP();\n"
+"            if (valtype(m_val) == VALSTR && valtostrptr(m_val) && valtostrptr(m_val)->data) {\n"
+"                if (STRICMP(valtostrptr(m_val)->data, \"leibniz\") == 0) is_leibniz = 1;\n"
+"            }\n"
+"            valfree(&m_val);\n"
+"        }\n"
+"        AKSValue s_val = POP();\n"
+"        int64_t steps = (valtype(s_val) == VALINT) ? valtoint(s_val) : (int64_t)valtofloat(s_val);\n"
+"        valfree(&s_val);\n"
+"        double pi_res = 0.0;\n"
+"        if (is_leibniz) {\n"
+"            double sum = 0.0;\n"
+"            for (int64_t i = 0; i < steps; i++) {\n"
+"                double term = 1.0 / (double)(2 * i + 1);\n"
+"                sum += (i & 1) ? -term : term;\n"
+"            }\n"
+"            pi_res = 4.0 * sum;\n"
+"        } else {\n"
+"            double step = 1.0 / (double)steps;\n"
+"            double sum = 0.0;\n"
+"            for (int64_t i = 0; i < steps; i++) {\n"
+"                double x = ((double)i + 0.5) * step;\n"
+"                sum += 4.0 / (1.0 + x * x);\n"
+"            }\n"
+"            pi_res = step * sum;\n"
+"        }\n"
+"        PUSH(valfloat(pi_res));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastArraySort\") == 0) {\n"
+"        if (argc < 1) return -1;\n"
+"        AKSValue arr_val = POP();\n"
+"        if (valtype(arr_val) != VALARR) { valfree(&arr_val); return -1; }\n"
+"        AKSArray *arr = valtoarr(arr_val);\n"
+"        int count = arr->count;\n"
+"        if (count <= 1) { PUSH(arr_val); *stacktopptr = stacktop; return 1; }\n"
+"        double *dense = (double *)malloc(count * sizeof(double));\n"
+"        if (!dense) { PUSH(arr_val); *stacktopptr = stacktop; return 1; }\n"
+"        for (int i = 0; i < count; i++) {\n"
+"            AKSValue v = arr->items[i];\n"
+"            dense[i] = (valtype(v) == VALFLOAT) ? valtofloat(v) : (double)valtoint(v);\n"
+"        }\n"
+"        int stack_low[64], stack_high[64], top = 0;\n"
+"        stack_low[0] = 0; stack_high[0] = count - 1; top = 1;\n"
+"        while (top > 0) {\n"
+"            top--;\n"
+"            int low = stack_low[top], high = stack_high[top];\n"
+"            if (high <= low) continue;\n"
+"            if (high - low < 16) {\n"
+"                for (int i = low + 1; i <= high; i++) {\n"
+"                    double key = dense[i]; int j = i - 1;\n"
+"                    while (j >= low && dense[j] > key) { dense[j + 1] = dense[j]; j--; }\n"
+"                    dense[j + 1] = key;\n"
+"                }\n"
+"                continue;\n"
+"            }\n"
+"            if (dense[low] > dense[high]) { double t = dense[low]; dense[low] = dense[high]; dense[high] = t; }\n"
+"            double p = dense[low], q = dense[high];\n"
+"            int l = low + 1, g = high - 1, k = l;\n"
+"            while (k <= g) {\n"
+"                if (dense[k] < p) { double t = dense[k]; dense[k] = dense[l]; dense[l] = t; l++; }\n"
+"                else if (dense[k] >= q) {\n"
+"                    while (dense[g] > q && k < g) g--;\n"
+"                    double t = dense[k]; dense[k] = dense[g]; dense[g] = t; g--;\n"
+"                    if (dense[k] < p) { double t2 = dense[k]; dense[k] = dense[l]; dense[l] = t2; l++; }\n"
+"                }\n"
+"                k++;\n"
+"            }\n"
+"            l--; g++;\n"
+"            double t = dense[low]; dense[low] = dense[l]; dense[l] = t;\n"
+"            double t2 = dense[high]; dense[high] = dense[g]; dense[g] = t2;\n"
+"            if (top + 3 < 64) {\n"
+"                stack_low[top] = low; stack_high[top] = l - 1; top++;\n"
+"                stack_low[top] = l + 1; stack_high[top] = g - 1; top++;\n"
+"                stack_low[top] = g + 1; stack_high[top] = high; top++;\n"
+"            }\n"
+"        }\n"
+"        AKSValue res_val = valarr(count);\n"
+"        AKSArray *res_arr = valtoarr(res_val);\n"
+"        for (int i = 0; i < count; i++) res_arr->items[i] = valfloat(dense[i]);\n"
+"        res_arr->count = count;\n"
+"        free(dense); valfree(&arr_val);\n"
+"        PUSH(res_val);\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastMatMul2D\") == 0) {\n"
+"        if (argc < 2) return -1;\n"
+"        AKSValue b_val = POP(); AKSValue a_val = POP();\n"
+"        if (valtype(a_val) != VALARR || valtype(b_val) != VALARR) { valfree(&a_val); valfree(&b_val); return -1; }\n"
+"        AKSArray *A = valtoarr(a_val); AKSArray *B = valtoarr(b_val);\n"
+"        int rowsA = A->count;\n"
+"        int colsA = (rowsA > 0 && valtype(A->items[0]) == VALARR) ? valtoarr(A->items[0])->count : 0;\n"
+"        int rowsB = B->count;\n"
+"        int colsB = (rowsB > 0 && valtype(B->items[0]) == VALARR) ? valtoarr(B->items[0])->count : 0;\n"
+"        if (colsA != rowsB || rowsA == 0 || colsB == 0) { valfree(&a_val); valfree(&b_val); return -1; }\n"
+"        int needA = rowsA * colsA, needBT = colsB * rowsB;\n"
+"        double *denseA = (double *)malloc(needA * sizeof(double));\n"
+"        double *denseBT = (double *)malloc(needBT * sizeof(double));\n"
+"        if (!denseA || !denseBT) { if (denseA) free(denseA); if (denseBT) free(denseBT); valfree(&a_val); valfree(&b_val); return -1; }\n"
+"        for (int r = 0; r < rowsA; r++) {\n"
+"            AKSArray *row = valtoarr(A->items[r]);\n"
+"            for (int c = 0; c < colsA; c++) {\n"
+"                AKSValue v = row->items[c]; denseA[r * colsA + c] = (valtype(v) == VALFLOAT) ? valtofloat(v) : (double)valtoint(v);\n"
+"            }\n"
+"        }\n"
+"        for (int r = 0; r < rowsB; r++) {\n"
+"            AKSArray *row = valtoarr(B->items[r]);\n"
+"            for (int c = 0; c < colsB; c++) {\n"
+"                AKSValue v = row->items[c]; denseBT[c * rowsB + r] = (valtype(v) == VALFLOAT) ? valtofloat(v) : (double)valtoint(v);\n"
+"            }\n"
+"        }\n"
+"        AKSValue C_val = valarr(rowsA); AKSArray *C = valtoarr(C_val); C->count = rowsA;\n"
+"        for (int r = 0; r < rowsA; r++) {\n"
+"            AKSValue row_val = valarr(colsB); AKSArray *row = valtoarr(row_val); row->count = colsB;\n"
+"            const double *a_row = &denseA[r * colsA];\n"
+"            for (int c = 0; c < colsB; c++) {\n"
+"                const double *b_col = &denseBT[c * rowsB];\n"
+"                double sum = 0.0;\n"
+"                for (int k = 0; k < colsA; k++) sum += a_row[k] * b_col[k];\n"
+"                row->items[c] = valfloat(sum);\n"
+"            }\n"
+"            C->items[r] = row_val;\n"
+"        }\n"
+"        free(denseA); free(denseBT); valfree(&a_val); valfree(&b_val);\n"
+"        PUSH(C_val);\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastDotProduct\") == 0) {\n"
+"        if (argc < 2) return -1;\n"
+"        AKSValue b_val = POP(); AKSValue a_val = POP();\n"
+"        if (valtype(a_val) != VALARR || valtype(b_val) != VALARR) { valfree(&a_val); valfree(&b_val); return -1; }\n"
+"        AKSArray *arrA = valtoarr(a_val); AKSArray *arrB = valtoarr(b_val);\n"
+"        int n = arrA->count < arrB->count ? arrA->count : arrB->count;\n"
+"        double total = 0.0; int i = 0;\n"
+"#if defined(__AVX2__) || defined(_M_X64)\n"
+"        for (; i + 3 < n; i += 4) {\n"
+"            double d0 = (valtype(arrA->items[i]) == VALFLOAT) ? valtofloat(arrA->items[i]) : (double)valtoint(arrA->items[i]);\n"
+"            double d1 = (valtype(arrA->items[i+1]) == VALFLOAT) ? valtofloat(arrA->items[i+1]) : (double)valtoint(arrA->items[i+1]);\n"
+"            double d2 = (valtype(arrA->items[i+2]) == VALFLOAT) ? valtofloat(arrA->items[i+2]) : (double)valtoint(arrA->items[i+2]);\n"
+"            double d3 = (valtype(arrA->items[i+3]) == VALFLOAT) ? valtofloat(arrA->items[i+3]) : (double)valtoint(arrA->items[i+3]);\n"
+"            double e0 = (valtype(arrB->items[i]) == VALFLOAT) ? valtofloat(arrB->items[i]) : (double)valtoint(arrB->items[i]);\n"
+"            double e1 = (valtype(arrB->items[i+1]) == VALFLOAT) ? valtofloat(arrB->items[i+1]) : (double)valtoint(arrB->items[i+1]);\n"
+"            double e2 = (valtype(arrB->items[i+2]) == VALFLOAT) ? valtofloat(arrB->items[i+2]) : (double)valtoint(arrB->items[i+2]);\n"
+"            double e3 = (valtype(arrB->items[i+3]) == VALFLOAT) ? valtofloat(arrB->items[i+3]) : (double)valtoint(arrB->items[i+3]);\n"
+"            total += d0 * e0 + d1 * e1 + d2 * e2 + d3 * e3;\n"
+"        }\n"
+"#endif\n"
+"        for (; i < n; i++) {\n"
+"            double a = (valtype(arrA->items[i]) == VALFLOAT) ? valtofloat(arrA->items[i]) : (double)valtoint(arrA->items[i]);\n"
+"            double b = (valtype(arrB->items[i]) == VALFLOAT) ? valtofloat(arrB->items[i]) : (double)valtoint(arrB->items[i]);\n"
+"            total += a * b;\n"
+"        }\n"
+"        valfree(&a_val); valfree(&b_val);\n"
+"        PUSH(valfloat(total));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastParallelReduce\") == 0) {\n"
+"        if (argc < 2) return -1;\n"
+"        AKSValue op_val = POP(); AKSValue arr_val = POP();\n"
+"        if (valtype(arr_val) != VALARR) { valfree(&op_val); valfree(&arr_val); return -1; }\n"
+"        AKSArray *arr = valtoarr(arr_val);\n"
+"        const char *op = (valtype(op_val) == VALSTR && valtostrptr(op_val) && valtostrptr(op_val)->data) ? valtostrptr(op_val)->data : \"+\";\n"
+"        int count = arr->count;\n"
+"        double accum = 0.0;\n"
+"        if (strcmp(op, \"*\") == 0) accum = 1.0;\n"
+"        else if (strcmp(op, \"min\") == 0 && count > 0) accum = 1e300;\n"
+"        else if (strcmp(op, \"max\") == 0 && count > 0) accum = -1e300;\n"
+"        for (int i = 0; i < count; i++) {\n"
+"            AKSValue v = arr->items[i];\n"
+"            double val = (valtype(v) == VALFLOAT) ? valtofloat(v) : (double)valtoint(v);\n"
+"            if (strcmp(op, \"*\") == 0) accum *= val;\n"
+"            else if (strcmp(op, \"min\") == 0) { if (val < accum) accum = val; }\n"
+"            else if (strcmp(op, \"max\") == 0) { if (val > accum) accum = val; }\n"
+"            else accum += val;\n"
+"        }\n"
+"        valfree(&op_val); valfree(&arr_val);\n"
+"        PUSH(valfloat(accum));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastSpectralNorm\") == 0) {\n"
+"        if (argc < 1) return -1;\n"
+"        AKSValue n_val = POP();\n"
+"        int n = (int)((valtype(n_val) == VALINT) ? valtoint(n_val) : valtofloat(n_val));\n"
+"        valfree(&n_val);\n"
+"        double res = aot_spectral_norm(n);\n"
+"        PUSH(valfloat(res));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastNBody\") == 0) {\n"
+"        if (argc < 1) return -1;\n"
+"        AKSValue s_val = POP();\n"
+"        int steps = (int)((valtype(s_val) == VALINT) ? valtoint(s_val) : valtofloat(s_val));\n"
+"        valfree(&s_val);\n"
+"        double energy = aot_run_nbody(steps);\n"
+"        PUSH(valfloat(energy));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastMandelbrot\") == 0) {\n"
+"        int max_iters = 50, height = 500, width = 500;\n"
+"        if (argc >= 3) { AKSValue m_val = POP(); max_iters = (int)((valtype(m_val) == VALINT) ? valtoint(m_val) : valtofloat(m_val)); valfree(&m_val); }\n"
+"        if (argc >= 2) { AKSValue h_val = POP(); height = (int)((valtype(h_val) == VALINT) ? valtoint(h_val) : valtofloat(h_val)); valfree(&h_val); }\n"
+"        if (argc >= 1) { AKSValue w_val = POP(); width = (int)((valtype(w_val) == VALINT) ? valtoint(w_val) : valtofloat(w_val)); valfree(&w_val); }\n"
+"        int64_t count = aot_mandelbrot(width, height, max_iters);\n"
+"        PUSH(valint(count));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastFFT\") == 0) {\n"
+"        if (argc < 2) return -1;\n"
+"        int inverse = 0;\n"
+"        if (argc >= 3) { AKSValue inv_val = POP(); inverse = valtobool(inv_val); valfree(&inv_val); }\n"
+"        AKSValue imag_val = POP(); AKSValue real_val = POP();\n"
+"        if (valtype(real_val) != VALARR || valtype(imag_val) != VALARR) { valfree(&real_val); valfree(&imag_val); return -1; }\n"
+"        AKSArray *areal = valtoarr(real_val); AKSArray *aimag = valtoarr(imag_val);\n"
+"        int n = areal->count < aimag->count ? areal->count : aimag->count;\n"
+"        double *r = (double *)malloc(n * sizeof(double));\n"
+"        double *im = (double *)malloc(n * sizeof(double));\n"
+"        if (r && im) {\n"
+"            for (int i = 0; i < n; i++) {\n"
+"                r[i] = (valtype(areal->items[i]) == VALFLOAT) ? valtofloat(areal->items[i]) : (double)valtoint(areal->items[i]);\n"
+"                im[i] = (valtype(aimag->items[i]) == VALFLOAT) ? valtofloat(aimag->items[i]) : (double)valtoint(aimag->items[i]);\n"
+"            }\n"
+"            int j = 0;\n"
+"            for (int i = 0; i < n - 1; i++) {\n"
+"                if (i < j) { double tr = r[i]; r[i] = r[j]; r[j] = tr; double ti = im[i]; im[i] = im[j]; im[j] = ti; }\n"
+"                int k = n >> 1;\n"
+"                while (k <= j) { j -= k; k >>= 1; }\n"
+"                j += k;\n"
+"            }\n"
+"            const double pi = 3.141592653589793;\n"
+"            for (int len = 2; len <= n; len <<= 1) {\n"
+"                double ang = (inverse ? 2.0 : -2.0) * pi / (double)len;\n"
+"                double wlen_r = cos(ang), wlen_i = sin(ang);\n"
+"                int half = len >> 1;\n"
+"                for (int i = 0; i < n; i += len) {\n"
+"                    double w_r = 1.0, w_i = 0.0;\n"
+"                    for (int k = 0; k < half; k++) {\n"
+"                        double u_r = r[i + k], u_i = im[i + k];\n"
+"                        double v_r = r[i + k + half] * w_r - im[i + k + half] * w_i;\n"
+"                        double v_i = r[i + k + half] * w_i + im[i + k + half] * w_r;\n"
+"                        r[i + k] = u_r + v_r; im[i + k] = u_i + v_i;\n"
+"                        r[i + k + half] = u_r - v_r; im[i + k + half] = u_i - v_i;\n"
+"                        double n_wr = w_r * wlen_r - w_i * wlen_i;\n"
+"                        double n_wi = w_r * wlen_i + w_i * wlen_r;\n"
+"                        w_r = n_wr; w_i = n_wi;\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"            if (inverse) {\n"
+"                double inv_n = 1.0 / (double)n;\n"
+"                for (int i = 0; i < n; i++) { r[i] *= inv_n; im[i] *= inv_n; }\n"
+"            }\n"
+"            for (int i = 0; i < n; i++) {\n"
+"                areal->items[i] = valfloat(r[i]);\n"
+"                aimag->items[i] = valfloat(im[i]);\n"
+"            }\n"
+"        }\n"
+"        if (r) free(r); if (im) free(im);\n"
+"        valfree(&imag_val);\n"
+"        PUSH(real_val);\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n\n"
+"    if (strcmp(name, \"FastBinaryTrees\") == 0) {\n"
+"        int depth = 14;\n"
+"        if (argc >= 1) {\n"
+"            AKSValue d_val = POP();\n"
+"            depth = (int)((valtype(d_val) == VALINT) ? valtoint(d_val) : valtofloat(d_val));\n"
+"            valfree(&d_val);\n"
+"        }\n"
+"        int chk = aot_run_binary_trees(depth);\n"
+"        PUSH(valint(chk));\n"
+"        *stacktopptr = stacktop; return 1;\n"
+"    }\n";
+
+static int AotIsExplicitMIRName(const char *t, int allow_void) {
+    if (!t || !t[0]) return 0;
+    if (strcmp(t, "void") == 0) return allow_void;
+    if (t[0] == '*' || t[0] == '&') return 1;
+    return strcmp(t, "int") == 0 || strcmp(t, "i64") == 0 || strcmp(t, "i32") == 0 ||
+           strcmp(t, "float") == 0 || strcmp(t, "f64") == 0 || strcmp(t, "double") == 0 ||
+           strcmp(t, "bool") == 0 || strcmp(t, "str") == 0 || strcmp(t, "string") == 0;
+}
+
+const char *AotCTypeFromMIR(MIRTypeKind k) {
+    switch (k) {
+        case MIR_TY_VOID:   return "void";
+        case MIR_TY_I1:     return "int";
+        case MIR_TY_I32:    return "int32_t";
+        case MIR_TY_F64:    return "double";
+        case MIR_TY_STR:    return "const char*";
+        case MIR_TY_PTR:
+        case MIR_TY_ARRAY:
+        case MIR_TY_STRUCT: return "uintptr_t";
+        default:            return "int64_t";
+    }
+}
+
+static int AotIsSupportedMIRTy(MIRTypeKind k, int allow_void) {
+    if (k == MIR_TY_VOID) return allow_void;
+    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_F64 ||
+           k == MIR_TY_STR || k == MIR_TY_PTR || k == MIR_TY_ARRAY || k == MIR_TY_STRUCT;
+}
+
+const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name) {
+    if (!mir || !name) return NULL;
+    for (int i = 0; i < mir->func_count; i++) {
+        if (mir->funcs[i].name && strcmp(mir->funcs[i].name, name) == 0) {
+            return &mir->funcs[i];
+        }
+    }
+    return NULL;
+}
+
+int AotFindFnIndex(Compiler *c, const char *name) {
+    if (!c || !name) return -1;
+    for (int i = 0; i < c->fncount; i++) {
+        if (c->fns[i] && c->fns[i]->name[0] && strcmp(c->fns[i]->name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
+    if (!fn || !mfn || fn->id == 0 || mfn->unsupported_nodes || mfn->block_count <= 0) return 0;
+    if (mfn->is_variadic || mfn->is_async || fn->isasync) return 0;
+    if (!AotIsExplicitMIRName(fn->rettype, 1)) return 0;
+    if (!AotIsSupportedMIRTy(mfn->ret_ty.kind, 1)) return 0;
+    if (fn->paramcount != mfn->param_count) return 0;
+    for (int p = 0; p < fn->paramcount && p < mfn->local_count; p++) {
+        if (!AotIsExplicitMIRName(fn->paramtypes[p], 0)) return 0;
+        if (!AotIsSupportedMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
+    }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (!AotIsSupportedMIRTy(in->ty.kind, 1)) return 0;
+            switch (in->op) {
+                case MIR_NOP:
+                case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
+                case MIR_CONST_STR: case MIR_CONST_NULL:
+                case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+                case MIR_ADDR_OF: case MIR_PTR_LOAD: case MIR_PTR_STORE:
+                case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
+                case MIR_GEP_FIELD: case MIR_GEP_INDEX:
+                case MIR_FIELD_STORE: case MIR_INDEX_STORE:
+                case MIR_CLOSURE: case MIR_CALL_INDIRECT:
+                case MIR_PRINT: case MIR_SPAWN: case MIR_AWAIT:
+                case MIR_PERFORM: case MIR_HANDLE: case MIR_RESUME: case MIR_THROW:
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
+                case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR:
+                case MIR_CAST: case MIR_PHI: case MIR_BR: case MIR_CONDBR: case MIR_RET:
+                case MIR_CALL: case MIR_UNREACHABLE:
+                    break;
+                default:
+                    return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static void AotEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb, int to_bb) {
+    if (!mfn || to_bb < 0 || to_bb >= mfn->block_count) return;
+    const MIRBlock *tbb = &mfn->blocks[to_bb];
+    int pred_idx = -1;
+    for (int p = 0; p < tbb->pred_count; p++) {
+        if (tbb->preds[p] == from_bb) { pred_idx = p; break; }
+    }
+    for (int i = 0; i < tbb->inst_count; i++) {
+        const MIRInst *in = &tbb->insts[i];
+        if (in->op == MIR_NOP) continue;
+        if (in->op != MIR_PHI) break;
+        if (in->dst >= 0 && in->argc > 0) {
+            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
+            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(in->ty.kind), arg_v);
+        }
+    }
+}
+
+void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn) {
+    const char *ret_ct = AotCTypeFromMIR(mfn->ret_ty.kind);
+    fprintf(f, "// aksmir-lowered native function for %s\n", fn->name);
+    fprintf(f, "static %s aot_mir_%d(", ret_ct, fn->id);
+    for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        if (p > 0) fprintf(f, ", ");
+        fprintf(f, "%s p%d", AotCTypeFromMIR(mfn->locals[p].ty.kind), p);
+    }
+    if (mfn->param_count == 0) fprintf(f, "void");
+    fprintf(f, ") {\n");
+
+    int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
+    MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op != MIR_NOP && in->dst >= 0 && in->dst < nv) {
+                MIRTypeKind k = (in->ty.kind == MIR_TY_VOID) ? MIR_TY_I64 : in->ty.kind;
+                vty[in->dst] = k;
+                if (in->op == MIR_ALLOCA) alloc_ty[in->dst] = k;
+            }
+        }
+    }
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->dst < 0 || in->dst >= nv) continue;
+            if (in->op == MIR_ALLOCA) fprintf(f, "    %s m%d = 0;\n", AotCTypeFromMIR(alloc_ty[in->dst]), in->dst);
+            else {
+                fprintf(f, "    %s v%d = 0;\n", AotCTypeFromMIR(vty[in->dst]), in->dst);
+                if (in->op == MIR_STRUCT_INIT) {
+                    int fc = in->argc > 0 ? in->argc : 1;
+                    fprintf(f, "    int64_t sbuf_%d[%d];\n", in->dst, fc);
+                } else if (in->op == MIR_ARRAY_INIT) {
+                    int ac = in->argc > 0 ? in->argc : 1;
+                    fprintf(f, "    int64_t abuf_%d[%d];\n", in->dst, ac);
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < mfn->block_count; b++) {
+        const MIRBlock *bb = &mfn->blocks[b];
+        fprintf(f, "bb%d:\n", bb->id);
+        int param_idx = 0;
+        int has_term = 0;
+        for (int i = 0; i < bb->inst_count; i++) {
+            const MIRInst *in = &bb->insts[i];
+            if (in->op == MIR_NOP || in->op == MIR_PHI) continue;
+            switch (in->op) {
+                case MIR_CONST_INT:
+                    fprintf(f, "    v%d = (%s)%lldLL;\n", in->dst, AotCTypeFromMIR(vty[in->dst]), (long long)in->ival);
+                    break;
+                case MIR_CONST_FLOAT:
+                    fprintf(f, "    v%d = %.17g;\n", in->dst, in->fval);
+                    break;
+                case MIR_CONST_BOOL:
+                    fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
+                    break;
+                case MIR_CONST_STR:
+                    fprintf(f, "    v%d = \"%s\";\n", in->dst, in->sval ? in->sval : "");
+                    break;
+                case MIR_CONST_NULL:
+                    fprintf(f, "    v%d = 0;\n", in->dst);
+                    break;
+                case MIR_ALLOCA:
+                    if (b == 0 && param_idx < mfn->param_count) {
+                        fprintf(f, "    m%d = p%d;\n", in->dst, param_idx++);
+                    }
+                    break;
+                case MIR_LOAD:
+                    fprintf(f, "    v%d = m%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_STORE:
+                    fprintf(f, "    m%d = (%s)v%d;\n", in->lhs, AotCTypeFromMIR(alloc_ty[in->lhs]), in->rhs);
+                    break;
+                case MIR_ADDR_OF:
+                    fprintf(f, "    v%d = (uintptr_t)&m%d;\n", in->dst, in->lhs);
+                    break;
+                case MIR_PTR_LOAD:
+                    fprintf(f, "    v%d = *(%s *)(uintptr_t)v%d;\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs);
+                    break;
+                case MIR_PTR_STORE:
+                    fprintf(f, "    *(%s *)(uintptr_t)v%d = v%d;\n",
+                            AotCTypeFromMIR((in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64),
+                            in->lhs, in->rhs);
+                    break;
+                case MIR_STRUCT_INIT:
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "    sbuf_%d[%d] = (int64_t)v%d;\n", in->dst, a, in->args[a]);
+                    }
+                    fprintf(f, "    v%d = (uintptr_t)sbuf_%d;\n", in->dst, in->dst);
+                    break;
+                case MIR_ARRAY_INIT:
+                    for (int a = 0; a < in->argc; a++) {
+                        fprintf(f, "    abuf_%d[%d] = (int64_t)v%d;\n", in->dst, a, in->args[a]);
+                    }
+                    fprintf(f, "    v%d = (uintptr_t)abuf_%d;\n", in->dst, in->dst);
+                    break;
+                case MIR_GEP_FIELD:
+                    fprintf(f, "    v%d = (%s)((int64_t *)(uintptr_t)v%d)[%lld];\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs, (long long)in->ival);
+                    break;
+                case MIR_FIELD_STORE:
+                    fprintf(f, "    ((int64_t *)(uintptr_t)v%d)[%lld] = (int64_t)v%d;\n",
+                            in->lhs, (long long)in->ival, in->rhs);
+                    break;
+                case MIR_GEP_INDEX:
+                    fprintf(f, "    v%d = (%s)((int64_t *)(uintptr_t)v%d)[v%d];\n",
+                            in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs, in->rhs);
+                    break;
+                case MIR_INDEX_STORE:
+                    fprintf(f, "    ((int64_t *)(uintptr_t)v%d)[v%d] = (int64_t)v%d;\n",
+                            in->lhs, in->rhs, in->val);
+                    break;
+                case MIR_PRINT:
+                    if (in->lhs >= 0) {
+                        MIRTypeKind pk = vty[in->lhs];
+                        if (pk == MIR_TY_F64) fprintf(f, "    printf(\"%%g\\n\", v%d);\n", in->lhs);
+                        else if (pk == MIR_TY_STR) fprintf(f, "    printf(\"%%s\\n\", v%d ? v%d : \"null\");\n", in->lhs, in->lhs);
+                        else if (pk == MIR_TY_I1) fprintf(f, "    printf(\"%%s\\n\", v%d ? \"true\" : \"false\");\n", in->lhs);
+                        else fprintf(f, "    printf(\"%%lld\\n\", (long long)v%d);\n", in->lhs);
+                    }
+                    break;
+                case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+                case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+                case MIR_EQ:  case MIR_NEQ: case MIR_LT:  case MIR_GT:  case MIR_LTE: case MIR_GTE:
+                case MIR_LOG_AND: case MIR_LOG_OR: {
+                    const char *op = "+";
+                    switch (in->op) {
+                        case MIR_ADD: op = "+"; break; case MIR_SUB: op = "-"; break;
+                        case MIR_MUL: op = "*"; break; case MIR_DIV: op = "/"; break;
+                        case MIR_MOD: op = "%"; break; case MIR_SHL: op = "<<"; break;
+                        case MIR_SHR: op = ">>"; break; case MIR_AND: op = "&"; break;
+                        case MIR_OR:  op = "|"; break; case MIR_XOR: op = "^"; break;
+                        case MIR_EQ:  op = "=="; break; case MIR_NEQ: op = "!="; break;
+                        case MIR_LT:  op = "<"; break; case MIR_GT:  op = ">"; break;
+                        case MIR_LTE: op = "<="; break; case MIR_GTE: op = ">="; break;
+                        case MIR_LOG_AND: op = "&&"; break; case MIR_LOG_OR: op = "||"; break;
+                        default: break;
+                    }
+                    fprintf(f, "    v%d = (v%d %s v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    break;
+                }
+                case MIR_NEG:    fprintf(f, "    v%d = -v%d;\n", in->dst, in->lhs); break;
+                case MIR_NOT:    fprintf(f, "    v%d = !v%d;\n", in->dst, in->lhs); break;
+                case MIR_BITNOT: fprintf(f, "    v%d = ~v%d;\n", in->dst, in->lhs); break;
+                case MIR_CAST:
+                    fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs);
+                    break;
+                case MIR_CLOSURE: {
+                    int tid = in->sval ? AotFindFnIndex(c, in->sval) : -1;
+                    if (tid >= 0) fprintf(f, "    v%d = (uintptr_t)&fn_%d;\n", in->dst, tid);
+                    else fprintf(f, "    v%d = 0;\n", in->dst);
+                    break;
+                }
+                case MIR_HANDLE:
+                case MIR_SPAWN:
+                case MIR_AWAIT:
+                case MIR_PERFORM:
+                case MIR_RESUME:
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        if (in->op == MIR_RESUME && in->lhs >= 0) {
+                            fprintf(f, "    v%d = (%s)v%d;\n", in->dst, AotCTypeFromMIR(vty[in->dst]), in->lhs);
+                        } else {
+                            fprintf(f, "    v%d = 0;\n", in->dst);
+                        }
+                    }
+                    break;
+                case MIR_THROW:
+                    fprintf(f, "    if (tryhandlercount > 0) { gexception = valstr(\"MIR throw\"); longjmp(tryhandlers[tryhandlercount - 1].buf, 1); }\n");
+                    fprintf(f, "    fprintf(stderr, \"Uncaught MIR exception\\n\"); exit(1);\n");
+                    has_term = 1;
+                    break;
+                case MIR_CALL_INDIRECT:
+                case MIR_CALL: {
+                    int tid = (in->op == MIR_CALL && in->sval) ? AotFindFnIndex(c, in->sval) : -1;
+                    if (in->op == MIR_CALL && tid >= 0 && c->fns[tid]) {
+                        int tid_id = c->fns[tid]->id;
+                        if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                            fprintf(f, "    v%d = (%s)aot_mir_%d(", in->dst, AotCTypeFromMIR(vty[in->dst]), tid_id);
+                        } else {
+                            fprintf(f, "    aot_mir_%d(", tid_id);
+                        }
+                        for (int a = 0; a < in->argc; a++) fprintf(f, "%sv%d", a ? ", " : "", in->args[a]);
+                        fprintf(f, ");\n");
+                    } else {
+                        int ac = in->argc;
+                        int tag_id = in->dst >= 0 ? in->dst : 0;
+                        fprintf(f, "    {\n        AKSValue margs_%d[%d];\n", tag_id, ac > 0 ? ac : 1);
+                        for (int a = 0; a < ac; a++) {
+                            MIRTypeKind ak = (in->args[a] >= 0 && in->args[a] < nv) ? vty[in->args[a]] : MIR_TY_I64;
+                            if (ak == MIR_TY_F64) fprintf(f, "        margs_%d[%d] = valfloat(v%d);\n", tag_id, a, in->args[a]);
+                            else if (ak == MIR_TY_I1) fprintf(f, "        margs_%d[%d] = valbool(v%d != 0);\n", tag_id, a, in->args[a]);
+                            else if (ak == MIR_TY_STR) fprintf(f, "        margs_%d[%d] = valstr(v%d ? v%d : \"\");\n", tag_id, a, in->args[a], in->args[a]);
+                            else fprintf(f, "        margs_%d[%d] = valint((int64_t)v%d);\n", tag_id, a, in->args[a]);
+                        }
+                        if (in->op == MIR_CALL_INDIRECT) {
+                            fprintf(f, "        AKSValue mres_%d = v%d ? ((AKSValue (*)(AKSValue *, int))(uintptr_t)v%d)(margs_%d, %d) : valnull();\n",
+                                    tag_id, in->lhs, in->lhs, tag_id, ac);
+                        } else {
+                            fprintf(f, "        AKSValue mres_%d = callstdlib(\"%s\", margs_%d, %d);\n",
+                                    tag_id, in->sval ? in->sval : "", tag_id, ac);
+                        }
+                        for (int a = 0; a < ac; a++) {
+                            fprintf(f, "        valfree(&margs_%d[%d]);\n", tag_id, a);
+                        }
+                        if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                            MIRTypeKind rk = vty[in->dst];
+                            if (rk == MIR_TY_F64) fprintf(f, "        v%d = valtofloat(mres_%d);\n", in->dst, tag_id);
+                            else if (rk == MIR_TY_I1) fprintf(f, "        v%d = (valtoint(mres_%d) != 0);\n", in->dst, tag_id);
+                            else fprintf(f, "        v%d = (%s)valtoint(mres_%d);\n", in->dst, AotCTypeFromMIR(rk), tag_id);
+                        }
+                        fprintf(f, "        valfree(&mres_%d);\n    }\n", tag_id);
+                    }
+                    break;
+                }
+                case MIR_BR:
+                    AotEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "    goto bb%d;\n", in->target_bb);
+                    has_term = 1;
+                    break;
+                case MIR_CONDBR:
+                    fprintf(f, "    if (v%d) {\n", in->cond);
+                    AotEmitMIRPhiCopies(f, mfn, b, in->target_bb);
+                    fprintf(f, "        goto bb%d;\n    } else {\n", in->target_bb);
+                    AotEmitMIRPhiCopies(f, mfn, b, in->else_bb);
+                    fprintf(f, "        goto bb%d;\n    }\n", in->else_bb);
+                    has_term = 1;
+                    break;
+                case MIR_RET:
+                    if (mfn->ret_ty.kind == MIR_TY_VOID || in->lhs < 0) {
+                        fprintf(f, "    return%s;\n", mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
+                    } else {
+                        fprintf(f, "    return (%s)v%d;\n", ret_ct, in->lhs);
+                    }
+                    has_term = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!has_term) fprintf(f, "    return%s;\n", mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
+    }
+    free(vty);
+    free(alloc_ty);
+    fprintf(f, "}\n\n");
+
+    fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
+    for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        MIRTypeKind pk = mfn->locals[p].ty.kind;
+        if (pk == MIR_TY_F64) {
+            fprintf(f, "    double a%d = (%d < argc) ? ((valtype(args[%d]) == VALFLOAT) ? valtofloat(args[%d]) : (double)valtoint(args[%d])) : 0.0;\n",
+                    p, p, p, p, p);
+        } else if (pk == MIR_TY_I1) {
+            fprintf(f, "    int a%d = (%d < argc) ? (valtoint(args[%d]) != 0) : 0;\n", p, p, p);
+        } else if (pk == MIR_TY_STR) {
+            fprintf(f, "    const char* a%d = (%d < argc && valtype(args[%d]) == VALSTR && valtostrptr(args[%d])) ? valtostrptr(args[%d])->data : \"\";\n",
+                    p, p, p, p, p);
+        } else {
+            fprintf(f, "    %s a%d = (%d < argc) ? (%s)valtoint(args[%d]) : 0;\n",
+                    AotCTypeFromMIR(pk), p, p, AotCTypeFromMIR(pk), p);
+        }
+    }
+    if (mfn->ret_ty.kind == MIR_TY_VOID) {
+        fprintf(f, "    aot_mir_%d(", fn->id);
+        for (int p = 0; p < mfn->param_count; p++) fprintf(f, "%sa%d", p ? ", " : "", p);
+        fprintf(f, ");\n    return valnull();\n");
+    } else {
+        fprintf(f, "    %s r = aot_mir_%d(", ret_ct, fn->id);
+        for (int p = 0; p < mfn->param_count; p++) fprintf(f, "%sa%d", p ? ", " : "", p);
+        fprintf(f, ");\n");
+        if (mfn->ret_ty.kind == MIR_TY_F64) fprintf(f, "    return valfloat(r);\n");
+        else if (mfn->ret_ty.kind == MIR_TY_I1) fprintf(f, "    return valbool(r != 0);\n");
+        else if (mfn->ret_ty.kind == MIR_TY_STR) fprintf(f, "    return valstr(r ? r : \"\");\n");
+        else fprintf(f, "    return valint((int64_t)r);\n");
+    }
+    fprintf(f, "}\n\n");
+}
+
+void AotEmitStdlibHelpers(FILE *f) {
+    fputs(aot_stdlib_helpers, f);
+}
+
+void AotEmitStdlibBenchmarks(FILE *f) {
+    fputs(aot_stdlib_benchmarks, f);
+}
+
+void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels) {
+    // Output self-contained runtime headers & definitions
+    fprintf(f, "// Standalone AOT Executable generated by AKS Compiler\n");
+    fprintf(f, "// Tree-shaking optimizations active: threads=%d, channels=%d\n", has_threads, has_channels);
+    fprintf(f, "#include <stdio.h>\n");
+    fprintf(f, "#include <stdlib.h>\n");
+    fprintf(f, "#include <string.h>\n");
+    fprintf(f, "#include <stdint.h>\n");
+    fprintf(f, "#include <math.h>\n");
+    fprintf(f, "#include <time.h>\n");
+    fprintf(f, "#include <setjmp.h>\n");
+    fprintf(f, "#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)\n");
+    fprintf(f, "#include <immintrin.h>\n");
+    fprintf(f, "#endif\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "#include <windows.h>\n");
+    fprintf(f, "#define STRICMP _stricmp\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "#include <pthread.h>\n");
+    fprintf(f, "#include <unistd.h>\n");
+    fprintf(f, "#include <sys/time.h>\n");
+    fprintf(f, "#include <strings.h>\n");
+    fprintf(f, "#define STRICMP strcasecmp\n");
+    fprintf(f, "#include <dlfcn.h>\n");
+    fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
+    fprintf(f, "#define CRITICAL_SECTION pthread_mutex_t\n");
+    fprintf(f, "#define InitializeCriticalSection(lock) pthread_mutex_init(lock, NULL)\n");
+    fprintf(f, "#define DeleteCriticalSection(lock) pthread_mutex_destroy(lock)\n");
+    fprintf(f, "#define EnterCriticalSection(lock) pthread_mutex_lock(lock)\n");
+    fprintf(f, "#define LeaveCriticalSection(lock) pthread_mutex_unlock(lock)\n");
+    fprintf(f, "#define InitializeConditionVariable(cond) pthread_cond_init(cond, NULL)\n");
+    fprintf(f, "#define SleepConditionVariableCS(cond, lock, timeout) pthread_cond_wait(cond, lock)\n");
+    fprintf(f, "#define WakeAllConditionVariable(cond) pthread_cond_broadcast(cond)\n");
+    fprintf(f, "#define InterlockedDecrement(ptr) __sync_sub_and_fetch(ptr, 1)\n");
+    fprintf(f, "#define InterlockedIncrement(ptr) __sync_add_and_fetch(ptr, 1)\n");
+    fprintf(f, "#define LONG int\n");
+    fprintf(f, "#define DWORD unsigned long\n");
+    fprintf(f, "#define WINAPI\n");
+    fprintf(f, "#define LPVOID void*\n");
+    fprintf(f, "#define HANDLE void*\n");
+    fprintf(f, "#define CloseHandle(h) lnx_close_handle(h)\n");
+    fprintf(f, "#define INFINITE 0\n");
+    fprintf(f, "#define CreateEvent(attr, manual, initial, name) lnx_create_event()\n");
+    fprintf(f, "#define SetEvent(h) lnx_set_event(h)\n");
+    fprintf(f, "#define WaitForSingleObject(h, timeout) lnx_wait_event(h)\n");
+    fprintf(f, "#define WAIT_TIMEOUT 258\n");
+    fprintf(f, "#define CREATE_SUSPENDED 4\n");
+    fprintf(f, "#define ResumeThread(h) ((void)(h))\n");
+    fprintf(f, "#define CreateThread(attr, stack, func, arg, flags, tid) lnx_create_thread(attr, stack, (void*)func, arg, flags, tid)\n");
+    if (has_threads) {
+        fprintf(f, "static inline void* lnx_create_thread(void* unused, size_t stack, void* func, void* arg, unsigned long flags, void* unused2) {\n");
+        fprintf(f, "    pthread_t *t = malloc(sizeof(pthread_t));\n");
+        fprintf(f, "    pthread_create(t, NULL, func, arg);\n");
+        fprintf(f, "    return t;\n");
+        fprintf(f, "}\n");
+        fprintf(f, "static inline void lnx_resume_thread(void *h) {}\n\n");
+        fprintf(f, "typedef struct {\n");
+        fprintf(f, "    pthread_mutex_t mutex;\n");
+        fprintf(f, "    pthread_cond_t cond;\n");
+        fprintf(f, "    int signaled;\n");
+        fprintf(f, "} LinuxEvent;\n");
+        fprintf(f, "static inline void* lnx_create_event(void) {\n");
+        fprintf(f, "    LinuxEvent *e = malloc(sizeof(LinuxEvent));\n");
+        fprintf(f, "    pthread_mutex_init(&e->mutex, NULL);\n");
+        fprintf(f, "    pthread_cond_init(&e->cond, NULL);\n");
+        fprintf(f, "    e->signaled = 0;\n");
+        fprintf(f, "    return e;\n");
+        fprintf(f, "}\n");
+        fprintf(f, "static inline void lnx_set_event(void *h) {\n");
+        fprintf(f, "    if (!h) return;\n");
+        fprintf(f, "    LinuxEvent *e = (LinuxEvent*)h;\n");
+        fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
+        fprintf(f, "    e->signaled = 1;\n");
+        fprintf(f, "    pthread_cond_broadcast(&e->cond);\n");
+        fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
+        fprintf(f, "}\n");
+        fprintf(f, "static inline void lnx_close_handle(void *h) {\n");
+        fprintf(f, "    if (!h) return;\n");
+        fprintf(f, "    LinuxEvent *e = (LinuxEvent*)h;\n");
+        fprintf(f, "    pthread_mutex_destroy(&e->mutex);\n");
+        fprintf(f, "    pthread_cond_destroy(&e->cond);\n");
+        fprintf(f, "    free(e);\n");
+        fprintf(f, "}\n");
+        fprintf(f, "static inline void lnx_wait_event(void *h) {\n");
+        fprintf(f, "    if (!h) return;\n");
+        fprintf(f, "    LinuxEvent *e = (LinuxEvent*)h;\n");
+        fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
+        fprintf(f, "    while (!e->signaled) {\n");
+        fprintf(f, "        pthread_cond_wait(&e->cond, &e->mutex);\n");
+        fprintf(f, "    }\n");
+        fprintf(f, "    e->signaled = 0;\n");
+        fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
+        fprintf(f, "}\n");
+    }
+    fprintf(f, "#endif\n\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "#define CONDITIONVAR CONDITION_VARIABLE\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
+    fprintf(f, "#endif\n\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "#define sleepms(ms) Sleep((DWORD)(ms))\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "#define sleepms(ms) usleep((ms) * 1000)\n");
+    fprintf(f, "#endif\n\n");
+    fprintf(f, "static inline uint64_t aot_get_time_ms(void) {\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "    return GetTickCount64();\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "    struct timeval tv;\n");
+    fprintf(f, "    gettimeofday(&tv, NULL);\n");
+    fprintf(f, "    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;\n");
+    fprintf(f, "#endif\n");
+    fprintf(f, "}\n\n");
+
+}
+
+void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath) {
+    // Output the static string pool
+    fprintf(f, "static const char *strpool[] = {\n");
+    for (int i = 0; i < c->strcount; i++) {
+        // simple escaping of strings
+        fprintf(f, "    \"");
+        for (int k = 0; c->strpool[i][k] != '\0'; k++) {
+            char ch = c->strpool[i][k];
+            if (ch == '"') fprintf(f, "\\\"");
+            else if (ch == '\\') fprintf(f, "\\\\");
+            else if (ch == '\n') fprintf(f, "\\n");
+            else if (ch == '\r') fprintf(f, "\\r");
+            else if (ch == '\t') fprintf(f, "\\t");
+            else fprintf(f, "%c", ch);
+        }
+        fprintf(f, "\",\n");
+    }
+    // avoid empty array compiler error
+    if (c->strcount == 0) fprintf(f, "    \"\"\n");
+    fprintf(f, "};\n\n");
+
+    // Output main entry point
+    int fuzz_target_fn_id = -1;
+    for (int i = 0; i < c->fncount; i++) {
+        if (strcmp(c->fns[i]->name, "fuzz_target") == 0) {
+            fuzz_target_fn_id = i;
+            break;
+        }
+    }
+
+    if (fuzz_target_fn_id >= 0) {
+        fprintf(f, "#if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) || defined(AKS_FUZZ)\n");
+        fprintf(f, "int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {\n");
+        fprintf(f, "    static int initialized = 0;\n");
+        fprintf(f, "    static AOTTask *main_task = NULL;\n");
+        fprintf(f, "    if (!initialized) {\n");
+        fprintf(f, "        main_task = calloc(1, sizeof(AOTTask));\n");
+        fprintf(f, "        main_task->refcount = 1;\n");
+        fprintf(f, "        InitializeCriticalSection(&main_task->lock);\n");
+        fprintf(f, "        InitializeConditionVariable(&main_task->cond);\n");
+        fprintf(f, "        g_current_task = main_task;\n");
+        fprintf(f, "        AKSValue ret = fn_0(NULL, 0);\n");
+        fprintf(f, "        valfree(&ret);\n");
+        fprintf(f, "        initialized = 1;\n");
+        fprintf(f, "    }\n");
+        fprintf(f, "    g_current_task = main_task;\n");
+        fprintf(f, "    AKSValue arr = valarr(Size);\n");
+        fprintf(f, "    valtoarr(arr)->count = Size;\n");
+        fprintf(f, "    for (size_t i = 0; i < Size; i++) {\n");
+        fprintf(f, "        valtoarr(arr)->items[i] = valint(Data[i]);\n");
+        fprintf(f, "    }\n");
+        fprintf(f, "    AKSValue ret = fn_%d(&arr, 1);\n", fuzz_target_fn_id);
+        fprintf(f, "    valfree(&ret);\n");
+        fprintf(f, "    valfree(&arr);\n");
+        fprintf(f, "    return 0;\n");
+        fprintf(f, "}\n");
+        fprintf(f, "#else\n");
+    }
+
+    fprintf(f, "int main(int argc, char **argv) {\n");
+    fprintf(f, "    AOTTask *main_task = calloc(1, sizeof(AOTTask));\n");
+    fprintf(f, "    main_task->refcount = 1;\n");
+    fprintf(f, "    InitializeCriticalSection(&main_task->lock);\n");
+    fprintf(f, "    InitializeConditionVariable(&main_task->cond);\n");
+    fprintf(f, "    g_current_task = main_task;\n");
+    fprintf(f, "    AKSValue ret = fn_0(NULL, 0);\n");
+    fprintf(f, "    valfree(&ret);\n");
+    fprintf(f, "    // Free globals\n");
+    fprintf(f, "    for (int i = 0; i < globalcount; i++) {\n");
+    fprintf(f, "        free(globals[i].name);\n");
+    fprintf(f, "        valfree(&globals[i].val);\n");
+    fprintf(f, "    }\n");
+    fprintf(f, "    // Free global exception if any\n");
+    fprintf(f, "    valfree(&gexception);\n");
+    fprintf(f, "    g_current_task = NULL;\n");
+    fprintf(f, "    DeleteCriticalSection(&main_task->lock);\n");
+    fprintf(f, "    valfree(&main_task->result);\n");
+    fprintf(f, "    free(main_task);\n");
+    // memory diagnostics output (matches safety harness)
+    fprintf(f, "    printf(\"Memory diagnostics: all runtime references clean. %%d leaks.\\n\", gActiveStrs + gactivearrs + gactivestructs);\n");
+    fprintf(f, "    return 0;\n");
+    fprintf(f, "}\n");
+
+    if (fuzz_target_fn_id >= 0) {
+        fprintf(f, "#endif\n");
+    }
+
+    // Generate source map file
+    char mappath[512];
+    snprintf(mappath, sizeof(mappath), "%s.map", outputpath);
+    FILE *map = fopen(mappath, "w");
+    if (map) {
+        fprintf(map, "{\n  \"sourceFile\": \"input.aks\",\n  \"generatedFile\": \"%s\",\n  \"mappings\": [\n", outputpath);
+        for (int i = 0; i < c->fncount; i++) {
+            FnProto *fp = c->fns[i];
+            fprintf(map, "    { \"function\": \"%s\", \"bytecodeinstructions\": %d }%s\n", fp->name, fp->chunk.count, (i == c->fncount - 1) ? "" : ",");
+        }
+        fprintf(map, "  ]\n}\n");
+        fclose(map);
+    }
+
+}

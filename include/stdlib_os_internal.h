@@ -28,5 +28,7 @@ int AksFileWriteLine(int handle_id, const char *data, size_t len);
 int AksFileFlush(int handle_id);
 
 int ExecuteStdlibOsSys(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr);
+int ExecuteStdlibOsIpc(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr);
 int ExecuteStdlibOsExt(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr);
+int ExecuteStdlibOsExt2(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr);
 #endif

@@ -232,6 +232,8 @@ void  VMRaiseEx(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr,
                 AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr);
 void  VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val, uint8_t **ipptr,
                             AKSValue **stacktopptr, CallFrame **frameptr, AKSValue **frameslotsptr);
+int   VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr,
+                     CallFrame **frameptr, AKSValue **frameslotsptr);
 
 /* Cross-module VM JIT subsystem (src/vm_jit.c) */
 void  VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset);

@@ -401,6 +401,8 @@ AKSValue AksWeakRawUpgrade(int id);
 void AksFreeWeakRegistry(void);
 void AksGcRegisterContainer(void *ptr, int kind);
 void AksGcUnregisterContainer(void *ptr, int kind);
+void AksGcRecordSuspect(void *ptr, int kind);
+void AksGcCollectIfReady(void);
 void AksCollectCycles(void);
 AKSValue ValCopySlow(AKSValue v);
 AKSValue ValDeepClone(AKSValue v);

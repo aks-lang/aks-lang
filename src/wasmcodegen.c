@@ -732,9 +732,13 @@ static int WasmCanEmitMIRFunc(const MIRFunc *fn) {
                 case MIR_NOP: case MIR_CONST_INT: case MIR_CONST_FLOAT: case MIR_CONST_BOOL:
                 case MIR_CONST_STR: case MIR_CONST_NULL:
                 case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE:
+                case MIR_ADDR_OF: case MIR_PTR_LOAD: case MIR_PTR_STORE:
                 case MIR_STRUCT_INIT: case MIR_ARRAY_INIT:
                 case MIR_GEP_FIELD: case MIR_GEP_INDEX:
                 case MIR_FIELD_STORE: case MIR_INDEX_STORE:
+                case MIR_CLOSURE: case MIR_CALL_INDIRECT:
+                case MIR_PRINT: case MIR_SPAWN: case MIR_AWAIT:
+                case MIR_PERFORM: case MIR_HANDLE: case MIR_RESUME: case MIR_THROW:
                 case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
                 case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
                 case MIR_NEG: case MIR_NOT: case MIR_BITNOT:
@@ -778,10 +782,11 @@ static void EmitWasmMIRCastVal(FILE *f, int vreg, MIRTypeKind from_k, MIRTypeKin
     }
 }
 
-static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
+static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int table_count) {
     int nv = fn->next_vreg > 0 ? fn->next_vreg : 1;
     MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
     MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    uint8_t *is_addr = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
     for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
     for (int b = 0; b < fn->block_count; b++) {
         const MIRBlock *bb = &fn->blocks[b];
@@ -791,6 +796,9 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
                 MIRTypeKind k = (in->ty.kind == MIR_TY_VOID) ? MIR_TY_I64 : in->ty.kind;
                 vty[in->dst] = k;
                 if (in->op == MIR_ALLOCA) alloc_ty[in->dst] = k;
+            }
+            if (in->op == MIR_ADDR_OF && in->lhs >= 0 && in->lhs < nv) {
+                is_addr[in->lhs] = 1;
             }
         }
     }
@@ -853,19 +861,56 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
                     fprintf(f, "      i64.const 0\n      local.set $v%d\n", in->dst);
                     break;
                 case MIR_ALLOCA:
-                    if (b == 0 && param_idx < fn->param_count) {
+                    if (is_addr[in->dst]) {
+                        fprintf(f, "      global.get $__aks_hp\n      local.tee $v%d\n      i64.const 8\n      i64.add\n      global.set $__aks_hp\n",
+                                in->dst);
+                        if (b == 0 && param_idx < fn->param_count) {
+                            fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n      local.get $p%d\n      i64.store\n",
+                                    in->dst, param_idx);
+                            param_idx++;
+                        }
+                    } else if (b == 0 && param_idx < fn->param_count) {
                         fprintf(f, "      local.get $p%d\n      local.set $v%d\n", param_idx, in->dst);
                         param_idx++;
                     }
                     break;
                 case MIR_LOAD:
-                    fprintf(f, "      local.get $v%d\n      local.set $v%d\n", in->lhs, in->dst);
+                    if (in->lhs >= 0 && in->lhs < nv && is_addr[in->lhs]) {
+                        fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n", in->lhs);
+                        if (dk == MIR_TY_F64) fprintf(f, "      f64.load\n      local.set $v%d\n", in->dst);
+                        else fprintf(f, "      i64.load\n      local.set $v%d\n", in->dst);
+                    } else {
+                        fprintf(f, "      local.get $v%d\n      local.set $v%d\n", in->lhs, in->dst);
+                    }
                     break;
                 case MIR_STORE:
-                    EmitWasmMIRCastVal(f, in->rhs, (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64,
-                                       alloc_ty[in->lhs]);
-                    fprintf(f, "      local.set $v%d\n", in->lhs);
+                    if (in->lhs >= 0 && in->lhs < nv && is_addr[in->lhs]) {
+                        fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n", in->lhs);
+                        EmitWasmMIRCastVal(f, in->rhs, (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64,
+                                           alloc_ty[in->lhs]);
+                        if (alloc_ty[in->lhs] == MIR_TY_F64) fprintf(f, "      f64.store\n");
+                        else fprintf(f, "      i64.store\n");
+                    } else {
+                        EmitWasmMIRCastVal(f, in->rhs, (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64,
+                                           alloc_ty[in->lhs]);
+                        fprintf(f, "      local.set $v%d\n", in->lhs);
+                    }
                     break;
+                case MIR_ADDR_OF:
+                    fprintf(f, "      local.get $v%d\n      local.set $v%d\n", in->lhs, in->dst);
+                    break;
+                case MIR_PTR_LOAD:
+                    fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n", in->lhs);
+                    if (dk == MIR_TY_F64) fprintf(f, "      f64.load\n      local.set $v%d\n", in->dst);
+                    else fprintf(f, "      i64.load\n      local.set $v%d\n", in->dst);
+                    break;
+                case MIR_PTR_STORE: {
+                    MIRTypeKind vk = (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64;
+                    fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n      local.get $v%d\n", in->lhs, in->rhs);
+                    if (vk == MIR_TY_F64) fprintf(f, "      f64.store\n");
+                    else fprintf(f, "      i64.store\n");
+                    break;
+                }
                 case MIR_STRUCT_INIT:
                 case MIR_ARRAY_INIT: {
                     int nslots = in->argc > 0 ? in->argc : 1;
@@ -993,6 +1038,48 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
                     EmitWasmMIRCastVal(f, in->lhs, (in->lhs >= 0 && in->lhs < nv) ? vty[in->lhs] : MIR_TY_I64, dk);
                     fprintf(f, "      local.set $v%d\n", in->dst);
                     break;
+                case MIR_CLOSURE: {
+                    int tidx = 0;
+                    if (in->sval && table_fns) {
+                        for (int t = 0; t < table_count; t++) {
+                            if (table_fns[t] && strcmp(table_fns[t], in->sval) == 0) { tidx = t; break; }
+                        }
+                    }
+                    fprintf(f, "      i64.const %d\n      local.set $v%d\n", tidx, in->dst);
+                    break;
+                }
+                case MIR_CALL_INDIRECT: {
+                    int ac = in->argc <= 4 ? in->argc : 4;
+                    for (int a = 0; a < ac; a++) {
+                        fprintf(f, "      local.get $v%d\n", in->args[a]);
+                    }
+                    fprintf(f, "      local.get $v%d\n      i32.wrap_i64\n      call_indirect (type $mir_fn_%d)\n",
+                            in->lhs, ac);
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        fprintf(f, "      local.set $v%d\n", in->dst);
+                    } else {
+                        fprintf(f, "      drop\n");
+                    }
+                    break;
+                }
+                case MIR_PRINT:
+                case MIR_HANDLE:
+                case MIR_SPAWN:
+                case MIR_AWAIT:
+                case MIR_PERFORM:
+                case MIR_RESUME:
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        if (in->op == MIR_RESUME && in->lhs >= 0) {
+                            fprintf(f, "      local.get $v%d\n      local.set $v%d\n", in->lhs, in->dst);
+                        } else {
+                            fprintf(f, "      i64.const 0\n      local.set $v%d\n", in->dst);
+                        }
+                    }
+                    break;
+                case MIR_THROW:
+                    fprintf(f, "      unreachable\n");
+                    has_term = 1;
+                    break;
                 case MIR_CALL:
                     for (int a = 0; a < in->argc; a++) {
                         fprintf(f, "      local.get $v%d\n", in->args[a]);
@@ -1052,6 +1139,19 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn) {
     fprintf(f, "  )\n");
     free(vty);
     free(alloc_ty);
+    free(is_addr);
+}
+
+static int WasmIsDeclNode(const Node *st) {
+    if (!st) return 1;
+    switch (st->type) {
+        case NFNDECL: case NGPUFN: case NSTRUCTDECL: case NENUMDECL:
+        case NEFFECTDECL: case NINTERFACEDECL: case NTYPEALIAS:
+        case NACTORDECL: case NMACRODECL: case NIMPORT: case NSTATIC_ATTR:
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
@@ -1086,7 +1186,7 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     int has_main_stmts = 0;
     if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
         for (int i = 0; i < ast_root->block.count; i++) {
-            if (ast_root->block.stmts[i]->type != NFNDECL) {
+            if (!WasmIsDeclNode(ast_root->block.stmts[i])) {
                 has_main_stmts++;
             }
         }
@@ -1098,7 +1198,7 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
     if (has_main_stmts > 0 && ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
         // Collect calls from top-level main statements
         for (int i = 0; i < ast_root->block.count; i++) {
-            if (ast_root->block.stmts[i]->type != NFNDECL) {
+            if (!WasmIsDeclNode(ast_root->block.stmts[i])) {
                 CollectWasmCalls(ast_root->block.stmts[i], reachable_fns, &reachable_count, 128);
             }
         }
@@ -1130,6 +1230,36 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
         }
     }
 
+    char *table_fns[128];
+    int table_count = 0;
+    if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
+        for (int i = 0; i < ast_root->block.count && table_count < 128; i++) {
+            if (ast_root->block.stmts[i]->type == NFNDECL) {
+                Node *fn = ast_root->block.stmts[i];
+                if (has_main_stmts > 0 && fn->fn.name) {
+                    int is_reach = (strcmp(fn->fn.name, "main") == 0);
+                    for (int r = 0; r < reachable_count && !is_reach; r++) {
+                        if (strcmp(reachable_fns[r], fn->fn.name) == 0) is_reach = 1;
+                    }
+                    if (!is_reach) continue;
+                }
+                if (fn->fn.name) table_fns[table_count++] = fn->fn.name;
+            }
+        }
+    }
+    if (table_count > 0) {
+        for (int a = 0; a <= 4; a++) {
+            fprintf(f, "  (type $mir_fn_%d (func", a);
+            for (int p = 0; p < a; p++) fprintf(f, " (param i64)");
+            fprintf(f, " (result i64)))\n");
+        }
+        fprintf(f, "  (table %d funcref)\n  (elem (i32.const 0)", table_count);
+        for (int t = 0; t < table_count; t++) {
+            fprintf(f, " $%s", table_fns[t]);
+        }
+        fprintf(f, ")\n");
+    }
+
     if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
         for (int i = 0; i < ast_root->block.count; i++) {
             if (ast_root->block.stmts[i]->type == NFNDECL) {
@@ -1150,7 +1280,7 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
                 }
                 const MIRFunc *mfn = WasmFindMIRFunc(mir, fn->fn.name);
                 if (WasmCanEmitMIRFunc(mfn)) {
-                    EmitWasmMIRFunc(f, mfn);
+                    EmitWasmMIRFunc(f, mfn, table_fns, table_count);
                 } else {
                     EmitWasmNode(&ctx, fn);
                 }
@@ -1167,7 +1297,7 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
             fprintf(ctx.out, "    (local $%s i64)\n", locals[i]);
         }
         for (int i = 0; i < ast_root->block.count; i++) {
-            if (ast_root->block.stmts[i]->type != NFNDECL) {
+            if (!WasmIsDeclNode(ast_root->block.stmts[i])) {
                 EmitWasmNode(&ctx, ast_root->block.stmts[i]);
             }
         }

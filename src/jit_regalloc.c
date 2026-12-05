@@ -1182,6 +1182,305 @@ static void JitInsertOwnedReleases(JitMethodSSA *ssa) {
     free(escapes);
 }
 
+static int JitDominatesBlock(const JitMethodSSA *ssa, int a, int b) {
+    int cur = b;
+    int guard = 0;
+    while (cur >= 0 && cur < ssa->nblocks && guard++ < 4096) {
+        if (cur == a) return 1;
+        int idom = ssa->blocks[cur].idom;
+        if (idom == cur) break;
+        cur = idom;
+    }
+    return 0;
+}
+
+static void JitRewriteVregUses(JitMethodSSA *ssa, int old_v, int new_v) {
+    if (old_v < 0 || new_v < 0 || old_v == new_v) return;
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+        for (int i = 0; i < blk->inst_count; i++) {
+            JitIRInst *inst = &blk->insts[i];
+            if (inst->kind == JIR_NOP) continue;
+            if (inst->src1 == old_v) inst->src1 = new_v;
+            if (inst->src2 == old_v) inst->src2 = new_v;
+            if (inst->src3 == old_v) inst->src3 = new_v;
+            for (int a = 0; a < inst->call_argc; a++) {
+                if (inst->call_args[a] == old_v) inst->call_args[a] = new_v;
+            }
+            if (inst->kind == JIR_PHI) {
+                for (int p = 0; p < inst->phi_count; p++) {
+                    if (inst->phi_args[p] == old_v) inst->phi_args[p] = new_v;
+                }
+            }
+        }
+    }
+}
+
+static int JitCopyPropAndFoldPhis(JitMethodSSA *ssa) {
+    int changed = 0;
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+        for (int i = 0; i < blk->inst_count; i++) {
+            JitIRInst *inst = &blk->insts[i];
+            if (inst->kind == JIR_MOV && inst->dst >= 0 && inst->src1 >= 0) {
+                int dv = inst->dst, sv = inst->src1;
+                inst->kind = JIR_NOP;
+                inst->dst = -1;
+                inst->src1 = -1;
+                JitRewriteVregUses(ssa, dv, sv);
+                changed = 1;
+            } else if (inst->kind == JIR_PHI && inst->dst >= 0) {
+                int uniq = -1, multi = 0;
+                for (int p = 0; p < inst->phi_count; p++) {
+                    int av = inst->phi_args[p];
+                    if (av == inst->dst || av < 0) continue;
+                    if (uniq < 0) uniq = av;
+                    else if (uniq != av) { multi = 1; break; }
+                }
+                if (!multi && uniq >= 0) {
+                    int dv = inst->dst;
+                    inst->kind = JIR_NOP;
+                    inst->dst = -1;
+                    JitRewriteVregUses(ssa, dv, uniq);
+                    changed = 1;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+static int JitFoldConstIntBinOp(JitIRKind k, int64_t a, int64_t b, int64_t *out, int *out_bool) {
+    *out_bool = 0;
+    switch (k) {
+        case JIR_ADD:    *out = a + b; return 1;
+        case JIR_SUB:    *out = a - b; return 1;
+        case JIR_MUL:    *out = a * b; return 1;
+        case JIR_DIV:    if (b == 0) return 0; *out = a / b; return 1;
+        case JIR_MOD:    if (b == 0) return 0; *out = a % b; return 1;
+        case JIR_SHL:    *out = (int64_t)((uint64_t)a << (b & 63)); return 1;
+        case JIR_SHR:    *out = a >> (b & 63); return 1;
+        case JIR_BITAND: *out = a & b; return 1;
+        case JIR_BITOR:  *out = a | b; return 1;
+        case JIR_BITXOR: *out = a ^ b; return 1;
+        case JIR_EQ:     *out = (a == b); *out_bool = 1; return 1;
+        case JIR_NEQ:    *out = (a != b); *out_bool = 1; return 1;
+        case JIR_LT:     *out = (a < b);  *out_bool = 1; return 1;
+        case JIR_GT:     *out = (a > b);  *out_bool = 1; return 1;
+        case JIR_LTE:    *out = (a <= b); *out_bool = 1; return 1;
+        case JIR_GTE:    *out = (a >= b); *out_bool = 1; return 1;
+        default:         return 0;
+    }
+}
+
+typedef struct {
+    JitIRKind kind;
+    int s1;
+    int s2;
+    int dst;
+    int blk;
+} JitGvnEntry;
+
+static int JitIsPureBinarySSA(JitIRKind k, int *is_comm) {
+    *is_comm = 0;
+    switch (k) {
+        case JIR_ADD: case JIR_MUL: case JIR_EQ: case JIR_NEQ:
+        case JIR_BITAND: case JIR_BITOR: case JIR_BITXOR:
+            *is_comm = 1;
+            return 1;
+        case JIR_SUB: case JIR_SHL: case JIR_SHR:
+        case JIR_LT: case JIR_GT: case JIR_LTE: case JIR_GTE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void JitCompactNoOpsSSA(JitMethodSSA *ssa) {
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+        int w = 0;
+        for (int i = 0; i < blk->inst_count; i++) {
+            if (blk->insts[i].kind != JIR_NOP) {
+                if (w != i) blk->insts[w] = blk->insts[i];
+                w++;
+            }
+        }
+        blk->inst_count = w;
+    }
+}
+
+static void JitOptimizeMethodSSA(JitMethodSSA *ssa) {
+    if (!ssa || ssa->nvregs <= 0 || ssa->n_rpo <= 0) return;
+    int V = ssa->nvregs;
+    uint8_t *is_ci = (uint8_t *)calloc((size_t)V, 1);
+    int64_t *ci = (int64_t *)calloc((size_t)V, sizeof(int64_t));
+    uint8_t *uses = (uint8_t *)calloc((size_t)V, 1);
+    if (!is_ci || !ci || !uses) {
+        free(is_ci); free(ci); free(uses);
+        return;
+    }
+
+    /* 1. Copy propagation + trivial PHI folding */
+    while (JitCopyPropAndFoldPhis(ssa)) {}
+
+    /* 2. SSA Constant Folding & Algebraic Identities */
+    for (int r = 0; r < ssa->n_rpo; r++) {
+        JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+        for (int i = 0; i < blk->inst_count; i++) {
+            JitIRInst *inst = &blk->insts[i];
+            if (inst->kind == JIR_CONST_INT || inst->kind == JIR_CONST_BOOL) {
+                if (inst->dst >= 0 && inst->dst < V) {
+                    is_ci[inst->dst] = (inst->kind == JIR_CONST_INT) ? 1 : 2;
+                    ci[inst->dst] = inst->ival;
+                }
+            } else if (inst->src1 >= 0 && inst->src1 < V && inst->src2 >= 0 && inst->src2 < V) {
+                int c1 = (is_ci[inst->src1] == 1);
+                int c2 = (is_ci[inst->src2] == 1);
+                if (c1 && c2 && inst->dst >= 0 && inst->dst < V) {
+                    int64_t res = 0;
+                    int is_b = 0;
+                    if (JitFoldConstIntBinOp(inst->kind, ci[inst->src1], ci[inst->src2], &res, &is_b)) {
+                        inst->kind = is_b ? JIR_CONST_BOOL : JIR_CONST_INT;
+                        inst->ival = res;
+                        inst->src1 = -1;
+                        inst->src2 = -1;
+                        is_ci[inst->dst] = is_b ? 2 : 1;
+                        ci[inst->dst] = res;
+                    }
+                } else if (c2 && ((inst->kind == JIR_ADD && ci[inst->src2] == 0) ||
+                                  (inst->kind == JIR_SUB && ci[inst->src2] == 0) ||
+                                  (inst->kind == JIR_MUL && ci[inst->src2] == 1) ||
+                                  (inst->kind == JIR_BITOR && ci[inst->src2] == 0) ||
+                                  (inst->kind == JIR_BITXOR && ci[inst->src2] == 0))) {
+                    inst->kind = JIR_MOV;
+                    inst->src2 = -1;
+                } else if (c1 && ((inst->kind == JIR_ADD && ci[inst->src1] == 0) ||
+                                  (inst->kind == JIR_MUL && ci[inst->src1] == 1))) {
+                    inst->kind = JIR_MOV;
+                    inst->src1 = inst->src2;
+                    inst->src2 = -1;
+                } else if (((c2 && ci[inst->src2] == 0) || (c1 && ci[inst->src1] == 0)) &&
+                           inst->kind == JIR_MUL && inst->dst >= 0 && inst->dst < V) {
+                    inst->kind = JIR_CONST_INT;
+                    inst->ival = 0;
+                    inst->src1 = -1;
+                    inst->src2 = -1;
+                    is_ci[inst->dst] = 1;
+                    ci[inst->dst] = 0;
+                }
+            } else if (inst->src1 >= 0 && inst->src1 < V && is_ci[inst->src1] == 1 &&
+                       inst->dst >= 0 && inst->dst < V) {
+                int64_t v = ci[inst->src1];
+                int folded = 1;
+                int64_t res = 0;
+                JitIRKind rk = JIR_CONST_INT;
+                if (inst->kind == JIR_NEG) res = -v;
+                else if (inst->kind == JIR_INC) res = v + 1;
+                else if (inst->kind == JIR_DEC) res = v - 1;
+                else if (inst->kind == JIR_BITNOT) res = ~v;
+                else if (inst->kind == JIR_NOT) { res = !v; rk = JIR_CONST_BOOL; }
+                else folded = 0;
+                if (folded) {
+                    inst->kind = rk;
+                    inst->ival = res;
+                    inst->src1 = -1;
+                    is_ci[inst->dst] = (rk == JIR_CONST_BOOL) ? 2 : 1;
+                    ci[inst->dst] = res;
+                }
+            }
+        }
+    }
+    while (JitCopyPropAndFoldPhis(ssa)) {}
+
+    /* 3. Dominator-based Commutative GVN */
+    int gcap = 64, gcnt = 0;
+    JitGvnEntry *gtbl = (JitGvnEntry *)malloc((size_t)gcap * sizeof(JitGvnEntry));
+    if (gtbl) {
+        for (int r = 0; r < ssa->n_rpo; r++) {
+            int b = ssa->rpo_order[r];
+            JitCfgBlock *blk = &ssa->blocks[b];
+            for (int i = 0; i < blk->inst_count; i++) {
+                JitIRInst *inst = &blk->insts[i];
+                int is_comm = 0;
+                if (inst->dst < 0 || !JitIsPureBinarySSA(inst->kind, &is_comm) ||
+                    inst->src1 < 0 || inst->src2 < 0) continue;
+                int s1 = inst->src1, s2 = inst->src2;
+                if (is_comm && s1 > s2) { int t = s1; s1 = s2; s2 = t; }
+                int match_dst = -1;
+                for (int e = 0; e < gcnt; e++) {
+                    if (gtbl[e].kind == inst->kind && gtbl[e].s1 == s1 && gtbl[e].s2 == s2 &&
+                        JitDominatesBlock(ssa, gtbl[e].blk, b)) {
+                        match_dst = gtbl[e].dst;
+                        break;
+                    }
+                }
+                if (match_dst >= 0) {
+                    int dv = inst->dst;
+                    inst->kind = JIR_NOP;
+                    inst->dst = -1;
+                    inst->src1 = -1;
+                    inst->src2 = -1;
+                    JitRewriteVregUses(ssa, dv, match_dst);
+                } else {
+                    if (gcnt >= gcap) {
+                        int nc = gcap * 2;
+                        JitGvnEntry *nt = (JitGvnEntry *)realloc(gtbl, (size_t)nc * sizeof(JitGvnEntry));
+                        if (!nt) continue;
+                        gtbl = nt;
+                        gcap = nc;
+                    }
+                    gtbl[gcnt++] = (JitGvnEntry){ inst->kind, s1, s2, inst->dst, b };
+                }
+            }
+        }
+        free(gtbl);
+    }
+
+    /* 4. Dead Code Elimination (pure SSA definitions with 0 uses) */
+    for (int iter = 0; iter < 4; iter++) {
+        memset(uses, 0, (size_t)V);
+        for (int r = 0; r < ssa->n_rpo; r++) {
+            JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+            for (int i = 0; i < blk->inst_count; i++) {
+                const JitIRInst *inst = &blk->insts[i];
+                if (inst->kind == JIR_NOP) continue;
+                if (inst->src1 >= 0 && inst->src1 < V) uses[inst->src1] = 1;
+                if (inst->src2 >= 0 && inst->src2 < V) uses[inst->src2] = 1;
+                if (inst->src3 >= 0 && inst->src3 < V) uses[inst->src3] = 1;
+                for (int a = 0; a < inst->call_argc; a++) {
+                    if (inst->call_args[a] >= 0 && inst->call_args[a] < V) uses[inst->call_args[a]] = 1;
+                }
+                if (inst->kind == JIR_PHI) {
+                    for (int p = 0; p < inst->phi_count; p++) {
+                        if (inst->phi_args[p] >= 0 && inst->phi_args[p] < V) uses[inst->phi_args[p]] = 1;
+                    }
+                }
+            }
+        }
+        int dead_hit = 0;
+        for (int r = 0; r < ssa->n_rpo; r++) {
+            JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
+            for (int i = 0; i < blk->inst_count; i++) {
+                JitIRInst *inst = &blk->insts[i];
+                if (inst->kind != JIR_NOP && inst->dst >= 0 && inst->dst < V && !uses[inst->dst] &&
+                    inst->kind != JIR_CALL_SELF && inst->kind != JIR_ARRGET &&
+                    inst->kind != JIR_LOADGLOBAL && inst->kind != JIR_ENTRY_LOCAL) {
+                    inst->kind = JIR_NOP;
+                    inst->dst = -1;
+                    dead_hit = 1;
+                }
+            }
+        }
+        if (!dead_hit) break;
+    }
+
+    JitCompactNoOpsSSA(ssa);
+    free(is_ci);
+    free(ci);
+    free(uses);
+}
+
 JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_caller_regs) {
     if (!fn || !fn->chunk.code || fn->chunk.count <= 0) return NULL;
     const uint8_t *code = fn->chunk.code;
@@ -1515,6 +1814,7 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
         return NULL;
     }
 
+    JitOptimizeMethodSSA(ssa);
     JitPropagateValTypes(ssa);
     JitComputeLivenessAndIntervals(ssa);
     if (ssa->has_heap_ops) {
