@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "effect_replay.h"
 
 int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr) {
   (void)vm;
@@ -2155,7 +2156,17 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
               argc);
       return -1;
     }
-    double r = (double)rand() / RAND_MAX;
+    double r = 0.0;
+    if (task && task->active_capsule && task->capsule_mode == 2) {
+      if (!AksCapsuleReplayNextFloat((AksEffectCapsule *)task->active_capsule, &r)) {
+        r = (double)rand() / RAND_MAX;
+      }
+    } else {
+      r = (double)rand() / RAND_MAX;
+      if (task && task->active_capsule && task->capsule_mode == 1) {
+        AksCapsuleRecordFloat((AksEffectCapsule *)task->active_capsule, AKS_EVT_RANDOM, "Random", 0, r);
+      }
+    }
     PUSH(ValFloat(r));
     *stacktopptr = stacktop;
     return 1;

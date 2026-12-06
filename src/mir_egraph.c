@@ -13,6 +13,7 @@ typedef enum {
     EOP_ADD,
     EOP_SUB,
     EOP_MUL,
+    EOP_DIV,
     EOP_SHL,
     EOP_SHR,
     EOP_AND,
@@ -27,6 +28,7 @@ typedef struct {
     int a;
     int b;
     int64_t ival;
+    double fval;
     int eclass;
 } ENode;
 
@@ -36,10 +38,12 @@ typedef struct {
     int uf[EG_MAX_CLASSES];
     int has_const[EG_MAX_CLASSES];
     int64_t const_val[EG_MAX_CLASSES];
+    double const_fval[EG_MAX_CLASSES];
     int best_node[EG_MAX_CLASSES];
     int best_cost[EG_MAX_CLASSES];
     int class_count;
     int merges;
+    int is_fp;
 } EGraph;
 
 static int EGFind(EGraph *eg, int c) {
@@ -60,6 +64,7 @@ static int EOpCost(EOp op) {
     case EOP_VAR:    return 0;
     case EOP_CONST:  return 1;
     case EOP_MUL:    return 3;
+    case EOP_DIV:    return 4;
     default:         return 1;
     }
 }
@@ -70,6 +75,7 @@ static EOp MIRToEOp(MIROp op, int *is_unary) {
     case MIR_ADD:    return EOP_ADD;
     case MIR_SUB:    return EOP_SUB;
     case MIR_MUL:    return EOP_MUL;
+    case MIR_DIV:    return EOP_DIV;
     case MIR_SHL:    return EOP_SHL;
     case MIR_SHR:    return EOP_SHR;
     case MIR_AND:    return EOP_AND;
@@ -81,12 +87,13 @@ static EOp MIRToEOp(MIROp op, int *is_unary) {
     }
 }
 
-static MIROp EOpToMIR(EOp op) {
+static MIROp EOpToMIR(EOp op, int is_fp) {
     switch (op) {
-    case EOP_CONST:  return MIR_CONST_INT;
+    case EOP_CONST:  return is_fp ? MIR_CONST_FLOAT : MIR_CONST_INT;
     case EOP_ADD:    return MIR_ADD;
     case EOP_SUB:    return MIR_SUB;
     case EOP_MUL:    return MIR_MUL;
+    case EOP_DIV:    return MIR_DIV;
     case EOP_SHL:    return MIR_SHL;
     case EOP_SHR:    return MIR_SHR;
     case EOP_AND:    return MIR_AND;
@@ -109,12 +116,20 @@ static void EGCanon(EGraph *eg, ENode *n) {
     }
 }
 
-static int EGAddNode(EGraph *eg, EOp op, int a, int b, int64_t ival) {
+static int EGConstEqual(const EGraph *eg, const ENode *a, const ENode *b) {
+    if (eg->is_fp && a->op == EOP_CONST && b->op == EOP_CONST) {
+        return memcmp(&a->fval, &b->fval, sizeof(double)) == 0;
+    }
+    return a->ival == b->ival;
+}
+
+static int EGAddNodeFull(EGraph *eg, EOp op, int a, int b, int64_t ival, double fval) {
     ENode cand;
     cand.op = op;
     cand.a = (a >= 0) ? EGFind(eg, a) : -1;
     cand.b = (b >= 0) ? EGFind(eg, b) : -1;
     cand.ival = ival;
+    cand.fval = fval;
     cand.eclass = -1;
     if (EOpIsCommutative(op) && cand.a > cand.b) {
         int t = cand.a;
@@ -126,7 +141,7 @@ static int EGAddNode(EGraph *eg, EOp op, int a, int b, int64_t ival) {
         ENode *ex = &eg->nodes[i];
         int ea = (ex->a >= 0) ? EGFind(eg, ex->a) : -1;
         int eb = (ex->b >= 0) ? EGFind(eg, ex->b) : -1;
-        if (ex->op == cand.op && ea == cand.a && eb == cand.b && ex->ival == cand.ival) {
+        if (ex->op == cand.op && ea == cand.a && eb == cand.b && EGConstEqual(eg, ex, &cand)) {
             return EGFind(eg, ex->eclass);
         }
     }
@@ -136,12 +151,23 @@ static int EGAddNode(EGraph *eg, EOp op, int a, int b, int64_t ival) {
     eg->uf[cid] = cid;
     eg->has_const[cid] = (op == EOP_CONST) ? 1 : 0;
     eg->const_val[cid] = (op == EOP_CONST) ? ival : 0;
+    eg->const_fval[cid] = (op == EOP_CONST) ? fval : 0.0;
     eg->best_node[cid] = eg->node_count;
     eg->best_cost[cid] = 1000000;
 
     cand.eclass = cid;
     eg->nodes[eg->node_count++] = cand;
     return cid;
+}
+
+static int EGAddNode(EGraph *eg, EOp op, int a, int b, int64_t ival) {
+    return EGAddNodeFull(eg, op, a, b, ival, 0.0);
+}
+
+static int EGAddConstF64(EGraph *eg, double fval) {
+    int64_t bits = 0;
+    memcpy(&bits, &fval, sizeof(bits));
+    return EGAddNodeFull(eg, EOP_CONST, -1, -1, bits, fval);
 }
 
 static int EGMerge(EGraph *eg, int c1, int c2) {
@@ -152,6 +178,7 @@ static int EGMerge(EGraph *eg, int c1, int c2) {
     if (eg->has_const[c2] && !eg->has_const[c1]) {
         eg->has_const[c1] = 1;
         eg->const_val[c1] = eg->const_val[c2];
+        eg->const_fval[c1] = eg->const_fval[c2];
     }
     eg->merges++;
     return c1;
@@ -168,10 +195,11 @@ static int EGCongruenceRebuild(EGraph *eg) {
         if (ni->op == EOP_CONST && !eg->has_const[ci]) {
             eg->has_const[ci] = 1;
             eg->const_val[ci] = ni->ival;
+            eg->const_fval[ci] = ni->fval;
         }
         for (int j = i + 1; j < eg->node_count; j++) {
             ENode *nj = &eg->nodes[j];
-            if (ni->op == nj->op && ni->a == nj->a && ni->b == nj->b && ni->ival == nj->ival) {
+            if (ni->op == nj->op && ni->a == nj->a && ni->b == nj->b && EGConstEqual(eg, ni, nj)) {
                 if (EGFind(eg, ni->eclass) != EGFind(eg, nj->eclass)) {
                     EGMerge(eg, ni->eclass, nj->eclass);
                     changed = 1;
@@ -204,6 +232,65 @@ static int Pow2Log2(int64_t v) {
     return ((1LL << k) == v) ? k : -1;
 }
 
+static void EGApplyRewritesFP(EGraph *eg, ENode n, int ec, int ca, int cb, int snap) {
+    if (ca >= 0 && cb >= 0 && eg->has_const[ca] && eg->has_const[cb]) {
+        double va = eg->const_fval[ca], vb = eg->const_fval[cb], vr = 0.0;
+        int ok = 1;
+        if (n.op == EOP_ADD) vr = va + vb;
+        else if (n.op == EOP_SUB) vr = va - vb;
+        else if (n.op == EOP_MUL) vr = va * vb;
+        else if (n.op == EOP_DIV && vb != 0.0) vr = va / vb;
+        else ok = 0;
+        if (ok) EGMerge(eg, ec, EGAddConstF64(eg, vr));
+    } else if (n.op == EOP_NEG && ca >= 0 && eg->has_const[ca]) {
+        EGMerge(eg, ec, EGAddConstF64(eg, -eg->const_fval[ca]));
+    }
+
+    if (n.op == EOP_ADD) {
+        if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0) EGMerge(eg, ec, ca);
+        if (ca >= 0 && eg->has_const[ca] && eg->const_fval[ca] == 0.0) EGMerge(eg, ec, cb);
+    } else if (n.op == EOP_SUB) {
+        if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0) EGMerge(eg, ec, ca);
+        if (ca == cb) EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
+    } else if (n.op == EOP_MUL) {
+        if (cb >= 0 && eg->has_const[cb]) {
+            double cv = eg->const_fval[cb];
+            if (cv == 0.0) EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
+            else if (cv == 1.0) EGMerge(eg, ec, ca);
+        }
+        if (ca >= 0 && eg->has_const[ca]) {
+            double cv = eg->const_fval[ca];
+            if (cv == 0.0) EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
+            else if (cv == 1.0) EGMerge(eg, ec, cb);
+        }
+    } else if (n.op == EOP_DIV) {
+        if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 1.0) EGMerge(eg, ec, ca);
+    }
+
+    if ((n.op == EOP_ADD || n.op == EOP_MUL) &&
+        ((ca >= 0 && eg->has_const[ca]) || (cb >= 0 && eg->has_const[cb]))) {
+        int c_class = (cb >= 0 && eg->has_const[cb]) ? cb : ca;
+        int sub_class = (c_class == cb) ? ca : cb;
+        double c2 = eg->const_fval[c_class];
+        for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
+            ENode *sn = &eg->nodes[k];
+            if (EGFind(eg, sn->eclass) != sub_class || sn->op != n.op) continue;
+            int sa = EGFind(eg, sn->a);
+            int sb = EGFind(eg, sn->b);
+            int sc_cls = -1, x_cls = -1;
+            if (sb >= 0 && eg->has_const[sb]) { sc_cls = sb; x_cls = sa; }
+            else if (sa >= 0 && eg->has_const[sa]) { sc_cls = sa; x_cls = sb; }
+            if (sc_cls >= 0 && x_cls >= 0) {
+                double c1 = eg->const_fval[sc_cls];
+                double combined = (n.op == EOP_ADD) ? (c1 + c2) : (c1 * c2);
+                int cc = EGAddConstF64(eg, combined);
+                if (cc >= 0) EGMerge(eg, ec, EGAddNode(eg, n.op, x_cls, cc, 0));
+                break;
+            }
+        }
+    }
+}
+
 static void EGApplyRewrites(EGraph *eg) {
     for (int pass = 0; pass < 5; pass++) {
         int snap = eg->node_count;
@@ -215,95 +302,99 @@ static void EGApplyRewrites(EGraph *eg) {
             int cb = (n.b >= 0) ? EGFind(eg, n.b) : -1;
             if (n.op == EOP_VAR || n.op == EOP_CONST) continue;
 
-            if (ca >= 0 && cb >= 0 && eg->has_const[ca] && eg->has_const[cb]) {
-                int64_t va = eg->const_val[ca], vb = eg->const_val[cb], vr = 0;
-                int ok = 1;
-                if (n.op == EOP_ADD) SafeAdd64(va, vb, &vr);
-                else if (n.op == EOP_SUB) SafeSub64(va, vb, &vr);
-                else if (n.op == EOP_MUL) SafeMul64(va, vb, &vr);
-                else if (n.op == EOP_AND) vr = va & vb;
-                else if (n.op == EOP_OR)  vr = va | vb;
-                else if (n.op == EOP_XOR) vr = va ^ vb;
-                else if (n.op == EOP_SHL && vb >= 0 && vb < 63) vr = (int64_t)((uint64_t)va << vb);
-                else if (n.op == EOP_SHR && vb >= 0 && vb < 63) vr = va >> vb;
-                else ok = 0;
-                if (ok) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, vr));
-            } else if (n.op == EOP_NEG && ca >= 0 && eg->has_const[ca]) {
-                EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, (int64_t)(0ULL - (uint64_t)eg->const_val[ca])));
-            }
+            if (eg->is_fp) {
+                EGApplyRewritesFP(eg, n, ec, ca, cb, snap);
+            } else {
+                if (ca >= 0 && cb >= 0 && eg->has_const[ca] && eg->has_const[cb]) {
+                    int64_t va = eg->const_val[ca], vb = eg->const_val[cb], vr = 0;
+                    int ok = 1;
+                    if (n.op == EOP_ADD) SafeAdd64(va, vb, &vr);
+                    else if (n.op == EOP_SUB) SafeSub64(va, vb, &vr);
+                    else if (n.op == EOP_MUL) SafeMul64(va, vb, &vr);
+                    else if (n.op == EOP_AND) vr = va & vb;
+                    else if (n.op == EOP_OR)  vr = va | vb;
+                    else if (n.op == EOP_XOR) vr = va ^ vb;
+                    else if (n.op == EOP_SHL && vb >= 0 && vb < 63) vr = (int64_t)((uint64_t)va << vb);
+                    else if (n.op == EOP_SHR && vb >= 0 && vb < 63) vr = va >> vb;
+                    else ok = 0;
+                    if (ok) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, vr));
+                } else if (n.op == EOP_NEG && ca >= 0 && eg->has_const[ca]) {
+                    EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, (int64_t)(0ULL - (uint64_t)eg->const_val[ca])));
+                }
 
-            /* Identities and strength reductions */
-            if (n.op == EOP_ADD) {
-                if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
-                if (ca >= 0 && eg->has_const[ca] && eg->const_val[ca] == 0) EGMerge(eg, ec, cb);
-            } else if (n.op == EOP_SUB) {
-                if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
-                if (ca == cb) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
-            } else if (n.op == EOP_MUL) {
-                if (cb >= 0 && eg->has_const[cb]) {
-                    int64_t cv = eg->const_val[cb];
-                    if (cv == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
-                    else if (cv == 1) EGMerge(eg, ec, ca);
-                    else {
-                        int sh = Pow2Log2(cv);
-                        if (sh > 0 && sh < 30) {
-                            int shc = EGAddNode(eg, EOP_CONST, -1, -1, sh);
-                            EGMerge(eg, ec, EGAddNode(eg, EOP_SHL, ca, shc, 0));
+                /* Identities and strength reductions */
+                if (n.op == EOP_ADD) {
+                    if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
+                    if (ca >= 0 && eg->has_const[ca] && eg->const_val[ca] == 0) EGMerge(eg, ec, cb);
+                } else if (n.op == EOP_SUB) {
+                    if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
+                    if (ca == cb) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
+                } else if (n.op == EOP_MUL) {
+                    if (cb >= 0 && eg->has_const[cb]) {
+                        int64_t cv = eg->const_val[cb];
+                        if (cv == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
+                        else if (cv == 1) EGMerge(eg, ec, ca);
+                        else {
+                            int sh = Pow2Log2(cv);
+                            if (sh > 0 && sh < 30) {
+                                int shc = EGAddNode(eg, EOP_CONST, -1, -1, sh);
+                                EGMerge(eg, ec, EGAddNode(eg, EOP_SHL, ca, shc, 0));
+                            }
+                        }
+                    }
+                    if (ca >= 0 && eg->has_const[ca]) {
+                        int64_t cv = eg->const_val[ca];
+                        if (cv == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
+                        else if (cv == 1) EGMerge(eg, ec, cb);
+                        else {
+                            int sh = Pow2Log2(cv);
+                            if (sh > 0 && sh < 30) {
+                                int shc = EGAddNode(eg, EOP_CONST, -1, -1, sh);
+                                EGMerge(eg, ec, EGAddNode(eg, EOP_SHL, cb, shc, 0));
+                            }
+                        }
+                    }
+                } else if (n.op == EOP_XOR) {
+                    if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
+                    if (ca >= 0 && eg->has_const[ca] && eg->const_val[ca] == 0) EGMerge(eg, ec, cb);
+                    if (ca == cb) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
+                } else if (n.op == EOP_AND) {
+                    if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
+                    if (ca == cb) EGMerge(eg, ec, ca);
+                } else if (n.op == EOP_OR) {
+                    if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
+                    if (ca == cb) EGMerge(eg, ec, ca);
+                }
+
+                /* Associative constant folding: (x + c1) + c2 -> x + (c1 + c2), (x * c1) * c2 */
+                if ((n.op == EOP_ADD || n.op == EOP_MUL || n.op == EOP_XOR) &&
+                    ((ca >= 0 && eg->has_const[ca]) || (cb >= 0 && eg->has_const[cb]))) {
+                    int c_class = (cb >= 0 && eg->has_const[cb]) ? cb : ca;
+                    int sub_class = (c_class == cb) ? ca : cb;
+                    int64_t c2 = eg->const_val[c_class];
+                    for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
+                        ENode *sn = &eg->nodes[k];
+                        if (EGFind(eg, sn->eclass) != sub_class || sn->op != n.op) continue;
+                        int sa = EGFind(eg, sn->a);
+                        int sb = EGFind(eg, sn->b);
+                        int sc_cls = -1, x_cls = -1;
+                        if (sb >= 0 && eg->has_const[sb]) { sc_cls = sb; x_cls = sa; }
+                        else if (sa >= 0 && eg->has_const[sa]) { sc_cls = sa; x_cls = sb; }
+                        if (sc_cls >= 0 && x_cls >= 0) {
+                            int64_t combined = 0;
+                            int64_t c1 = eg->const_val[sc_cls];
+                            if (n.op == EOP_ADD) SafeAdd64(c1, c2, &combined);
+                            else if (n.op == EOP_MUL) SafeMul64(c1, c2, &combined);
+                            else combined = c1 ^ c2;
+                            int cc = EGAddNode(eg, EOP_CONST, -1, -1, combined);
+                            if (cc >= 0) EGMerge(eg, ec, EGAddNode(eg, n.op, x_cls, cc, 0));
+                            break;
                         }
                     }
                 }
-                if (ca >= 0 && eg->has_const[ca]) {
-                    int64_t cv = eg->const_val[ca];
-                    if (cv == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
-                    else if (cv == 1) EGMerge(eg, ec, cb);
-                    else {
-                        int sh = Pow2Log2(cv);
-                        if (sh > 0 && sh < 30) {
-                            int shc = EGAddNode(eg, EOP_CONST, -1, -1, sh);
-                            EGMerge(eg, ec, EGAddNode(eg, EOP_SHL, cb, shc, 0));
-                        }
-                    }
-                }
-            } else if (n.op == EOP_XOR) {
-                if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
-                if (ca >= 0 && eg->has_const[ca] && eg->const_val[ca] == 0) EGMerge(eg, ec, cb);
-                if (ca == cb) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
-            } else if (n.op == EOP_AND) {
-                if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, EGAddNode(eg, EOP_CONST, -1, -1, 0));
-                if (ca == cb) EGMerge(eg, ec, ca);
-            } else if (n.op == EOP_OR) {
-                if (cb >= 0 && eg->has_const[cb] && eg->const_val[cb] == 0) EGMerge(eg, ec, ca);
-                if (ca == cb) EGMerge(eg, ec, ca);
             }
 
-            /* Associative constant folding: (x + c1) + c2 -> x + (c1 + c2), (x * c1) * c2 */
-            if ((n.op == EOP_ADD || n.op == EOP_MUL || n.op == EOP_XOR) &&
-                ((ca >= 0 && eg->has_const[ca]) || (cb >= 0 && eg->has_const[cb]))) {
-                int c_class = (cb >= 0 && eg->has_const[cb]) ? cb : ca;
-                int sub_class = (c_class == cb) ? ca : cb;
-                int64_t c2 = eg->const_val[c_class];
-                for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
-                    ENode *sn = &eg->nodes[k];
-                    if (EGFind(eg, sn->eclass) != sub_class || sn->op != n.op) continue;
-                    int sa = EGFind(eg, sn->a);
-                    int sb = EGFind(eg, sn->b);
-                    int sc_cls = -1, x_cls = -1;
-                    if (sb >= 0 && eg->has_const[sb]) { sc_cls = sb; x_cls = sa; }
-                    else if (sa >= 0 && eg->has_const[sa]) { sc_cls = sa; x_cls = sb; }
-                    if (sc_cls >= 0 && x_cls >= 0) {
-                        int64_t combined = 0;
-                        int64_t c1 = eg->const_val[sc_cls];
-                        if (n.op == EOP_ADD) SafeAdd64(c1, c2, &combined);
-                        else if (n.op == EOP_MUL) SafeMul64(c1, c2, &combined);
-                        else combined = c1 ^ c2;
-                        int cc = EGAddNode(eg, EOP_CONST, -1, -1, combined);
-                        if (cc >= 0) EGMerge(eg, ec, EGAddNode(eg, n.op, x_cls, cc, 0));
-                        break;
-                    }
-                }
-            }
-
-            /* Distributivity factoring: (a * b) + (a * c) -> a * (b + c) */
+            /* Distributivity factoring (both i64 and f64): (a * b) + (a * c) -> a * (b + c) */
             if (n.op == EOP_ADD && ca >= 0 && cb >= 0) {
                 for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
                     ENode *ml = &eg->nodes[k];
@@ -399,14 +490,15 @@ static int EmitClassVreg(EGraph *eg, int c, int target_vreg,
     int dst = (target_vreg >= 0) ? target_vreg : ((*next_vreg)++);
     MIRInst ni;
     memset(&ni, 0, sizeof(ni));
-    ni.op = EOpToMIR(bn.op);
+    ni.op = EOpToMIR(bn.op, eg->is_fp);
     ni.dst = dst;
-    ni.ty = MIRMkTy(MIR_TY_I64);
+    ni.ty = MIRMkTy(eg->is_fp ? MIR_TY_F64 : MIR_TY_I64);
     ni.lhs = lv;
     ni.rhs = rv;
     ni.val = -1;
     ni.cond = -1;
-    ni.ival = (bn.op == EOP_CONST) ? bn.ival : 0;
+    ni.ival = (bn.op == EOP_CONST && !eg->is_fp) ? bn.ival : 0;
+    ni.fval = (bn.op == EOP_CONST && eg->is_fp) ? bn.fval : 0.0;
     ni.target_bb = -1;
     ni.else_bb = -1;
     ni.line = line;
@@ -415,30 +507,24 @@ static int EmitClassVreg(EGraph *eg, int c, int target_vreg,
     return dst;
 }
 
-static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats) {
-    if (!fn || !bb || bb->inst_count < 2) return;
-
-    int pure_idxs[256];
-    int pure_count = 0;
-    for (int i = 0; i < bb->inst_count && pure_count < 256; i++) {
-        MIRInst *in = &bb->insts[i];
-        int unary = 0;
-        int is_pure_arith = ((in->op == MIR_CONST_INT && in->ty.kind == MIR_TY_I64) ||
-                             (in->ty.kind == MIR_TY_I64 && (int)MIRToEOp(in->op, &unary) >= 0));
-        if (is_pure_arith && in->dst >= 0) {
-            pure_idxs[pure_count++] = i;
-        } else if (in->op == MIR_NOP || in->op == MIR_ALLOCA || in->op == MIR_LOAD || in->op == MIR_ASSUME) {
-            continue;
-        } else if (pure_count > 0) {
-            break;
-        }
+static int IdxInWindow(const int *pure_idxs, int pure_count, int idx) {
+    for (int k = 0; k < pure_count; k++) {
+        if (pure_idxs[k] == idx) return 1;
+        if (pure_idxs[k] > idx) break;
     }
+    return 0;
+}
+
+static void OptimizeBlockEGraphWindow(MIRFunc *fn, MIRBlock *bb,
+                                      const int *pure_idxs, int pure_count,
+                                      int is_fp, MIREGraphStats *stats) {
     if (pure_count < 2) return;
     int pure_start = pure_idxs[0];
     int pure_end = pure_idxs[pure_count - 1];
 
     EGraph *eg = (EGraph *)calloc(1, sizeof(EGraph));
     if (!eg) return;
+    eg->is_fp = is_fp;
     int *vreg_class = (int *)malloc((size_t)(fn->next_vreg + 16) * sizeof(int));
     int *root_vregs = (int *)malloc((size_t)pure_count * sizeof(int));
     int *orig_costs = (int *)malloc((size_t)pure_count * sizeof(int));
@@ -451,8 +537,8 @@ static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats
     int num_roots = 0;
     for (int p = 0; p < pure_count; p++) {
         MIRInst *in = &bb->insts[pure_idxs[p]];
-        if (in->op == MIR_CONST_INT) {
-            int ec = EGAddNode(eg, EOP_CONST, -1, -1, in->ival);
+        if ((!is_fp && in->op == MIR_CONST_INT) || (is_fp && in->op == MIR_CONST_FLOAT)) {
+            int ec = is_fp ? EGAddConstF64(eg, in->fval) : EGAddNode(eg, EOP_CONST, -1, -1, in->ival);
             if (ec >= 0 && in->dst >= 0 && in->dst < fn->next_vreg + 16) vreg_class[in->dst] = ec;
             root_vregs[num_roots] = in->dst;
             orig_costs[num_roots++] = 1;
@@ -495,16 +581,17 @@ static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats
         int class_vreg[EG_MAX_CLASSES];
         int visiting[EG_MAX_CLASSES];
         for (int c = 0; c < EG_MAX_CLASSES; c++) { class_vreg[c] = -1; visiting[c] = 0; }
-        /* Preserve any intermediate root vregs that may be referenced after pure_end */
+        /* Preserve any intermediate root vregs referenced after pure_end or on skipped insns */
         int *used_after = (int *)calloc((size_t)(fn->next_vreg + 16), sizeof(int));
         MIRInst *emit_buf = (MIRInst *)calloc((size_t)EG_MAX_NODES, sizeof(MIRInst));
         if (used_after && emit_buf) {
             for (int b2 = 0; b2 < fn->block_count; b2++) {
                 MIRBlock *ob = &fn->blocks[b2];
-                int start_j = (ob == bb) ? (pure_end + 1) : 0;
+                int start_j = (ob == bb) ? pure_start : 0;
                 for (int j = start_j; j < ob->inst_count; j++) {
                     MIRInst *oi = &ob->insts[j];
                     if (oi->op == MIR_NOP) continue;
+                    if (ob == bb && j <= pure_end && IdxInWindow(pure_idxs, pure_count, j)) continue;
                     if (oi->lhs >= 0 && oi->lhs < fn->next_vreg) used_after[oi->lhs] = 1;
                     if (oi->rhs >= 0 && oi->rhs < fn->next_vreg) used_after[oi->rhs] = 1;
                     if (oi->val >= 0 && oi->val < fn->next_vreg) used_after[oi->val] = 1;
@@ -562,10 +649,11 @@ static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats
                 if (has_remap) {
                     for (int b2 = 0; b2 < fn->block_count; b2++) {
                         MIRBlock *ob = &fn->blocks[b2];
-                        int start_j = (ob == bb) ? (pure_end + 1) : 0;
+                        int start_j = (ob == bb) ? pure_start : 0;
                         for (int j = start_j; j < ob->inst_count; j++) {
                             MIRInst *oi = &ob->insts[j];
                             if (oi->op == MIR_NOP) continue;
+                            if (ob == bb && j <= pure_end && IdxInWindow(pure_idxs, pure_count, j)) continue;
                             if (oi->lhs >= 0 && oi->lhs < old_nv && remap[oi->lhs] >= 0) oi->lhs = remap[oi->lhs];
                             if (oi->rhs >= 0 && oi->rhs < old_nv && remap[oi->rhs] >= 0) oi->rhs = remap[oi->rhs];
                             if (oi->val >= 0 && oi->val < old_nv && remap[oi->val] >= 0) oi->val = remap[oi->val];
@@ -592,6 +680,42 @@ static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats
     free(vreg_class);
     free(root_vregs);
     free(orig_costs);
+}
+
+static void OptimizeBlockEGraph(MIRFunc *fn, MIRBlock *bb, MIREGraphStats *stats) {
+    if (!fn || !bb || bb->inst_count < 2) return;
+    int pure_idxs[256];
+    for (int mode = 0; mode < 2; mode++) {
+        int is_fp = mode;
+        MIRTypeKind target_ty = is_fp ? MIR_TY_F64 : MIR_TY_I64;
+        int pure_count = 0;
+        for (int i = 0; i < bb->inst_count; i++) {
+            MIRInst *in = &bb->insts[i];
+            int unary = 0;
+            EOp eop = MIRToEOp(in->op, &unary);
+            int op_ok = (eop >= 0) && (!is_fp || eop == EOP_ADD || eop == EOP_SUB ||
+                                       eop == EOP_MUL || eop == EOP_DIV || eop == EOP_NEG);
+            int const_ok = (!is_fp && in->op == MIR_CONST_INT) ||
+                           (is_fp && in->op == MIR_CONST_FLOAT);
+            int is_pure_arith = (in->ty.kind == target_ty && (const_ok || op_ok));
+            if (is_pure_arith && in->dst >= 0 && pure_count < 256) {
+                pure_idxs[pure_count++] = i;
+            } else if (in->op == MIR_NOP || in->op == MIR_ALLOCA) {
+                continue;
+            } else {
+                if (pure_count >= 2) {
+                    OptimizeBlockEGraphWindow(fn, bb, pure_idxs, pure_count, is_fp, stats);
+                }
+                pure_count = 0;
+                if (is_pure_arith && in->dst >= 0) {
+                    pure_idxs[pure_count++] = i;
+                }
+            }
+        }
+        if (pure_count >= 2) {
+            OptimizeBlockEGraphWindow(fn, bb, pure_idxs, pure_count, is_fp, stats);
+        }
+    }
 }
 
 int MIREGraphOptimize(MIRModule *m, MIREGraphStats *stats_out) {

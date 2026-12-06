@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "effect_replay.h"
 
 void FreeStackArenaWithGuard(void *ptr, size_t size) {
   if (!ptr)
@@ -124,6 +125,10 @@ void TaskFree(VMTask *t) {
   free(t->effect_handlers);
   free(t->effect_handler_frames);
   free(t->cont_stack);
+  if (t->owns_capsule && t->active_capsule) {
+    AksCapsuleFree((AksEffectCapsule *)t->active_capsule);
+    t->active_capsule = NULL;
+  }
   if (t->recordedtrace)
     free(t->recordedtrace);
   FreeStackArenaWithGuard(t->stackarena, t->stackarena_size ? t->stackarena_size : 65536);

@@ -1154,6 +1154,136 @@ static void test_jit_self_evolve(void) {
          has_jit && base_ns >= 0.0 && cand_ns >= 0.0);
 }
 
+static void test_vulkan_compute_dispatch(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn main(buf: [int]): void {\n"
+        "  buf[0] = buf[0] + 10;\n"
+        "  return;\n"
+        "}\n",
+        &eh);
+    Compiler *c = make_compiler();
+    const char *spv_path = "build/test_vk_dispatch.spv";
+    MIROffloadReport rep = {0};
+    int ok_emit = (!eh && prog) ? SpirvCodeGenEmit(c, prog, spv_path) : 0;
+    uint32_t *words = NULL;
+    size_t word_count = 0;
+    if (ok_emit) {
+        FILE *f = fopen(spv_path, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (fsz >= 20 && (fsz % 4) == 0) {
+                words = (uint32_t *)malloc((size_t)fsz);
+                if (words && fread(words, 1, (size_t)fsz, f) == (size_t)fsz) {
+                    word_count = (size_t)fsz / 4;
+                }
+            }
+            fclose(f);
+        }
+    }
+    int32_t host_buf[4] = { 32, 1, 2, 3 };
+    int vk_ok = (words && word_count >= 5) ? AksVulkanDispatchI32(words, word_count, host_buf, 4, 1, &rep) : 0;
+    remove(spv_path);
+    uint32_t magic = (words && word_count >= 1) ? words[0] : 0;
+    free(words);
+    CompFree(c);
+    NodeFree(prog);
+
+    int pass = (!eh && ok_emit && magic == 0x07230203u && word_count >= 5);
+    if (rep.vk_loader_present && rep.vk_device_count > 0 && rep.vk_shader_validated) {
+        pass = pass && vk_ok && rep.vk_compute_executed && host_buf[0] == 42;
+    } else {
+        pass = pass && (vk_ok == 0);
+    }
+    test("Vulkan Compute Dispatch: executes real SPIR-V kernel on GPU/ICD or degrades cleanly", pass);
+}
+
+static void test_autodiff_loop_and_branch_solver(void) {
+    int eh1 = 0, eh2 = 0;
+    Node *p_loop = Parse(
+        "fn pow_loop(x: float): float {\n"
+        "  let mut r = 1.0;\n"
+        "  let mut i = 0;\n"
+        "  while (i < 3) {\n"
+        "    r = r * x;\n"
+        "    i = i + 1;\n"
+        "  }\n"
+        "  return r;\n"
+        "}\n",
+        &eh1);
+    Node *p_branch = Parse(
+        "fn piecewise(x: float): float {\n"
+        "  if (x > 2.0) {\n"
+        "    return x * x;\n"
+        "  } else {\n"
+        "    return x + 1.0;\n"
+        "  }\n"
+        "}\n",
+        &eh2);
+    MIRModule *m1 = (!eh1 && p_loop) ? MIRLowerProgram(p_loop, NULL) : NULL;
+    MIRModule *m2 = (!eh2 && p_branch) ? MIRLowerProgram(p_branch, NULL) : NULL;
+    double out1[1] = {0.0}, out2[1] = {0.0};
+    MIRInverseReport r1 = {0}, r2 = {0};
+    double init1[1] = { 2.0 }, init2[1] = { 3.5 };
+    int ok1 = m1 ? MIRSolveInverse(m1, "pow_loop", 27.0, init1, 1, 400, 1e-7, out1, &r1) : 0;
+    int ok2 = m2 ? MIRSolveInverse(m2, "piecewise", 16.0, init2, 1, 400, 1e-7, out2, &r2) : 0;
+    if (m1) MIRFreeModule(m1);
+    if (m2) MIRFreeModule(m2);
+    NodeFree(p_loop);
+    NodeFree(p_branch);
+    test("Dynamic Tape Inverse JIT: differentiates CFG while-loops & branches to <1e-6",
+         !eh1 && !eh2 && ok1 && r1.converged && r1.abs_error < 1e-6 && fabs(out1[0] - 3.0) < 1e-4 &&
+         ok2 && r2.converged && r2.abs_error < 1e-6 && fabs(out2[0] - 4.0) < 1e-4);
+}
+
+static void test_symbolic_proof_rel_elision(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn check_bounds(i: int, n: int): int requires i < n {\n"
+        "  if (i >= n) {\n"
+        "    return -1;\n"
+        "  }\n"
+        "  return i;\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIRProofStats stats = {0};
+    if (mir) {
+        MIRPromoteMemToReg(mir);
+        MIRInsertPhis(mir);
+        MIRPropagateProofsAndElide(mir, &stats);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+    test("Symbolic Relational Proof Elision: eliminates provably dead i >= n runtime check",
+         !eh && stats.checks_elided >= 1 && stats.branches_folded >= 1);
+}
+
+static void test_egraph_float_and_multiwindow(void) {
+    int eh = 0;
+    Node *prog = Parse(
+        "fn dual_window(a: int, b: int, c: int, x: float, y: float): float {\n"
+        "  let s1 = (a * b) + (a * c);\n"
+        "  let z = (x * 1.0) + 0.0;\n"
+        "  let f1 = (z * y) + (z * 2.0);\n"
+        "  return f1 + (s1 - s1);\n"
+        "}\n",
+        &eh);
+    MIRModule *mir = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    MIREGraphStats stats = {0};
+    if (mir) {
+        MIRPromoteMemToReg(mir);
+        MIRInsertPhis(mir);
+        MIREGraphOptimize(mir, &stats);
+        MIRFreeModule(mir);
+    }
+    NodeFree(prog);
+    test("Multi-Window & f64 E-Graph: factors i64 + f64 distributivity & folds x*1.0+0.0",
+         !eh && stats.nodes_eliminated >= 2 && stats.blocks_optimized >= 1);
+}
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -1197,6 +1327,10 @@ int main(void) {
     test_effect_replay_multiverse_fork();
     test_autopar_prover_and_threads();
     test_jit_self_evolve();
+    test_vulkan_compute_dispatch();
+    test_autodiff_loop_and_branch_solver();
+    test_symbolic_proof_rel_elision();
+    test_egraph_float_and_multiwindow();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;

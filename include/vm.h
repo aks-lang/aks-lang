@@ -163,6 +163,9 @@ struct VMTask {
     VMContFrame *cont_stack;
     int cont_depth;
     int cont_cap;
+    void *active_capsule;
+    int capsule_mode;
+    int owns_capsule;
 };
 
 struct VMChannel {
@@ -234,6 +237,8 @@ typedef struct {
     int targetoffset;
     void *libhandle;
     VMJitLoopFn jitfn;
+    uint32_t exec_count;
+    int evolved;
 } VMJitLoop;
 
 typedef struct {

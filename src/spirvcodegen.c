@@ -770,13 +770,12 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
     uint32_t mem_ops[2] = { 0 /* Logical */, 1 /* GLSL450 */ };
     EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_MEMORY_MODEL, mem_ops, 2);
 
-    /* OpEntryPoint GLCompute (5), %entry_id, "main", [interfaces] */
-    uint32_t ep_wc = (uint32_t)(3 + 2 + (ctx.has_storage_buf ? 1 : 0)); /* "main\0" = 2 words (5 bytes) */
+    /* OpEntryPoint GLCompute (5), %entry_id, "main" (SPIR-V 1.0 interface excludes Uniform) */
+    uint32_t ep_wc = 5; /* opcode+exec+entry_id+"main\0"(2) */
     PushWord(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, (ep_wc << 16) | SPV_OP_ENTRY_POINT);
     PushWord(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, 5 /* GLCompute */);
     PushWord(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, (uint32_t)entry_id);
     EmitBinStr(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, "main");
-    if (ctx.has_storage_buf) PushWord(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, (uint32_t)ctx.buf_var_id);
 
     uint32_t em_ops[5] = { (uint32_t)entry_id, 17 /* LocalSize */, 64, 1, 1 };
     EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_EXECUTION_MODE, em_ops, 5);
@@ -803,9 +802,9 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
     if (ctx.has_storage_buf) {
         EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_RUNTIME_ARRAY, (uint32_t[]){ (uint32_t)ctx.t_rt_arr_i32, (uint32_t)ctx.t_i32 }, 2);
         EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_STRUCT, (uint32_t[]){ (uint32_t)ctx.t_buf_struct, (uint32_t)ctx.t_rt_arr_i32 }, 2);
-        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_POINTER, (uint32_t[]){ (uint32_t)ctx.t_ptr_buf_i32, 12 /* StorageBuffer */, (uint32_t)ctx.t_i32 }, 3);
-        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_POINTER, (uint32_t[]){ (uint32_t)ctx.t_ptr_storage_buf, 12, (uint32_t)ctx.t_buf_struct }, 3);
-        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_VARIABLE, (uint32_t[]){ (uint32_t)ctx.t_ptr_storage_buf, (uint32_t)ctx.buf_var_id, 12 }, 3);
+        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_POINTER, (uint32_t[]){ (uint32_t)ctx.t_ptr_buf_i32, 2 /* Uniform */, (uint32_t)ctx.t_i32 }, 3);
+        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_TYPE_POINTER, (uint32_t[]){ (uint32_t)ctx.t_ptr_storage_buf, 2 /* Uniform */, (uint32_t)ctx.t_buf_struct }, 3);
+        EmitBinOpWords(&ctx.hdr_words, &ctx.hdr_count, &ctx.hdr_cap, SPV_OP_VARIABLE, (uint32_t[]){ (uint32_t)ctx.t_ptr_storage_buf, (uint32_t)ctx.buf_var_id, 2 /* Uniform */ }, 3);
     }
 
     int lbl = SpvId(&ctx);
@@ -820,10 +819,10 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
     EmitBinOpWords(&ctx.fn_words, &ctx.fn_count, &ctx.fn_cap, SPV_OP_FUNCTION_END, NULL, 0);
     MIRFreeModule(mir);
 
-    /* Write SPIR-V binary header (magic, version 1.3, generator, bound, schema) */
+    /* Write SPIR-V binary header (magic, version 1.0, generator, bound, schema) */
     uint32_t spv_hdr[5] = {
         0x07230203u,
-        0x00010300u,
+        0x00010000u,
         0x00000000u,
         (uint32_t)ctx.next_id,
         0x00000000u

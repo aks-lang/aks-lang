@@ -49,6 +49,34 @@ fn test_capsule_fork_builtin() {
     print(diff[0]);
 }
 
+fn test_mir_inverse_loop_builtin() {
+    let code = "fn pow3(x: float): float { let mut r = 1.0; let mut i = 0; while (i < 3) { r = r * x; i = i + 1; } return r; }\n";
+    let res = MirInverseSolve(code, "pow3", 27.0, [2.0]);
+    if (res[0] != true) { panic("MirInverseSolve loop failed to converge"); }
+    if (res[1] >= 0.0001) { panic("MirInverseSolve loop error too high"); }
+    print("  [AKS] MirInverseSolve loop solved x=");
+    print(res[2]);
+}
+
+fn test_live_vm_capsule_replay() {
+    let ok_rec = CapsuleAttachRecord();
+    if (ok_rec != true) { panic("CapsuleAttachRecord failed"); }
+    let r1 = Random();
+    let r2 = Random();
+    let cpath = "build/test_live_vm.akscap";
+    let ok_save = CapsuleDetach(cpath);
+    if (ok_save != true) { panic("CapsuleDetach save failed"); }
+
+    let ok_rep = CapsuleAttachReplay(cpath);
+    if (ok_rep != true) { panic("CapsuleAttachReplay failed"); }
+    let rr1 = Random();
+    let rr2 = Random();
+    let ok_det = CapsuleDetach("");
+    if (ok_det != true) { panic("CapsuleDetach replay failed"); }
+    if (rr1 != r1 || rr2 != r2) { panic("Live VM replay mismatch"); }
+    print("  [AKS] Live VM Capsule Replay verified bit-exact Random sequence");
+}
+
 print("Running MIR Passes & Runtime Integration Suite...");
 let k = kernel_sum(3, 4, 5);
 if (k != 27) { panic("kernel_sum mismatch"); }
@@ -57,4 +85,6 @@ if (lk != 100) { panic("loop_kernel mismatch"); }
 test_mir_inverse_solve_builtin();
 test_autopar_builtin();
 test_capsule_fork_builtin();
+test_mir_inverse_loop_builtin();
+test_live_vm_capsule_replay();
 print("All MIR Passes & Runtime Tests Passed!");

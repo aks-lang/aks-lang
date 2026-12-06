@@ -24,6 +24,7 @@ typedef struct {
     int vk_loader_present;
     int vk_device_count;
     int vk_shader_validated;
+    int vk_compute_executed;
     char device_name[128];
     uint32_t spirv_magic;
     size_t spirv_bytes;
@@ -36,5 +37,8 @@ int MIRMaterializeOffloadKernel(Compiler *c, Node *program, const char *fn_name,
                                 int64_t trip_estimate, MIROffloadReport *report_out);
 int AksProbeVulkanRuntime(const uint32_t *spirv_words, size_t word_count,
                           MIROffloadReport *report_out);
+int AksVulkanDispatchI32(const uint32_t *spirv_words, size_t word_count,
+                         int32_t *host_buf, size_t elem_count,
+                         uint32_t groups_x, MIROffloadReport *report_out);
 
 #endif

@@ -2578,6 +2578,9 @@ Compiler *CompNew(void) {
     CompNewFn(c, "MirInverseSolve");
     CompNewFn(c, "AutoParBench");
     CompNewFn(c, "CapsuleForkCompare");
+    CompNewFn(c, "CapsuleAttachRecord");
+    CompNewFn(c, "CapsuleAttachReplay");
+    CompNewFn(c, "CapsuleDetach");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

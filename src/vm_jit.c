@@ -1361,6 +1361,8 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
         vm->jitloops[idx].targetoffset = -1;
         vm->jitloops[idx].libhandle = NULL;
         vm->jitloops[idx].jitfn = (VMJitLoopFn)(intptr_t)func;
+        vm->jitloops[idx].exec_count = 0;
+        vm->jitloops[idx].evolved = 0;
         gVMProfiling.jit_tierings++;
       }
       MutexUnlockNative(vm->globallock);
@@ -1520,6 +1522,35 @@ void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
         vm->jitloops[i].targetoffset == targetoffset) {
+      AKSValue sample_args[4];
+      memset(sample_args, 0, sizeof(sample_args));
+      int sample_argc = 0;
+      int want_evolve = 0;
+      if (targetoffset == -1 && !vm->jitloops[i].evolved) {
+        vm->jitloops[i].exec_count++;
+        if (vm->jitloops[i].exec_count == 5000 && !vm->sandboxenabled &&
+            fn->paramcount >= 0 && fn->paramcount <= 4) {
+          AKSValue *locs = task->stack + (*frameptr)->slotsbase;
+          int scalars_only = 1;
+          for (int a = 0; a < fn->paramcount; a++) {
+            ValType t = ValKind(locs[a]);
+            if (t != VALINT && t != VALFLOAT && t != VALBOOL && t != VALNULL) {
+              scalars_only = 0;
+              break;
+            }
+          }
+          if (scalars_only) {
+            want_evolve = 1;
+            vm->jitloops[i].evolved = 1;
+            sample_argc = fn->paramcount;
+            for (int a = 0; a < sample_argc; a++) {
+              sample_args[a] = ValCopy(locs[a]);
+            }
+          } else {
+            vm->jitloops[i].evolved = 1;
+          }
+        }
+      }
       int top = (int)(*stacktopptr - task->stack);
       int resumeoffset = vm->jitloops[i].jitfn(
           task->stack, &top, task->stack + (*frameptr)->slotsbase,
@@ -1528,6 +1559,12 @@ void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
       gVMProfiling.native_executions++;
       if (resumeoffset >= 0 && resumeoffset < fn->chunk.count) {
         *ipptr = fn->chunk.code + resumeoffset;
+      }
+      if (want_evolve) {
+        VMJitTryEvolveMethod(vm, fn, sample_args, sample_argc, NULL, NULL);
+        for (int a = 0; a < sample_argc; a++) {
+          ValFree(&sample_args[a]);
+        }
       }
       return;
     }

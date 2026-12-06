@@ -20,6 +20,10 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                    const double *args, int argc,
                    double *out_arr, int out_arr_len,
                    double *out_val);
+int MIREvalFuncWithGradCFG(const MIRModule *m, const char *fn_name,
+                           const double *args, int argc,
+                           double *grads_out, int grad_cap,
+                           double *out_val);
 int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
                     const double *init_params, int param_count,
                     int max_iters, double tol,

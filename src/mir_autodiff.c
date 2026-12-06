@@ -377,29 +377,94 @@ MIRFunc *MIRBuildAdjointPartial(MIRModule *m, const char *fn_name, int param_idx
     return BuildAdjointCore(m, fn_name, partial_name, param_idx);
 }
 
-int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
-                   const double *args, int argc,
-                   double *out_arr, int out_arr_len,
-                   double *out_val) {
+typedef enum {
+    TP_CONST = 0,
+    TP_ADD,
+    TP_SUB,
+    TP_MUL,
+    TP_DIV,
+    TP_NEG,
+    TP_SIN,
+    TP_COS,
+    TP_EXP,
+    TP_LOG,
+    TP_SQRT,
+    TP_ABS
+} AdTapeOp;
+
+typedef struct {
+    AdTapeOp op;
+    int lhs;
+    int rhs;
+    double val;
+    double adj;
+} AdDynNode;
+
+typedef struct {
+    AdDynNode *nodes;
+    int count;
+    int cap;
+} AdDynTape;
+
+static int AdTapePush(AdDynTape *t, AdTapeOp op, int lhs, int rhs, double val) {
+    if (!t) return -1;
+    if (t->count >= t->cap) {
+        int nc = t->cap ? t->cap * 2 : 256;
+        AdDynNode *nn = (AdDynNode *)realloc(t->nodes, (size_t)nc * sizeof(AdDynNode));
+        if (!nn) return -1;
+        t->nodes = nn;
+        t->cap = nc;
+    }
+    int id = t->count++;
+    t->nodes[id].op = op;
+    t->nodes[id].lhs = lhs;
+    t->nodes[id].rhs = rhs;
+    t->nodes[id].val = val;
+    t->nodes[id].adj = 0.0;
+    return id;
+}
+
+static int EvalFuncCFGCore(const MIRModule *m, const char *fn_name,
+                           const double *args, int argc,
+                           double *out_arr, int out_arr_len,
+                           double *grads_out, int grad_cap,
+                           double *out_val, int record_grad) {
     const MIRFunc *fn = FindMirFnConst(m, fn_name);
     if (!fn || fn->block_count <= 0 || fn->next_vreg <= 0 || fn->next_vreg > 16384) return 0;
 
     int nv = fn->next_vreg;
+    int nslots = nv + fn->local_count + 64;
     double *vregs = (double *)calloc((size_t)nv, sizeof(double));
-    double *slots = (double *)calloc((size_t)(fn->local_count + 64), sizeof(double));
-    if (!vregs || !slots) { free(vregs); free(slots); return 0; }
+    double *slots = (double *)calloc((size_t)nslots, sizeof(double));
+    int *vreg_tid = record_grad ? (int *)malloc((size_t)nv * sizeof(int)) : NULL;
+    int *slot_tid = record_grad ? (int *)malloc((size_t)nslots * sizeof(int)) : NULL;
+    if (!vregs || !slots || (record_grad && (!vreg_tid || !slot_tid))) {
+        free(vregs); free(slots); free(vreg_tid); free(slot_tid);
+        return 0;
+    }
 
-    for (int p = 0; p < argc && p < fn->local_count + 64; p++) {
+    AdDynTape tape = {0};
+    if (record_grad) {
+        for (int i = 0; i < nv; i++) vreg_tid[i] = -1;
+        for (int i = 0; i < nslots; i++) slot_tid[i] = -1;
+    }
+
+    for (int p = 0; p < argc && p < nslots; p++) {
         slots[p] = args[p];
+        if (record_grad) {
+            int tid = AdTapePush(&tape, TP_CONST, -1, -1, args[p]);
+            slot_tid[p] = tid;
+        }
     }
 
     int cur_bb = 0;
     int prev_bb = -1;
     int steps = 0;
     double retval = 0.0;
+    int ret_tid = -1;
     int ok = 1;
 
-    while (cur_bb >= 0 && cur_bb < fn->block_count && steps < 1000000) {
+    while (cur_bb >= 0 && cur_bb < fn->block_count && steps < 500000) {
         const MIRBlock *bb = &fn->blocks[cur_bb];
         int next_bb = -1;
         for (int i = 0; i < bb->inst_count; i++) {
@@ -413,19 +478,27 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                 break;
             case MIR_CONST_INT:
             case MIR_CONST_BOOL:
-                if (d >= 0 && d < nv) vregs[d] = (double)in->ival;
+                if (d >= 0 && d < nv) {
+                    vregs[d] = (double)in->ival;
+                    if (record_grad) vreg_tid[d] = AdTapePush(&tape, TP_CONST, -1, -1, vregs[d]);
+                }
                 break;
             case MIR_CONST_FLOAT:
-                if (d >= 0 && d < nv) vregs[d] = in->fval;
+                if (d >= 0 && d < nv) {
+                    vregs[d] = in->fval;
+                    if (record_grad) vreg_tid[d] = AdTapePush(&tape, TP_CONST, -1, -1, vregs[d]);
+                }
                 break;
             case MIR_LOAD:
-                if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < fn->local_count + 64) {
+                if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nslots) {
                     vregs[d] = slots[in->lhs];
+                    if (record_grad) vreg_tid[d] = slot_tid[in->lhs];
                 }
                 break;
             case MIR_STORE:
-                if (in->lhs >= 0 && in->lhs < fn->local_count + 64 && in->rhs >= 0 && in->rhs < nv) {
+                if (in->lhs >= 0 && in->lhs < nslots && in->rhs >= 0 && in->rhs < nv) {
                     slots[in->lhs] = vregs[in->rhs];
+                    if (record_grad) slot_tid[in->lhs] = vreg_tid[in->rhs];
                 }
                 break;
             case MIR_INDEX_STORE:
@@ -435,14 +508,21 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                 }
                 break;
             case MIR_CAST:
+                if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
+                    vregs[d] = vregs[in->lhs];
+                    if (record_grad) vreg_tid[d] = vreg_tid[in->lhs];
+                }
+                break;
             case MIR_NEG:
                 if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
-                    vregs[d] = (in->op == MIR_NEG) ? -vregs[in->lhs] : vregs[in->lhs];
+                    vregs[d] = -vregs[in->lhs];
+                    if (record_grad) vreg_tid[d] = AdTapePush(&tape, TP_NEG, vreg_tid[in->lhs], -1, vregs[d]);
                 }
                 break;
             case MIR_NOT:
                 if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
                     vregs[d] = (vregs[in->lhs] == 0.0) ? 1.0 : 0.0;
+                    if (record_grad) vreg_tid[d] = AdTapePush(&tape, TP_CONST, -1, -1, vregs[d]);
                 }
                 break;
             case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV:
@@ -450,17 +530,25 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                 double a = (in->lhs >= 0 && in->lhs < nv) ? vregs[in->lhs] : 0.0;
                 double b = (in->rhs >= 0 && in->rhs < nv) ? vregs[in->rhs] : 0.0;
                 double r = 0.0;
-                if (in->op == MIR_ADD) r = a + b;
-                else if (in->op == MIR_SUB) r = a - b;
-                else if (in->op == MIR_MUL) r = a * b;
-                else if (in->op == MIR_DIV) r = (b != 0.0) ? (a / b) : 0.0;
+                AdTapeOp top = TP_CONST;
+                if (in->op == MIR_ADD)      { r = a + b; top = TP_ADD; }
+                else if (in->op == MIR_SUB) { r = a - b; top = TP_SUB; }
+                else if (in->op == MIR_MUL) { r = a * b; top = TP_MUL; }
+                else if (in->op == MIR_DIV) { r = (b != 0.0) ? (a / b) : 0.0; top = TP_DIV; }
                 else if (in->op == MIR_LT)  r = (a < b) ? 1.0 : 0.0;
                 else if (in->op == MIR_LTE) r = (a <= b) ? 1.0 : 0.0;
                 else if (in->op == MIR_GT)  r = (a > b) ? 1.0 : 0.0;
                 else if (in->op == MIR_GTE) r = (a >= b) ? 1.0 : 0.0;
                 else if (in->op == MIR_EQ)  r = (a == b) ? 1.0 : 0.0;
                 else if (in->op == MIR_NEQ) r = (a != b) ? 1.0 : 0.0;
-                if (d >= 0 && d < nv) vregs[d] = r;
+                if (d >= 0 && d < nv) {
+                    vregs[d] = r;
+                    if (record_grad) {
+                        vreg_tid[d] = (top != TP_CONST)
+                                          ? AdTapePush(&tape, top, vreg_tid[in->lhs], vreg_tid[in->rhs], r)
+                                          : AdTapePush(&tape, TP_CONST, -1, -1, r);
+                    }
+                }
                 break;
             }
             case MIR_PHI:
@@ -470,27 +558,39 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                         if (bb->preds[p] == prev_bb) { pi = p; break; }
                     }
                     int av = (pi < in->argc) ? in->args[pi] : in->args[0];
-                    if (av >= 0 && av < nv) vregs[d] = vregs[av];
+                    if (av >= 0 && av < nv) {
+                        vregs[d] = vregs[av];
+                        if (record_grad) vreg_tid[d] = vreg_tid[av];
+                    }
                 }
                 break;
             case MIR_CALL:
                 if (in->sval && in->argc >= 1 && in->args[0] >= 0 && in->args[0] < nv) {
                     double x = vregs[in->args[0]];
                     double r = 0.0;
-                    if (strcmp(in->sval, "sin") == 0) r = sin(x);
-                    else if (strcmp(in->sval, "cos") == 0) r = cos(x);
-                    else if (strcmp(in->sval, "tan") == 0) r = tan(x);
-                    else if (strcmp(in->sval, "exp") == 0) r = exp(x);
-                    else if (strcmp(in->sval, "log") == 0) r = (x > 0.0) ? log(x) : 0.0;
-                    else if (strcmp(in->sval, "sqrt") == 0) r = (x >= 0.0) ? sqrt(x) : 0.0;
-                    else if (strcmp(in->sval, "abs") == 0 || strcmp(in->sval, "fabs") == 0) r = fabs(x);
-                    else {
+                    AdTapeOp top = TP_CONST;
+                    if (strcmp(in->sval, "sin") == 0)       { r = sin(x); top = TP_SIN; }
+                    else if (strcmp(in->sval, "cos") == 0)  { r = cos(x); top = TP_COS; }
+                    else if (strcmp(in->sval, "tan") == 0)  r = tan(x);
+                    else if (strcmp(in->sval, "exp") == 0)  { r = exp(x); top = TP_EXP; }
+                    else if (strcmp(in->sval, "log") == 0)  { r = (x > 0.0) ? log(x) : 0.0; top = TP_LOG; }
+                    else if (strcmp(in->sval, "sqrt") == 0) { r = (x >= 0.0) ? sqrt(x) : 0.0; top = TP_SQRT; }
+                    else if (strcmp(in->sval, "abs") == 0 || strcmp(in->sval, "fabs") == 0) {
+                        r = fabs(x); top = TP_ABS;
+                    } else {
                         double sub_args[16];
                         int sa = (in->argc < 16) ? in->argc : 16;
                         for (int k = 0; k < sa; k++) sub_args[k] = vregs[in->args[k]];
-                        MIREvalFuncF64(m, in->sval, sub_args, sa, NULL, 0, &r);
+                        EvalFuncCFGCore(m, in->sval, sub_args, sa, NULL, 0, NULL, 0, &r, 0);
                     }
-                    if (d >= 0 && d < nv) vregs[d] = r;
+                    if (d >= 0 && d < nv) {
+                        vregs[d] = r;
+                        if (record_grad) {
+                            vreg_tid[d] = (top != TP_CONST)
+                                              ? AdTapePush(&tape, top, vreg_tid[in->args[0]], -1, r)
+                                              : AdTapePush(&tape, TP_CONST, -1, -1, r);
+                        }
+                    }
                 }
                 break;
             case MIR_BR:
@@ -503,6 +603,7 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
                 break;
             case MIR_RET:
                 retval = (in->lhs >= 0 && in->lhs < nv) ? vregs[in->lhs] : 0.0;
+                if (record_grad && in->lhs >= 0 && in->lhs < nv) ret_tid = vreg_tid[in->lhs];
                 goto done;
             default:
                 break;
@@ -514,10 +615,98 @@ int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
     }
 
 done:
+    if (record_grad && grads_out && grad_cap > 0) {
+        for (int p = 0; p < grad_cap; p++) grads_out[p] = 0.0;
+        if (ret_tid >= 0 && ret_tid < tape.count) {
+            tape.nodes[ret_tid].adj = 1.0;
+            for (int t = tape.count - 1; t >= 0; t--) {
+                const AdDynNode *nd = &tape.nodes[t];
+                double dc = nd->adj;
+                if (dc == 0.0) continue;
+                int l = nd->lhs, r = nd->rhs;
+                switch (nd->op) {
+                case TP_ADD:
+                    if (l >= 0) tape.nodes[l].adj += dc;
+                    if (r >= 0) tape.nodes[r].adj += dc;
+                    break;
+                case TP_SUB:
+                    if (l >= 0) tape.nodes[l].adj += dc;
+                    if (r >= 0) tape.nodes[r].adj -= dc;
+                    break;
+                case TP_MUL:
+                    if (l >= 0 && r >= 0) {
+                        tape.nodes[l].adj += dc * tape.nodes[r].val;
+                        tape.nodes[r].adj += dc * tape.nodes[l].val;
+                    }
+                    break;
+                case TP_DIV:
+                    if (l >= 0 && r >= 0 && tape.nodes[r].val != 0.0) {
+                        double vb = tape.nodes[r].val;
+                        double va = tape.nodes[l].val;
+                        tape.nodes[l].adj += dc / vb;
+                        tape.nodes[r].adj -= dc * va / (vb * vb);
+                    }
+                    break;
+                case TP_NEG:
+                    if (l >= 0) tape.nodes[l].adj -= dc;
+                    break;
+                case TP_SIN:
+                    if (l >= 0) tape.nodes[l].adj += dc * cos(tape.nodes[l].val);
+                    break;
+                case TP_COS:
+                    if (l >= 0) tape.nodes[l].adj -= dc * sin(tape.nodes[l].val);
+                    break;
+                case TP_EXP:
+                    if (l >= 0) tape.nodes[l].adj += dc * nd->val;
+                    break;
+                case TP_LOG:
+                    if (l >= 0 && tape.nodes[l].val != 0.0) tape.nodes[l].adj += dc / tape.nodes[l].val;
+                    break;
+                case TP_SQRT:
+                    if (l >= 0 && nd->val != 0.0) tape.nodes[l].adj += dc / (2.0 * nd->val);
+                    break;
+                case TP_ABS:
+                    if (l >= 0) tape.nodes[l].adj += (tape.nodes[l].val >= 0.0) ? dc : -dc;
+                    break;
+                default:
+                    break;
+                }
+            }
+            for (int p = 0; p < argc && p < grad_cap && p < tape.count; p++) {
+                grads_out[p] = tape.nodes[p].adj;
+            }
+        }
+    }
+    free(tape.nodes);
+    free(vreg_tid);
+    free(slot_tid);
     free(vregs);
     free(slots);
     if (out_val) *out_val = retval;
     return ok;
+}
+
+int MIREvalFuncF64(const MIRModule *m, const char *fn_name,
+                   const double *args, int argc,
+                   double *out_arr, int out_arr_len,
+                   double *out_val) {
+    return EvalFuncCFGCore(m, fn_name, args, argc, out_arr, out_arr_len, NULL, 0, out_val, 0);
+}
+
+int MIREvalFuncWithGradCFG(const MIRModule *m, const char *fn_name,
+                           const double *args, int argc,
+                           double *grads_out, int grad_cap,
+                           double *out_val) {
+    return EvalFuncCFGCore(m, fn_name, args, argc, NULL, 0, grads_out, grad_cap, out_val, 1);
+}
+
+static int EvalInverseStep(const MIRModule *m, const char *eval_name, int use_cfg_tape,
+                           const double *theta, int param_count,
+                           double *grads_out, double *val_out) {
+    if (use_cfg_tape) {
+        return MIREvalFuncWithGradCFG(m, eval_name, theta, param_count, grads_out, param_count, val_out);
+    }
+    return MIREvalFuncF64(m, eval_name, theta, param_count, grads_out, param_count, val_out);
 }
 
 int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
@@ -535,14 +724,18 @@ int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
     if (tol <= 0.0) tol = 1e-7;
 
     char grad_name[160];
-    snprintf(grad_name, sizeof(grad_name), "%s__grad", fn_name);
+    snprintf(grad_name, sizeof(grad_name), "%.140s__grad", fn_name);
+    int use_cfg_tape = 0;
+    const char *eval_name = grad_name;
     if (!FindMirFnConst(m, grad_name)) {
         MIRFunc *gf = MIRBuildAdjointFunc(m, fn_name, grad_name);
-        if (!gf) {
-            if (report) *report = rep;
-            return 0;
+        if (gf) {
+            rep.grad_fn_generated = 1;
+        } else {
+            /* CFG contains branches or loops; execute dynamic Wengert tape over original CFG */
+            use_cfg_tape = 1;
+            eval_name = fn_name;
         }
-        rep.grad_fn_generated = 1;
     }
 
     double theta[64], grads[64], m_adam[64], v_adam[64];
@@ -554,7 +747,7 @@ int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
     }
 
     double cur_val = 0.0;
-    MIREvalFuncF64(m, grad_name, theta, param_count, grads, param_count, &cur_val);
+    EvalInverseStep(m, eval_name, use_cfg_tape, theta, param_count, grads, &cur_val);
     rep.initial_val = cur_val;
 
     const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
@@ -581,7 +774,7 @@ int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
                     cand[k] = theta[k] - alpha * step_gn * grads[k];
                 }
                 double cval = 0.0, cgrads[64] = {0};
-                if (MIREvalFuncF64(m, grad_name, cand, param_count, cgrads, param_count, &cval) &&
+                if (EvalInverseStep(m, eval_name, use_cfg_tape, cand, param_count, cgrads, &cval) &&
                     fabs(cval - target_val) < fabs(err)) {
                     for (int k = 0; k < param_count; k++) {
                         theta[k] = cand[k];
@@ -609,7 +802,7 @@ int MIRSolveInverse(MIRModule *m, const char *fn_name, double target_val,
             double vhat = v_adam[k] / (1.0 - b2_pow);
             theta[k] -= lr * mhat / (sqrt(vhat) + eps);
         }
-        MIREvalFuncF64(m, grad_name, theta, param_count, grads, param_count, &cur_val);
+        EvalInverseStep(m, eval_name, use_cfg_tape, theta, param_count, grads, &cur_val);
         rep.iterations = it;
     }
 

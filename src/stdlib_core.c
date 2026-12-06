@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
 #include "reflect.h"
+#include "effect_replay.h"
 
 
 int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
@@ -573,7 +574,17 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
                 argc);
         return -1;
       }
-      double secs = (double)clock() / CLOCKS_PER_SEC;
+      double secs = 0.0;
+      if (task && task->active_capsule && task->capsule_mode == 2) {
+        if (!AksCapsuleReplayNextFloat((AksEffectCapsule *)task->active_capsule, &secs)) {
+          secs = (double)clock() / CLOCKS_PER_SEC;
+        }
+      } else {
+        secs = (double)clock() / CLOCKS_PER_SEC;
+        if (task && task->active_capsule && task->capsule_mode == 1) {
+          AksCapsuleRecordFloat((AksEffectCapsule *)task->active_capsule, AKS_EVT_CLOCK, "clock", 0, secs);
+        }
+      }
       PUSH(ValFloat(secs));
       *stacktopptr = stacktop;
       return 1;

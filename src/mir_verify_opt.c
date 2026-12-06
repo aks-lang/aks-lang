@@ -201,9 +201,128 @@ static int EvalCmpFact(MIROp op, MIRFact a, MIRFact b) {
     }
 }
 
+#define MAX_SYM_RELS 32
+
+typedef struct {
+    int lhs_sym;
+    MIROp op;
+    int rhs_sym;
+} SymRel;
+
+typedef struct {
+    SymRel rels[MAX_SYM_RELS];
+    int count;
+} SymFactSet;
+
+static int SymCanonId(const int *vreg_slot, int nv, int v) {
+    if (v >= 0 && v < nv && vreg_slot && vreg_slot[v] >= 0) {
+        return 100000 + vreg_slot[v];
+    }
+    return v;
+}
+
+static void SymAddRel(SymFactSet *sfs, int ls, MIROp op, int rs) {
+    if (!sfs || ls < 0 || rs < 0) return;
+    for (int i = 0; i < sfs->count; i++) {
+        if (sfs->rels[i].lhs_sym == ls && sfs->rels[i].rhs_sym == rs && sfs->rels[i].op == op) {
+            return;
+        }
+    }
+    if (sfs->count < MAX_SYM_RELS) {
+        sfs->rels[sfs->count].lhs_sym = ls;
+        sfs->rels[sfs->count].op = op;
+        sfs->rels[sfs->count].rhs_sym = rs;
+        sfs->count++;
+    }
+}
+
+static void SymInvalidateSlot(SymFactSet *sfs, int slot) {
+    if (!sfs || slot < 0) return;
+    int canon = 100000 + slot;
+    int w = 0;
+    for (int i = 0; i < sfs->count; i++) {
+        if (sfs->rels[i].lhs_sym != canon && sfs->rels[i].rhs_sym != canon) {
+            sfs->rels[w++] = sfs->rels[i];
+        }
+    }
+    sfs->count = w;
+}
+
+static int SymJoinSet(SymFactSet *dst, const SymFactSet *edge) {
+    int old_cnt = dst->count;
+    int w = 0;
+    for (int i = 0; i < dst->count; i++) {
+        int keep = 0;
+        for (int j = 0; j < edge->count; j++) {
+            if (dst->rels[i].lhs_sym == edge->rels[j].lhs_sym &&
+                dst->rels[i].rhs_sym == edge->rels[j].rhs_sym &&
+                dst->rels[i].op == edge->rels[j].op) {
+                keep = 1;
+                break;
+            }
+        }
+        if (keep) dst->rels[w++] = dst->rels[i];
+    }
+    dst->count = w;
+    return (w != old_cnt);
+}
+
+static MIROp FlipRelOp(MIROp op) {
+    switch (op) {
+    case MIR_LT:  return MIR_GT;
+    case MIR_LTE: return MIR_GTE;
+    case MIR_GT:  return MIR_LT;
+    case MIR_GTE: return MIR_LTE;
+    case MIR_EQ:  return MIR_EQ;
+    case MIR_NEQ: return MIR_NEQ;
+    default:      return MIR_NOP;
+    }
+}
+
+static int EvalSymRel(const SymFactSet *sfs, const int *vreg_slot, int nv, MIROp query_op, int l, int r) {
+    int sl = SymCanonId(vreg_slot, nv, l);
+    int sr = SymCanonId(vreg_slot, nv, r);
+    if (sl < 0 || sr < 0) return -1;
+    if (sl == sr) {
+        if (query_op == MIR_EQ || query_op == MIR_LTE || query_op == MIR_GTE) return 1;
+        if (query_op == MIR_NEQ || query_op == MIR_LT || query_op == MIR_GT) return 0;
+    }
+    if (!sfs) return -1;
+    for (int i = 0; i < sfs->count; i++) {
+        MIROp know = MIR_NOP;
+        if (sfs->rels[i].lhs_sym == sl && sfs->rels[i].rhs_sym == sr) {
+            know = sfs->rels[i].op;
+        } else if (sfs->rels[i].lhs_sym == sr && sfs->rels[i].rhs_sym == sl) {
+            know = FlipRelOp(sfs->rels[i].op);
+        }
+        if (know == MIR_NOP) continue;
+        if (know == MIR_LT) {
+            if (query_op == MIR_LT || query_op == MIR_LTE || query_op == MIR_NEQ) return 1;
+            if (query_op == MIR_GTE || query_op == MIR_GT || query_op == MIR_EQ) return 0;
+        } else if (know == MIR_LTE) {
+            if (query_op == MIR_LTE) return 1;
+            if (query_op == MIR_GT)  return 0;
+        } else if (know == MIR_GT) {
+            if (query_op == MIR_GT || query_op == MIR_GTE || query_op == MIR_NEQ) return 1;
+            if (query_op == MIR_LTE || query_op == MIR_LT || query_op == MIR_EQ) return 0;
+        } else if (know == MIR_GTE) {
+            if (query_op == MIR_GTE) return 1;
+            if (query_op == MIR_LT)  return 0;
+        } else if (know == MIR_EQ) {
+            if (query_op == MIR_EQ || query_op == MIR_LTE || query_op == MIR_GTE) return 1;
+            if (query_op == MIR_NEQ || query_op == MIR_LT || query_op == MIR_GT) return 0;
+        } else if (know == MIR_NEQ) {
+            if (query_op == MIR_NEQ) return 1;
+            if (query_op == MIR_EQ)  return 0;
+        }
+    }
+    return -1;
+}
+
 static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *const *defs,
                               int truth, MIRFact *facts,
-                              const int *vreg_slot, MIRFact *slot_facts, int nslots) {
+                              const int *vreg_slot, MIRFact *slot_facts, int nslots,
+                              SymFactSet *sfs) {
     if (!def_inst) return;
     if (def_inst->dst >= 0 && def_inst->dst < nv) {
         MIRFact cf = FactConst(truth ? 1 : 0);
@@ -211,24 +330,24 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
     }
     MIROp op = def_inst->op;
     if (op == MIR_NOT && def_inst->lhs >= 0 && def_inst->lhs < nv) {
-        RefineFactsByCond(defs[def_inst->lhs], nv, defs, !truth, facts, vreg_slot, slot_facts, nslots);
+        RefineFactsByCond(defs[def_inst->lhs], nv, defs, !truth, facts, vreg_slot, slot_facts, nslots, sfs);
         return;
     }
     if (op == MIR_LOG_AND && truth) {
         if (def_inst->lhs >= 0 && def_inst->lhs < nv) {
-            RefineFactsByCond(defs[def_inst->lhs], nv, defs, 1, facts, vreg_slot, slot_facts, nslots);
+            RefineFactsByCond(defs[def_inst->lhs], nv, defs, 1, facts, vreg_slot, slot_facts, nslots, sfs);
         }
         if (def_inst->rhs >= 0 && def_inst->rhs < nv) {
-            RefineFactsByCond(defs[def_inst->rhs], nv, defs, 1, facts, vreg_slot, slot_facts, nslots);
+            RefineFactsByCond(defs[def_inst->rhs], nv, defs, 1, facts, vreg_slot, slot_facts, nslots, sfs);
         }
         return;
     }
     if (op == MIR_LOG_OR && !truth) {
         if (def_inst->lhs >= 0 && def_inst->lhs < nv) {
-            RefineFactsByCond(defs[def_inst->lhs], nv, defs, 0, facts, vreg_slot, slot_facts, nslots);
+            RefineFactsByCond(defs[def_inst->lhs], nv, defs, 0, facts, vreg_slot, slot_facts, nslots, sfs);
         }
         if (def_inst->rhs >= 0 && def_inst->rhs < nv) {
-            RefineFactsByCond(defs[def_inst->rhs], nv, defs, 0, facts, vreg_slot, slot_facts, nslots);
+            RefineFactsByCond(defs[def_inst->rhs], nv, defs, 0, facts, vreg_slot, slot_facts, nslots, sfs);
         }
         return;
     }
@@ -302,6 +421,9 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
         if (vreg_slot[l] >= 0 && vreg_slot[l] < nslots) slot_facts[vreg_slot[l]] = lf;
         if (vreg_slot[r] >= 0 && vreg_slot[r] < nslots) slot_facts[vreg_slot[r]] = rf;
     }
+    if (sfs) {
+        SymAddRel(sfs, SymCanonId(vreg_slot, nv, l), op, SymCanonId(vreg_slot, nv, r));
+    }
 }
 
 static void RemovePredEdge(MIRBlock *bb, int from_bb) {
@@ -321,6 +443,34 @@ static void ReplaceSuccEdge(MIRBlock *bb, int keep_bb) {
     }
 }
 
+static void MergeSuccFacts(int dst_bb, int *bb_reach,
+                           MIRFact *in_facts, MIRFact *in_slots, SymFactSet *in_syms,
+                           const MIRFact *edge, const MIRFact *edge_slots, const SymFactSet *edge_sym,
+                           int nv, int nslots, int *changed) {
+    int first = !bb_reach[dst_bb];
+    bb_reach[dst_bb] = 1;
+    for (int v = 0; v < nv; v++) {
+        MIRFact nf = first ? edge[v] : FactJoin(in_facts[dst_bb * nv + v], edge[v]);
+        if (!FactEqual(in_facts[dst_bb * nv + v], nf)) {
+            in_facts[dst_bb * nv + v] = nf;
+            *changed = 1;
+        }
+    }
+    for (int s = 0; s < nslots; s++) {
+        MIRFact nf = first ? edge_slots[s] : FactJoin(in_slots[dst_bb * nslots + s], edge_slots[s]);
+        if (!FactEqual(in_slots[dst_bb * nslots + s], nf)) {
+            in_slots[dst_bb * nslots + s] = nf;
+            *changed = 1;
+        }
+    }
+    if (first) {
+        in_syms[dst_bb] = *edge_sym;
+        if (edge_sym->count > 0) *changed = 1;
+    } else if (SymJoinSet(&in_syms[dst_bb], edge_sym)) {
+        *changed = 1;
+    }
+}
+
 static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
     if (!fn || fn->block_count <= 0 || fn->next_vreg <= 0 || fn->next_vreg > 16384)
         return 0;
@@ -331,15 +481,17 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
     const MIRInst **defs = (const MIRInst **)calloc((size_t)nv, sizeof(MIRInst *));
     MIRFact *in_facts = (MIRFact *)calloc((size_t)(nb * nv), sizeof(MIRFact));
     MIRFact *in_slots = (MIRFact *)calloc((size_t)(nb * nslots), sizeof(MIRFact));
+    SymFactSet *in_syms = (SymFactSet *)calloc((size_t)nb, sizeof(SymFactSet));
     MIRFact *work = (MIRFact *)calloc((size_t)nv, sizeof(MIRFact));
     MIRFact *work_slots = (MIRFact *)calloc((size_t)nslots, sizeof(MIRFact));
     MIRFact *edge = (MIRFact *)calloc((size_t)nv, sizeof(MIRFact));
     MIRFact *edge_slots = (MIRFact *)calloc((size_t)nslots, sizeof(MIRFact));
     int *vreg_slot = (int *)malloc((size_t)nv * sizeof(int));
     int *bb_reach = (int *)calloc((size_t)nb, sizeof(int));
-    if (!defs || !in_facts || !in_slots || !work || !work_slots || !edge || !edge_slots || !vreg_slot || !bb_reach) {
-        free(defs); free(in_facts); free(in_slots); free(work); free(work_slots);
-        free(edge); free(edge_slots); free(vreg_slot); free(bb_reach);
+    if (!defs || !in_facts || !in_slots || !in_syms || !work || !work_slots ||
+        !edge || !edge_slots || !vreg_slot || !bb_reach) {
+        free(defs); free(in_facts); free(in_slots); free(in_syms); free(work);
+        free(work_slots); free(edge); free(edge_slots); free(vreg_slot); free(bb_reach);
         return 0;
     }
     for (int v = 0; v < nv; v++) vreg_slot[v] = -1;
@@ -369,6 +521,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             MIRBlock *bb = &fn->blocks[b];
             memcpy(work, &in_facts[b * nv], (size_t)nv * sizeof(MIRFact));
             memcpy(work_slots, &in_slots[b * nslots], (size_t)nslots * sizeof(MIRFact));
+            SymFactSet work_sym = in_syms[b];
 
             for (int i = 0; i < bb->inst_count; i++) {
                 MIRInst *in = &bb->insts[i];
@@ -397,6 +550,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                 case MIR_STORE:
                     if (in->lhs >= 0 && in->lhs < nslots && in->rhs >= 0 && in->rhs < nv) {
                         work_slots[in->lhs] = work[in->rhs];
+                        SymInvalidateSlot(&work_sym, in->lhs);
                     }
                     break;
                 case MIR_ALLOCA:
@@ -464,6 +618,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                         in->lhs >= 0 && in->lhs < nv &&
                         in->rhs >= 0 && in->rhs < nv) {
                         int tv = EvalCmpFact(in->op, work[in->lhs], work[in->rhs]);
+                        if (tv < 0) tv = EvalSymRel(&work_sym, vreg_slot, nv, in->op, in->lhs, in->rhs);
                         if (tv >= 0) {
                             work[in->dst] = FactConst(tv);
                         } else {
@@ -489,7 +644,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                     break;
                 case MIR_ASSUME:
                     if (in->cond >= 0 && in->cond < nv) {
-                        RefineFactsByCond(defs[in->cond], nv, defs, 1, work, vreg_slot, work_slots, nslots);
+                        RefineFactsByCond(defs[in->cond], nv, defs, 1, work, vreg_slot, work_slots, nslots, &work_sym);
                     }
                     if (in->lhs >= 0 && in->lhs < nv && in->sval) {
                         if (strcmp(in->sval, "nonnull") == 0) {
@@ -509,23 +664,8 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             if (bb->inst_count > 0) {
                 MIRInst *term = &bb->insts[bb->inst_count - 1];
                 if (term->op == MIR_BR && term->target_bb >= 0 && term->target_bb < nb) {
-                    int dst_bb = term->target_bb;
-                    int first = !bb_reach[dst_bb];
-                    bb_reach[dst_bb] = 1;
-                    for (int v = 0; v < nv; v++) {
-                        MIRFact nf = first ? work[v] : FactJoin(in_facts[dst_bb * nv + v], work[v]);
-                        if (!FactEqual(in_facts[dst_bb * nv + v], nf)) {
-                            in_facts[dst_bb * nv + v] = nf;
-                            changed = 1;
-                        }
-                    }
-                    for (int s = 0; s < nslots; s++) {
-                        MIRFact nf = first ? work_slots[s] : FactJoin(in_slots[dst_bb * nslots + s], work_slots[s]);
-                        if (!FactEqual(in_slots[dst_bb * nslots + s], nf)) {
-                            in_slots[dst_bb * nslots + s] = nf;
-                            changed = 1;
-                        }
-                    }
+                    MergeSuccFacts(term->target_bb, bb_reach, in_facts, in_slots, in_syms,
+                                   work, work_slots, &work_sym, nv, nslots, &changed);
                 } else if (term->op == MIR_CONDBR && term->cond >= 0 && term->cond < nv) {
                     MIRFact cf = work[term->cond];
                     int go_true = !(cf.has_range && cf.min_v == 0 && cf.max_v == 0);
@@ -537,46 +677,18 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                     if (go_true && term->target_bb >= 0 && term->target_bb < nb) {
                         memcpy(edge, work, (size_t)nv * sizeof(MIRFact));
                         memcpy(edge_slots, work_slots, (size_t)nslots * sizeof(MIRFact));
-                        RefineFactsByCond(defs[term->cond], nv, defs, 1, edge, vreg_slot, edge_slots, nslots);
-                        int dst_bb = term->target_bb;
-                        int first = !bb_reach[dst_bb];
-                        bb_reach[dst_bb] = 1;
-                        for (int v = 0; v < nv; v++) {
-                            MIRFact nf = first ? edge[v] : FactJoin(in_facts[dst_bb * nv + v], edge[v]);
-                            if (!FactEqual(in_facts[dst_bb * nv + v], nf)) {
-                                in_facts[dst_bb * nv + v] = nf;
-                                changed = 1;
-                            }
-                        }
-                        for (int s = 0; s < nslots; s++) {
-                            MIRFact nf = first ? edge_slots[s] : FactJoin(in_slots[dst_bb * nslots + s], edge_slots[s]);
-                            if (!FactEqual(in_slots[dst_bb * nslots + s], nf)) {
-                                in_slots[dst_bb * nslots + s] = nf;
-                                changed = 1;
-                            }
-                        }
+                        SymFactSet edge_sym = work_sym;
+                        RefineFactsByCond(defs[term->cond], nv, defs, 1, edge, vreg_slot, edge_slots, nslots, &edge_sym);
+                        MergeSuccFacts(term->target_bb, bb_reach, in_facts, in_slots, in_syms,
+                                       edge, edge_slots, &edge_sym, nv, nslots, &changed);
                     }
                     if (go_false && term->else_bb >= 0 && term->else_bb < nb) {
                         memcpy(edge, work, (size_t)nv * sizeof(MIRFact));
                         memcpy(edge_slots, work_slots, (size_t)nslots * sizeof(MIRFact));
-                        RefineFactsByCond(defs[term->cond], nv, defs, 0, edge, vreg_slot, edge_slots, nslots);
-                        int dst_bb = term->else_bb;
-                        int first = !bb_reach[dst_bb];
-                        bb_reach[dst_bb] = 1;
-                        for (int v = 0; v < nv; v++) {
-                            MIRFact nf = first ? edge[v] : FactJoin(in_facts[dst_bb * nv + v], edge[v]);
-                            if (!FactEqual(in_facts[dst_bb * nv + v], nf)) {
-                                in_facts[dst_bb * nv + v] = nf;
-                                changed = 1;
-                            }
-                        }
-                        for (int s = 0; s < nslots; s++) {
-                            MIRFact nf = first ? edge_slots[s] : FactJoin(in_slots[dst_bb * nslots + s], edge_slots[s]);
-                            if (!FactEqual(in_slots[dst_bb * nslots + s], nf)) {
-                                in_slots[dst_bb * nslots + s] = nf;
-                                changed = 1;
-                            }
-                        }
+                        SymFactSet edge_sym = work_sym;
+                        RefineFactsByCond(defs[term->cond], nv, defs, 0, edge, vreg_slot, edge_slots, nslots, &edge_sym);
+                        MergeSuccFacts(term->else_bb, bb_reach, in_facts, in_slots, in_syms,
+                                       edge, edge_slots, &edge_sym, nv, nslots, &changed);
                     }
                 }
             }
@@ -598,6 +710,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
         }
         memcpy(work, &in_facts[b * nv], (size_t)nv * sizeof(MIRFact));
         memcpy(work_slots, &in_slots[b * nslots], (size_t)nslots * sizeof(MIRFact));
+        SymFactSet work_sym = in_syms[b];
         for (int i = 0; i < bb->inst_count; i++) {
             MIRInst *in = &bb->insts[i];
             if (in->op == MIR_NOP) continue;
@@ -616,11 +729,12 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             case MIR_STORE:
                 if (in->lhs >= 0 && in->lhs < nslots && in->rhs >= 0 && in->rhs < nv) {
                     work_slots[in->lhs] = work[in->rhs];
+                    SymInvalidateSlot(&work_sym, in->lhs);
                 }
                 break;
             case MIR_ASSUME:
                 if (in->cond >= 0 && in->cond < nv) {
-                    RefineFactsByCond(defs[in->cond], nv, defs, 1, work, vreg_slot, work_slots, nslots);
+                    RefineFactsByCond(defs[in->cond], nv, defs, 1, work, vreg_slot, work_slots, nslots, &work_sym);
                 }
                 if (in->lhs >= 0 && in->lhs < nv && in->sval && strcmp(in->sval, "nonnull") == 0) {
                     work[in->lhs].non_null = 1;
@@ -663,6 +777,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             case MIR_LT: case MIR_LTE: case MIR_GT: case MIR_GTE: case MIR_EQ: case MIR_NEQ:
                 if (in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv && in->rhs >= 0 && in->rhs < nv) {
                     int tv = EvalCmpFact(in->op, work[in->lhs], work[in->rhs]);
+                    if (tv < 0) tv = EvalSymRel(&work_sym, vreg_slot, nv, in->op, in->lhs, in->rhs);
                     if (tv >= 0) {
                         in->op = MIR_CONST_BOOL;
                         in->ival = tv;
@@ -705,6 +820,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
     free(defs);
     free(in_facts);
     free(in_slots);
+    free(in_syms);
     free(work);
     free(work_slots);
     free(edge);

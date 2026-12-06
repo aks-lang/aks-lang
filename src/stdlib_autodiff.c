@@ -2064,5 +2064,70 @@ int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
     *(*stacktopptr)++ = res;
     return 1;
   }
+  if (strcmp(name, "CapsuleAttachRecord") == 0) {
+    for (int a = 0; a < argc; a++) {
+      AKSValue tmp = (*stacktopptr)[-1];
+      *stacktopptr -= 1;
+      ValFree(&tmp);
+    }
+    if (task->owns_capsule && task->active_capsule) {
+      AksCapsuleFree((AksEffectCapsule *)task->active_capsule);
+      task->active_capsule = NULL;
+    }
+    AksEffectCapsule *cap = AksCapsuleCreate(1);
+    task->active_capsule = cap;
+    task->capsule_mode = cap ? 1 : 0;
+    task->owns_capsule = cap ? 1 : 0;
+    *(*stacktopptr)++ = ValBool(cap != NULL);
+    return 1;
+  }
+
+  if (strcmp(name, "CapsuleAttachReplay") == 0 && argc >= 1) {
+    AKSValue path_v = (*stacktopptr)[-1];
+    *stacktopptr -= 1;
+    const char *path = (ValKind(path_v) == VALSTR && ValToStrPtr(path_v)) ? ValToStrPtr(path_v)->data : "";
+    if (task->owns_capsule && task->active_capsule) {
+      AksCapsuleFree((AksEffectCapsule *)task->active_capsule);
+      task->active_capsule = NULL;
+    }
+    AksEffectCapsule *cap = (path && path[0]) ? AksCapsuleLoad(path) : NULL;
+    ValFree(&path_v);
+    task->active_capsule = cap;
+    task->capsule_mode = cap ? 2 : 0;
+    task->owns_capsule = cap ? 1 : 0;
+    *(*stacktopptr)++ = ValBool(cap != NULL);
+    return 1;
+  }
+
+  if (strcmp(name, "CapsuleDetach") == 0) {
+    int ok = 1;
+    const char *save_path = NULL;
+    AKSValue path_v = ValNull();
+    if (argc >= 1) {
+      path_v = (*stacktopptr)[-1];
+      *stacktopptr -= 1;
+      if (ValKind(path_v) == VALSTR && ValToStrPtr(path_v) && ValToStrPtr(path_v)->data[0]) {
+        save_path = ValToStrPtr(path_v)->data;
+      }
+    }
+    AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
+    if (!cap) {
+      ok = 0;
+    } else {
+      if (save_path) {
+        ok = AksCapsuleSave(cap, save_path);
+      }
+      if (task->owns_capsule) {
+        AksCapsuleFree(cap);
+      }
+    }
+    ValFree(&path_v);
+    task->active_capsule = NULL;
+    task->capsule_mode = 0;
+    task->owns_capsule = 0;
+    *(*stacktopptr)++ = ValBool(ok);
+    return 1;
+  }
+
   return 0;
 }

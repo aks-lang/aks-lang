@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "effect_replay.h"
 
 int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
                          AKSValue **stacktopptr, CallFrame **frameptr,
@@ -3293,6 +3294,32 @@ enter_stack_interpreter: for (;;) {
         frame = &task->frames[task->framecount - 1];
         ip = frame->ip;
         frameslots = task->stack + frame->slotsbase;
+        if (task->active_capsule && task->capsule_mode == 2) {
+          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
+          if (cap->cursor < cap->count && cap->events[cap->cursor].kind == AKS_EVT_EFFECT_RESUME) {
+            AksCapsuleValKind vk = cap->events[cap->cursor].val_kind;
+            if (vk == AKS_CAP_FLOAT) {
+              double fv = 0.0;
+              if (AksCapsuleReplayNextFloat(cap, &fv)) { ValFree(&rval); rval = ValFloat(fv); }
+            } else if (vk == AKS_CAP_STR) {
+              const char *sv = NULL;
+              if (AksCapsuleReplayNextStr(cap, &sv) && sv) { ValFree(&rval); rval = ValStr(sv); }
+            } else if (vk == AKS_CAP_INT) {
+              int64_t iv = 0;
+              if (AksCapsuleReplayNextInt(cap, &iv)) { ValFree(&rval); rval = ValInt(iv); }
+            }
+          }
+        } else if (task->active_capsule && task->capsule_mode == 1) {
+          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
+          if (ValKind(rval) == VALFLOAT) {
+            AksCapsuleRecordFloat(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToFloat(rval));
+          } else if (ValKind(rval) == VALSTR && ValToStrPtr(rval)) {
+            AksCapsuleRecordStr(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToStrPtr(rval)->data);
+          } else {
+            int64_t iv = (ValKind(rval) == VALINT || ValKind(rval) == VALBOOL) ? ValToInt(rval) : 0;
+            AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, iv);
+          }
+        }
         cf->resume_val = ValCopy(rval);
         PUSH(rval);
       }
