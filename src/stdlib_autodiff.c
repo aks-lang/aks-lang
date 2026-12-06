@@ -2215,5 +2215,7 @@ int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
     return 1;
   }
 
-  return 0;
+  extern int ExecuteStdlibFrontier(VM *vm, VMTask *task, const char *name,
+                                   int argc, AKSValue **stacktopptr);
+  return ExecuteStdlibFrontier(vm, task, name, argc, stacktopptr);
 }

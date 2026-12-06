@@ -2583,6 +2583,23 @@ Compiler *CompNew(void) {
     CompNewFn(c, "CapsuleDetach");
     CompNewFn(c, "GpuDispatch");
     CompNewFn(c, "AutoParDispatch");
+    CompNewFn(c, "MultiverseRecover");
+    CompNewFn(c, "HybridInverseSolve");
+    CompNewFn(c, "LiquidDispatch");
+    CompNewFn(c, "PccCertify");
+    CompNewFn(c, "PccVerifyFile");
+    CompNewFn(c, "SemanticMemoEval");
+    CompNewFn(c, "WattSchedule");
+    CompNewFn(c, "VaccineHealAndPatch");
+    CompNewFn(c, "ReverseBlame");
+    CompNewFn(c, "TelescopeRun");
+    CompNewFn(c, "GhostPredict");
+    CompNewFn(c, "GhostResolve");
+    CompNewFn(c, "WorkerLoopbackStart");
+    CompNewFn(c, "WorkerLoopbackJoin");
+    CompNewFn(c, "RemoteOffload");
+    CompNewFn(c, "CtVerify");
+    CompNewFn(c, "CtHarden");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

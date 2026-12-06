@@ -522,7 +522,7 @@ int VMRun(VM *vm) {
     fprintf(stderr, "Runtime error: no functions loaded in VM\n");
     return 0;
   }
-  GActiveVm = vm;
+  if (!vm->is_nested_subvm) GActiveVm = vm;
   VMLoadPGOProfile(vm);
   vm->maintask = TaskNew(vm, vm->fns[0], 0);
   WorkerPushTail(&vm->workers[0], vm->maintask);

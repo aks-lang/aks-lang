@@ -180,6 +180,12 @@ echo "Running MIR Optimization and Runtime Verification Tests..."
 ./build/aks inverse tests/TestMirPasses.aks --fn quad_fn --target 25.0 --init 3.0,1.0
 ./build/aks offload tests/TestMirPasses.aks --fn loop_kernel -o build/test_mir.spv
 rm -f build/test_mir.spv
+./build/aks run tests/TestMirRuntimeAdv.aks
+rm -f build/test_adv.akspcc
+./build/aks telescope tests/TestMirPasses.aks
+./build/aks pcc-emit tests/TestMirPasses.aks -o build/test_cli.akspcc
+./build/aks pcc-verify tests/TestMirPasses.aks build/test_cli.akspcc
+rm -f build/test_cli.akspcc
 
 echo "Running Editor Protocol tests (LSP and DAP)..."
 ./build/tests/TestProtocols

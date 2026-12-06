@@ -9,6 +9,9 @@
 #include "value.h"
 #include "compiler.h"
 #include "effect_replay.h"
+#include "ast.h"
+#include "parser.h"
+#include "mir_hybrid_inv.h"
 
 static AksEffectCapsule *GDapCapsule = NULL;
 
@@ -995,6 +998,35 @@ static void HandleDAPRequest(JsonValue *Req) {
         snprintf(Body, sizeof(Body), "{\"replaying\":%s,\"count\":%d}",
                  loaded ? "true" : "false", loaded ? loaded->count : 0);
         DAPSendResponse(Id, "aks/capsuleReplay", Body);
+    }
+    else if (strcmp(command, "aks/reverseBlame") == 0) {
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        AksEffectCapsule *cap = (lt && lt->active_capsule) ? (AksEffectCapsule *)lt->active_capsule : GDapCapsule;
+        const char *src = Arguments ? JSONGetStr(Arguments, "source") : NULL;
+        const char *fn_name = Arguments ? JSONGetStr(Arguments, "fn") : NULL;
+        double arg0 = Arguments ? (double)JSONGetInt(Arguments, "arg", 1) : 1.0;
+        double target = Arguments ? (double)JSONGetInt(Arguments, "target", 0) : 0.0;
+        AksReverseBlameReport brep = {0};
+        if (src && fn_name) {
+            int perr = 0;
+            Node *prog = Parse(src, &perr);
+            MIRModule *mir = (!perr && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+            if (mir) {
+                MIRReverseBlame(mir, fn_name, &arg0, 1, target, cap, &brep);
+                MIRFreeModule(mir);
+            }
+            if (prog) NodeFree(prog);
+        }
+        char Body[512];
+        const char *lbl = brep.entry_count > 0 ? brep.entries[0].label : "";
+        double sens = brep.entry_count > 0 ? brep.entries[0].sensitivity : 0.0;
+        double share = brep.entry_count > 0 ? brep.entries[0].causal_share : 0.0;
+        double delta = brep.entry_count > 0 ? brep.entries[0].suggested_delta : 0.0;
+        snprintf(Body, sizeof(Body),
+                 "{\"topLabel\":\"%s\",\"actual\":%.6g,\"expected\":%.6g,"
+                 "\"sensitivity\":%.6g,\"causalShare\":%.4f,\"suggestedDelta\":%.6g}",
+                 lbl, brep.actual_val, brep.expected_val, sens, share, delta);
+        DAPSendResponse(Id, "aks/reverseBlame", Body);
     }
     else if (strcmp(command, "disconnect") == 0) {
         VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;

@@ -30,6 +30,12 @@ const char *gProgramName = "aks_static_tests";
 #include "mir_offload.h"
 #include "effect_replay.h"
 #include "mir_autopar.h"
+#include "mir_telescope.h"
+#include "mir_pcc_ct.h"
+#include "mir_hybrid_inv.h"
+#include "mir_liquid.h"
+#include "mir_multiverse.h"
+#include "mir_swarm_net.h"
 #include "vm_internal.h"
 #include "bench.h"
 #include "parser.h"
@@ -1387,6 +1393,8 @@ static void test_io_replay_capsule_hooks(void) {
     test("I/O Effect Replay Hooks: deterministically replays Timer/EnvGet/ReadFile including NULL", pass);
 }
 
+static void test_mir_runtime_advanced_passes(void);
+
 // Main
 int main(void) {
     printf("Running Static Mode Tests\n\n");
@@ -1438,7 +1446,227 @@ int main(void) {
     test_superblock_egraph_cancellations();
     test_autopar_automatic_plan_and_exec();
     test_io_replay_capsule_hooks();
+    test_mir_runtime_advanced_passes();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
+}
+
+static void test_mir_runtime_advanced_passes(void) {
+    /* 1. Capsule Replay Recovery */
+    {
+        const char *rsrc = "fn risky(x: int): int { return 100 / x; }\n";
+        int64_t cands[3] = { 0, 4, 2 };
+        AksMultiverseRecoverReport mr = {0};
+        int ok = AksMultiverseRecover(rsrc, "risky", 0, cands, 3, NULL, &mr);
+        test("Capsule Replay Recovery: catches div0, forks capsule, recovers 100/4=25",
+             ok && mr.panicked_originally && mr.healed && mr.winning_timeline_id == 3 && mr.result_i64 == 25);
+    }
+
+    /* 2. Hybrid Symbolic + Adjoint Inversion */
+    {
+        int eh = 0;
+        Node *prog = Parse("fn affine(x: float): float { return 3.0 * x + 7.0; }\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        double init_x = 100.0, solved_x = 0.0;
+        MIRHybridInvReport hr = {0};
+        int ok = m ? MIRHybridSolveInverse(m, "affine", 22.0, &init_x, 1, 50, 1e-9, &solved_x, &hr) : 0;
+        if (m) MIRFreeModule(m);
+        if (prog) NodeFree(prog);
+        test("Hybrid Symbolic Inversion: solves 3x+7=22 analytically in 0 iterations",
+             ok && hr.solved && hr.symbolic_closed_form && hr.iterations == 0 && fabs(solved_x - 5.0) < 1e-9);
+    }
+
+    /* 3 & 6. Adaptive Scalar/AutoPar Dispatch & Energy-Delay Scheduler */
+    {
+        int eh = 0;
+        Node *prog = Parse(
+            "fn work(n: int): int {\n"
+            "  let mut s = 0; let mut i = 0;\n"
+            "  while (i < n) { s = s + i; i = i + 1; }\n"
+            "  return s;\n"
+            "}\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        AksWattScheduleReport w_bat = {0}, w_perf = {0};
+        AksLiquidReport lrep = {0};
+        if (m) {
+            MIRRunStandardPasses(m);
+            AksWattScheduleKernel(m, "work", 1000000LL, 15.0, 0, &w_bat);
+            AksWattScheduleKernel(m, "work", 1000000LL, 65.0, 0, &w_perf);
+            AksLiquidExecuteI64(m, "work", 100000LL, 65.0, &lrep);
+            MIRFreeModule(m);
+        }
+        if (prog) NodeFree(prog);
+        test("EDP Power-Budget Scheduler: enforces 15W battery vs multi-thread EDP at 65W",
+             w_bat.selected_tier == LIQUID_TIER_SCALAR && w_bat.estimated_watts <= 15.0 &&
+             w_perf.estimated_watts <= 65.0 && w_perf.energy_delay_product > 0.0);
+        test("Adaptive Tier Dispatch: calibrates scalar pilot and switches live to AutoPar sum",
+             lrep.executed && lrep.morphed_in_flight && lrep.result == 4999950000LL);
+    }
+
+    /* 4. Ed25519-Signed AKSPCC01 Proof-Carrying Code */
+    {
+        int eh = 0;
+        Node *prog = Parse(
+            "fn check_pcc(x: int): int requires x >= 10 {\n"
+            "  if (x < 0) { return 99; }\n"
+            "  return x + 1;\n"
+            "}\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        uint8_t *cert = NULL; size_t clen = 0;
+        AksPccReport r_emit = {0}, r_ok = {0}, r_tamper = {0};
+        int v_ok = 0, v_tamper = 1;
+        if (m) {
+            if (AksPccCertifyModule(m, &cert, &clen, &r_emit)) {
+                v_ok = AksPccVerifyCertificate(m, cert, clen, &r_ok);
+                for (int b = 0; b < m->funcs[0].block_count; b++) {
+                    for (int i = 0; i < m->funcs[0].blocks[b].inst_count; i++) {
+                        if (m->funcs[0].blocks[b].insts[i].op == MIR_CONST_INT) {
+                            m->funcs[0].blocks[b].insts[i].ival += 77;
+                            b = m->funcs[0].block_count;
+                            break;
+                        }
+                    }
+                }
+                v_tamper = AksPccVerifyCertificate(m, cert, clen, &r_tamper);
+            }
+            free(cert);
+            MIRFreeModule(m);
+        }
+        if (prog) NodeFree(prog);
+        test("AKSPCC01 Proof-Carrying Code: Ed25519 signs proofs and rejects tampered MIR",
+             r_emit.certified && v_ok && r_ok.verified && v_tamper == 0);
+    }
+
+    /* 5. Canonical E-Graph Semantic Hashing & Memoization */
+    {
+        int eh1 = 0, eh2 = 0;
+        Node *p1 = Parse("fn alpha(a: int): int { return (a * 2) + (a * 3); }\n", &eh1);
+        Node *p2 = Parse("fn beta(q: int): int { return ((q - 9) + 9) * (1 + 4); }\n", &eh2);
+        MIRModule *m1 = (!eh1 && p1) ? MIRLowerProgram(p1, NULL) : NULL;
+        MIRModule *m2 = (!eh2 && p2) ? MIRLowerProgram(p2, NULL) : NULL;
+        uint8_t h1[32] = {0}, h2[32] = {0};
+        uint64_t d1 = 0, d2 = 0;
+        int ok1 = m1 ? AksMirSemanticHash(m1, "alpha", h1, &d1) : 0;
+        int ok2 = m2 ? AksMirSemanticHash(m2, "beta", h2, &d2) : 0;
+        int64_t mv1 = 0, mv2 = 0;
+        int eval_ok = (ok1 && AksMirEvalI64(&m1->funcs[0], 7, &mv1));
+        if (eval_ok) AksSemanticMemoStore(h1, 7, mv1);
+        int hit = (ok2 && AksSemanticMemoLookup(h2, 7, &mv2));
+        if (m1) MIRFreeModule(m1);
+        if (m2) MIRFreeModule(m2);
+        if (p1) NodeFree(p1);
+        if (p2) NodeFree(p2);
+        test("Canonical E-Graph Semantic Hashing: identical SHA-512 hash & memo hit across refactored functions",
+             ok1 && ok2 && memcmp(h1, h2, 32) == 0 && hit && mv1 == 35 && mv2 == 35);
+    }
+
+    /* 7. MIR Fault-Guard Patching (AKSVAX01) */
+    {
+        int eh = 0;
+        Node *prog = Parse("fn risky_div(x: int): int { return 120 / x; }\n", &eh);
+        MIRModule *m1 = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        MIRModule *m2 = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        uint8_t *pkt = NULL; size_t plen = 0;
+        AksVaccineReport vr1 = {0}, vr2 = {0};
+        int64_t gres = 0, bres2 = 0;
+        int ok_synth = (m1 && m2) ? AksVaccineSynthesizeAndApply(m1, "risky_div", 0, -1, &pkt, &plen, &vr1) : 0;
+        int ok_good = ok_synth ? AksMirEvalI64(&m1->funcs[0], 6, &gres) : 0;
+        int ok_apply = (ok_synth && pkt) ? AksVaccineApplyPacket(m2, pkt, plen, &vr2) : 0;
+        int ok_m2_bad = ok_apply ? AksMirEvalI64(&m2->funcs[0], 0, &bres2) : 0;
+        free(pkt);
+        if (m1) MIRFreeModule(m1);
+        if (m2) MIRFreeModule(m2);
+        if (prog) NodeFree(prog);
+        test("AKSVAX01 Fault-Guard Patching: synthesizes Ed25519 MIR guard & patches second module",
+             ok_synth && vr1.original_trapped && vr1.verified_mir && vr1.patched_result == -1 &&
+             ok_good && gres == 20 && ok_apply && ok_m2_bad && bres2 == -1);
+    }
+
+    /* 8. CFG Sensitivity Reverse Blame */
+    {
+        int eh = 0;
+        Node *prog = Parse("fn invoice(price: float, tax: float): float { return price * 10.0 + tax * 2.0; }\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        double args[2] = { 100.0, 5.0 };
+        AksReverseBlameReport br = {0};
+        int ok = m ? MIRReverseBlame(m, "invoice", args, 2, 1210.0, NULL, &br) : 0;
+        if (m) MIRFreeModule(m);
+        if (prog) NodeFree(prog);
+        test("CFG Sensitivity Reverse Blame: ranks price #1 (+20 delta)",
+             ok && br.entry_count >= 2 && strcmp(br.entries[0].label, "price") == 0 &&
+             fabs(br.entries[0].sensitivity - 10.0) < 1e-6 && fabs(br.entries[0].suggested_delta - 20.0) < 1e-6);
+    }
+
+    /* 9. Closed-Form Loop Recurrence Telescoping */
+    {
+        int eh = 0;
+        Node *prog = Parse(
+            "fn quad_sum(n: int): int {\n"
+            "  let mut s = 0; let mut i = 0;\n"
+            "  while (i < n) { s = s + (i * i); i = i + 1; }\n"
+            "  return s;\n"
+            "}\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        MIRTelescopeStats ts = {0};
+        int64_t val = 0;
+        int ok = 0;
+        if (m) {
+            MIRLoopTelescope(m, &ts);
+            MIRConstFoldAndDCE(m);
+            ok = AksMirEvalI64(&m->funcs[0], 10000, &val);
+            MIRFreeModule(m);
+        }
+        if (prog) NodeFree(prog);
+        test("Closed-Form Loop Telescoping: folds sum(i*i) 10000-iter loop to O(1) exact 333283335000",
+             ts.loops_telescoped >= 1 && ts.poly_degree_max == 3 && ok && val == 333283335000LL);
+    }
+
+    /* 10. Speculative Isolated Worker Futures */
+    {
+        const char *gsrc = "fn step(k: int): int { return (k * k) + 7; }\n";
+        int64_t preds[3] = { 10, 20, 30 };
+        int gid = AksGhostPredictLaunch(gsrc, "step", preds, 3);
+        AksGhostReport gr = {0};
+        int ok = (gid >= 0) ? AksGhostResolve(gid, 20, &gr) : 0;
+        test("Speculative Worker Futures: hits predicted input=20 cleanly -> 407",
+             ok && gr.hit && gr.matched_idx == 1 && gr.result_i64 == 407);
+    }
+
+    /* 11. Authenticated TCP Remote Offload */
+    {
+        uint16_t port = 0;
+        int started = AksWorkerStartThread("127.0.0.1", 0, 1, &port);
+        AksRemoteOffloadReport rrep = {0};
+        int off_ok = (started && port > 0)
+                         ? AksRemoteOffloadExec("127.0.0.1", port,
+                                                "fn remote_sum(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n",
+                                                "remote_sum", 10000, &rrep)
+                         : 0;
+        if (started) AksWorkerJoinThread();
+        test("TCP Remote Offload (AKSW01): executes kernel over socket with SHA-512 receipt -> 49995000",
+             started && off_ok && rrep.executed_remotely && rrep.verified_receipt && rrep.result_i64 == 49995000LL);
+    }
+
+    /* 12. Constant-Time Taint Verifier & Branchless Lowering */
+    {
+        int eh = 0;
+        Node *prog = Parse(
+            "fn sel(secret: int, a: int, b: int): int {\n"
+            "  let mut r = 0;\n"
+            "  if (secret > 0) { r = a; } else { r = b; }\n"
+            "  return r;\n"
+            "}\n", &eh);
+        MIRModule *m = (!eh && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+        AksCtReport pre = {0}, post = {0};
+        int pre_safe = 1, post_safe = 0;
+        if (m) {
+            pre_safe = AksCtVerifyModule(m, 1ULL, &pre);
+            post_safe = MIRConstantTimeHarden(m, 1ULL, &post);
+            MIRFreeModule(m);
+        }
+        if (prog) NodeFree(prog);
+        test("Constant-Time Taint & Branchless Lowering: flags secret branch leak & hardens",
+             !pre_safe && pre.branch_leaks >= 1 && post_safe && post.branch_leaks == 0 && post.branches_hardened >= 1);
+    }
 }

@@ -354,6 +354,7 @@ typedef struct {
     int san_error_count;
     void *san_state;
     void *san_lock;
+    int is_nested_subvm;
     VMMethodCacheEntry method_cache[VM_METHOD_CACHE_SIZE];
 } VM;
 

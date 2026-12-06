@@ -24,6 +24,11 @@ int AksAutoParExecute(int64_t total_iters, AksAutoParSliceFn slice_fn, void *use
 void *AksAutoParTryBuildPlan(const MIRModule *m, const char *fn_name);
 void *AksAutoParClonePlan(const void *plan);
 void  AksAutoParFreePlan(void *plan);
+int64_t AksAutoParPlanTripCount(const void *plan, int64_t n);
+int   AksAutoParExecutePlanSliceI64(const void *plan, int64_t n,
+                                    int64_t start_it, int64_t end_it,
+                                    int requested_threads, int include_init_acc,
+                                    int64_t *out_total);
 int   AksAutoParExecutePlanI64(const void *plan, int64_t n, int64_t *out_total);
 
 #endif

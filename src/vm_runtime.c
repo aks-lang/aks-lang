@@ -1306,21 +1306,26 @@ void VMFree(VM *vm) {
   free(vm->jitloops);
   free(vm->fncallcounts);
   free(vm->registered_natives);
-  FreeHuffmanTree(huff_tree_root);
-  huff_tree_root = NULL;
-  AksCollectCycles();
-  AksFreeWeakRegistry();
-  AksCloseAllFileHandles();
+  int nested = vm->is_nested_subvm;
+  if (!nested) {
+    FreeHuffmanTree(huff_tree_root);
+    huff_tree_root = NULL;
+    AksCollectCycles();
+    AksFreeWeakRegistry();
+    AksCloseAllFileHandles();
+  }
   AksSanFreeVm(vm);
   free(vm);
-  if (gActiveStrs != 0 || gactivearrs != 0 || gactivestructs != 0) {
-    fprintf(stderr,
-            "\n[AKS ALLOC TRACKER ERROR] Active allocations remaining:\n");
-    fprintf(stderr, "  Strings: %lld, Arrays: %lld, Structs: %lld\n",
-            (long long)gActiveStrs, (long long)gactivearrs,
-            (long long)gactivestructs);
-  } else {
-    printf("Memory diagnostics: all runtime references clean. 0 leaks.\n");
+  if (!nested) {
+    if (gActiveStrs != 0 || gactivearrs != 0 || gactivestructs != 0) {
+      fprintf(stderr,
+              "\n[AKS ALLOC TRACKER ERROR] Active allocations remaining:\n");
+      fprintf(stderr, "  Strings: %lld, Arrays: %lld, Structs: %lld\n",
+              (long long)gActiveStrs, (long long)gactivearrs,
+              (long long)gactivestructs);
+    } else {
+      printf("Memory diagnostics: all runtime references clean. 0 leaks.\n");
+    }
   }
 }
 

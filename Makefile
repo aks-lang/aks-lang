@@ -108,7 +108,14 @@ COMMON_SRCS := \
 	src/mir_autodiff.c \
 	src/mir_offload.c \
 	src/effect_replay.c \
-	src/mir_autopar.c
+	src/mir_autopar.c \
+	src/mir_telescope.c \
+	src/mir_pcc_ct.c \
+	src/mir_hybrid_inv.c \
+	src/mir_liquid.c \
+	src/mir_multiverse.c \
+	src/mir_swarm_net.c \
+	src/stdlib_frontier.c
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj

@@ -537,19 +537,31 @@ static DWORD WINAPI ParWinExec(LPVOID arg) { RunParSliceRange((ParSliceCtx *)arg
 static void *ParPosixExec(void *arg) { RunParSliceRange((ParSliceCtx *)arg); return NULL; }
 #endif
 
-int AksAutoParExecutePlanI64(const void *plan_ptr, int64_t n, int64_t *out_total) {
+int64_t AksAutoParPlanTripCount(const void *plan_ptr, int64_t n) {
+    const AksAutoParPlan *p = (const AksAutoParPlan *)plan_ptr;
+    if (!p || n <= p->init_i || p->step_i <= 0) return 0;
+    return (n - p->init_i + p->step_i - 1) / p->step_i;
+}
+
+int AksAutoParExecutePlanSliceI64(const void *plan_ptr, int64_t n,
+                                  int64_t start_it, int64_t end_it,
+                                  int requested_threads, int include_init_acc,
+                                  int64_t *out_total) {
     const AksAutoParPlan *p = (const AksAutoParPlan *)plan_ptr;
     if (!p || !out_total) return 0;
-    if (n <= p->init_i) {
-        *out_total = p->init_acc;
+    int64_t total_iters = AksAutoParPlanTripCount(plan_ptr, n);
+    if (start_it < 0) start_it = 0;
+    if (end_it > total_iters) end_it = total_iters;
+    if (end_it <= start_it) {
+        *out_total = include_init_acc ? p->init_acc : 0;
         return 1;
     }
-    int64_t iters = (n - p->init_i + p->step_i - 1) / p->step_i;
+    int64_t iters = end_it - start_it;
     ParExecCtx exec;
     memset(&exec, 0, sizeof(exec));
     exec.plan = p;
     exec.n = n;
-    exec.iters = iters;
+    exec.iters = total_iters;
     exec.base_regs[p->n_vreg] = n;
     for (int k = 0; k < p->init_cnt; k++) {
         if (p->init_ops[k].dst >= 0 && p->init_ops[k].dst < 256) {
@@ -557,14 +569,15 @@ int AksAutoParExecutePlanI64(const void *plan_ptr, int64_t n, int64_t *out_total
         }
     }
 
-    int nt = (iters >= 4096) ? AksAutoParDetectThreads() : 1;
+    int nt = (requested_threads > 0) ? requested_threads : ((iters >= 4096) ? AksAutoParDetectThreads() : 1);
     if (nt > 16) nt = 16;
     if (nt < 1) nt = 1;
+    if (iters < (int64_t)nt) nt = (int)iters;
 
     ParSliceCtx slices[16];
     int64_t chunk = iters / nt;
     int64_t rem = iters % nt;
-    int64_t cur = 0;
+    int64_t cur = start_it;
     for (int t = 0; t < nt; t++) {
         int64_t sz = chunk + (t < rem ? 1 : 0);
         slices[t].exec = &exec;
@@ -599,8 +612,13 @@ int AksAutoParExecutePlanI64(const void *plan_ptr, int64_t n, int64_t *out_total
         RunParSliceRange(&slices[0]);
     }
 
-    uint64_t total = (uint64_t)p->init_acc;
+    uint64_t total = include_init_acc ? (uint64_t)p->init_acc : 0ULL;
     for (int t = 0; t < nt; t++) total += (uint64_t)slices[t].partial;
     *out_total = (int64_t)total;
     return 1;
+}
+
+int AksAutoParExecutePlanI64(const void *plan_ptr, int64_t n, int64_t *out_total) {
+    int64_t total_iters = AksAutoParPlanTripCount(plan_ptr, n);
+    return AksAutoParExecutePlanSliceI64(plan_ptr, n, 0, total_iters, 0, 1, out_total);
 }

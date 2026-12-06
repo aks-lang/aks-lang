@@ -1,0 +1,94 @@
+print("Running MIR & Runtime Advanced Verification Suite...");
+
+// 1. Capsule Replay Recovery
+let mv = MultiverseRecover("fn risky(x: int): int { return 100 / x; }\n", "risky", 0, [0, 4, 2]);
+if (mv[0] != true || mv[2] != 25) { panic("MultiverseRecover failed"); }
+print("  [AKS] CapsuleReplayRecovery 100/4=");
+print(mv[2]);
+
+// 2. Hybrid Symbolic + Adjoint Inversion
+let inv = HybridInverseSolve("fn lin(x: float): float { return 3.0 * x + 7.0; }\n", "lin", 22.0, [99.0]);
+if (inv[0] != true || inv[1] != true || inv[2] != 0 || inv[4] < 4.9999 || inv[4] > 5.0001) {
+    panic("HybridInverseSolve failed");
+}
+print("  [AKS] HybridInverseSolve 3x+7=22 x=");
+print(inv[4]);
+
+// 3 & 6. Adaptive Scalar/AutoPar Dispatch + EDP Power Scheduler
+let loop_src = "fn work(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n";
+let ws_bat = WattSchedule(loop_src, "work", 1000000, 15.0);
+if (ws_bat[0] != 0 || ws_bat[2] > 15.0) { panic("WattSchedule battery limit failed"); }
+let liq = LiquidDispatch(loop_src, "work", 100000, 65.0);
+if (liq[0] != true || liq[1] != true || liq[3] != 4999950000) { panic("LiquidDispatch failed"); }
+print("  [AKS] AdaptiveTierDispatch 100K=");
+print(liq[3]);
+
+// 4. Ed25519-Signed AKSPCC01 Proof-Carrying Code
+let pcc_src = "fn safe(x: int): int requires x >= 10 { if (x < 0) { return 99; } return x + 1; }\n";
+let cert_res = PccCertify(pcc_src, "build/test_adv.akspcc");
+if (cert_res[0] != true || PccVerifyFile(pcc_src, "build/test_adv.akspcc") != true) {
+    panic("PccCertify/PccVerifyFile failed");
+}
+print("  [AKS] PccVerify AKSPCC01 digest=");
+print(cert_res[3]);
+
+// 5. Canonical E-Graph Semantic Hashing & Memoization
+let sem = SemanticMemoEval(
+    "fn f1(a: int): int { return (a * 2) + (a * 3); }\n", "f1",
+    "fn f2(q: int): int { return ((q - 9) + 9) * (1 + 4); }\n", "f2",
+    7
+);
+if (sem[0] != true || sem[1] != true || sem[2] != 35) { panic("SemanticMemoEval failed"); }
+print("  [AKS] SemanticMemoEval cache_hit val=");
+print(sem[2]);
+
+// 7. MIR Fault-Guard Patching (AKSVAX01)
+let vax = VaccineHealAndPatch("fn d(x: int): int { return 120 / x; }\n", "d", 0, 6, -1);
+if (vax[0] != true || vax[1] != true || vax[2] != -1 || vax[3] != 20) {
+    panic("VaccineHealAndPatch failed");
+}
+print("  [AKS] FaultGuardPatch AKSVAX01 bad/good=");
+print(vax[2]);
+print(vax[3]);
+
+// 8. CFG Sensitivity Reverse Blame
+let blm = ReverseBlame("fn invc(price: float, tax: float): float { return price * 10.0 + tax * 2.0; }\n", "invc", [100.0, 5.0], 1210.0);
+if (blm[0] != "price" || blm[3] < 19.99 || blm[3] > 20.01) { panic("ReverseBlame failed"); }
+print("  [AKS] ReverseBlame top_param=");
+print(blm[0]);
+
+// 9. Closed-Form Loop Telescoping
+let tel = TelescopeRun("fn qs(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + (i * i); i = i + 1; } return s; }\n", "qs", 10000);
+if (tel[0] < 1 || tel[1] != 3 || tel[2] != 333283335000) { panic("TelescopeRun failed"); }
+print("  [AKS] LoopTelescope sum(i*i, 10000)=");
+print(tel[2]);
+
+// 10. Speculative Isolated Worker Futures
+let gid = GhostPredict("fn gstep(k: int): int { return (k * k) + 7; }\n", "gstep", [10, 20, 30]);
+let gres = GhostResolve(gid, 20);
+if (gres[0] != true || gres[1] != 1 || gres[2] != 407) { panic("GhostPredict/Resolve failed"); }
+print("  [AKS] SpeculativeWorker hit=20 val=");
+print(gres[2]);
+
+// 11. Authenticated TCP Remote Offload
+let wport = WorkerLoopbackStart(1);
+if (wport <= 0) { panic("WorkerLoopbackStart failed"); }
+let roff = RemoteOffload("127.0.0.1", wport, loop_src, "work", 10000);
+let wjoined = WorkerLoopbackJoin();
+if (wjoined != true || roff[0] != true || roff[1] != true || roff[2] != 49995000) {
+    panic("RemoteOffload failed");
+}
+print("  [AKS] RemoteOffload AKSW01 receipt=");
+print(roff[4]);
+
+// 12. Constant-Time Taint Verifier & Branchless Lowering
+let ct_src = "fn ct(secret: int, a: int, b: int): int { let mut r = 0; if (secret > 0) { r = a; } else { r = b; } return r; }\n";
+let ct1 = CtVerify(ct_src, 1);
+let ct2 = CtHarden(ct_src, 1);
+if (ct1[0] != false || ct1[1] < 1 || ct2[0] != true || ct2[1] < 1 || ct2[2] != 0) {
+    panic("CtVerify/CtHarden failed");
+}
+print("  [AKS] ConstantTimeHarden branches=");
+print(ct2[1]);
+
+print("All MIR & Runtime Advanced Verification Tests Passed!");
