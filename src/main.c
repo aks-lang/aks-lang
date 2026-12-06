@@ -2178,31 +2178,65 @@ int main(int argc, char **argv) {
             return ok ? 0 : 1;
         } else if (strcmp(command, "offload") == 0) {
             if (argc < 3) {
-                fprintf(stderr, "Usage: %s offload <file.aks> [--fn <name>] [--trips <n>] [-o <out.spv>]\n", argv[0]);
+                fprintf(stderr, "Usage: %s offload <file.aks> [--fn <name>] [--trips <n>] [-o <out.spv>] [--exec] [--buf <csv>]\n", argv[0]);
                 return 1;
             }
             const char *srcfile = argv[2];
             const char *fn_name = "*";
             const char *spv_out = NULL;
+            const char *buf_csv = NULL;
+            int do_exec = 0;
             int64_t trips = 65536;
             for (int i = 3; i < argc; i++) {
                 if (strcmp(argv[i], "--fn") == 0 && i + 1 < argc) fn_name = argv[++i];
                 else if (strcmp(argv[i], "--trips") == 0 && i + 1 < argc) trips = strtoll(argv[++i], NULL, 10);
                 else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) spv_out = argv[++i];
+                else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
+                else if (strcmp(argv[i], "--buf") == 0 && i + 1 < argc) { buf_csv = argv[++i]; do_exec = 1; }
             }
             Node *ast = CliParseSourceFile(srcfile);
             if (!ast) return 1;
             Compiler *sc = CompNew();
             MIROffloadReport rep;
-            int ok = MIRMaterializeOffloadKernel(sc, ast, fn_name, spv_out, NULL, trips, &rep);
-            NodeFree(ast);
-            CompFree(sc);
+            const char *eff_spv = spv_out ? spv_out : (do_exec ? "aks_offload_exec.spv" : NULL);
+            int ok = MIRMaterializeOffloadKernel(sc, ast, fn_name, eff_spv, NULL, trips, &rep);
             const char *tname = (rep.recommended == AKS_OFFLOAD_GPU_SPIRV) ? "GPU_SPIRV" :
                                 (rep.recommended == AKS_OFFLOAD_CPU_SIMD_JIT ? "CPU_SIMD_JIT" : "CPU_SCALAR");
-            printf("[offload] pure=%d loop=%d alu=%d mem=%d intensity=%.3f trips=%lld target=%s vk_loader=%d devices=%d (%s) spv_bytes=%zu\n",
+            if (do_exec && eff_spv) {
+                FILE *sf = fopen(eff_spv, "rb");
+                int32_t host_buf[64] = { 10, 20, 30, 40 };
+                size_t n_elems = 4;
+                if (buf_csv) {
+                    n_elems = 0;
+                    const char *p = buf_csv;
+                    while (*p && n_elems < 64) {
+                        host_buf[n_elems++] = (int32_t)strtol(p, (char **)&p, 10);
+                        if (*p == ',') p++;
+                    }
+                    if (n_elems == 0) n_elems = 4;
+                }
+                if (sf) {
+                    fseek(sf, 0, SEEK_END);
+                    long fsz = ftell(sf);
+                    fseek(sf, 0, SEEK_SET);
+                    if (fsz >= 20 && (fsz % 4) == 0) {
+                        uint32_t *words = (uint32_t *)malloc((size_t)fsz);
+                        if (words && fread(words, 1, (size_t)fsz, sf) == (size_t)fsz) {
+                            AksVulkanDispatchI32(words, (size_t)fsz / 4, host_buf, n_elems, 1, &rep);
+                        }
+                        free(words);
+                    }
+                    fclose(sf);
+                }
+                if (!spv_out) remove(eff_spv);
+                printf("[offload-exec] vk_executed=%d buf[0]=%d\n", rep.vk_compute_executed, host_buf[0]);
+            }
+            NodeFree(ast);
+            CompFree(sc);
+            printf("[offload] pure=%d loop=%d alu=%d mem=%d intensity=%.3f trips=%lld target=%s vk_loader=%d devices=%d (%s) spv_bytes=%zu vk_executed=%d\n",
                    rep.pure_kernel, rep.has_loop, rep.alu_ops, rep.mem_ops,
                    rep.arithmetic_intensity, (long long)rep.estimated_trips, tname,
-                   rep.vk_loader_present, rep.vk_device_count, rep.device_name, rep.spirv_bytes);
+                   rep.vk_loader_present, rep.vk_device_count, rep.device_name, rep.spirv_bytes, rep.vk_compute_executed);
             return ok ? 0 : 1;
         } else if (strcmp(command, "cc") == 0) {
             if (argc < 3 || (argc == 3 && (strcmp(argv[2], "--help") == 0 || strcmp(argv[2], "-h") == 0))) {

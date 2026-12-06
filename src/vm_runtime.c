@@ -1261,6 +1261,7 @@ void VMFree(VM *vm) {
       if (vm->fns[i]->chunk.executed)
         free(vm->fns[i]->chunk.executed);
       VMFreeRegIfNotNull(vm->fns[i]);
+      free(vm->fns[i]->autopar_plan);
       free(vm->fns[i]);
     }
   }

@@ -973,6 +973,8 @@ static const StdlibRouteSlot g_stdlib_route_defs[] = {
   {0x8B3C8D20u, "CapsuleAttachRecord", ExecuteStdlibAutodiff},
   {0x152953CEu, "CapsuleAttachReplay", ExecuteStdlibAutodiff},
   {0x701A7E2Bu, "CapsuleDetach", ExecuteStdlibAutodiff},
+  {0xD672425Bu, "GpuDispatch", ExecuteStdlibAutodiff},
+  {0x337FF057u, "AutoParDispatch", ExecuteStdlibAutodiff},
   {0x9E9F5F45u, "TapeTensorVar", ExecuteStdlibAutodiff},
   {0x130E8F48u, "HAMTNewC", ExecuteStdlibCollections},
   {0xA464CF48u, "WinHttpPostC", ExecuteStdlibNet},

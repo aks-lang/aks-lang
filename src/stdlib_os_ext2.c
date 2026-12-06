@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "stdlib_os_internal.h"
+#include "effect_replay.h"
 
 int ExecuteStdlibOsExt2(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr) {
   AKSValue *stacktop = *stacktopptr;
@@ -1930,23 +1931,31 @@ int ExecuteStdlibOsExt2(VM *vm, VMTask *task, const char *name, int argc, AKSVal
     }
     ValFree(&cap);
 
-    FILE *f = fopen(ValToStrPtr(path)->data, "rb");
-    if (!f) {
-      PUSH(ValNull());
+    const char *rep_s = NULL;
+    if (task && AksTaskReplayStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, &rep_s)) {
+      PUSH(rep_s ? ValStr(rep_s) : ValNull());
     } else {
-      fseek(f, 0, SEEK_END);
-      long sz = ftell(f);
-      rewind(f);
-      char *buf = malloc(sz + 1);
-      if (buf) {
-        size_t rb = fread(buf, 1, sz, f);
-        buf[rb] = '\0';
-        PUSH(ValStr(buf));
-        free(buf);
-      } else {
+      FILE *f = fopen(ValToStrPtr(path)->data, "rb");
+      if (!f) {
+        if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "ReadFile", NULL);
         PUSH(ValNull());
+      } else {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        rewind(f);
+        char *buf = malloc(sz + 1);
+        if (buf) {
+          size_t rb = fread(buf, 1, sz, f);
+          buf[rb] = '\0';
+          if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "ReadFile", buf);
+          PUSH(ValStr(buf));
+          free(buf);
+        } else {
+          if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "ReadFile", NULL);
+          PUSH(ValNull());
+        }
+        fclose(f);
       }
-      fclose(f);
     }
     ValFree(&path);
     *stacktopptr = stacktop;

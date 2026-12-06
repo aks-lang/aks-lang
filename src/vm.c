@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
 #include "effect_replay.h"
+#include "mir_autopar.h"
 
 int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
                          AKSValue **stacktopptr, CallFrame **frameptr,
@@ -1263,6 +1264,15 @@ enter_stack_interpreter: for (;;) {
     } else if (res == 1) {
       // stdlib call completed
     } else {
+      if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
+          ValToInt(stacktop[-1]) >= 4096) {
+        int64_t par_res = 0;
+        if (AksAutoParExecutePlanI64(callee->autopar_plan, ValToInt(stacktop[-1]), &par_res)) {
+          stacktop[-1] = ValInt(par_res);
+          gVMProfiling.native_executions++;
+          break;
+        }
+      }
       VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
         vm->fncallcounts[fnid]++;
         if ((DetectHotFunction(vm, callee) || (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&
@@ -1523,6 +1533,15 @@ enter_stack_interpreter: for (;;) {
     } else if (res == 1) {
       // stdlib call completed
     } else {
+      if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
+          ValToInt(stacktop[-1]) >= 4096) {
+        int64_t par_res = 0;
+        if (AksAutoParExecutePlanI64(callee->autopar_plan, ValToInt(stacktop[-1]), &par_res)) {
+          stacktop[-1] = ValInt(par_res);
+          gVMProfiling.native_executions++;
+          break;
+        }
+      }
       VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
         vm->fncallcounts[fnid]++;
         if ((DetectHotFunction(vm, callee) || (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&

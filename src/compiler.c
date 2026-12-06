@@ -2581,6 +2581,8 @@ Compiler *CompNew(void) {
     CompNewFn(c, "CapsuleAttachRecord");
     CompNewFn(c, "CapsuleAttachReplay");
     CompNewFn(c, "CapsuleDetach");
+    CompNewFn(c, "GpuDispatch");
+    CompNewFn(c, "AutoParDispatch");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");
@@ -2677,6 +2679,7 @@ void CompFree(Compiler *c) {
         }
         if (c->fns[i]->offsettomap) free(c->fns[i]->offsettomap);
         if (c->fns[i]->owns_ast && c->fns[i]->ast) NodeFree(c->fns[i]->ast);
+        free(c->fns[i]->autopar_plan);
         free(c->fns[i]->locals);
         free(c->fns[i]);
     }

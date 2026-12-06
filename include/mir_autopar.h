@@ -20,4 +20,10 @@ int AksAutoParDetectThreads(void);
 int AksAutoParExecute(int64_t total_iters, AksAutoParSliceFn slice_fn, void *userdata,
                       int requested_threads, double *out_total_reduce);
 
+/* Automatic runtime parallelization plan for single-induction integer reduction loops */
+void *AksAutoParTryBuildPlan(const MIRModule *m, const char *fn_name);
+void *AksAutoParClonePlan(const void *plan);
+void  AksAutoParFreePlan(void *plan);
+int   AksAutoParExecutePlanI64(const void *plan, int64_t n, int64_t *out_total);
+
 #endif

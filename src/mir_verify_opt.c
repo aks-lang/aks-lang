@@ -201,11 +201,12 @@ static int EvalCmpFact(MIROp op, MIRFact a, MIRFact b) {
     }
 }
 
-#define MAX_SYM_RELS 32
+#define MAX_SYM_RELS 64
 
 typedef struct {
     int lhs_sym;
     MIROp op;
+    int64_t off; /* meaning: lhs_sym + off <op> rhs_sym */
     int rhs_sym;
 } SymRel;
 
@@ -221,16 +222,70 @@ static int SymCanonId(const int *vreg_slot, int nv, int v) {
     return v;
 }
 
-static void SymAddRel(SymFactSet *sfs, int ls, MIROp op, int rs) {
+static void SymDecomposeAffine(const MIRInst *const *defs, const int *vreg_slot,
+                               const MIRFact *facts, int nv,
+                               int v, int *out_sym, int64_t *out_off) {
+    int cur = v;
+    int64_t acc_off = 0;
+    for (int hop = 0; hop < 4 && cur >= 0 && cur < nv; hop++) {
+        const MIRInst *d = defs ? defs[cur] : NULL;
+        if (!d) break;
+        if (d->op == MIR_CAST && d->lhs >= 0 && d->lhs < nv) {
+            cur = d->lhs;
+            continue;
+        }
+        if (d->op == MIR_ADD && d->lhs >= 0 && d->lhs < nv && d->rhs >= 0 && d->rhs < nv) {
+            if (facts && facts[d->rhs].has_range && facts[d->rhs].min_v == facts[d->rhs].max_v) {
+                acc_off += facts[d->rhs].min_v;
+                cur = d->lhs;
+                continue;
+            }
+            if (defs[d->rhs] && defs[d->rhs]->op == MIR_CONST_INT) {
+                acc_off += defs[d->rhs]->ival;
+                cur = d->lhs;
+                continue;
+            }
+            if (facts && facts[d->lhs].has_range && facts[d->lhs].min_v == facts[d->lhs].max_v) {
+                acc_off += facts[d->lhs].min_v;
+                cur = d->rhs;
+                continue;
+            }
+            if (defs[d->lhs] && defs[d->lhs]->op == MIR_CONST_INT) {
+                acc_off += defs[d->lhs]->ival;
+                cur = d->rhs;
+                continue;
+            }
+        }
+        if (d->op == MIR_SUB && d->lhs >= 0 && d->lhs < nv && d->rhs >= 0 && d->rhs < nv) {
+            if (facts && facts[d->rhs].has_range && facts[d->rhs].min_v == facts[d->rhs].max_v) {
+                acc_off -= facts[d->rhs].min_v;
+                cur = d->lhs;
+                continue;
+            }
+            if (defs[d->rhs] && defs[d->rhs]->op == MIR_CONST_INT) {
+                acc_off -= defs[d->rhs]->ival;
+                cur = d->lhs;
+                continue;
+            }
+        }
+        break;
+    }
+    *out_sym = SymCanonId(vreg_slot, nv, cur);
+    *out_off = acc_off;
+}
+
+static void SymAddRel(SymFactSet *sfs, int ls, MIROp op, int64_t off, int rs) {
     if (!sfs || ls < 0 || rs < 0) return;
     for (int i = 0; i < sfs->count; i++) {
-        if (sfs->rels[i].lhs_sym == ls && sfs->rels[i].rhs_sym == rs && sfs->rels[i].op == op) {
+        if (sfs->rels[i].lhs_sym == ls && sfs->rels[i].rhs_sym == rs &&
+            sfs->rels[i].op == op && sfs->rels[i].off == off) {
             return;
         }
     }
     if (sfs->count < MAX_SYM_RELS) {
         sfs->rels[sfs->count].lhs_sym = ls;
         sfs->rels[sfs->count].op = op;
+        sfs->rels[sfs->count].off = off;
         sfs->rels[sfs->count].rhs_sym = rs;
         sfs->count++;
     }
@@ -256,7 +311,8 @@ static int SymJoinSet(SymFactSet *dst, const SymFactSet *edge) {
         for (int j = 0; j < edge->count; j++) {
             if (dst->rels[i].lhs_sym == edge->rels[j].lhs_sym &&
                 dst->rels[i].rhs_sym == edge->rels[j].rhs_sym &&
-                dst->rels[i].op == edge->rels[j].op) {
+                dst->rels[i].op == edge->rels[j].op &&
+                dst->rels[i].off == edge->rels[j].off) {
                 keep = 1;
                 break;
             }
@@ -279,41 +335,115 @@ static MIROp FlipRelOp(MIROp op) {
     }
 }
 
-static int EvalSymRel(const SymFactSet *sfs, const int *vreg_slot, int nv, MIROp query_op, int l, int r) {
-    int sl = SymCanonId(vreg_slot, nv, l);
-    int sr = SymCanonId(vreg_slot, nv, r);
+/* Check sl + qd <query_op> sr knowing sl + kd <know_op> sr */
+static int EvalKnownAffineRel(MIROp know_op, int64_t kd, MIROp query_op, int64_t qd) {
+    if (know_op == MIR_LT) {
+        if (query_op == MIR_LT && qd <= kd) return 1;
+        if (query_op == MIR_LTE && qd <= kd + 1) return 1;
+        if (query_op == MIR_NEQ && qd <= kd) return 1;
+        if (query_op == MIR_GTE && qd <= kd) return 0;
+        if (query_op == MIR_GT && qd <= kd + 1) return 0;
+        if (query_op == MIR_EQ && qd <= kd) return 0;
+    } else if (know_op == MIR_LTE) {
+        if (query_op == MIR_LTE && qd <= kd) return 1;
+        if (query_op == MIR_LT && qd <= kd - 1) return 1;
+        if (query_op == MIR_GT && qd <= kd) return 0;
+        if (query_op == MIR_GTE && qd <= kd - 1) return 0;
+    } else if (know_op == MIR_GT) {
+        if (query_op == MIR_GT && qd >= kd) return 1;
+        if (query_op == MIR_GTE && qd >= kd - 1) return 1;
+        if (query_op == MIR_NEQ && qd >= kd) return 1;
+        if (query_op == MIR_LTE && qd >= kd) return 0;
+        if (query_op == MIR_LT && qd >= kd - 1) return 0;
+        if (query_op == MIR_EQ && qd >= kd) return 0;
+    } else if (know_op == MIR_GTE) {
+        if (query_op == MIR_GTE && qd >= kd) return 1;
+        if (query_op == MIR_GT && qd >= kd + 1) return 1;
+        if (query_op == MIR_LT && qd >= kd) return 0;
+        if (query_op == MIR_LTE && qd >= kd + 1) return 0;
+    } else if (know_op == MIR_EQ) {
+        int64_t d = qd - kd;
+        if (query_op == MIR_EQ)  return d == 0;
+        if (query_op == MIR_NEQ) return d != 0;
+        if (query_op == MIR_LT)  return d < 0;
+        if (query_op == MIR_LTE) return d <= 0;
+        if (query_op == MIR_GT)  return d > 0;
+        if (query_op == MIR_GTE) return d >= 0;
+    } else if (know_op == MIR_NEQ && qd == kd) {
+        if (query_op == MIR_NEQ) return 1;
+        if (query_op == MIR_EQ)  return 0;
+    }
+    return -1;
+}
+
+static int SymUpperBound(MIROp op, int64_t off, int strict_req, int64_t *max_diff) {
+    /* Convert (a + off <op> b) into a - b <= *max_diff, optionally returning strictness */
+    if (op == MIR_LT)  { *max_diff = -off - 1; return 1; }
+    if (op == MIR_LTE) { *max_diff = -off; return 0; }
+    if (op == MIR_EQ)  { *max_diff = -off; return 0; }
+    (void)strict_req;
+    return -1;
+}
+
+static int EvalSymRel(const SymFactSet *sfs, const MIRInst *const *defs,
+                      const int *vreg_slot, const MIRFact *facts,
+                      int nv, MIROp query_op, int l, int r) {
+    int sl = -1, sr = -1;
+    int64_t ol = 0, or_v = 0;
+    SymDecomposeAffine(defs, vreg_slot, facts, nv, l, &sl, &ol);
+    SymDecomposeAffine(defs, vreg_slot, facts, nv, r, &sr, &or_v);
     if (sl < 0 || sr < 0) return -1;
+    int64_t qd = ol - or_v;
     if (sl == sr) {
-        if (query_op == MIR_EQ || query_op == MIR_LTE || query_op == MIR_GTE) return 1;
-        if (query_op == MIR_NEQ || query_op == MIR_LT || query_op == MIR_GT) return 0;
+        if (query_op == MIR_EQ)  return qd == 0;
+        if (query_op == MIR_NEQ) return qd != 0;
+        if (query_op == MIR_LT)  return qd < 0;
+        if (query_op == MIR_LTE) return qd <= 0;
+        if (query_op == MIR_GT)  return qd > 0;
+        if (query_op == MIR_GTE) return qd >= 0;
     }
     if (!sfs) return -1;
     for (int i = 0; i < sfs->count; i++) {
         MIROp know = MIR_NOP;
+        int64_t kd = 0;
         if (sfs->rels[i].lhs_sym == sl && sfs->rels[i].rhs_sym == sr) {
             know = sfs->rels[i].op;
+            kd = sfs->rels[i].off;
         } else if (sfs->rels[i].lhs_sym == sr && sfs->rels[i].rhs_sym == sl) {
             know = FlipRelOp(sfs->rels[i].op);
+            kd = -sfs->rels[i].off;
         }
-        if (know == MIR_NOP) continue;
-        if (know == MIR_LT) {
-            if (query_op == MIR_LT || query_op == MIR_LTE || query_op == MIR_NEQ) return 1;
-            if (query_op == MIR_GTE || query_op == MIR_GT || query_op == MIR_EQ) return 0;
-        } else if (know == MIR_LTE) {
-            if (query_op == MIR_LTE) return 1;
-            if (query_op == MIR_GT)  return 0;
-        } else if (know == MIR_GT) {
-            if (query_op == MIR_GT || query_op == MIR_GTE || query_op == MIR_NEQ) return 1;
-            if (query_op == MIR_LTE || query_op == MIR_LT || query_op == MIR_EQ) return 0;
-        } else if (know == MIR_GTE) {
-            if (query_op == MIR_GTE) return 1;
-            if (query_op == MIR_LT)  return 0;
-        } else if (know == MIR_EQ) {
-            if (query_op == MIR_EQ || query_op == MIR_LTE || query_op == MIR_GTE) return 1;
-            if (query_op == MIR_NEQ || query_op == MIR_LT || query_op == MIR_GT) return 0;
-        } else if (know == MIR_NEQ) {
-            if (query_op == MIR_NEQ) return 1;
-            if (query_op == MIR_EQ)  return 0;
+        if (know != MIR_NOP) {
+            int res = EvalKnownAffineRel(know, kd, query_op, qd);
+            if (res >= 0) return res;
+        }
+    }
+    /* 1-hop transitive difference-bound closure: sl - mid <= ub1 && mid - sr <= ub2 */
+    for (int i = 0; i < sfs->count; i++) {
+        MIROp op1 = MIR_NOP;
+        int64_t off1 = 0;
+        int mid = -1;
+        if (sfs->rels[i].lhs_sym == sl) {
+            op1 = sfs->rels[i].op; off1 = sfs->rels[i].off; mid = sfs->rels[i].rhs_sym;
+        } else if (sfs->rels[i].rhs_sym == sl) {
+            op1 = FlipRelOp(sfs->rels[i].op); off1 = -sfs->rels[i].off; mid = sfs->rels[i].lhs_sym;
+        }
+        int64_t ub1 = 0;
+        if (mid < 0 || SymUpperBound(op1, off1, 0, &ub1) < 0) continue;
+        for (int j = 0; j < sfs->count; j++) {
+            MIROp op2 = MIR_NOP;
+            int64_t off2 = 0;
+            int ok_hit = 0;
+            if (sfs->rels[j].lhs_sym == mid && sfs->rels[j].rhs_sym == sr) {
+                op2 = sfs->rels[j].op; off2 = sfs->rels[j].off; ok_hit = 1;
+            } else if (sfs->rels[j].rhs_sym == mid && sfs->rels[j].lhs_sym == sr) {
+                op2 = FlipRelOp(sfs->rels[j].op); off2 = -sfs->rels[j].off; ok_hit = 1;
+            }
+            int64_t ub2 = 0;
+            if (!ok_hit || SymUpperBound(op2, off2, 0, &ub2) < 0) continue;
+            /* sl - sr <= ub1 + ub2 => sl + (-(ub1 + ub2)) <= sr */
+            int res = EvalKnownAffineRel(MIR_LTE, -(ub1 + ub2), query_op, qd);
+            if (res >= 0) return res;
         }
     }
     return -1;
@@ -422,7 +552,11 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
         if (vreg_slot[r] >= 0 && vreg_slot[r] < nslots) slot_facts[vreg_slot[r]] = rf;
     }
     if (sfs) {
-        SymAddRel(sfs, SymCanonId(vreg_slot, nv, l), op, SymCanonId(vreg_slot, nv, r));
+        int sl = -1, sr = -1;
+        int64_t ol = 0, or_v = 0;
+        SymDecomposeAffine(defs, vreg_slot, facts, nv, l, &sl, &ol);
+        SymDecomposeAffine(defs, vreg_slot, facts, nv, r, &sr, &or_v);
+        SymAddRel(sfs, sl, op, ol - or_v, sr);
     }
 }
 
@@ -618,7 +752,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                         in->lhs >= 0 && in->lhs < nv &&
                         in->rhs >= 0 && in->rhs < nv) {
                         int tv = EvalCmpFact(in->op, work[in->lhs], work[in->rhs]);
-                        if (tv < 0) tv = EvalSymRel(&work_sym, vreg_slot, nv, in->op, in->lhs, in->rhs);
+                        if (tv < 0) tv = EvalSymRel(&work_sym, defs, vreg_slot, work, nv, in->op, in->lhs, in->rhs);
                         if (tv >= 0) {
                             work[in->dst] = FactConst(tv);
                         } else {
@@ -777,7 +911,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             case MIR_LT: case MIR_LTE: case MIR_GT: case MIR_GTE: case MIR_EQ: case MIR_NEQ:
                 if (in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv && in->rhs >= 0 && in->rhs < nv) {
                     int tv = EvalCmpFact(in->op, work[in->lhs], work[in->rhs]);
-                    if (tv < 0) tv = EvalSymRel(&work_sym, vreg_slot, nv, in->op, in->lhs, in->rhs);
+                    if (tv < 0) tv = EvalSymRel(&work_sym, defs, vreg_slot, work, nv, in->op, in->lhs, in->rhs);
                     if (tv >= 0) {
                         in->op = MIR_CONST_BOOL;
                         in->ival = tv;

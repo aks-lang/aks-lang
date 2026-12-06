@@ -508,59 +508,68 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
   case 'T': {
     if (strcmp(name, "TimerNowNanos") == 0) {
       int64_t nanos = 0;
+      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &nanos)) {
 #ifdef _WIN32
-      static LARGE_INTEGER freq = {0};
-      LARGE_INTEGER cnt;
-      if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
-      }
-      QueryPerformanceCounter(&cnt);
-      if (freq.QuadPart > 0) {
-        int64_t sec = cnt.QuadPart / freq.QuadPart;
-        int64_t rem = cnt.QuadPart % freq.QuadPart;
-        nanos = sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
-      }
+        static LARGE_INTEGER freq = {0};
+        LARGE_INTEGER cnt;
+        if (freq.QuadPart == 0) {
+          QueryPerformanceFrequency(&freq);
+        }
+        QueryPerformanceCounter(&cnt);
+        if (freq.QuadPart > 0) {
+          int64_t sec = cnt.QuadPart / freq.QuadPart;
+          int64_t rem = cnt.QuadPart % freq.QuadPart;
+          nanos = sec * 1000000000LL + (rem * 1000000000LL) / freq.QuadPart;
+        }
 #else
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      nanos = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        nanos = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 #endif
+        if (task) AksTaskRecordInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, "TimerNowNanos", nanos);
+      }
       PUSH(ValInt(nanos));
       *stacktopptr = stacktop;
       return 1;
     } else if (strcmp(name, "TimerNowMicros") == 0) {
       int64_t micros = 0;
+      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &micros)) {
 #ifdef _WIN32
-      LARGE_INTEGER freq, cnt;
-      QueryPerformanceFrequency(&freq);
-      QueryPerformanceCounter(&cnt);
-      if (freq.QuadPart > 0) {
-        micros = (int64_t)(((double)cnt.QuadPart / (double)freq.QuadPart) *
-                           1000000.0);
-      }
+        LARGE_INTEGER freq, cnt;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&cnt);
+        if (freq.QuadPart > 0) {
+          micros = (int64_t)(((double)cnt.QuadPart / (double)freq.QuadPart) *
+                             1000000.0);
+        }
 #else
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      micros = (int64_t)ts.tv_sec * 1000000LL + (ts.tv_nsec / 1000);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        micros = (int64_t)ts.tv_sec * 1000000LL + (ts.tv_nsec / 1000);
 #endif
+        if (task) AksTaskRecordInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, "TimerNowMicros", micros);
+      }
       PUSH(ValInt(micros));
       *stacktopptr = stacktop;
       return 1;
     } else if (strcmp(name, "TimerNowMillis") == 0) {
       int64_t millis = 0;
+      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &millis)) {
 #ifdef _WIN32
-      LARGE_INTEGER freq, cnt;
-      QueryPerformanceFrequency(&freq);
-      QueryPerformanceCounter(&cnt);
-      if (freq.QuadPart > 0) {
-        millis =
-            (int64_t)(((double)cnt.QuadPart / (double)freq.QuadPart) * 1000.0);
-      }
+        LARGE_INTEGER freq, cnt;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&cnt);
+        if (freq.QuadPart > 0) {
+          millis =
+              (int64_t)(((double)cnt.QuadPart / (double)freq.QuadPart) * 1000.0);
+        }
 #else
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      millis = (int64_t)ts.tv_sec * 1000LL + (ts.tv_nsec / 1000000);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        millis = (int64_t)ts.tv_sec * 1000LL + (ts.tv_nsec / 1000000);
 #endif
+        if (task) AksTaskRecordInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, "TimerNowMillis", millis);
+      }
       PUSH(ValInt(millis));
       *stacktopptr = stacktop;
       return 1;
@@ -575,15 +584,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
         return -1;
       }
       double secs = 0.0;
-      if (task && task->active_capsule && task->capsule_mode == 2) {
-        if (!AksCapsuleReplayNextFloat((AksEffectCapsule *)task->active_capsule, &secs)) {
-          secs = (double)clock() / CLOCKS_PER_SEC;
-        }
-      } else {
+      if (!task || !AksTaskReplayFloat(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &secs)) {
         secs = (double)clock() / CLOCKS_PER_SEC;
-        if (task && task->active_capsule && task->capsule_mode == 1) {
-          AksCapsuleRecordFloat((AksEffectCapsule *)task->active_capsule, AKS_EVT_CLOCK, "clock", 0, secs);
-        }
+        if (task) AksTaskRecordFloat(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, "clock", secs);
       }
       PUSH(ValFloat(secs));
       *stacktopptr = stacktop;

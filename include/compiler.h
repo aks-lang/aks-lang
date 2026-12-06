@@ -156,6 +156,7 @@ typedef struct {
     int owns_ast;
     char file_name[256];
     int is_lazy_stub;   /* 1 = fn declared but body not yet compiled */
+    void *autopar_plan;
     int (*fast_handler)(void *vm, void *task, int argc, void *stacktopptr);
     int (*stdlib_handler)(void *vm, void *task, const char *name, int argc, void *stacktopptr);
     struct Node *defers[64];

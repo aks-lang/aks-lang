@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "mir_autopar.h"
 
 static void VMRegisterStruct(VM *vm, const char *name, int fc, char **fnames, char **ftypes);
 
@@ -870,6 +871,7 @@ int VMLoadMem(VM *vm, Compiler *c) {
     destfn->is_simd = srcfn->is_simd;
     destfn->is_adaptive = srcfn->is_adaptive;
     destfn->sec_flags = srcfn->sec_flags;
+    destfn->autopar_plan = AksAutoParClonePlan(srcfn->autopar_plan);
     if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
       for (int p = 0; p < srcfn->localcount; p++) {
         snprintf(destfn->locals[p].name, sizeof(destfn->locals[p].name), "%s", srcfn->locals[p].name);

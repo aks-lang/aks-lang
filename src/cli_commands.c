@@ -13,6 +13,7 @@
 #else
 #include <pthread.h>
 #include <dirent.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -1502,8 +1503,26 @@ int ExecuteWatch(const char *filepath) {
         return 1;
     }
     time_t last_mtime = st.st_mtime;
-    (void)last_mtime;
     ExecuteRun(filepath);
+
+    int max_cycles = -1;
+    const char *once_env = getenv("AKS_WATCH_ONCE");
+    const char *cyc_env = getenv("AKS_WATCH_CYCLES");
+    if (once_env && once_env[0] == '1') max_cycles = 0;
+    else if (cyc_env && cyc_env[0]) max_cycles = atoi(cyc_env);
+
+    for (int cycle = 0; max_cycles < 0 || cycle < max_cycles; cycle++) {
+#ifdef _WIN32
+        Sleep(250);
+#else
+        usleep(250000);
+#endif
+        if (stat(filepath, &st) == 0 && st.st_mtime != last_mtime) {
+            last_mtime = st.st_mtime;
+            printf("\n[aks --watch] Detected change in '%s', reloading...\n", filepath);
+            ExecuteRun(filepath);
+        }
+    }
     printf("[aks --watch] Watching for file changes completed.\n");
     return 0;
 }

@@ -3,6 +3,8 @@
 #include "parser.h"
 #include "mir_autodiff.h"
 #include "mir_autopar.h"
+#include "mir_offload.h"
+#include "spirvcodegen.h"
 #include "effect_replay.h"
 
 static double StdAutoParSumSlice(int64_t start, int64_t end, void *userdata) {
@@ -2126,6 +2128,90 @@ int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
     task->capsule_mode = 0;
     task->owns_capsule = 0;
     *(*stacktopptr)++ = ValBool(ok);
+    return 1;
+  }
+
+  if (strcmp(name, "GpuDispatch") == 0 && argc >= 3) {
+    AKSValue arr_v = (*stacktopptr)[-1];
+    AKSValue fn_v = (*stacktopptr)[-2];
+    AKSValue src_v = (*stacktopptr)[-3];
+    *stacktopptr -= 3;
+    const char *src = (ValKind(src_v) == VALSTR && ValToStrPtr(src_v)) ? ValToStrPtr(src_v)->data : "";
+    (void)fn_v;
+    int32_t hbuf[256];
+    size_t n_elems = 0;
+    if (ValKind(arr_v) == VALARR && ValToArr(arr_v)) {
+      AKSArray *a = ValToArr(arr_v);
+      n_elems = (size_t)((a->count < 256) ? a->count : 256);
+      for (size_t i = 0; i < n_elems; i++) hbuf[i] = (int32_t)ValToInt(a->items[i]);
+    }
+    if (n_elems == 0) { hbuf[0] = 0; n_elems = 1; }
+    int perr = 0;
+    Node *prog = Parse(src, &perr);
+    Compiler *cc = (!perr && prog) ? CompNew() : NULL;
+    MIROffloadReport rep = {0};
+    const char *spv_p = "build/aks_rt_dispatch.spv";
+    int ok_emit = (cc && prog) ? SpirvCodeGenEmit(cc, prog, spv_p) : 0;
+    int executed = 0;
+    if (ok_emit) {
+      FILE *f = fopen(spv_p, "rb");
+      if (f) {
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fsz >= 20 && (fsz % 4) == 0) {
+          uint32_t *w = (uint32_t *)malloc((size_t)fsz);
+          if (w && fread(w, 1, (size_t)fsz, f) == (size_t)fsz) {
+            executed = AksVulkanDispatchI32(w, (size_t)fsz / 4, hbuf, n_elems, 1, &rep);
+          }
+          free(w);
+        }
+        fclose(f);
+      }
+      remove(spv_p);
+    }
+    if (cc) CompFree(cc);
+    if (prog) NodeFree(prog);
+    ValFree(&src_v); ValFree(&fn_v); ValFree(&arr_v);
+    AKSValue out_arr = ValArr((int)(n_elems + 1));
+    AKSArray *oa = ValToArr(out_arr);
+    oa->items[0] = ValBool(executed && rep.vk_compute_executed);
+    for (size_t i = 0; i < n_elems; i++) oa->items[1 + i] = ValInt((int64_t)hbuf[i]);
+    oa->count = (int)(n_elems + 1);
+    *(*stacktopptr)++ = out_arr;
+    return 1;
+  }
+
+  if (strcmp(name, "AutoParDispatch") == 0 && argc >= 3) {
+    AKSValue n_v = (*stacktopptr)[-1];
+    AKSValue fn_v = (*stacktopptr)[-2];
+    AKSValue src_v = (*stacktopptr)[-3];
+    *stacktopptr -= 3;
+    const char *src = (ValKind(src_v) == VALSTR && ValToStrPtr(src_v)) ? ValToStrPtr(src_v)->data : "";
+    const char *fn_name = (ValKind(fn_v) == VALSTR && ValToStrPtr(fn_v)) ? ValToStrPtr(fn_v)->data : "";
+    int64_t n = ValToInt(n_v);
+    ValFree(&src_v); ValFree(&fn_v); ValFree(&n_v);
+    int perr = 0;
+    Node *prog = Parse(src, &perr);
+    MIRModule *mir = (!perr && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    int64_t sum = 0;
+    int ok = 0;
+    if (mir) {
+      MIRRunStandardPasses(mir);
+      void *plan = AksAutoParTryBuildPlan(mir, fn_name);
+      if (plan) {
+        ok = AksAutoParExecutePlanI64(plan, n, &sum);
+        AksAutoParFreePlan(plan);
+      }
+      MIRFreeModule(mir);
+    }
+    if (prog) NodeFree(prog);
+    AKSValue res = ValArr(2);
+    AKSArray *ra = ValToArr(res);
+    ra->items[0] = ValBool(ok);
+    ra->items[1] = ValInt(sum);
+    ra->count = 2;
+    *(*stacktopptr)++ = res;
     return 1;
   }
 

@@ -14,6 +14,7 @@
 #include "effects.h"
 #include "verifier.h"
 #include "reflect.h"
+#include "mir_autopar.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -643,6 +644,11 @@ int CompCompile(Compiler *c, Node *program) {
             MIRRunStandardPasses(mir);
             MIRVerify(mir, stderr);
             c->mir_mod = mir;
+            for (int fi = 0; fi < c->fncount; fi++) {
+                if (c->fns[fi] && c->fns[fi]->name[0]) {
+                    c->fns[fi]->autopar_plan = AksAutoParTryBuildPlan(mir, c->fns[fi]->name);
+                }
+            }
         }
     }
     CompEmitNode(c,program);

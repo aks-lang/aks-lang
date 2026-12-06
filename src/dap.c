@@ -918,21 +918,36 @@ static void HandleDAPRequest(JsonValue *Req) {
         DAPSendResponse(Id, "readMemory", Body);
     }
     else if (strcmp(command, "aks/capsuleRecord") == 0) {
-        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        AksEffectCapsule *cap = (lt && lt->active_capsule) ? (AksEffectCapsule *)lt->active_capsule : GDapCapsule;
+        if (!cap) {
+            GDapCapsule = AksCapsuleCreate(1);
+            cap = GDapCapsule;
+        }
+        if (lt && !lt->active_capsule && cap) {
+            lt->active_capsule = cap;
+            lt->capsule_mode = 1;
+            lt->owns_capsule = 0;
+        }
         const char *op = Arguments ? JSONGetStr(Arguments, "op") : "tick";
         int64_t val = Arguments ? (int64_t)JSONGetInt(Arguments, "val", 0) : 0;
         int line = Arguments ? JSONGetInt(Arguments, "line", 0) : 0;
-        int seq = AksCapsuleRecordInt(GDapCapsule, AKS_EVT_EFFECT_RESUME, op ? op : "tick", line, val);
+        int seq = AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, op ? op : "tick", line, val);
         char Body[256];
-        snprintf(Body, sizeof(Body), "{\"seq\":%d,\"count\":%d}", seq, GDapCapsule ? GDapCapsule->count : 0);
+        snprintf(Body, sizeof(Body), "{\"seq\":%d,\"count\":%d}", seq, cap ? cap->count : 0);
         DAPSendResponse(Id, "aks/capsuleRecord", Body);
     }
     else if (strcmp(command, "aks/timelineFork") == 0) {
-        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        AksEffectCapsule *cap = (lt && lt->active_capsule) ? (AksEffectCapsule *)lt->active_capsule : GDapCapsule;
+        if (!cap) {
+            GDapCapsule = AksCapsuleCreate(1);
+            cap = GDapCapsule;
+        }
         int split_idx = Arguments ? JSONGetInt(Arguments, "splitIndex", 0) : 0;
         int64_t ov = Arguments ? (int64_t)JSONGetInt(Arguments, "overrideVal", 0) : 0;
-        AksEffectCapsule *forked = AksCapsuleForkAt(GDapCapsule, split_idx, GDapCapsule->timeline_id + 1, ov);
-        AksTimelineDiff diff = AksCapsuleCompare(GDapCapsule, forked);
+        AksEffectCapsule *forked = AksCapsuleForkAt(cap, split_idx, (cap ? cap->timeline_id : 1) + 1, ov);
+        AksTimelineDiff diff = AksCapsuleCompare(cap, forked);
         char Body[256];
         snprintf(Body, sizeof(Body),
                  "{\"forked\":%s,\"timelineId\":%d,\"firstDiffIndex\":%d,\"diffCount\":%d}",
@@ -944,15 +959,50 @@ static void HandleDAPRequest(JsonValue *Req) {
         DAPSendResponse(Id, "aks/timelineFork", Body);
     }
     else if (strcmp(command, "aks/exportCapsule") == 0) {
-        if (!GDapCapsule) GDapCapsule = AksCapsuleCreate(1);
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        AksEffectCapsule *cap = (lt && lt->active_capsule) ? (AksEffectCapsule *)lt->active_capsule : GDapCapsule;
+        if (!cap) {
+            GDapCapsule = AksCapsuleCreate(1);
+            cap = GDapCapsule;
+        }
         const char *path = Arguments ? JSONGetStr(Arguments, "path") : "build/session.akscap";
-        int saved = AksCapsuleSave(GDapCapsule, path ? path : "build/session.akscap");
+        int saved = AksCapsuleSave(cap, path ? path : "build/session.akscap");
         char Body[256];
         snprintf(Body, sizeof(Body), "{\"saved\":%s,\"count\":%d}",
-                 saved ? "true" : "false", GDapCapsule ? GDapCapsule->count : 0);
+                 saved ? "true" : "false", cap ? cap->count : 0);
         DAPSendResponse(Id, "aks/exportCapsule", Body);
     }
+    else if (strcmp(command, "aks/capsuleReplay") == 0) {
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        const char *path = Arguments ? JSONGetStr(Arguments, "path") : NULL;
+        AksEffectCapsule *loaded = path ? AksCapsuleLoad(path) : NULL;
+        if (loaded && lt) {
+            if (lt->owns_capsule && lt->active_capsule) {
+                AksCapsuleFree((AksEffectCapsule *)lt->active_capsule);
+            }
+            if (GDapCapsule && lt->active_capsule != GDapCapsule) {
+                AksCapsuleFree(GDapCapsule);
+            }
+            GDapCapsule = loaded;
+            lt->active_capsule = loaded;
+            lt->capsule_mode = 2;
+            lt->owns_capsule = 0;
+        } else if (loaded) {
+            AksCapsuleFree(GDapCapsule);
+            GDapCapsule = loaded;
+        }
+        char Body[256];
+        snprintf(Body, sizeof(Body), "{\"replaying\":%s,\"count\":%d}",
+                 loaded ? "true" : "false", loaded ? loaded->count : 0);
+        DAPSendResponse(Id, "aks/capsuleReplay", Body);
+    }
     else if (strcmp(command, "disconnect") == 0) {
+        VMTask *lt = (GActiveVm && GActiveVm->maintask) ? GActiveVm->maintask : NULL;
+        if (lt && lt->active_capsule == GDapCapsule) {
+            lt->active_capsule = NULL;
+            lt->capsule_mode = 0;
+            lt->owns_capsule = 0;
+        }
         if (GDapCapsule) {
             AksCapsuleFree(GDapCapsule);
             GDapCapsule = NULL;

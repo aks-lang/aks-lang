@@ -64,4 +64,12 @@ int AksCapsuleSave(const AksEffectCapsule *cap, const char *path);
 AksEffectCapsule *AksCapsuleLoad(const char *path);
 AksTimelineDiff AksCapsuleCompare(const AksEffectCapsule *a, const AksEffectCapsule *b);
 
+/* Task-scoped deterministic record/replay helpers (capsule_mode: 1=record, 2=replay) */
+int AksTaskReplayInt(void *active_cap, int cap_mode, AksEffectEvtKind kind, int64_t *out_v);
+void AksTaskRecordInt(void *active_cap, int cap_mode, AksEffectEvtKind kind, const char *op, int64_t v);
+int AksTaskReplayFloat(void *active_cap, int cap_mode, AksEffectEvtKind kind, double *out_v);
+void AksTaskRecordFloat(void *active_cap, int cap_mode, AksEffectEvtKind kind, const char *op, double v);
+int AksTaskReplayStr(void *active_cap, int cap_mode, AksEffectEvtKind kind, const char **out_s);
+void AksTaskRecordStr(void *active_cap, int cap_mode, AksEffectEvtKind kind, const char *op, const char *s);
+
 #endif

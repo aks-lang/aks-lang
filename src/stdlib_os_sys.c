@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "stdlib_os_internal.h"
+#include "effect_replay.h"
 
 int ExecuteStdlibOsSys(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr) {
   AKSValue *stacktop = *stacktopptr;
@@ -1906,17 +1907,25 @@ int ExecuteStdlibOsSys(VM *vm, VMTask *task, const char *name, int argc, AKSValu
     AKSValue res = ValNull();
     if (ValKind(key_val) == VALSTR) {
       const char *key = ValToStrPtr(key_val)->data;
+      const char *rep_s = NULL;
+      if (task && AksTaskReplayStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, &rep_s)) {
+        if (rep_s) res = ValStr(rep_s);
+      } else {
 #ifdef _WIN32
-      char buf[4096];
-      DWORD len = GetEnvironmentVariableA(key, buf, sizeof(buf));
-      if (len > 0 && len < sizeof(buf)) {
-        res = ValStrLen(buf, (int)len);
-      }
+        char buf[4096];
+        DWORD len = GetEnvironmentVariableA(key, buf, sizeof(buf));
+        if (len > 0 && len < sizeof(buf)) {
+          res = ValStrLen(buf, (int)len);
+          if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "EnvGet", buf);
+        } else {
+          if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "EnvGet", NULL);
+        }
 #else
-      const char *val = getenv(key);
-      if (val)
-        res = ValStr(val);
+        const char *val = getenv(key);
+        if (val) res = ValStr(val);
+        if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "EnvGet", val);
 #endif
+      }
     }
     ValFree(&key_val);
     PUSH(res);

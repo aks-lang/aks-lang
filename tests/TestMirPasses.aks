@@ -63,6 +63,8 @@ fn test_live_vm_capsule_replay() {
     if (ok_rec != true) { panic("CapsuleAttachRecord failed"); }
     let r1 = Random();
     let r2 = Random();
+    let t1 = TimerNowNanos();
+    let e1 = EnvGet("PATH");
     let cpath = "build/test_live_vm.akscap";
     let ok_save = CapsuleDetach(cpath);
     if (ok_save != true) { panic("CapsuleDetach save failed"); }
@@ -71,10 +73,30 @@ fn test_live_vm_capsule_replay() {
     if (ok_rep != true) { panic("CapsuleAttachReplay failed"); }
     let rr1 = Random();
     let rr2 = Random();
+    let rt1 = TimerNowNanos();
+    let re1 = EnvGet("PATH");
     let ok_det = CapsuleDetach("");
     if (ok_det != true) { panic("CapsuleDetach replay failed"); }
-    if (rr1 != r1 || rr2 != r2) { panic("Live VM replay mismatch"); }
-    print("  [AKS] Live VM Capsule Replay verified bit-exact Random sequence");
+    if (rr1 != r1 || rr2 != r2 || rt1 != t1 || re1 != e1) { panic("Live VM I/O/Timer replay mismatch"); }
+    print("  [AKS] Live VM Capsule Replay verified bit-exact Random/Timer/EnvGet");
+}
+
+fn test_autopar_and_gpu_dispatch() {
+    let lk_big = loop_kernel(10000);
+    if (lk_big != 100000000) { panic("Automatic parallel loop_kernel(10000) mismatch"); }
+    print("  [AKS] Transparent VM AutoPar loop_kernel(10000)=");
+    print(lk_big);
+
+    let par_code = "fn par_fn(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n";
+    let pd = AutoParDispatch(par_code, "par_fn", 10000);
+    if (pd[0] != true || pd[1] != 49995000) { panic("AutoParDispatch mismatch"); }
+    print("  [AKS] AutoParDispatch sum(10000)=");
+    print(pd[1]);
+
+    let gpu_code = "fn main(buf: [int]): void { buf[0] = buf[0] + 10; return; }\n";
+    let gr = GpuDispatch(gpu_code, "main", [32, 1, 2, 3]);
+    print("  [AKS] GpuDispatch executed=");
+    print(gr[0]);
 }
 
 print("Running MIR Passes & Runtime Integration Suite...");
@@ -87,4 +109,5 @@ test_autopar_builtin();
 test_capsule_fork_builtin();
 test_mir_inverse_loop_builtin();
 test_live_vm_capsule_replay();
+test_autopar_and_gpu_dispatch();
 print("All MIR Passes & Runtime Tests Passed!");

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "effect_replay.h"
 
 int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                      AKSValue **stacktopptr) {
@@ -947,6 +948,10 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     }
     AKSValue UV = POP();
     AKSValue wh_res = ValNull();
+    const char *rep_s = NULL;
+    if (task && AksTaskReplayStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, &rep_s)) {
+      if (rep_s) wh_res = ValStr(rep_s);
+    } else {
 #ifdef _WIN32
     const char *wh_url = (ValKind(UV) == VALSTR) ? ValToStrPtr(UV)->data : "";
     wchar_t wh_wurl[2048];
@@ -990,6 +995,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
             if (wh_body) {
               wh_body[wh_blen] = 0;
               wh_res = ValStrLen(wh_body, (int)wh_blen);
+              if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "WinHttpGetC", wh_body);
               free(wh_body);
             }
           }
@@ -1000,6 +1006,10 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
       WinHttpCloseHandle(wh_sess);
     }
 #endif
+    if (task && ValKind(wh_res) == VALNULL) {
+      AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "WinHttpGetC", NULL);
+    }
+    }
     ValFree(&UV);
     PUSH(wh_res);
     *stacktopptr = stacktop;
