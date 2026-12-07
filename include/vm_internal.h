@@ -35,8 +35,10 @@
 #include "pkg.h"
 #include "vm.h"
 #include "vm_stdlib.h"
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#include <immintrin.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
 #endif
 #include <math.h>
 #include <stdio.h>

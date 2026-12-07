@@ -19,13 +19,8 @@ include(CheckCCompilerFlag)
 
 add_compile_definitions(AKS_RELEASE_BUILD NDEBUG)
 if(NOT MSVC)
+  # Baseline minimum CPU build (x86-64 / ARM64); AVX2 kernels are isolated in src/simd_avx2.c
   add_compile_options(-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-    check_c_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
-    if(COMPILER_SUPPORTS_AVX2)
-      add_compile_options(-mavx2)
-    endif()
-  endif()
 else()
   add_compile_options(/O2 /W3)
 endif()
@@ -111,7 +106,42 @@ set(AKS_COMMON_SRCS
   src/mir_offload.c
   src/effect_replay.c
   src/mir_autopar.c
+  src/mir_telescope.c
+  src/mir_pcc_ct.c
+  src/mir_hybrid_inv.c
+  src/mir_liquid.c
+  src/mir_multiverse.c
+  src/mir_swarm_net.c
+  src/policy_capsule.c
+  src/media_provenance.c
+  src/cap_sandbox.c
+  src/fhe_compute.c
+  src/zk_pq_auth.c
+  src/linear_ledger.c
+  src/crdt_fabric.c
+  src/semantic_bridge.c
+  src/causal_repair.c
+  src/dst_sim.c
+  src/task_teleport.c
+  src/secret_taint.c
+  src/cegis_synth.c
+  src/wcet_verify.c
+  src/stdlib_frontier.c
+  src/stdlib_frontier_ext.c
+  src/simd_dispatch.c
+  src/simd_avx2.c
 )
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(MSVC)
+    set_source_files_properties(src/simd_avx2.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    check_c_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+    if(COMPILER_SUPPORTS_AVX2)
+      set_source_files_properties(src/simd_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-msse4.2")
+    endif()
+  endif()
+endif()
 
 add_library(aks_common OBJECT ${AKS_COMMON_SRCS})
 target_include_directories(aks_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -102,7 +102,8 @@ void ChunkPatchJump(Chunk *ch, int offset);
 /* Borrow checker (src/borrowcheck.c) */
 int  CompIsCopyTypeName(const char *typename);
 void CompCheckBorrows(Compiler *c, Node *n, Node *root);
-void CompResetBorrowState(void);
+void CompResetBorrowState(Compiler *c);
+void CompFreeOwnershipState(Compiler *c);
 
 /* Bytecode optimizer (src/bytecode_opt.c) */
 void CompOptBytecode(Chunk *ch);

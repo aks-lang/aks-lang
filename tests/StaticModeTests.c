@@ -50,7 +50,9 @@ const char *gProgramName = "aks_static_tests";
 #include "secret_taint.h"
 #include "cegis_synth.h"
 #include "wcet_verify.h"
+#include "simd_dispatch.h"
 #include "vm_internal.h"
+#include <stddef.h>
 #include "bench.h"
 #include "parser.h"
 #include "value.h"
@@ -2035,5 +2037,41 @@ static void test_mir_runtime_advanced_passes(void) {
         test("Static @realtime WCET Verifier: accepts bounded zero-alloc kernel & rejects heap alloc / recursion",
              ok_g && wg.zero_alloc && wg.acyclic_calls && wg.bounded_loops &&
              !ok_h && !wh.zero_alloc && !ok_r && !wr.acyclic_calls);
+    }
+
+    /* 28. Allocator max_align_t alignment + Runtime CPUID AVX2 vs Scalar fallback parity */
+    {
+        int align_ok = 1;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(_MSC_VER)
+        size_t req_align = _Alignof(max_align_t) > 16 ? _Alignof(max_align_t) : 16;
+#else
+        size_t req_align = 16u;
+#endif
+        static const size_t szs[6] = {1, 7, 15, 31, 64, 129};
+        for (int i = 0; i < 6; i++) {
+            void *p = AslrmAlloc(szs[i]);
+            if (!p || ((uintptr_t)p % req_align) != 0) align_ok = 0;
+            void *p2 = AslrReAlloc(p, szs[i] + 33);
+            if (!p2 || ((uintptr_t)p2 % req_align) != 0) align_ok = 0;
+            AslrFree(p2);
+        }
+
+        double va4[4] = {1.5, -2.5, 4.0, 9.5}, vb4[4] = {2.0, 4.0, -1.5, 0.5};
+        double r_avx[4] = {0}, r_sca[4] = {0};
+        AksSimdSetForceScalar(0);
+        AksSimdVec4dOp(va4, vb4, r_avx, 2);
+        uint32_t crc_auto = AksSimdCrc32cUpdate(0xFFFFFFFFu, (const uint8_t *)"aks-simd-audit-vec", 18);
+        int64_t fbyte_auto = AksSimdFindByte((const uint8_t *)"0123456789abcdef0123456789abcdefX", 33, 'X');
+
+        AksSimdSetForceScalar(1);
+        AksSimdVec4dOp(va4, vb4, r_sca, 2);
+        uint32_t crc_sca = AksSimdCrc32cUpdate(0xFFFFFFFFu, (const uint8_t *)"aks-simd-audit-vec", 18);
+        int64_t fbyte_sca = AksSimdFindByte((const uint8_t *)"0123456789abcdef0123456789abcdefX", 33, 'X');
+        AksSimdSetForceScalar(0);
+
+        int simd_eq = (memcmp(r_avx, r_sca, sizeof(r_avx)) == 0) &&
+                      (crc_auto == crc_sca) && (fbyte_auto == 32) && (fbyte_sca == 32);
+        test("Allocator Alignment & AVX2 Runtime Dispatch: max_align_t aligned + CPUID AVX2/scalar parity",
+             align_ok && simd_eq);
     }
 }

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 // High-resolution nanosecond Benchmark & Profiler Engine implementation.
+#include "value.h"
 #include "bench.h"
 #include <stdlib.h>
 #include <string.h>

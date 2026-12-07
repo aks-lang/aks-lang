@@ -23,25 +23,7 @@ int ExecuteStdlibDb(VM *vm, VMTask *task, const char *name, int argc,
     const uint8_t *sc_d = (const uint8_t *)ValToStrPtr(SV)->data;
     int sc_len = ValToStrPtr(SV)->len;
     uint32_t sc_crc = 0xFFFFFFFFu;
-    int sc_i = 0;
-#if defined(__SSE4_2__) || defined(_M_X64) || defined(_M_IX86)
-    while (sc_i + 8 <= sc_len) {
-      uint64_t sc_v;
-      memcpy(&sc_v, sc_d + sc_i, 8);
-      sc_crc = (uint32_t)_mm_crc32_u64(sc_crc, sc_v);
-      sc_i += 8;
-    }
-    while (sc_i + 4 <= sc_len) {
-      sc_crc = _mm_crc32_u32(sc_crc, *(const uint32_t *)(sc_d + sc_i));
-      sc_i += 4;
-    }
-    while (sc_i < sc_len) {
-      sc_crc = _mm_crc32_u8(sc_crc, sc_d[sc_i++]);
-    }
-#else
-    (void)sc_i;
-    sc_crc = AksCrc32cSw(sc_crc, sc_d, (size_t)(sc_len > 0 ? sc_len : 0));
-#endif
+    sc_crc = AksSimdCrc32cUpdate(sc_crc, sc_d, (size_t)(sc_len > 0 ? sc_len : 0));
     sc_crc ^= 0xFFFFFFFFu;
     ValFree(&SV);
     PUSH(ValInt((int64_t)sc_crc));

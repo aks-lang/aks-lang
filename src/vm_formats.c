@@ -2994,113 +2994,18 @@ int LocaleCompareFunc(const char *str1, const char *str2, const char *locale) {
 
 void SimdOpArrays(AKSArray *a1, AKSArray *a2, AKSArray *res_arr, int count,
                   int op) {
-  int i = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-  for (; i <= count - 4; i += 4) {
-    double temp1[4];
-    double temp2[4];
-    for (int j = 0; j < 4; j++) {
-      temp1[j] = ValToFloat(a1->items[i + j]);
-      temp2[j] = ValToFloat(a2->items[i + j]);
-    }
-    __m256d v1 = _mm256_loadu_pd(temp1);
-    __m256d v2 = _mm256_loadu_pd(temp2);
-    __m256d v_res;
-    if (op == 0)
-      v_res = _mm256_add_pd(v1, v2);
-    else if (op == 1)
-      v_res = _mm256_sub_pd(v1, v2);
-    else if (op == 2)
-      v_res = _mm256_mul_pd(v1, v2);
-    else
-      v_res = _mm256_div_pd(v1, v2);
-
-    double temp_res[4];
-    _mm256_storeu_pd(temp_res, v_res);
-    for (int j = 0; j < 4; j++) {
-      res_arr->items[i + j] = ValFloat(temp_res[j]);
-    }
-  }
-#endif
-  for (; i < count; i++) {
-    double d1 = ValToFloat(a1->items[i]);
-    double d2 = ValToFloat(a2->items[i]);
-    double r;
-    if (op == 0)
-      r = d1 + d2;
-    else if (op == 1)
-      r = d1 - d2;
-    else if (op == 2)
-      r = d1 * d2;
-    else
-      r = (d2 == 0.0) ? 0.0 : d1 / d2;
-    res_arr->items[i] = ValFloat(r);
-  }
+  AksSimdOpArraysValues(a1->items, a2->items, res_arr->items, count, op);
 }
 
 void SimdFmaArrays(AKSArray *a1, AKSArray *a2, AKSArray *a3, AKSArray *res_arr,
                    int count) {
-  int i = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-  for (; i <= count - 4; i += 4) {
-    double temp1[4];
-    double temp2[4];
-    double temp3[4];
-    for (int j = 0; j < 4; j++) {
-      temp1[j] = ValToFloat(a1->items[i + j]);
-      temp2[j] = ValToFloat(a2->items[i + j]);
-      temp3[j] = ValToFloat(a3->items[i + j]);
-    }
-    __m256d v1 = _mm256_loadu_pd(temp1);
-    __m256d v2 = _mm256_loadu_pd(temp2);
-    __m256d v3 = _mm256_loadu_pd(temp3);
-#if defined(__FMA__) || defined(_M_X64)
-    __m256d v_res = _mm256_fmadd_pd(v1, v2, v3);
-#else
-    __m256d v_res = _mm256_add_pd(_mm256_mul_pd(v1, v2), v3);
-#endif
-
-    double temp_res[4];
-    _mm256_storeu_pd(temp_res, v_res);
-    for (int j = 0; j < 4; j++) {
-      res_arr->items[i + j] = ValFloat(temp_res[j]);
-    }
-  }
-#endif
-  for (; i < count; i++) {
-    double d1 = ValToFloat(a1->items[i]);
-    double d2 = ValToFloat(a2->items[i]);
-    double d3 = ValToFloat(a3->items[i]);
-    res_arr->items[i] = ValFloat(d1 * d2 + d3);
-  }
+  AksSimdFmaArraysValues(a1->items, a2->items, a3->items, res_arr->items, count);
 }
 
 void MatrixMulC(int r1, int c1, double *d1, int r2, int c2, double *d2,
                 double *res) {
   (void)r2;
-  memset(res, 0, r1 * c2 * sizeof(double));
-  for (int i = 0; i < r1; i++) {
-    for (int k = 0; k < c1; k++) {
-      double val1 = d1[i * c1 + k];
-      int j = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-      __m256d v_val1 = _mm256_set1_pd(val1);
-      for (; j <= c2 - 4; j += 4) {
-        __m256d v_d2 = _mm256_loadu_pd(&d2[k * c2 + j]);
-        __m256d v_res = _mm256_loadu_pd(&res[i * c2 + j]);
-#if defined(__FMA__) || defined(_M_X64)
-        v_res = _mm256_fmadd_pd(v_val1, v_d2, v_res);
-#else
-        v_res = _mm256_add_pd(_mm256_mul_pd(v_val1, v_d2), v_res);
-#endif
-        _mm256_storeu_pd(&res[i * c2 + j], v_res);
-      }
-#endif
-      for (; j < c2; j++) {
-        res[i * c2 + j] += val1 * d2[k * c2 + j];
-      }
-    }
-  }
+  AksSimdMatMulDense(r1, c1, d1, c2, d2, res);
 }
 
 int MatrixInverseC(int n, double *a, double *res) {

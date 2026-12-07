@@ -3,6 +3,7 @@
 #define ASTH
 
 #include <stdint.h>
+#include "value.h"
 
 /* Security attribute bitmask for fn declarations */
 #define SEC_INTEL_CET     1

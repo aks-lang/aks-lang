@@ -1202,29 +1202,7 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
             sscanf(&HexData[i * 2], "%02x", &B);
             Buf[i] = (uint8_t)B;
           }
-          size_t Idx = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-          __m256i TargetVec = _mm256_set1_epi8((char)TargetByte);
-          for (; Idx + 32 <= ByteCount; Idx += 32) {
-            __m256i Chunk = _mm256_loadu_si256((const __m256i *)(Buf + Idx));
-            __m256i Cmp = _mm256_cmpeq_epi8(Chunk, TargetVec);
-            int Mask = _mm256_movemask_epi8(Cmp);
-            if (Mask != 0) {
-              unsigned long BitIdx = 0;
-              _BitScanForward(&BitIdx, (unsigned long)Mask);
-              FoundOffset = (int64_t)(Idx + BitIdx);
-              break;
-            }
-          }
-#endif
-          if (FoundOffset == -1) {
-            for (; Idx < ByteCount; Idx++) {
-              if (Buf[Idx] == TargetByte) {
-                FoundOffset = (int64_t)Idx;
-                break;
-              }
-            }
-          }
+          FoundOffset = AksSimdFindByte(Buf, ByteCount, TargetByte);
           free(Buf);
         }
       }
@@ -1305,24 +1283,7 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
             sscanf(&HexData[i * 2], "%02x", &B);
             Buf[i] = (uint8_t)B;
           }
-          size_t Idx = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-          __m256i TargetVec = _mm256_set1_epi8((char)TargetByte);
-          for (; Idx + 32 <= ByteCount; Idx += 32) {
-            __m256i Chunk = _mm256_loadu_si256((const __m256i *)(Buf + Idx));
-            __m256i Cmp = _mm256_cmpeq_epi8(Chunk, TargetVec);
-            int Mask = _mm256_movemask_epi8(Cmp);
-#ifdef _MSC_VER
-            Count += (int64_t)__popcnt((unsigned int)Mask);
-#else
-            Count += (int64_t)__builtin_popcount((unsigned int)Mask);
-#endif
-          }
-#endif
-          for (; Idx < ByteCount; Idx++) {
-            if (Buf[Idx] == TargetByte)
-              Count++;
-          }
+          Count = AksSimdCountByte(Buf, ByteCount, TargetByte);
           free(Buf);
         }
       }
@@ -2313,7 +2274,10 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
   }
   {
     int str_res = ExecuteStdlibStringsJson(vm, task, name, argc, &stacktop);
-    if (str_res != 0) { *stacktopptr = stacktop; return str_res; }
+    if (str_res != 0) {
+      *stacktopptr = stacktop;
+      return str_res;
+    }
   }
 #undef PUSH
 #undef POP

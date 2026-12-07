@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "value.h"
 
 /* Static Type System: Dual-tier architecture.
  * Static mode uses concrete native types (i64, double, i1)
@@ -112,6 +113,24 @@ typedef struct {
     int is_mutable;
     int line;
 } BorrowTracker;
+
+typedef struct {
+    char name[128];
+    int move_line;
+    char target[128];
+} MovedVarEntry;
+
+typedef struct {
+    BorrowTracker *borrows;
+    size_t borrow_count;
+    size_t borrow_capacity;
+
+    MovedVarEntry *moves;
+    size_t move_count;
+    size_t move_capacity;
+
+    int suppress_diagnostics;
+} OwnershipState;
 
 typedef enum {
     MOVE_STATE_VALID = 0,
@@ -368,6 +387,7 @@ typedef struct {
     /* Current function's return SType for static codegen */
     SType *current_ret_stype;
     void  *mir_mod; /* Optional MIRModule* retained for AOT/LLVM/C lowering */
+    OwnershipState ownership;
 
     /* Instance-level compilation flags (for safe multi-threaded reentrancy) */
     int no_bounds_check;

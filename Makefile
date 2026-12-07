@@ -2,15 +2,15 @@ CC ?= gcc
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-ARCH_FLAGS :=
+SIMD_AVX2_FLAGS :=
 ifeq ($(filter x86_64 amd64,$(UNAME_M)),$(UNAME_M))
   AVX2_OK := $(shell $(CC) -mavx2 -x c -E /dev/null >/dev/null 2>&1 && echo 1)
   ifeq ($(AVX2_OK),1)
-    ARCH_FLAGS += -mavx2
+    SIMD_AVX2_FLAGS := -mavx2 -mfma -msse4.2
   endif
 endif
 
-CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $(ARCH_FLAGS) -fPIC
+CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC
 DEPFLAGS = -MMD -MP
 LIBS = -lm -lpthread -ldl
 ifeq ($(UNAME_S),Linux)
@@ -130,7 +130,9 @@ COMMON_SRCS := \
 	src/cegis_synth.c \
 	src/wcet_verify.c \
 	src/stdlib_frontier.c \
-	src/stdlib_frontier_ext.c
+	src/stdlib_frontier_ext.c \
+	src/simd_dispatch.c \
+	src/simd_avx2.c
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -145,6 +147,10 @@ LIBDIR = $(PREFIX)/lib
 .PHONY: all clean test install
 
 all: $(BUILD_DIR)/aks $(BUILD_DIR)/aksls $(BUILD_DIR)/aksfmt $(BUILD_DIR)/akslint $(BUILD_DIR)/libaks.$(SHLIB_EXT) $(TEST_BIN_DIR)/TestProtocols
+
+$(OBJ_DIR)/simd_avx2.o: src/simd_avx2.c
+	@mkdir -p $(OBJ_DIR) $(TEST_BIN_DIR)
+	$(CC) $(CFLAGS) $(SIMD_AVX2_FLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(OBJ_DIR) $(TEST_BIN_DIR)

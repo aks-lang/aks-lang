@@ -121,6 +121,101 @@ int main(void) {
         "fn main() { let x = 42; let r = &x; x = 100; print(str(r)); } main();\n",
         "E0596");
 
+    /* Dynamic >256 borrows (exceeds old fixed 256 limit) */
+    {
+        size_t cap = 32768;
+        char *src = (char *)malloc(cap);
+        size_t pos = 0;
+        pos += (size_t)snprintf(src + pos, cap - pos, "fn big_borrows() { let mut x = 10;\n");
+        for (int i = 0; i < 300; i++) {
+            pos += (size_t)snprintf(src + pos, cap - pos, "let b%d = &x;\n", i);
+        }
+        pos += (size_t)snprintf(src + pos, cap - pos, "let mut_conflict = &mut x;\nprint(str(b0));\n} big_borrows();\n");
+        int pe = 0;
+        Node *ast = Parse(src, &pe);
+        Compiler *c = ast && !pe ? CompNew() : NULL;
+        int ok = c ? CompCompile(c, ast) : 1;
+        int errs = c ? c->error_count : 0;
+        if (ast) NodeFree(ast);
+        if (c) CompFree(c);
+        free(src);
+        if (!ok && errs >= 1) {
+            printf("PASS: [>256 borrows conflict detected without silent drop]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [>256 borrows conflict was silently ignored!]\n");
+            g_fail_count++;
+        }
+    }
+
+    /* Dynamic >128 moves (exceeds old fixed 128 limit) */
+    {
+        size_t cap = 32768;
+        char *src = (char *)malloc(cap);
+        size_t pos = 0;
+        pos += (size_t)snprintf(src + pos, cap - pos, "fn big_moves() {\n");
+        for (int i = 0; i < 160; i++) {
+            pos += (size_t)snprintf(src + pos, cap - pos, "let s%d = \"v\"; let m%d = s%d;\n", i, i, i);
+        }
+        pos += (size_t)snprintf(src + pos, cap - pos, "print(s159);\n} big_moves();\n");
+        int pe = 0;
+        Node *ast = Parse(src, &pe);
+        Compiler *c = ast && !pe ? CompNew() : NULL;
+        int ok = c ? CompCompile(c, ast) : 1;
+        if (ast) NodeFree(ast);
+        if (c) CompFree(c);
+        free(src);
+        if (!ok) {
+            printf("PASS: [>128 moves use-after-move detected without silent drop]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [>128 moves use-after-move was silently ignored!]\n");
+            g_fail_count++;
+        }
+    }
+
+    /* Loop fixed-point emits single non-duplicate error on while/for */
+    {
+        int pe1 = 0, pe2 = 0, pe3 = 0;
+        Node *a1 = Parse("fn wl() { let x = \"item\"; let mut i = 0; while (i < 3) { let y = x; i = i + 1; } } wl();\n", &pe1);
+        Node *a2 = Parse("fn fl() { let x = \"item\"; for (let mut i = 0; i < 3; i = i + 1) { let y = x; } } fl();\n", &pe2);
+        Node *a3 = Parse("fn fl_ok() { let mut x = \"item\"; for (let mut i = 0; i < 3; i = i + 1) { let y = x; x = \"ok\"; } } fl_ok();\n", &pe3);
+        Compiler *c1 = CompNew(), *c2 = CompNew(), *c3 = CompNew();
+        int ok1 = CompCompile(c1, a1), err1 = c1->error_count;
+        int ok2 = CompCompile(c2, a2), err2 = c2->error_count;
+        int ok3 = CompCompile(c3, a3), err3 = c3->error_count;
+        NodeFree(a1); NodeFree(a2); NodeFree(a3);
+        CompFree(c1); CompFree(c2); CompFree(c3);
+        if (!ok1 && err1 == 1 && !ok2 && err2 == 1 && ok3 && err3 == 0) {
+            printf("PASS: [Loop fixed-point analysis catches while/for moves with 0 duplicate errors]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Loop fixed-point failed: ok1=%d err1=%d ok2=%d err2=%d ok3=%d err3=%d]\n",
+                   ok1, err1, ok2, err2, ok3, err3);
+            g_fail_count++;
+        }
+    }
+
+    /* Multi-Compiler state isolation (stale borrows/moves must never leak between sessions) */
+    {
+        int pe1 = 0, pe2 = 0;
+        Node *bad_ast = Parse("fn f() { let mut x = \"a\"; let r = &mut x; let y = x; print(x); print(str(r)); } f();\n", &pe1);
+        Node *ok_ast = Parse("fn f() { let mut x = 10; let r = &mut x; print(str(r)); } f();\n", &pe2);
+        Compiler *c1 = CompNew();
+        int bad_res = CompCompile(c1, bad_ast);
+        Compiler *c2 = CompNew();
+        int ok_res = CompCompile(c2, ok_ast);
+        NodeFree(bad_ast); NodeFree(ok_ast);
+        CompFree(c1); CompFree(c2);
+        if (!bad_res && ok_res) {
+            printf("PASS: [Per-Compiler OwnershipState isolation across interleaved compilations]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [OwnershipState leaked across Compiler instances]\n");
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "value.h"
 #include <stdlib.h>
 #include <string.h>
 #include "prelude.h"

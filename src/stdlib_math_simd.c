@@ -17,88 +17,23 @@ typedef struct {
   double partial;
 } AksPiLeibnizTask;
 
-#if defined(__AVX2__) || defined(_M_X64)
 static DWORD WINAPI AksPiMidpointWorker(LPVOID param) {
   AksPiMidpointTask *t = (AksPiMidpointTask *)param;
-  int64_t start = t->start;
-  int64_t end = t->end;
-  double step = t->step;
-
-  __m256d vfour = _mm256_set1_pd(4.0);
-  __m256d vone = _mm256_set1_pd(1.0);
-  __m256d vacc0 = _mm256_setzero_pd();
-  __m256d vacc1 = _mm256_setzero_pd();
-  __m256d veight_step = _mm256_set1_pd(8.0 * step);
-
-  double base = (double)start;
-  __m256d vx0 = _mm256_set_pd((base + 3.5) * step, (base + 2.5) * step,
-                              (base + 1.5) * step, (base + 0.5) * step);
-  __m256d vx1 = _mm256_set_pd((base + 7.5) * step, (base + 6.5) * step,
-                              (base + 5.5) * step, (base + 4.5) * step);
-
-  int64_t i = start;
-  for (; i + 7 < end; i += 8) {
-    __m256d denom0 = _mm256_fmadd_pd(vx0, vx0, vone);
-    __m256d denom1 = _mm256_fmadd_pd(vx1, vx1, vone);
-    vacc0 = _mm256_add_pd(vacc0, _mm256_div_pd(vfour, denom0));
-    vacc1 = _mm256_add_pd(vacc1, _mm256_div_pd(vfour, denom1));
-    vx0 = _mm256_add_pd(vx0, veight_step);
-    vx1 = _mm256_add_pd(vx1, veight_step);
-  }
-  vacc0 = _mm256_add_pd(vacc0, vacc1);
-  double lanes[4];
-  _mm256_storeu_pd(lanes, vacc0);
-  double s = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-  for (; i < end; i++) {
-    double x = ((double)i + 0.5) * step;
-    s += 4.0 / (1.0 + x * x);
-  }
-  t->partial = s;
+  t->partial = AksSimdPiMidpointSlice(t->start, t->end, t->step);
   return 0;
 }
 
 static DWORD WINAPI AksPiLeibnizWorker(LPVOID param) {
   AksPiLeibnizTask *t = (AksPiLeibnizTask *)param;
-  int64_t start = t->start;
-  int64_t end = t->end;
-
-  __m256d vone = _mm256_set1_pd(1.0);
-  __m256d vpos_acc = _mm256_setzero_pd();
-  __m256d vneg_acc = _mm256_setzero_pd();
-
-  double b = (double)start;
-  __m256d vpos_den = _mm256_set_pd(2.0 * (b + 6.0) + 1.0, 2.0 * (b + 4.0) + 1.0,
-                                  2.0 * (b + 2.0) + 1.0, 2.0 * (b + 0.0) + 1.0);
-  __m256d vneg_den = _mm256_set_pd(2.0 * (b + 7.0) + 1.0, 2.0 * (b + 5.0) + 1.0,
-                                  2.0 * (b + 3.0) + 1.0, 2.0 * (b + 1.0) + 1.0);
-  __m256d vstep_den = _mm256_set1_pd(16.0);
-
-  int64_t i = start;
-  for (; i + 7 < end; i += 8) {
-    vpos_acc = _mm256_add_pd(vpos_acc, _mm256_div_pd(vone, vpos_den));
-    vneg_acc = _mm256_add_pd(vneg_acc, _mm256_div_pd(vone, vneg_den));
-    vpos_den = _mm256_add_pd(vpos_den, vstep_den);
-    vneg_den = _mm256_add_pd(vneg_den, vstep_den);
-  }
-  vpos_acc = _mm256_sub_pd(vpos_acc, vneg_acc);
-  double lanes[4];
-  _mm256_storeu_pd(lanes, vpos_acc);
-  double s = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-  for (; i < end; i++) {
-    double term = 1.0 / (2.0 * (double)i + 1.0);
-    if (i & 1) s -= term;
-    else s += term;
-  }
-  t->partial = s;
+  t->partial = AksSimdPiLeibnizSlice(t->start, t->end);
   return 0;
 }
-#endif
 #endif
 
 static double AksComputeFastPi(int64_t steps, int is_leibniz) {
   if (steps <= 0) return 0.0;
 
-#if defined(_WIN32) && (defined(__AVX2__) || defined(_M_X64))
+#if defined(_WIN32)
   SYSTEM_INFO sysInfo;
   GetSystemInfo(&sysInfo);
   int num_threads = (int)sysInfo.dwNumberOfProcessors;
@@ -184,41 +119,7 @@ typedef struct {
 
 static DWORD WINAPI AksSpectralWorker(LPVOID param) {
   AksSpectralTask *t = (AksSpectralTask *)param;
-  int n = t->n;
-  int start = t->start;
-  int end = t->end;
-  const double *v = t->v;
-  double *out = t->out;
-  int transposed = t->is_transposed;
-
-  for (int i = start; i < end; i++) {
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256d sum0 = _mm256_setzero_pd();
-    int j = 0;
-    for (; j + 3 < n; j += 4) {
-      __m256d a = transposed
-                      ? _mm256_set_pd(AksA_elem(j + 3, i), AksA_elem(j + 2, i),
-                                      AksA_elem(j + 1, i), AksA_elem(j, i))
-                      : _mm256_set_pd(AksA_elem(i, j + 3), AksA_elem(i, j + 2),
-                                      AksA_elem(i, j + 1), AksA_elem(i, j));
-      __m256d u = _mm256_loadu_pd(&v[j]);
-      sum0 = _mm256_fmadd_pd(a, u, sum0);
-    }
-    double lanes[4];
-    _mm256_storeu_pd(lanes, sum0);
-    double s = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    for (; j < n; j++) {
-      s += (transposed ? AksA_elem(j, i) : AksA_elem(i, j)) * v[j];
-    }
-    out[i] = s;
-#else
-    double s = 0.0;
-    for (int j = 0; j < n; j++) {
-      s += (transposed ? AksA_elem(j, i) : AksA_elem(i, j)) * v[j];
-    }
-    out[i] = s;
-#endif
-  }
+  AksSimdSpectralRowSlice(t->n, t->start, t->end, t->v, t->out, t->is_transposed);
   return 0;
 }
 #endif
@@ -394,67 +295,7 @@ typedef struct {
 
 static DWORD WINAPI AksMandelWorker(LPVOID param) {
   AksMandelTask *t = (AksMandelTask *)param;
-  int width = t->width;
-  int height = t->height;
-  int max_iters = t->max_iters;
-  int y_start = t->y_start;
-  int y_end = t->y_end;
-  double dx = 2.5 / (double)width;
-  double dy = 2.5 / (double)height;
-  int64_t total = 0;
-
-  for (int y = y_start; y < y_end; y++) {
-    double ci = -1.25 + (double)y * dy;
-    int x = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-    for (; x + 3 < width; x += 4) {
-      __m256d cr = _mm256_set_pd(-2.0 + (double)(x + 3) * dx,
-                                 -2.0 + (double)(x + 2) * dx,
-                                 -2.0 + (double)(x + 1) * dx,
-                                 -2.0 + (double)x * dx);
-      __m256d vci = _mm256_set1_pd(ci);
-      __m256d zr = _mm256_setzero_pd();
-      __m256d zi = _mm256_setzero_pd();
-      __m256d vfour = _mm256_set1_pd(4.0);
-      __m256d vtwo = _mm256_set1_pd(2.0);
-
-      int iters[4] = {0, 0, 0, 0};
-      int active = 0xF;
-
-      for (int it = 0; it < max_iters && active; it++) {
-        __m256d zr2 = _mm256_mul_pd(zr, zr);
-        __m256d zi2 = _mm256_mul_pd(zi, zi);
-        __m256d mag2 = _mm256_add_pd(zr2, zi2);
-        __m256d mask = _mm256_cmp_pd(mag2, vfour, _CMP_LE_OQ);
-        int m = _mm256_movemask_pd(mask);
-        for (int k = 0; k < 4; k++) {
-          if ((m >> k) & 1) iters[k]++;
-        }
-        active = m;
-        if (!active) break;
-        __m256d new_zi = _mm256_fmadd_pd(_mm256_mul_pd(vtwo, zr), zi, vci);
-        __m256d new_zr = _mm256_add_pd(_mm256_sub_pd(zr2, zi2), cr);
-        zr = new_zr;
-        zi = new_zi;
-      }
-      total += (int64_t)(iters[0] + iters[1] + iters[2] + iters[3]);
-    }
-#endif
-    for (; x < width; x++) {
-      double cr = -2.0 + (double)x * dx;
-      double zr = 0.0, zi = 0.0;
-      int it = 0;
-      for (; it < max_iters; it++) {
-        double zr2 = zr * zr;
-        double zi2 = zi * zi;
-        if (zr2 + zi2 > 4.0) break;
-        zi = 2.0 * zr * zi + ci;
-        zr = zr2 - zi2 + cr;
-      }
-      total += it;
-    }
-  }
-  t->total = total;
+  t->total = AksSimdMandelbrotRowSlice(t->width, t->height, t->y_start, t->y_end, t->max_iters);
   return 0;
 }
 #endif
@@ -666,15 +507,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSSimdVec8f *p1 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v1_val);
     AKSSimdVec8f *p2 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v2_val);
     AKSSimdVec8f *res = (AKSSimdVec8f *)malloc(sizeof(AKSSimdVec8f));
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256 a = _mm256_loadu_ps(p1->v);
-    __m256 b = _mm256_loadu_ps(p2->v);
-    __m256 c = _mm256_add_ps(a, b);
-    _mm256_storeu_ps(res->v, c);
-#else
-    for (int i = 0; i < 8; i++)
-      res->v[i] = p1->v[i] + p2->v[i];
-#endif
+    AksSimdVec8fBinary(p1->v, p2->v, res->v, 0);
     ValFree(&v2_val);
     ValFree(&v1_val);
     PUSH(ValInt((int64_t)(uintptr_t)res));
@@ -694,15 +527,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSSimdVec8f *p1 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v1_val);
     AKSSimdVec8f *p2 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v2_val);
     AKSSimdVec8f *res = (AKSSimdVec8f *)malloc(sizeof(AKSSimdVec8f));
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256 a = _mm256_loadu_ps(p1->v);
-    __m256 b = _mm256_loadu_ps(p2->v);
-    __m256 c = _mm256_mul_ps(a, b);
-    _mm256_storeu_ps(res->v, c);
-#else
-    for (int i = 0; i < 8; i++)
-      res->v[i] = p1->v[i] * p2->v[i];
-#endif
+    AksSimdVec8fBinary(p1->v, p2->v, res->v, 1);
     ValFree(&v2_val);
     ValFree(&v1_val);
     PUSH(ValInt((int64_t)(uintptr_t)res));
@@ -726,20 +551,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSSimdVec8f *p2 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v2_val);
     AKSSimdVec8f *p3 = (AKSSimdVec8f *)(uintptr_t)ValToInt(v3_val);
     AKSSimdVec8f *res = (AKSSimdVec8f *)malloc(sizeof(AKSSimdVec8f));
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256 a = _mm256_loadu_ps(p1->v);
-    __m256 b = _mm256_loadu_ps(p2->v);
-    __m256 c = _mm256_loadu_ps(p3->v);
-#if defined(_M_X64) || defined(__FMA__)
-    __m256 r = _mm256_fmadd_ps(a, b, c);
-#else
-    __m256 r = _mm256_add_ps(_mm256_mul_ps(a, b), c);
-#endif
-    _mm256_storeu_ps(res->v, r);
-#else
-    for (int i = 0; i < 8; i++)
-      res->v[i] = p1->v[i] * p2->v[i] + p3->v[i];
-#endif
+    AksSimdVec8fFmadd(p1->v, p2->v, p3->v, res->v);
     ValFree(&v3_val);
     ValFree(&v2_val);
     ValFree(&v1_val);
@@ -757,19 +569,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
       float v[8];
     } AKSSimdVec8f;
     AKSSimdVec8f *p = (AKSSimdVec8f *)(uintptr_t)ValToInt(v_val);
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256 y = _mm256_loadu_ps(p->v);
-    __m128 lo = _mm256_castps256_ps128(y);
-    __m128 hi = _mm256_extractf128_ps(y, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    float total = _mm_cvtss_f32(s);
-#else
-    float total = 0.0f;
-    for (int i = 0; i < 8; i++)
-      total += p->v[i];
-#endif
+    float total = AksSimdVec8fSum(p->v);
     ValFree(&v_val);
     PUSH(ValFloat((double)total));
     *stacktopptr = stacktop;
@@ -1017,14 +817,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
           inFloats[i] = (float)dv;
         }
         float outFloats[8];
-#if defined(__AVX2__) || defined(_M_X64)
-        __m256 v = _mm256_loadu_ps(inFloats);
-        __m256 r = _mm256_sqrt_ps(v);
-        _mm256_storeu_ps(outFloats, r);
-#else
-        for (int i = 0; i < 8; i++)
-          outFloats[i] = (inFloats[i] >= 0.0f) ? sqrtf(inFloats[i]) : 0.0f;
-#endif
+        AksSimdVec8fUnary(inFloats, outFloats, 0);
         res = ValArr(8);
         AKSArray *res_arr = ValToArr(res);
         for (int i = 0; i < 8; i++) {
@@ -1058,15 +851,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
           inFloats[i] = (float)dv;
         }
         float outFloats[8];
-#if defined(__AVX2__) || defined(_M_X64)
-        __m256 v = _mm256_loadu_ps(inFloats);
-        __m256 r = _mm256_rsqrt_ps(v);
-        _mm256_storeu_ps(outFloats, r);
-#else
-        for (int i = 0; i < 8; i++)
-          outFloats[i] =
-              (inFloats[i] > 0.0f) ? (1.0f / sqrtf(inFloats[i])) : 0.0f;
-#endif
+        AksSimdVec8fUnary(inFloats, outFloats, 1);
         res = ValArr(8);
         AKSArray *res_arr = ValToArr(res);
         for (int i = 0; i < 8; i++) {
@@ -1108,15 +893,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
           bFloats[i] = (float)dvB;
         }
         float outFloats[8];
-#if defined(__AVX2__) || defined(_M_X64)
-        __m256 va = _mm256_loadu_ps(aFloats);
-        __m256 vb = _mm256_loadu_ps(bFloats);
-        __m256 vr = _mm256_min_ps(va, vb);
-        _mm256_storeu_ps(outFloats, vr);
-#else
-        for (int i = 0; i < 8; i++)
-          outFloats[i] = (aFloats[i] < bFloats[i]) ? aFloats[i] : bFloats[i];
-#endif
+        AksSimdVec8fBinary(aFloats, bFloats, outFloats, 2);
         res = ValArr(8);
         AKSArray *res_arr = ValToArr(res);
         for (int i = 0; i < 8; i++) {
@@ -1159,15 +936,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
           bFloats[i] = (float)dvB;
         }
         float outFloats[8];
-#if defined(__AVX2__) || defined(_M_X64)
-        __m256 va = _mm256_loadu_ps(aFloats);
-        __m256 vb = _mm256_loadu_ps(bFloats);
-        __m256 vr = _mm256_max_ps(va, vb);
-        _mm256_storeu_ps(outFloats, vr);
-#else
-        for (int i = 0; i < 8; i++)
-          outFloats[i] = (aFloats[i] > bFloats[i]) ? aFloats[i] : bFloats[i];
-#endif
+        AksSimdVec8fBinary(aFloats, bFloats, outFloats, 3);
         res = ValArr(8);
         AKSArray *res_arr = ValToArr(res);
         for (int i = 0; i < 8; i++) {
@@ -1526,55 +1295,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         DataA[i] = (int32_t)ValToInt(ArrA->items[i]);
       for (int i = 0; i < 8 && i < ArrB->count; i++)
         DataB[i] = (int32_t)ValToInt(ArrB->items[i]);
-#if defined(_WIN32) || defined(__AVX2__)
-      __m256i Va = _mm256_loadu_si256((const __m256i *)DataA);
-      __m256i Vb = _mm256_loadu_si256((const __m256i *)DataB);
-      __m256i Vres = Va;
-      switch (vec8i_op) {
-      case 0:
-        Vres = _mm256_add_epi32(Va, Vb);
-        break;
-      case 1:
-        Vres = _mm256_sub_epi32(Va, Vb);
-        break;
-      case 2:
-        Vres = _mm256_mullo_epi32(Va, Vb);
-        break;
-      case 3:
-        Vres = _mm256_and_si256(Va, Vb);
-        break;
-      case 4:
-        Vres = _mm256_or_si256(Va, Vb);
-        break;
-      case 5:
-        Vres = _mm256_xor_si256(Va, Vb);
-        break;
-      }
-      _mm256_storeu_si256((__m256i *)DataRes, Vres);
-#else
-      for (int i = 0; i < 8; i++) {
-        switch (vec8i_op) {
-        case 0:
-          DataRes[i] = (int32_t)((uint32_t)DataA[i] + (uint32_t)DataB[i]);
-          break;
-        case 1:
-          DataRes[i] = (int32_t)((uint32_t)DataA[i] - (uint32_t)DataB[i]);
-          break;
-        case 2:
-          DataRes[i] = (int32_t)((uint32_t)DataA[i] * (uint32_t)DataB[i]);
-          break;
-        case 3:
-          DataRes[i] = DataA[i] & DataB[i];
-          break;
-        case 4:
-          DataRes[i] = DataA[i] | DataB[i];
-          break;
-        case 5:
-          DataRes[i] = DataA[i] ^ DataB[i];
-          break;
-        }
-      }
-#endif
+      AksSimdVec8iOp(DataA, DataB, DataRes, vec8i_op);
       for (int i = 0; i < 8; i++)
         ResArr->items[ResArr->count++] = ValInt(DataRes[i]);
     }
@@ -1611,43 +1332,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         DataA[i] = ValToFloat(ArrA->items[i]);
       for (int i = 0; i < 4 && i < ArrB->count; i++)
         DataB[i] = ValToFloat(ArrB->items[i]);
-#if defined(__AVX2__) || defined(_M_X64)
-      __m256d Va = _mm256_loadu_pd(DataA);
-      __m256d Vb = _mm256_loadu_pd(DataB);
-      __m256d Vres = Va;
-      switch (vec4d_op) {
-      case 0:
-        Vres = _mm256_add_pd(Va, Vb);
-        break;
-      case 1:
-        Vres = _mm256_sub_pd(Va, Vb);
-        break;
-      case 2:
-        Vres = _mm256_mul_pd(Va, Vb);
-        break;
-      case 3:
-        Vres = _mm256_div_pd(Va, Vb);
-        break;
-      }
-      _mm256_storeu_pd(DataRes, Vres);
-#else
-      for (int i = 0; i < 4; i++) {
-        switch (vec4d_op) {
-        case 0:
-          DataRes[i] = DataA[i] + DataB[i];
-          break;
-        case 1:
-          DataRes[i] = DataA[i] - DataB[i];
-          break;
-        case 2:
-          DataRes[i] = DataA[i] * DataB[i];
-          break;
-        case 3:
-          DataRes[i] = (DataB[i] == 0.0) ? 0.0 : (DataA[i] / DataB[i]);
-          break;
-        }
-      }
-#endif
+      AksSimdVec4dOp(DataA, DataB, DataRes, vec4d_op);
       for (int i = 0; i < 4; i++)
         ResArr->items[ResArr->count++] = ValFloat(DataRes[i]);
     }
@@ -1671,14 +1356,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
       AKSArray *ArrA = ValToArr(AVal);
       for (int i = 0; i < 4 && i < ArrA->count; i++)
         DataA[i] = ValToFloat(ArrA->items[i]);
-#if defined(__AVX2__) || defined(_M_X64)
-      __m256d Va = _mm256_loadu_pd(DataA);
-      __m256d Vres = _mm256_sqrt_pd(Va);
-      _mm256_storeu_pd(DataRes, Vres);
-#else
-      for (int i = 0; i < 4; i++)
-        DataRes[i] = (DataA[i] >= 0.0) ? sqrt(DataA[i]) : 0.0;
-#endif
+      AksSimdVec4dSqrt(DataA, DataRes);
       for (int i = 0; i < 4; i++)
         ResArr->items[ResArr->count++] = ValFloat(DataRes[i]);
     }
@@ -1739,52 +1417,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         DataA[i] = (int16_t)ValToInt(ArrA->items[i]);
       for (int i = 0; i < 16 && i < ArrB->count; i++)
         DataB[i] = (int16_t)ValToInt(ArrB->items[i]);
-#if defined(__AVX2__) || defined(_M_X64)
-      __m256i Va = _mm256_loadu_si256((const __m256i *)DataA);
-      __m256i Vb = _mm256_loadu_si256((const __m256i *)DataB);
-      __m256i Vres = Va;
-      switch (vec16s_op) {
-      case 0:
-        Vres = _mm256_add_epi16(Va, Vb);
-        break;
-      case 1:
-        Vres = _mm256_sub_epi16(Va, Vb);
-        break;
-      case 2:
-        Vres = _mm256_mullo_epi16(Va, Vb);
-        break;
-      case 3:
-        Vres = _mm256_adds_epi16(Va, Vb);
-        break;
-      case 4:
-        Vres = _mm256_subs_epi16(Va, Vb);
-        break;
-      }
-      _mm256_storeu_si256((__m256i *)DataRes, Vres);
-#else
-      for (int i = 0; i < 16; i++) {
-        int32_t s = 0;
-        switch (vec16s_op) {
-        case 0:
-          DataRes[i] = (int16_t)(DataA[i] + DataB[i]);
-          break;
-        case 1:
-          DataRes[i] = (int16_t)(DataA[i] - DataB[i]);
-          break;
-        case 2:
-          DataRes[i] = (int16_t)(DataA[i] * DataB[i]);
-          break;
-        case 3:
-          s = (int32_t)DataA[i] + (int32_t)DataB[i];
-          DataRes[i] = (int16_t)(s > 32767 ? 32767 : (s < -32768 ? -32768 : s));
-          break;
-        case 4:
-          s = (int32_t)DataA[i] - (int32_t)DataB[i];
-          DataRes[i] = (int16_t)(s > 32767 ? 32767 : (s < -32768 ? -32768 : s));
-          break;
-        }
-      }
-#endif
+      AksSimdVec16sOp(DataA, DataB, DataRes, vec16s_op);
       for (int i = 0; i < 16; i++)
         ResArr->items[ResArr->count++] = ValInt(DataRes[i]);
     }
@@ -1823,53 +1456,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         DataA[i] = (uint8_t)ValToInt(ArrA->items[i]);
       for (int i = 0; i < 32 && i < ArrB->count; i++)
         DataB[i] = (uint8_t)ValToInt(ArrB->items[i]);
-#if defined(__AVX2__) || defined(_M_X64)
-      __m256i Va = _mm256_loadu_si256((const __m256i *)DataA);
-      __m256i Vb = _mm256_loadu_si256((const __m256i *)DataB);
-      __m256i Vres = Va;
-      switch (vec32u8_op) {
-      case 0:
-        Vres = _mm256_adds_epu8(Va, Vb);
-        break;
-      case 1:
-        Vres = _mm256_subs_epu8(Va, Vb);
-        break;
-      case 2:
-        Vres = _mm256_avg_epu8(Va, Vb);
-        break;
-      case 3:
-        Vres = _mm256_min_epu8(Va, Vb);
-        break;
-      case 4:
-        Vres = _mm256_max_epu8(Va, Vb);
-        break;
-      }
-      _mm256_storeu_si256((__m256i *)DataRes, Vres);
-#else
-      for (int i = 0; i < 32; i++) {
-        int s = 0;
-        switch (vec32u8_op) {
-        case 0:
-          s = (int)DataA[i] + (int)DataB[i];
-          DataRes[i] = (uint8_t)(s > 255 ? 255 : s);
-          break;
-        case 1:
-          s = (int)DataA[i] - (int)DataB[i];
-          DataRes[i] = (uint8_t)(s < 0 ? 0 : s);
-          break;
-        case 2:
-          DataRes[i] =
-              (uint8_t)(((unsigned)DataA[i] + (unsigned)DataB[i] + 1u) >> 1);
-          break;
-        case 3:
-          DataRes[i] = DataA[i] < DataB[i] ? DataA[i] : DataB[i];
-          break;
-        case 4:
-          DataRes[i] = DataA[i] > DataB[i] ? DataA[i] : DataB[i];
-          break;
-        }
-      }
-#endif
+      AksSimdVec32u8Op(DataA, DataB, DataRes, vec32u8_op);
       for (int i = 0; i < 32; i++)
         ResArr->items[ResArr->count++] = ValInt((int64_t)DataRes[i]);
     }
@@ -1997,47 +1584,9 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         size_t HaystackLen = (size_t)H->len - StartOff;
         const char *Needle = N->data;
         size_t NeedleLen = (size_t)N->len;
-        const char *Match = NULL;
-        (void)HaystackLen;
-        (void)NeedleLen;
-#if defined(__AVX2__)
-        if (HaystackLen >= 32 && NeedleLen <= HaystackLen) {
-          __m256i FirstCharVec = _mm256_set1_epi8(Needle[0]);
-          size_t Limit = HaystackLen - NeedleLen;
-          size_t i = 0;
-          for (; i + 32 <= Limit + 1; i += 32) {
-            __m256i Block = _mm256_loadu_si256((const __m256i *)(Haystack + i));
-            __m256i Cmp = _mm256_cmpeq_epi8(Block, FirstCharVec);
-            unsigned int Mask = (unsigned int)_mm256_movemask_epi8(Cmp);
-            while (Mask != 0) {
-              unsigned long Pos = 0;
-              _BitScanForward(&Pos, Mask);
-              if (i + Pos <= Limit &&
-                  memcmp(Haystack + i + Pos, Needle, NeedleLen) == 0) {
-                Match = Haystack + i + Pos;
-                break;
-              }
-              Mask &= Mask - 1;
-            }
-            if (Match)
-              break;
-          }
-          if (!Match && i <= Limit) {
-            for (size_t j = i; j <= Limit; j++) {
-              if (Haystack[j] == Needle[0] &&
-                  memcmp(Haystack + j, Needle, NeedleLen) == 0) {
-                Match = Haystack + j;
-                break;
-              }
-            }
-          }
-        }
-#endif
-        if (!Match) {
-          Match = (const char *)strstr(Haystack, Needle);
-        }
-        if (Match) {
-          FoundIdx = (int64_t)(StartOff + (size_t)(Match - Haystack));
+        int64_t m_off = AksSimdFindSubstr(Haystack, HaystackLen, Needle, NeedleLen);
+        if (m_off >= 0) {
+          FoundIdx = (int64_t)(StartOff + (size_t)m_off);
         }
       }
     }
@@ -2089,35 +1638,11 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
       for (int i = 0; i < 4 && i < S2->fieldcount; i++)
         b[i] = ValToInt(S2->fieldvals[i]);
     }
-#if defined(__AVX2__)
-    __m256i va = _mm256_loadu_si256((const __m256i *)a);
-    __m256i vb = _mm256_loadu_si256((const __m256i *)b);
-    __m256i vr;
-    if (strcmp(name, "SimdVec4qAdd") == 0)
-      vr = _mm256_add_epi64(va, vb);
-    else if (strcmp(name, "SimdVec4qSub") == 0)
-      vr = _mm256_sub_epi64(va, vb);
-    else if (strcmp(name, "SimdVec4qBitAnd") == 0)
-      vr = _mm256_and_si256(va, vb);
-    else if (strcmp(name, "SimdVec4qBitOr") == 0)
-      vr = _mm256_or_si256(va, vb);
-    else
-      vr = _mm256_xor_si256(va, vb);
-    _mm256_storeu_si256((__m256i *)r, vr);
-#else
-    for (int i = 0; i < 4; i++) {
-      if (strcmp(name, "SimdVec4qAdd") == 0)
-        r[i] = a[i] + b[i];
-      else if (strcmp(name, "SimdVec4qSub") == 0)
-        r[i] = a[i] - b[i];
-      else if (strcmp(name, "SimdVec4qBitAnd") == 0)
-        r[i] = a[i] & b[i];
-      else if (strcmp(name, "SimdVec4qBitOr") == 0)
-        r[i] = a[i] | b[i];
-      else
-        r[i] = a[i] ^ b[i];
-    }
-#endif
+    int v4q_op = strcmp(name, "SimdVec4qAdd") == 0 ? 0
+                 : strcmp(name, "SimdVec4qSub") == 0 ? 1
+                 : strcmp(name, "SimdVec4qBitAnd") == 0 ? 2
+                 : strcmp(name, "SimdVec4qBitOr") == 0 ? 3 : 4;
+    AksSimdVec4qOp(a, b, r, v4q_op);
     ValFree(&V1);
     ValFree(&V2);
     AKSValue Res = ValStruct("SimdVec4q");
@@ -2233,21 +1758,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
       for (int i = 0; i < 8 && i < ArrB->count; i++)
         b[i] = (float)ValToFloat(ArrB->items[i]);
     }
-    float Dot = 0.0f;
-#if defined(__AVX2__)
-    __m256 va = _mm256_loadu_ps(a);
-    __m256 vb = _mm256_loadu_ps(b);
-    __m256 prod = _mm256_mul_ps(va, vb);
-    __m128 lo = _mm256_castps256_ps128(prod);
-    __m128 hi = _mm256_extractf128_ps(prod, 1);
-    __m128 sum128 = _mm_add_ps(lo, hi);
-    sum128 = _mm_hadd_ps(sum128, sum128);
-    sum128 = _mm_hadd_ps(sum128, sum128);
-    Dot = _mm_cvtss_f32(sum128);
-#else
-    for (int i = 0; i < 8; i++)
-      Dot += a[i] * b[i];
-#endif
+    float Dot = AksSimdVec8fDot(a, b);
     ValFree(&AVal);
     ValFree(&BVal);
     PUSH(ValFloat((double)Dot));
@@ -2274,16 +1785,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
       for (int i = 0; i < 8 && i < ArrC->count; i++)
         c[i] = (float)ValToFloat(ArrC->items[i]);
     }
-#if defined(__AVX2__)
-    __m256 va = _mm256_loadu_ps(a);
-    __m256 vb = _mm256_loadu_ps(b);
-    __m256 vc = _mm256_loadu_ps(c);
-    __m256 vr = _mm256_add_ps(_mm256_mul_ps(va, vb), vc);
-    _mm256_storeu_ps(res, vr);
-#else
-    for (int i = 0; i < 8; i++)
-      res[i] = a[i] * b[i] + c[i];
-#endif
+    AksSimdVec8fFmadd(a, b, c, res);
     ValFree(&AVal);
     ValFree(&BVal);
     ValFree(&CVal);
@@ -2350,29 +1852,9 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
         MaxLen = 32;
       if (MaxLen == 0)
         MaxLen = 16;
-#if defined(__AVX2__)
-      __m256i va = _mm256_loadu_si256((const __m256i *)a);
-      __m256i vb = _mm256_loadu_si256((const __m256i *)b);
-      __m256i vr;
-      if (strcmp(name, "SimdVec16u8Adds") == 0)
-        vr = _mm256_adds_epu8(va, vb);
-      else if (strcmp(name, "SimdVec16u8Subs") == 0)
-        vr = _mm256_subs_epu8(va, vb);
-      else
-        vr = _mm256_avg_epu8(va, vb);
-      _mm256_storeu_si256((__m256i *)r, vr);
-#else
-      for (size_t i = 0; i < 32; i++) {
-        if (strcmp(name, "SimdVec16u8Adds") == 0) {
-          uint32_t s = (uint32_t)a[i] + (uint32_t)b[i];
-          r[i] = (s > 255) ? 255 : (uint8_t)s;
-        } else if (strcmp(name, "SimdVec16u8Subs") == 0) {
-          r[i] = (a[i] < b[i]) ? 0 : (a[i] - b[i]);
-        } else {
-          r[i] = (uint8_t)(((uint32_t)a[i] + (uint32_t)b[i] + 1) / 2);
-        }
-      }
-#endif
+      int u8_op = strcmp(name, "SimdVec16u8Adds") == 0 ? 0
+                  : strcmp(name, "SimdVec16u8Subs") == 0 ? 1 : 2;
+      AksSimdVec32u8Op(a, b, r, u8_op);
       for (size_t i = 0; i < MaxLen; i++) {
         OutHex[i * 2] = hexchars[(r[i] >> 4) & 0x0F];
         OutHex[i * 2 + 1] = hexchars[r[i] & 0x0F];
@@ -2526,81 +2008,7 @@ FAST_DOT_PRODUCT:
     AKSArray *arrB = ValToArr(b_val);
     int n = arrA->count < arrB->count ? arrA->count : arrB->count;
 
-    double total = 0.0;
-    int i = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-    /* Direct SIMD streaming when both arrays consist of native IEEE floats */
-    if (n >= 8 && ValIsFloat(arrA->items[0]) && ValIsFloat(arrB->items[0])) {
-      const double *pA = (const double *)arrA->items;
-      const double *pB = (const double *)arrB->items;
-      __m256d acc0 = _mm256_setzero_pd();
-      __m256d acc1 = _mm256_setzero_pd();
-      for (; i + 7 < n; i += 8) {
-        __m256d va0 = _mm256_loadu_pd(&pA[i]);
-        __m256d vb0 = _mm256_loadu_pd(&pB[i]);
-        __m256d va1 = _mm256_loadu_pd(&pA[i + 4]);
-        __m256d vb1 = _mm256_loadu_pd(&pB[i + 4]);
-#if defined(_WIN32) || defined(__FMA__)
-        acc0 = _mm256_fmadd_pd(va0, vb0, acc0);
-        acc1 = _mm256_fmadd_pd(va1, vb1, acc1);
-#else
-        acc0 = _mm256_add_pd(_mm256_mul_pd(va0, vb0), acc0);
-        acc1 = _mm256_add_pd(_mm256_mul_pd(va1, vb1), acc1);
-#endif
-      }
-      acc0 = _mm256_add_pd(acc0, acc1);
-      double lanes[4];
-      _mm256_storeu_pd(lanes, acc0);
-      total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
-      for (; i < n; i++) {
-        total += pA[i] * pB[i];
-      }
-    } else {
-      __m256d acc0 = _mm256_setzero_pd();
-      __m256d acc1 = _mm256_setzero_pd();
-      for (; i + 7 < n; i += 8) {
-        double d0[4], d1[4], e0[4], e1[4];
-        for (int k = 0; k < 4; k++) {
-          AKSValue vA = arrA->items[i + k];
-          d0[k] =
-              (ValKind(vA) == VALFLOAT) ? ValToFloat(vA) : (double)ValToInt(vA);
-          AKSValue vB = arrB->items[i + k];
-          e0[k] =
-              (ValKind(vB) == VALFLOAT) ? ValToFloat(vB) : (double)ValToInt(vB);
-        }
-        for (int k = 0; k < 4; k++) {
-          AKSValue vA = arrA->items[i + 4 + k];
-          d1[k] =
-              (ValKind(vA) == VALFLOAT) ? ValToFloat(vA) : (double)ValToInt(vA);
-          AKSValue vB = arrB->items[i + 4 + k];
-          e1[k] =
-              (ValKind(vB) == VALFLOAT) ? ValToFloat(vB) : (double)ValToInt(vB);
-        }
-#if defined(_WIN32) || defined(__FMA__)
-        acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(d0), _mm256_loadu_pd(e0), acc0);
-        acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(d1), _mm256_loadu_pd(e1), acc1);
-#else
-        acc0 = _mm256_add_pd(
-            _mm256_mul_pd(_mm256_loadu_pd(d0), _mm256_loadu_pd(e0)), acc0);
-        acc1 = _mm256_add_pd(
-            _mm256_mul_pd(_mm256_loadu_pd(d1), _mm256_loadu_pd(e1)), acc1);
-#endif
-      }
-      __m256d sum_acc = _mm256_add_pd(acc0, acc1);
-      double res_lanes[4];
-      _mm256_storeu_pd(res_lanes, sum_acc);
-      total += res_lanes[0] + res_lanes[1] + res_lanes[2] + res_lanes[3];
-    }
-#endif
-    for (; i < n; i++) {
-      AKSValue va = arrA->items[i];
-      AKSValue vb = arrB->items[i];
-      double a =
-          (ValKind(va) == VALFLOAT) ? ValToFloat(va) : (double)ValToInt(va);
-      double b =
-          (ValKind(vb) == VALFLOAT) ? ValToFloat(vb) : (double)ValToInt(vb);
-      total += a * b;
-    }
+    double total = AksSimdDotF64Values(arrA->items, arrB->items, n);
 
     ValFree(&a_val);
     ValFree(&b_val);
@@ -2718,212 +2126,27 @@ FAST_MAT_MUL:
     AKSValue C_val = ValArr(rowsA);
     AKSArray *C = ValToArr(C_val);
     C->count = rowsA;
+    AKSArray *stack_rows[256];
+    AKSArray **c_rows = (rowsA <= 256)
+                            ? stack_rows
+                            : (AKSArray **)malloc((size_t)rowsA * sizeof(AKSArray *));
+    if (!c_rows) {
+      ValFree(&C_val);
+      if (denseA != tl_denseA) free(denseA);
+      if (denseBT != tl_denseBT) free(denseBT);
+      ValFree(&a_val);
+      ValFree(&b_val);
+      return -1;
+    }
     for (int r = 0; r < rowsA; r++) {
       AKSValue row_val = ValArr(colsB);
       AKSArray *row = ValToArr(row_val);
       row->count = colsB;
       C->items[r] = row_val;
+      c_rows[r] = row;
     }
-
-    int i = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-    for (; i + 1 < rowsA; i += 2) {
-      AKSArray *row0 = ValToArr(C->items[i]);
-      AKSArray *row1 = ValToArr(C->items[i + 1]);
-      const double *a_row0 = &denseA[i * colsA];
-      const double *a_row1 = &denseA[(i + 1) * colsA];
-
-      int j = 0;
-      for (; j + 3 < colsB; j += 4) {
-        const double *b_col0 = &denseBT[j * rowsB];
-        const double *b_col1 = &denseBT[(j + 1) * rowsB];
-        const double *b_col2 = &denseBT[(j + 2) * rowsB];
-        const double *b_col3 = &denseBT[(j + 3) * rowsB];
-
-        __m256d acc00 = _mm256_setzero_pd();
-        __m256d acc01 = _mm256_setzero_pd();
-        __m256d acc02 = _mm256_setzero_pd();
-        __m256d acc03 = _mm256_setzero_pd();
-        __m256d acc10 = _mm256_setzero_pd();
-        __m256d acc11 = _mm256_setzero_pd();
-        __m256d acc12 = _mm256_setzero_pd();
-        __m256d acc13 = _mm256_setzero_pd();
-
-        int k = 0;
-        for (; k + 7 < colsA; k += 8) {
-          __m256d va0_0 = _mm256_loadu_pd(&a_row0[k]);
-          __m256d va1_0 = _mm256_loadu_pd(&a_row1[k]);
-          __m256d vb0_0 = _mm256_loadu_pd(&b_col0[k]);
-          __m256d vb1_0 = _mm256_loadu_pd(&b_col1[k]);
-          __m256d vb2_0 = _mm256_loadu_pd(&b_col2[k]);
-          __m256d vb3_0 = _mm256_loadu_pd(&b_col3[k]);
-
-#if defined(_WIN32) || defined(__FMA__)
-          acc00 = _mm256_fmadd_pd(va0_0, vb0_0, acc00);
-          acc10 = _mm256_fmadd_pd(va1_0, vb0_0, acc10);
-          acc01 = _mm256_fmadd_pd(va0_0, vb1_0, acc01);
-          acc11 = _mm256_fmadd_pd(va1_0, vb1_0, acc11);
-          acc02 = _mm256_fmadd_pd(va0_0, vb2_0, acc02);
-          acc12 = _mm256_fmadd_pd(va1_0, vb2_0, acc12);
-          acc03 = _mm256_fmadd_pd(va0_0, vb3_0, acc03);
-          acc13 = _mm256_fmadd_pd(va1_0, vb3_0, acc13);
-
-          __m256d va0_1 = _mm256_loadu_pd(&a_row0[k + 4]);
-          __m256d va1_1 = _mm256_loadu_pd(&a_row1[k + 4]);
-          __m256d vb0_1 = _mm256_loadu_pd(&b_col0[k + 4]);
-          __m256d vb1_1 = _mm256_loadu_pd(&b_col1[k + 4]);
-          __m256d vb2_1 = _mm256_loadu_pd(&b_col2[k + 4]);
-          __m256d vb3_1 = _mm256_loadu_pd(&b_col3[k + 4]);
-
-          acc00 = _mm256_fmadd_pd(va0_1, vb0_1, acc00);
-          acc10 = _mm256_fmadd_pd(va1_1, vb0_1, acc10);
-          acc01 = _mm256_fmadd_pd(va0_1, vb1_1, acc01);
-          acc11 = _mm256_fmadd_pd(va1_1, vb1_1, acc11);
-          acc02 = _mm256_fmadd_pd(va0_1, vb2_1, acc02);
-          acc12 = _mm256_fmadd_pd(va1_1, vb2_1, acc12);
-          acc03 = _mm256_fmadd_pd(va0_1, vb3_1, acc03);
-          acc13 = _mm256_fmadd_pd(va1_1, vb3_1, acc13);
-#else
-          acc00 = _mm256_add_pd(_mm256_mul_pd(va0_0, vb0_0), acc00);
-          acc10 = _mm256_add_pd(_mm256_mul_pd(va1_0, vb0_0), acc10);
-          acc01 = _mm256_add_pd(_mm256_mul_pd(va0_0, vb1_0), acc01);
-          acc11 = _mm256_add_pd(_mm256_mul_pd(va1_0, vb1_0), acc11);
-          acc02 = _mm256_add_pd(_mm256_mul_pd(va0_0, vb2_0), acc02);
-          acc12 = _mm256_add_pd(_mm256_mul_pd(va1_0, vb2_0), acc12);
-          acc03 = _mm256_add_pd(_mm256_mul_pd(va0_0, vb3_0), acc03);
-          acc13 = _mm256_add_pd(_mm256_mul_pd(va1_0, vb3_0), acc13);
-
-          __m256d va0_1 = _mm256_loadu_pd(&a_row0[k + 4]);
-          __m256d va1_1 = _mm256_loadu_pd(&a_row1[k + 4]);
-          __m256d vb0_1 = _mm256_loadu_pd(&b_col0[k + 4]);
-          __m256d vb1_1 = _mm256_loadu_pd(&b_col1[k + 4]);
-          __m256d vb2_1 = _mm256_loadu_pd(&b_col2[k + 4]);
-          __m256d vb3_1 = _mm256_loadu_pd(&b_col3[k + 4]);
-
-          acc00 = _mm256_add_pd(_mm256_mul_pd(va0_1, vb0_1), acc00);
-          acc10 = _mm256_add_pd(_mm256_mul_pd(va1_1, vb0_1), acc10);
-          acc01 = _mm256_add_pd(_mm256_mul_pd(va0_1, vb1_1), acc01);
-          acc11 = _mm256_add_pd(_mm256_mul_pd(va1_1, vb1_1), acc11);
-          acc02 = _mm256_add_pd(_mm256_mul_pd(va0_1, vb2_1), acc02);
-          acc12 = _mm256_add_pd(_mm256_mul_pd(va1_1, vb2_1), acc12);
-          acc03 = _mm256_add_pd(_mm256_mul_pd(va0_1, vb3_1), acc03);
-          acc13 = _mm256_add_pd(_mm256_mul_pd(va1_1, vb3_1), acc13);
-#endif
-        }
-        for (; k + 3 < colsA; k += 4) {
-          __m256d va0 = _mm256_loadu_pd(&a_row0[k]);
-          __m256d va1 = _mm256_loadu_pd(&a_row1[k]);
-          __m256d vb0 = _mm256_loadu_pd(&b_col0[k]);
-          __m256d vb1 = _mm256_loadu_pd(&b_col1[k]);
-          __m256d vb2 = _mm256_loadu_pd(&b_col2[k]);
-          __m256d vb3 = _mm256_loadu_pd(&b_col3[k]);
-#if defined(_WIN32) || defined(__FMA__)
-          acc00 = _mm256_fmadd_pd(va0, vb0, acc00);
-          acc10 = _mm256_fmadd_pd(va1, vb0, acc10);
-          acc01 = _mm256_fmadd_pd(va0, vb1, acc01);
-          acc11 = _mm256_fmadd_pd(va1, vb1, acc11);
-          acc02 = _mm256_fmadd_pd(va0, vb2, acc02);
-          acc12 = _mm256_fmadd_pd(va1, vb2, acc12);
-          acc03 = _mm256_fmadd_pd(va0, vb3, acc03);
-          acc13 = _mm256_fmadd_pd(va1, vb3, acc13);
-#else
-          acc00 = _mm256_add_pd(_mm256_mul_pd(va0, vb0), acc00);
-          acc10 = _mm256_add_pd(_mm256_mul_pd(va1, vb0), acc10);
-          acc01 = _mm256_add_pd(_mm256_mul_pd(va0, vb1), acc01);
-          acc11 = _mm256_add_pd(_mm256_mul_pd(va1, vb1), acc11);
-          acc02 = _mm256_add_pd(_mm256_mul_pd(va0, vb2), acc02);
-          acc12 = _mm256_add_pd(_mm256_mul_pd(va1, vb2), acc12);
-          acc03 = _mm256_add_pd(_mm256_mul_pd(va0, vb3), acc03);
-          acc13 = _mm256_add_pd(_mm256_mul_pd(va1, vb3), acc13);
-#endif
-        }
-
-        __m256d r00_01 = _mm256_hadd_pd(acc00, acc01);
-        __m256d r02_03 = _mm256_hadd_pd(acc02, acc03);
-        __m128d lo00_01 = _mm256_castpd256_pd128(r00_01);
-        __m128d hi00_01 = _mm256_extractf128_pd(r00_01, 1);
-        __m128d s00_01 = _mm_add_pd(lo00_01, hi00_01);
-        __m128d lo02_03 = _mm256_castpd256_pd128(r02_03);
-        __m128d hi02_03 = _mm256_extractf128_pd(r02_03, 1);
-        __m128d s02_03 = _mm_add_pd(lo02_03, hi02_03);
-        __m256d all4_row0 = _mm256_set_m128d(s02_03, s00_01);
-
-        __m256d r10_11 = _mm256_hadd_pd(acc10, acc11);
-        __m256d r12_13 = _mm256_hadd_pd(acc12, acc13);
-        __m128d lo10_11 = _mm256_castpd256_pd128(r10_11);
-        __m128d hi10_11 = _mm256_extractf128_pd(r10_11, 1);
-        __m128d s10_11 = _mm_add_pd(lo10_11, hi10_11);
-        __m128d lo12_13 = _mm256_castpd256_pd128(r12_13);
-        __m128d hi12_13 = _mm256_extractf128_pd(r12_13, 1);
-        __m128d s12_13 = _mm_add_pd(lo12_13, hi12_13);
-        __m256d all4_row1 = _mm256_set_m128d(s12_13, s10_11);
-
-        if (k < colsA) {
-          double lanes0[4], lanes1[4];
-          _mm256_storeu_pd(lanes0, all4_row0);
-          _mm256_storeu_pd(lanes1, all4_row1);
-          for (; k < colsA; k++) {
-            double a0 = a_row0[k];
-            double a1 = a_row1[k];
-            double b0 = b_col0[k];
-            double b1 = b_col1[k];
-            double b2 = b_col2[k];
-            double b3 = b_col3[k];
-            lanes0[0] += a0 * b0;
-            lanes0[1] += a0 * b1;
-            lanes0[2] += a0 * b2;
-            lanes0[3] += a0 * b3;
-            lanes1[0] += a1 * b0;
-            lanes1[1] += a1 * b1;
-            lanes1[2] += a1 * b2;
-            lanes1[3] += a1 * b3;
-          }
-          all4_row0 = _mm256_loadu_pd(lanes0);
-          all4_row1 = _mm256_loadu_pd(lanes1);
-        }
-        _mm256_storeu_pd((double *)&row0->items[j], all4_row0);
-        _mm256_storeu_pd((double *)&row1->items[j], all4_row1);
-      }
-      for (; j + 1 < colsB; j += 2) {
-        const double *b_col0 = &denseBT[j * rowsB];
-        const double *b_col1 = &denseBT[(j + 1) * rowsB];
-        double sum00 = 0.0, sum01 = 0.0, sum10 = 0.0, sum11 = 0.0;
-        for (int k = 0; k < colsA; k++) {
-          double b0 = b_col0[k], b1 = b_col1[k];
-          sum00 += a_row0[k] * b0;
-          sum01 += a_row0[k] * b1;
-          sum10 += a_row1[k] * b0;
-          sum11 += a_row1[k] * b1;
-        }
-        row0->items[j] = ValFloat(sum00);
-        row0->items[j + 1] = ValFloat(sum01);
-        row1->items[j] = ValFloat(sum10);
-        row1->items[j + 1] = ValFloat(sum11);
-      }
-      for (; j < colsB; j++) {
-        const double *b_col = &denseBT[j * rowsB];
-        double sum0 = 0.0, sum1 = 0.0;
-        for (int k = 0; k < colsA; k++) {
-          sum0 += a_row0[k] * b_col[k];
-          sum1 += a_row1[k] * b_col[k];
-        }
-        row0->items[j] = ValFloat(sum0);
-        row1->items[j] = ValFloat(sum1);
-      }
-    }
-#endif
-    for (; i < rowsA; i++) {
-      AKSArray *row = ValToArr(C->items[i]);
-      const double *a_row = &denseA[i * colsA];
-      for (int j = 0; j < colsB; j++) {
-        const double *b_col = &denseBT[j * rowsB];
-        double sum = 0.0;
-        for (int k = 0; k < colsA; k++) {
-          sum += a_row[k] * b_col[k];
-        }
-        row->items[j] = ValFloat(sum);
-      }
-    }
+    AksSimdMatMulBTDense(rowsA, colsA, rowsB, colsB, denseA, denseBT, c_rows);
+    if (c_rows != stack_rows) free(c_rows);
     C->count = rowsA;
 
     if (denseA != tl_denseA)
@@ -3096,72 +2319,24 @@ FAST_PARALLEL_REDUCE:
     else if (strcmp(op, "max") == 0 && count > 0)
       accum = -1e300;
 
-    int i = 0;
-#if defined(__AVX2__) || defined(_M_X64)
     if (strcmp(op, "+") == 0) {
-      if (count >= 8 && ValIsFloat(arr->items[0])) {
-        const double *p = (const double *)arr->items;
-        __m256d acc0 = _mm256_setzero_pd();
-        __m256d acc1 = _mm256_setzero_pd();
-        for (; i + 7 < count; i += 8) {
-          acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(&p[i]));
-          acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(&p[i + 4]));
-        }
-        acc0 = _mm256_add_pd(acc0, acc1);
-        double lanes[4];
-        _mm256_storeu_pd(lanes, acc0);
-        accum += lanes[0] + lanes[1] + lanes[2] + lanes[3];
-        for (; i < count; i++) {
-          accum += p[i];
-        }
-      } else {
-        __m256d acc0 = _mm256_setzero_pd();
-        __m256d acc1 = _mm256_setzero_pd();
-        for (; i + 7 < count; i += 8) {
-          double d0[4], d1[4];
-          for (int k = 0; k < 4; k++) {
-            AKSValue v = arr->items[i + k];
-            d0[k] =
-                (ValKind(v) == VALFLOAT) ? ValToFloat(v) : (double)ValToInt(v);
-          }
-          for (int k = 0; k < 4; k++) {
-            AKSValue v = arr->items[i + 4 + k];
-            d1[k] =
-                (ValKind(v) == VALFLOAT) ? ValToFloat(v) : (double)ValToInt(v);
-          }
-          acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(d0));
-          acc1 = _mm256_add_pd(acc1, _mm256_loadu_pd(d1));
-        }
-        acc0 = _mm256_add_pd(acc0, acc1);
-        for (; i + 3 < count; i += 4) {
-          double d[4];
-          for (int k = 0; k < 4; k++) {
-            AKSValue v = arr->items[i + k];
-            d[k] =
-                (ValKind(v) == VALFLOAT) ? ValToFloat(v) : (double)ValToInt(v);
-          }
-          acc0 = _mm256_add_pd(acc0, _mm256_loadu_pd(d));
-        }
-        double lanes[4];
-        _mm256_storeu_pd(lanes, acc0);
-        accum += lanes[0] + lanes[1] + lanes[2] + lanes[3];
+      accum += AksSimdSumF64Values(arr->items, count);
+    } else {
+      for (int i = 0; i < count; i++) {
+        AKSValue v = arr->items[i];
+        double val =
+            (ValKind(v) == VALFLOAT) ? ValToFloat(v) : (double)ValToInt(v);
+        if (strcmp(op, "*") == 0)
+          accum *= val;
+        else if (strcmp(op, "min") == 0) {
+          if (val < accum)
+            accum = val;
+        } else if (strcmp(op, "max") == 0) {
+          if (val > accum)
+            accum = val;
+        } else
+          accum += val;
       }
-    }
-#endif
-    for (; i < count; i++) {
-      AKSValue v = arr->items[i];
-      double val =
-          (ValKind(v) == VALFLOAT) ? ValToFloat(v) : (double)ValToInt(v);
-      if (strcmp(op, "*") == 0)
-        accum *= val;
-      else if (strcmp(op, "min") == 0) {
-        if (val < accum)
-          accum = val;
-      } else if (strcmp(op, "max") == 0) {
-        if (val > accum)
-          accum = val;
-      } else
-        accum += val;
     }
 
     ValFree(&op_val);

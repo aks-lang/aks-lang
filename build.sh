@@ -13,14 +13,15 @@ if [ -z "${CC:-}" ]; then
     fi
 fi
 
-ARCH_FLAGS=""
+# Compile baseline runtime for minimum x86-64/ARM64 CPU; isolate AVX2/FMA/SSE4.2 to src/simd_avx2.c
+AVX2_SRC_FLAGS=""
 if [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
     if $CC -mavx2 -x c -E /dev/null >/dev/null 2>&1; then
-        ARCH_FLAGS="-mavx2"
+        AVX2_SRC_FLAGS="-mavx2 -mfma -msse4.2"
     fi
 fi
 
-CFLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude $ARCH_FLAGS -fPIC"
+CFLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC"
 LIBS="-lm -lpthread -ldl"
 if [ "$UNAME_S" = "Linux" ]; then
     if $CC -x c -E - -include liburing.h </dev/null >/dev/null 2>&1; then
@@ -140,6 +141,8 @@ COMMON_SRCS=(
     src/wcet_verify.c
     src/stdlib_frontier.c
     src/stdlib_frontier_ext.c
+    src/simd_dispatch.c
+    src/simd_avx2.c
 )
 
 COMMON_OBJS=()
@@ -148,7 +151,11 @@ echo "Compiling shared runtime objects ($CC, $UNAME_S/$UNAME_M, -j$JOBS)..."
 for src in "${COMMON_SRCS[@]}"; do
     base="$(basename "$src" .c)"
     obj="build/obj/${base}.o"
-    $CC $CFLAGS -c "$src" -o "$obj" &
+    extra_flags=""
+    if [ "$base" = "simd_avx2" ]; then
+        extra_flags="$AVX2_SRC_FLAGS"
+    fi
+    $CC $CFLAGS $extra_flags -c "$src" -o "$obj" &
     PIDS+=($!)
     COMMON_OBJS+=("$obj")
     if [ "${#PIDS[@]}" -ge "$JOBS" ]; then

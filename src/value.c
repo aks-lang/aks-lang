@@ -92,34 +92,42 @@ static inline uint64_t xrand(void) {
     return (t_xrand_state = x);
 }
 
+enum { ASLR_ALIGN = 32 };
+
+typedef struct {
+    void    *raw_base;
+    size_t   size;
+    uint64_t magic;
+    uint64_t reserved;
+} AslrHeader;
+
 void *AslrmAlloc(size_t size) {
-    size_t header_size = sizeof(size_t) + sizeof(size_t) + sizeof(uint64_t);
-    if (size > (size_t)-1 - (header_size + 256)) return NULL;
-    size_t shift = ((xrand() & 15) + 1) * 8;
-    char *raw = (char*)(malloc)(size + shift + header_size);
+    size_t rand_blocks = (size_t)((xrand() & 7u) + 1u);
+    size_t shift_area = rand_blocks * (size_t)ASLR_ALIGN;
+    size_t overhead = sizeof(AslrHeader) + shift_area + (size_t)(ASLR_ALIGN - 1u);
+    if (size > (size_t)-1 - overhead) return NULL;
+    char *raw = (char*)(malloc)(size + overhead);
     if (!raw) return NULL;
-    
-    char *hdr = raw + shift;
-    *(size_t*)hdr = shift;
-    *(size_t*)(hdr + sizeof(size_t)) = size;
-    *(uint64_t*)(hdr + sizeof(size_t) + sizeof(size_t)) = ALLOC_MAGIC;
-    
-    return hdr + header_size;
+
+    uintptr_t min_user = (uintptr_t)raw + shift_area + sizeof(AslrHeader);
+    uintptr_t aligned_user = (min_user + ((uintptr_t)ASLR_ALIGN - 1u)) & ~((uintptr_t)ASLR_ALIGN - 1u);
+    void *user_ptr = (void *)aligned_user;
+    AslrHeader *hdr = ((AslrHeader *)user_ptr) - 1;
+    hdr->raw_base = raw;
+    hdr->size = size;
+    hdr->magic = ALLOC_MAGIC;
+    hdr->reserved = 0;
+
+    return user_ptr;
 }
 
 void *AslrReAlloc(void *ptr, size_t size) {
     if (!ptr) return AslrmAlloc(size);
-    
-    size_t header_size = sizeof(size_t) + sizeof(size_t) + sizeof(uint64_t);
-    if (size > (size_t)-1 - (header_size + 256)) return NULL;
-    size_t *shift_ptr = (size_t*)((char*)ptr - header_size);
-    size_t *size_ptr = (size_t*)((char*)ptr - header_size + sizeof(size_t));
-    uint64_t *magic_ptr = (uint64_t*)((char*)ptr - sizeof(uint64_t));
-    
-    size_t shift = *shift_ptr;
-    size_t old_size = *size_ptr;
-    uint64_t magic = *magic_ptr;
-    
+
+    AslrHeader *hdr = ((AslrHeader *)ptr) - 1;
+    size_t old_size = hdr->size;
+    uint64_t magic = hdr->magic;
+
     if (magic == FREED_MAGIC) {
         fprintf(stderr, "CRITICAL ERROR: Reallocating already freed pointer %p!\n", ptr);
         fflush(stderr);
@@ -130,31 +138,27 @@ void *AslrReAlloc(void *ptr, size_t size) {
         fflush(stderr);
         exit(139);
     }
-    
-    char *raw = (char*)ptr - header_size - shift;
-    char *newraw = (char*)(realloc)(raw, size + shift + header_size);
-    if (!newraw) return NULL;
-    
-    char *hdr = newraw + shift;
-    *(size_t*)hdr = shift;
-    *(size_t*)(hdr + sizeof(size_t)) = size;
-    *(uint64_t*)(hdr + sizeof(size_t) + sizeof(size_t)) = ALLOC_MAGIC;
-    
-    return hdr + header_size;
+
+    void *new_ptr = AslrmAlloc(size);
+    if (!new_ptr) return NULL;
+    size_t copy_sz = old_size < size ? old_size : size;
+    if (copy_sz > 0) memcpy(new_ptr, ptr, copy_sz);
+
+    void *old_raw = hdr->raw_base;
+    if (old_size > 0) memset(ptr, 0x55, old_size);
+    hdr->magic = FREED_MAGIC;
+    (free)(old_raw);
+
+    return new_ptr;
 }
 
 void AslrFree(void *ptr) {
     if (!ptr) return;
-    
-    size_t header_size = sizeof(size_t) + sizeof(size_t) + sizeof(uint64_t);
-    size_t *shift_ptr = (size_t*)((char*)ptr - header_size);
-    size_t *size_ptr = (size_t*)((char*)ptr - header_size + sizeof(size_t));
-    uint64_t *magic_ptr = (uint64_t*)((char*)ptr - sizeof(uint64_t));
-    
-    size_t shift = *shift_ptr;
-    size_t size = *size_ptr;
-    uint64_t magic = *magic_ptr;
-    
+
+    AslrHeader *hdr = ((AslrHeader *)ptr) - 1;
+    size_t size = hdr->size;
+    uint64_t magic = hdr->magic;
+
     if (magic == FREED_MAGIC) {
         fprintf(stderr, "CRITICAL ERROR: Double-free or Use-After-Free detected on pointer %p!\n", ptr);
         fflush(stderr);
@@ -165,14 +169,14 @@ void AslrFree(void *ptr) {
         fflush(stderr);
         exit(139);
     }
-    
+
     // Poison memory block with 0x55 (UAF detector)
-    memset(ptr, 0x55, size);
-    
+    if (size > 0) memset(ptr, 0x55, size);
+
     // Mark as freed
-    *magic_ptr = FREED_MAGIC;
-    
-    char *raw = (char*)ptr - header_size - shift;
+    hdr->magic = FREED_MAGIC;
+
+    void *raw = hdr->raw_base;
     
     // Thread-safe quarantine push
     QuarantineLock();

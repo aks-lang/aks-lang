@@ -621,7 +621,7 @@ int CompCompile(Compiler *c, Node *program) {
         }
     }
     if (gBorrowCheckerEnabled || c->is_static_mode) {
-        CompResetBorrowState();
+        CompResetBorrowState(c);
         if (gBorrowCheckerEnabled) CompCheckBorrows(c, program, program);
         if (!c->haderror) {
             MarkStaticSafeNodes(program);

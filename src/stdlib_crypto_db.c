@@ -677,21 +677,7 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
     if (ValKind(DataVal) == VALSTR) {
       const uint8_t *DataBytes = (const uint8_t *)ValToStrPtr(DataVal)->data;
       size_t DataLength = (size_t)ValToStrPtr(DataVal)->len;
-#if defined(__SSE4_2__) || defined(_M_X64) || defined(_M_IX86)
-      while (DataLength >= 8) {
-        RunningCrc =
-            (uint32_t)_mm_crc32_u64(RunningCrc, *(const uint64_t *)DataBytes);
-        DataBytes += 8;
-        DataLength -= 8;
-      }
-      while (DataLength > 0) {
-        RunningCrc = _mm_crc32_u8(RunningCrc, *DataBytes);
-        DataBytes++;
-        DataLength--;
-      }
-#else
-      RunningCrc = AksCrc32cSw(RunningCrc, DataBytes, DataLength);
-#endif
+      RunningCrc = AksSimdCrc32cUpdate(RunningCrc, DataBytes, DataLength);
     }
     ValFree(&DataVal);
     PUSH(ValInt((int64_t)(RunningCrc ^ 0xFFFFFFFF)));
@@ -710,21 +696,7 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
     if (ValKind(DataVal) == VALSTR) {
       const uint8_t *DataBytes = (const uint8_t *)ValToStrPtr(DataVal)->data;
       size_t DataLength = (size_t)ValToStrPtr(DataVal)->len;
-#if defined(__SSE4_2__) || defined(_M_X64) || defined(_M_IX86)
-      while (DataLength >= 8) {
-        RunningCrc =
-            (uint32_t)_mm_crc32_u64(RunningCrc, *(const uint64_t *)DataBytes);
-        DataBytes += 8;
-        DataLength -= 8;
-      }
-      while (DataLength > 0) {
-        RunningCrc = _mm_crc32_u8(RunningCrc, *DataBytes);
-        DataBytes++;
-        DataLength--;
-      }
-#else
-      RunningCrc = AksCrc32cSw(RunningCrc, DataBytes, DataLength);
-#endif
+      RunningCrc = AksSimdCrc32cUpdate(RunningCrc, DataBytes, DataLength);
     }
     ValFree(&CrcVal);
     ValFree(&DataVal);

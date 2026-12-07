@@ -984,6 +984,7 @@ static void CompactLinearSuperblocks(MIRFunc *fn) {
           continue;
         bb->insts = np;
         bb->inst_cap = ncap;
+        term = &bb->insts[bb->inst_count - 1];
       }
       free(term->sval);
       free(term->args);

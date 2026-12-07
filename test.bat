@@ -123,6 +123,7 @@ echo Running tools tests
 call tests\TestTools.bat || exit /b 1
 
 echo Running MIR Optimization and Runtime Verification Tests
+build\tests\BorrowCheckerTests.exe || exit /b 1
 build\tests\StaticModeTests.exe || exit /b 1
 build\aks.exe run tests\TestMirPasses.aks || exit /b 1
 build\aks.exe egraph tests\TestMirPasses.aks || exit /b 1

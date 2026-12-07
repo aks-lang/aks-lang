@@ -991,29 +991,8 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
     for (int i = 0; i < 4 && i < ba3->count; i++)
       bv4[i] = ValToFloat(ba3->items[i]);
     double rv4[4];
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256d va4 = _mm256_loadu_pd(av4), vb4 = _mm256_loadu_pd(bv4), vc4;
-    if (name[10] == 'A')
-      vc4 = _mm256_add_pd(va4, vb4);
-    else if (name[10] == 'M')
-      vc4 = _mm256_mul_pd(va4, vb4);
-    else if (name[10] == 'S')
-      vc4 = _mm256_sub_pd(va4, vb4);
-    else
-      vc4 = _mm256_div_pd(va4, vb4);
-    _mm256_storeu_pd(rv4, vc4);
-#else
-    for (int i = 0; i < 4; i++) {
-      if (name[10] == 'A')
-        rv4[i] = av4[i] + bv4[i];
-      else if (name[10] == 'M')
-        rv4[i] = av4[i] * bv4[i];
-      else if (name[10] == 'S')
-        rv4[i] = av4[i] - bv4[i];
-      else
-        rv4[i] = (bv4[i] == 0.0) ? 0.0 : av4[i] / bv4[i];
-    }
-#endif
+    int v4op = (name[10] == 'A') ? 0 : (name[10] == 'S') ? 1 : (name[10] == 'M') ? 2 : 3;
+    AksSimdVec4dOp(av4, bv4, rv4, v4op);
     AKSValue r4 = ValArr(4);
     AKSArray *ra4 = ValToArr(r4);
     for (int i = 0; i < 4; i++)
@@ -1038,17 +1017,7 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
     for (int i = 0; i < 16 && i < ba4->count; i++)
       bv16[i] = (int16_t)ValToInt(ba4->items[i]);
     int16_t rv16[16];
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256i va16 = _mm256_loadu_si256((const __m256i *)av16);
-    __m256i vb16 = _mm256_loadu_si256((const __m256i *)bv16);
-    __m256i vc16 = (name[11] == 'A') ? _mm256_add_epi16(va16, vb16)
-                                     : _mm256_sub_epi16(va16, vb16);
-    _mm256_storeu_si256((__m256i *)rv16, vc16);
-#else
-    for (int i = 0; i < 16; i++)
-      rv16[i] = (name[11] == 'A') ? (int16_t)(av16[i] + bv16[i])
-                                  : (int16_t)(av16[i] - bv16[i]);
-#endif
+    AksSimdVec16sOp(av16, bv16, rv16, (name[11] == 'A') ? 0 : 1);
     AKSValue r16 = ValArr(16);
     AKSArray *ra16 = ValToArr(r16);
     for (int i = 0; i < 16; i++)
@@ -1091,14 +1060,7 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
     for (int i = 0; i < 8 && i < aa5->count; i++)
       cv8[i] = (int32_t)ValToInt(aa5->items[i]);
     float cvr[8];
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256i cvi = _mm256_loadu_si256((const __m256i *)cv8);
-    __m256 cvf = _mm256_cvtepi32_ps(cvi);
-    _mm256_storeu_ps(cvr, cvf);
-#else
-    for (int i = 0; i < 8; i++)
-      cvr[i] = (float)cv8[i];
-#endif
+    AksSimdCvtI32ToF32_8(cv8, cvr);
     AKSValue cvres = ValArr(8);
     AKSArray *cvra = ValToArr(cvres);
     for (int i = 0; i < 8; i++)
@@ -1117,13 +1079,7 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
     AKSValue FV = POP();
     float bc_f = (float)ValToFloat(FV);
     float bc_r[8];
-#if defined(__AVX2__) || defined(_M_X64)
-    __m256 bc_v = _mm256_set1_ps(bc_f);
-    _mm256_storeu_ps(bc_r, bc_v);
-#else
-    for (int i = 0; i < 8; i++)
-      bc_r[i] = bc_f;
-#endif
+    AksSimdBroadcast8f(bc_f, bc_r);
     AKSValue bc_res = ValArr(8);
     AKSArray *bc_a = ValToArr(bc_res);
     for (int i = 0; i < 8; i++)
@@ -1883,73 +1839,7 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
           ValKind(vb) == VALFLOAT ? ValToFloat(vb) : (double)ValToInt(vb);
     }
 
-    int simd_pos = 0;
-#if defined(__AVX2__) || defined(_M_X64)
-    int avxlimit = (size / 4) * 4;
-    for (int i = 0; i < avxlimit; i += 4) {
-      __m256d va = _mm256_loadu_pd(&adata[i]);
-      __m256d vb = _mm256_loadu_pd(&bdata[i]);
-      __m256d vc;
-      switch (simdop) {
-      case 1:
-        vc = _mm256_mul_pd(va, vb);
-        break;
-      case 2:
-        vc = _mm256_sub_pd(va, vb);
-        break;
-      case 3:
-        vc = _mm256_div_pd(va, vb);
-        break;
-      default:
-        vc = _mm256_add_pd(va, vb);
-        break;
-      }
-      _mm256_storeu_pd(&cdata[i], vc);
-    }
-    simd_pos = avxlimit;
-#endif
-
-#if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
-    int sselimit = ((size - simd_pos) / 2) * 2 + simd_pos;
-    for (int i = simd_pos; i < sselimit; i += 2) {
-      __m128d va = _mm_loadu_pd(&adata[i]);
-      __m128d vb = _mm_loadu_pd(&bdata[i]);
-      __m128d vc;
-      switch (simdop) {
-      case 1:
-        vc = _mm_mul_pd(va, vb);
-        break;
-      case 2:
-        vc = _mm_sub_pd(va, vb);
-        break;
-      case 3:
-        vc = _mm_div_pd(va, vb);
-        break;
-      default:
-        vc = _mm_add_pd(va, vb);
-        break;
-      }
-      _mm_storeu_pd(&cdata[i], vc);
-    }
-    simd_pos = sselimit;
-#endif
-
-    for (int i = simd_pos; i < size; i++) {
-      switch (simdop) {
-      case 1:
-        cdata[i] = adata[i] * bdata[i];
-        break;
-      case 2:
-        cdata[i] = adata[i] - bdata[i];
-        break;
-      case 3:
-        cdata[i] = adata[i] / bdata[i];
-        break;
-      default:
-        cdata[i] = adata[i] + bdata[i];
-        break;
-      }
-    }
+    AksSimdBulkF64Op(adata, bdata, cdata, size, simdop);
 
     for (int i = 0; i < size; i++) {
       ValToArr(resultval)->items[i] = ValFloat(cdata[i]);

@@ -2884,6 +2884,7 @@ void CompFree(Compiler *c) {
     }
 
     StypeFreeAll(c);
+    CompFreeOwnershipState(c);
     if (c->mir_mod) {
         MIRFreeModule((MIRModule *)c->mir_mod);
         c->mir_mod = NULL;
