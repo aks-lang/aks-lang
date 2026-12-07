@@ -32,7 +32,7 @@ Execute code via curl:
 ```bash
 curl -X POST http://localhost:8000/run \
   -H "Content-Type: text/plain" \
-  -d 'println("Hello from play.aks-lang.org!");'
+  -d 'print("Hello from play.aks-lang.org!");'
 ```
 
 ## Production Deployment with Nginx & SSL

@@ -512,4 +512,33 @@ This appendix provides an exhaustive, categorized reference for all built-in fun
 | **Pattern Matching (`match`)** | `match (val) { case 1 => { ... } default => { ... } }` | Native branching over scalar values, strings, and enum discriminants with clean syntax. |
 | **HTML Doc Generator** | `aks doc source.aks output.html` | Generates a dark-mode styled HTML documentation page for functions, structs, enums, and constants. |
 
+---
+
+## A.15 Verification, Synthesis, Cryptography, DST & Distributed Runtime Builtins
+
+| Function | Signature | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `TelescopeRun` | `TelescopeRun(src: str, fn: str, arg: int)` | `array` | Runs closed-form polynomial/XOR loop telescoping on MIR and returns $O(1)$ evaluation stats. |
+| `PccCertify` / `PccVerifyFile` | `PccCertify(src: str, out: str)` | `array` / `bool` | Emits and independently verifies Ed25519-signed `AKSPCC01` Proof-Carrying Code MIR certificates. |
+| `CtVerify` / `CtHarden` | `CtVerify(src: str, mask: int)` | `array` | Audits secret-tainted branches/divisions (`CtVerify`) and lowers branches to masks (`CtHarden`). |
+| `HybridInverseSolve` | `HybridInverseSolve(src: str, fn: str, target: float, ...)` | `array` | Solves degree-1/2 MIR inverse targets analytically in `0` iterations or falls back to CFG adjoint. |
+| `ReverseBlame` | `ReverseBlame(src: str, fn: str, ...)` | `array` | Ranks input parameter and capsule-event sensitivity deltas on MIR CFGs. |
+| `LiquidDispatch` / `WattSchedule` | `LiquidDispatch(...)` / `WattSchedule(...)` | `array` | Adaptive Scalar-to-AutoPar execution handoff and Energy-Delay Product (`Watts * Time^2`) scheduling. |
+| `GpuDispatch` | `GpuDispatch(src: str, fn: str, buf: array)` | `array` | Compiles MIR kernel to SPIR-V and executes via Vulkan compute pipeline. |
+| `PolicyCreate` / `PolicyRead` | `PolicyCreate(data, auth, max_reads)` | `array` | Manages `AKSPOL01` burn-after-$N$-read authenticated data capsules with tamper shredding. |
+| `MediaSign` / `MediaRedact` / `MediaVerify` | `MediaSign(buf, priv)` | `array` | Generates `AKSPRV01` buffer provenance seals and verifies authorized sub-region redactions. |
+| `CapDrop` / `CapMintLease` / `CapEvalIsolated` | `CapEvalIsolated(src, mask, req_proof)` | `array` | Enforces Zero-Trust MIR safety gates, signed capability leases, and least-privilege sub-VMs. |
+| `FheKeygen` / `FheEncrypt` / `FheAdd` / `FheMul` / `FheDecrypt` | `FheMul(fhe, c1, c2)` | `int` / `bool` | Negacyclic Ring-LWE BFV encrypted arithmetic and dot-product operations. |
+| `ZkPqRegister` / `ZkPqChallenge` / `ZkPqCreateProof` / `ZkPqVerifyProof` | `ZkPqVerifyProof(proof)` | `array` | RLWE-256 + origin-bound Fiat-Shamir Ed25519 single-use zero-knowledge authentication. |
+| `AssetConservationVerify` / `LedgerVerifyTxFlow` | `AssetConservationVerify(src)` | `array` | Verifies static linear asset conservation (0 double-spend/leak) and Blake2b double-entry ledgers. |
+| `CrdtNew` / `CrdtCounterAdd` / `CrdtSetAdd` / `CrdtMapPut` / `CrdtMerge` / `CrdtStateHash` | `CrdtMerge(dst, src)` | `int` / `bool` / `str` | Conflict-free replicated data types with order-independent Blake2b roots and `AKSCRT01` sync. |
+| `BridgeTransform` | `BridgeTransform(src_schema, dst_schema, vals)` | `array` | Synthesizes unit-converting schema bridges (`cents->usd`, `ms->s`) with dimension checking. |
+| `CausalDiagnosePatch` | `CausalDiagnosePatch(src, fn, pass, fail, safe)` | `array` | Isolates failing trace diffs and synthesizes PCC-certified MIR hot-patch guards. |
+| `DstSweepChaos` / `DstReplaySeed` / `DstRandFloat` / `DstClockNs` / `DstPacketDeliver` | `DstSweepChaos(src, seed, trials, pct)` | `array` | Deterministic Simulation Testing chaos sweep, virtual clock/PRNG control, and exact seed replay. |
+| `TeleportCheckpoint` / `TeleportRunAndMigrate` | `TeleportRunAndMigrate(host, port, src)` | `array` | Freezes mid-function VM frame/PC/stack into Ed25519 `AKSTEL01` bundle and resumes on TCP worker. |
+| `SecretVerifyProgram` / `SecretBind` / `SecretVerifyEqual` / `SecretHash` / `SecretDestroy` | `SecretVerifyProgram(src)` | `array` / `int` / `bool` | Static AST taint leak verifier and CSPRNG XOR-reblinded encrypted-RAM secret vault. |
+| `SynthCegisFn` | `SynthCegisFn(examples, inv_mask, depth)` | `array` | Bottom-up observational-equivalence CEGIS synthesizer emitting PCC-certified MIR. |
+| `WcetVerifyFn` | `WcetVerifyFn(src, fn, budget_ops)` | `array` | Static `@realtime` WCET verifier checking zero allocation, acyclic call graph, bounded loops, and op budget. |
+
+
 

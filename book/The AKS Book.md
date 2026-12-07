@@ -1,14 +1,10 @@
-﻿# The AKS Programming Language Book
+# The AKS Programming Language Book
 
 **Complete Developer Guide, Language Specification, Systems Manual & Standard Library Reference**
 
 **Author:** Anoop Kumar Sharma
 
 **Release:** Version 2026.1 Enterprise
-
----
-
-
 
 ---
 
@@ -44,18 +40,18 @@ flowchart TD
     AST --> DynamicPath["Dynamic & JIT Engine"]
     AST --> StaticPath["Static Type & AOT Engine"]
     
-    subgraph "Dynamic Execution Tier"
+    subgraph "Dynamic & Distributed Execution Tier"
         DynamicPath --> Compiler["Bytecode Compiler (src/compiler.c)"]
         Compiler --> Bytecode["AKS Bytecode Chunk"]
-        Bytecode --> VM["Stack/Register VM (src/vm.c)"]
-        Bytecode --> JIT["Tiered JIT (x86_64 / QBE / LLVM)"]
+        Bytecode --> VM["Stack/Register VM, DST & Teleportation (src/vm.c, dst_sim.c, task_teleport.c)"]
+        Bytecode --> JIT["Two-Tier SSA & Trace JIT (src/jit_regalloc.c, jitx64_method.c, jitarm64.c)"]
     end
     
-    subgraph "Static Ahead-of-Time Tier"
-        StaticPath --> Typer["HM Type Inference (src/typer.c)"]
-        Typer --> BorrowChecker["Affine Borrow Checker (src/compiler.c)"]
-        BorrowChecker --> AOTCodegen["LLVM IR / WAT Emitter (src/staticcodegen.c)"]
-        AOTCodegen --> NativeBin["Optimized Native Binary / .wasm"]
+    subgraph "Static MIR Verification & AOT Tier"
+        StaticPath --> Typer["HM Inference & Safety Gates (src/typer.c, borrowcheck.c, secret_taint.c, wcet_verify.c)"]
+        Typer --> MIR["aksmir SSA Optimizer (src/aksmir.c, mir_egraph.c, mir_telescope.c, mir_pcc_ct.c)"]
+        MIR --> AOTCodegen["LLVM / C99 / NoStd / WASM / SPIR-V (src/staticcodegen.c, aot_mir.c, spirvcodegen.c)"]
+        AOTCodegen --> NativeBin["Optimized Native Binary / .wasm / .spv"]
     end
 ```
 
@@ -483,7 +479,7 @@ print(dec_val == hex_val && hex_val == bin_val); // true
 
 ### 2.3.2 Floating-Point Numbers (`float`)
 
-Floating-point numbers are 64-bit IEEE 754 double-precision floats (`double` in C), providing 53 bits of precision (~15â€“17 significant decimal digits).
+Floating-point numbers are 64-bit IEEE 754 double-precision floats (`double` in C), providing 53 bits of precision (~15–17 significant decimal digits).
 
 ```aks
 let standard_float = 3.14159;
@@ -498,7 +494,7 @@ print(scientific_notation);
 
 Booleans represent binary truth values (`true` and `false`).
 
-- **Truthiness in Conditionals**: In AKS conditional expressions (`if`, `while`), only `false` and `nil` are considered **falsy**. All other valuesâ€”including the integer `0`, the float `0.0`, empty strings `""`, and empty arrays `[]`â€”evaluate to **truthy**.
+- **Truthiness in Conditionals**: In AKS conditional expressions (`if`, `while`), only `false` and `nil` are considered **falsy**. All other values—including the integer `0`, the float `0.0`, empty strings `""`, and empty arrays `[]`—evaluate to **truthy**.
 
 ```aks
 let is_valid = true;
@@ -1958,7 +1954,7 @@ flowchart TD
    When function $A$ calls function $B$, $A$ depends transitively on $B$'s signature. If $B$'s return type or parameter list changes, $A$'s cache entry is automatically invalidated and re-typed, preventing subtle signature drift.
 
 3. **Performance Impact**:
-   Reduces iterative re-checking overhead from 800ms down to under 20msâ€”delivering a **50â€“80% speedup** on everyday development edit cycles.
+   Reduces iterative re-checking overhead from 800ms down to under 20ms—delivering a **50–80% speedup** on everyday development edit cycles.
 
 ---
 
@@ -3431,7 +3427,36 @@ print("Current 2FA TOTP Code: " + token); // e.g. "482910"
 
 ---
 
-## 13.7 Summary & Next Steps
+## 13.7 Homomorphic Compute (BFV RLWE), PQ Auth & Blinded Secret Vault
+
+Beyond standard primitives, AKS integrates higher-level cryptographic compute, post-quantum authentication, and static information-flow taint isolation directly into the runtime:
+
+### 13.7.1 Ring-LWE BFV Homomorphic Encrypted Compute (`src/fhe_compute.c`)
+Evaluate additions, subtractions, scalar multiplications, ciphertext-ciphertext multiplications (with relinearization), and dot products over encrypted integers:
+
+```aks
+let fhe = FheKeygen();
+let ca = FheEncrypt(fhe, 14);
+let cb = FheEncrypt(fhe, 6);
+let cc = FheEncrypt(fhe, 9);
+let cprod = FheMul(fhe, FheAdd(ca, cb), cc);
+print(FheDecrypt(fhe, cprod)); // 180
+FheFree(fhe);
+```
+
+### 13.7.2 Zero-Knowledge PQ-RLWE Identity Auth (`src/zk_pq_auth.c`)
+Combines RLWE-256 key encapsulation with origin-bound Ed25519 Fiat-Shamir single-use proofs to prevent cross-origin phishing and replay attacks (`ZkPqRegister`, `ZkPqChallenge`, `ZkPqCreateProof`, `ZkPqVerifyProof`).
+
+### 13.7.3 Information-Flow Secret Taint Verifier & Blinded RAM (`src/secret_taint.c`)
+`SecretVerifyProgram(src)` statically rejects AST flows that expose tainted values via `print`, filesystem/network/process sinks, secret-dependent branches/indices, or unsanitized returns. Runtime handles (`SecretBind`, `SecretVerifyEqual`, `SecretHash`, `SecretDestroy`) store secrets XOR-blinded against fresh CSPRNG pads, rotate blinding masks on every constant-time operation, and call `AksCryptoSecureZero` upon cleanup.
+
+### 13.7.4 Proof-Carrying Code (`AKSPCC01`), Constant-Time Hardening & Data Capsules
+- **Ed25519 MIR Certificates & Branchless Hardening (`src/mir_pcc_ct.c`):** `aks pcc-emit` / `aks pcc-verify` sign and verify MIR proof witnesses; `aks ct-verify --harden` eliminates secret-dependent branch leaks.
+- **Policy Data Capsules & Media Provenance (`src/policy_capsule.c`, `src/media_provenance.c`):** Enforce burn-after-$N$-read rules (`AKSPOL01`) and tamper-evident redaction (`AKSPRV01`).
+
+---
+
+## 13.8 Summary & Next Steps
 
 In this chapter, we explored:
 1. Fast non-cryptographic (xxHash3) and cryptographic (SHA-256, SHA-3, BLAKE2b) hashes.
@@ -3440,6 +3465,7 @@ In this chapter, we explored:
 4. AES-256-CBC and XChaCha20-Poly1305 AEAD symmetric encryption.
 5. Asymmetric X25519 key agreements and Ed25519 digital signatures.
 6. RFC 6238 TOTP two-factor authentication tokens.
+7. BFV homomorphic compute, PQ-RLWE zero-knowledge auth, blinded secret taint vaults, `AKSPCC01` PCC certificates, and constant-time hardening.
 
 Proceed to [Chapter 14: SIMD Hardware Acceleration & High-Performance Computing](Chapter%2014%20-%20SIMD%20and%20Hardware%20Acceleration.md) to explore AVX/AVX2 vector primitives, FMA dot products, and BMI2 bit manipulation.
 
@@ -4641,7 +4667,7 @@ flowchart TD
    - The native machine code runs directly on the CPU, and upon return, the VM synchronizes caller frame state (`task->framecount--`), restores instruction pointers (`ip`), and stores the result directly into caller destination slots (`task->stack[task->stacktop - 1]`).
 3. **Zero Linker Overhead & Executable Memory**:
    - Native code is emitted directly into memory pages allocated with `VirtualAlloc(..., PAGE_EXECUTE_READWRITE)` on Windows and `mprotect(..., PROT_READ | PROT_WRITE | PROT_EXEC)` on POSIX.
-   - Yields a **3â€“10x execution speedup** on numeric computing, vector transforms, and recursion.
+   - Yields a **3–10x execution speedup** on numeric computing, vector transforms, and recursion.
 
 ---
 
@@ -4675,7 +4701,7 @@ AKS parallel compilation distributes heavy compiler pipelines across worker thre
    ```
    Alternatively, set `AKSPARALLEL=1` or `AKS_JOBS=N` in the environment to enforce parallel compilation system-wide.
 4. **Scalability**:
-   Delivers a **2â€“4x compilation speedup** on multi-core developer workstations and CI runners.
+   Delivers a **2–4x compilation speedup** on multi-core developer workstations and CI runners.
 
 ---
 
@@ -4685,10 +4711,10 @@ To ensure high maintainability, rapid incremental compiler builds, and optimal C
 
 ```text
 src/
-â”œâ”€â”€ vm.c              (12,786 LOC) Core VM state, stack manipulation, opcode loop
-â”œâ”€â”€ vm_tasks.inc.c    (1,372 LOC)  Fiber scheduler, work-stealing deque, channels, mutexes
-â”œâ”€â”€ vm_stdlib.inc.c   (23,357 LOC) Standard library dispatcher (ExecuteStdlib), SIMD, crypto
-â””â”€â”€ vm_jit.inc.c      (1,335 LOC)  Tracing JIT trace synthesis, hot loops, native x64
+├── vm.c              (12,786 LOC) Core VM state, stack manipulation, opcode loop
+├── vm_tasks.inc.c    (1,372 LOC)  Fiber scheduler, work-stealing deque, channels, mutexes
+├── vm_stdlib.inc.c   (23,357 LOC) Standard library dispatcher (ExecuteStdlib), SIMD, crypto
+└── vm_jit.inc.c      (1,335 LOC)  Tracing JIT trace synthesis, hot loops, native x64
 ```
 
 - **Separation of Concerns**: Task scheduling, standard library execution, and dynamic JIT paths can be optimized and maintained without altering the core opcode dispatch loop.
@@ -4795,22 +4821,50 @@ aks tutorial verify
 
 ---
 
-## 19.15 Summary & Next Steps
+## 19.15 Verification, Optimization & Distributed Runtime CLI (`aksmir`)
+
+The `aks` driver directly exposes the compiler's `aksmir` optimization, synthesis, proof, and distributed worker subsystems:
+
+```cmd
+# Superblock E-Graph algebraic optimizer & closed-form loop telescoping
+aks egraph src/kernel.aks --dump
+aks telescope src/kernel.aks --dump
+
+# Hybrid symbolic + reverse-mode adjoint inverse problem solver
+aks inverse src/model.aks --fn loss_fn --target 25.0 --init 3.0,1.0
+
+# Roofline GPU offload intensity analyzer, SPIR-V emitter & Vulkan compute dispatch
+aks offload src/kernel.aks --fn loop_kernel -o kernel.spv
+aks offload src/kernel.aks --fn loop_kernel --exec --buf 1,2,3,4
+
+# Ed25519 Proof-Carrying Code (AKSPCC01) & constant-time branchless hardening
+aks pcc-emit src/verified.aks -o verified.akspcc
+aks pcc-verify src/verified.aks verified.akspcc
+aks ct-verify src/crypto.aks --harden
+
+# Authenticated TCP compute offload & live task teleportation worker node
+aks worker 7799
+```
+
+---
+
+## 19.16 Summary & Next Steps
 
 In this chapter, we explored:
 1. The Language Server Protocol (`aksls.exe`) JSON-RPC engine and IDE integration.
-2. The Debug Adapter Protocol (`dap.c`) stepping, variable inspection, and breakpoint mechanics.
+2. The Debug Adapter Protocol (`dap.c`) stepping, variable inspection, time-travel replay, and breakpoint mechanics.
 3. Automated code formatting (`aksfmt`) and static analysis (`akslint`).
-4. Package management and `aks.toml` project manifests.
-5. The 4 compilation backends: Bytecode VM, LLVM AOT, WebAssembly WAT, and Tiered JIT.
+4. Package management and `aks.toml` / `aks.json` project manifests.
+5. Compilation targets: Bytecode VM, Two-Tier SSA JIT, LLVM AOT, C99 AOT, WebAssembly WAT/WASI, MLIR, and SPIR-V.
 6. Writing and registering custom native C functions inside the AKS core engine.
-7. The dynamic in-memory tracing JIT compiler engine with call-site tiering and hot-loop execution (`--jit`).
+7. The dynamic in-memory tracing & Cytron SSA method JIT compiler (`--jit`).
 8. The module dependency graph, circular import detection, and parallel compilation scaling (`--parallel`, `-j`).
-9. Virtual machine subsystem modularization architecture.
+9. Virtual machine subsystem modularization architecture (`112` C modules, all $\le 3,500$ LOC).
 10. Parser statement synchronization (`ParseSynchronize`), caret context rendering (`^~~~`), and fuzzy symbol suggestions.
 11. Multi-suite benchmark runner (`aks bench [file | dir] --save --compare`).
-12. Ahead-of-time bare-metal static compilation targets (`compile-exe`, `compile-aot`, `compile-llvm`, `compile-nostd`, `wasm`).
+12. Ahead-of-time static compilation targets (`compile-exe`, `compile-aot`, `compile-llvm`, `compile-nostd`, `wasm`).
 13. Interactive learning engine (`aks help`, `aks examples`, `aks tutorial`).
+14. `aksmir` CLI workflows (`egraph`, `telescope`, `inverse`, `offload`, `pcc-emit`, `pcc-verify`, `ct-verify`, `worker`).
 
 Proceed to [Chapter 20: Practical Cookbook & Real-World Projects](Chapter%2020%20-%20Cookbook%20and%20Real-World%20Projects.md) to explore complete production-grade projects written in AKS.
 
@@ -5032,7 +5086,7 @@ main();
 
 ## 20.5 Conclusion & Next Steps
 
-You have completed the comprehensive guide to the AKS programming language. You now possess the foundational and systems knowledge to build ultra-fast, safe, and maintainable software using AKSâ€”from high-level web services to bare-metal OS kernels, high-performance cryptography, SIMD numeric computing, and distributed networks.
+You have completed the comprehensive guide to the AKS programming language. You now possess the foundational and systems knowledge to build ultra-fast, safe, and maintainable software using AKS—from high-level web services to bare-metal OS kernels, high-performance cryptography, SIMD numeric computing, and distributed networks.
 
 Happy systems programming in AKS!
 
@@ -5538,10 +5592,50 @@ This appendix provides an exhaustive, categorized reference for all built-in fun
 | `array_contains` | `array_contains(arr, val)` | `bool` | Checks if value exists in array. |
 | `abs` | `abs(x: num)` | `num` | Absolute value of integer or float. |
 | `min` | `min(a: num, b: num)` | `num` | Minimum of two numbers. |
-| `max` | `max(a: num, b: num)` | `num` | Maximum of two numbers. |
 | `clamp` | `clamp(val, low, high)` | `num` | Clamps numeric value to inclusive $[low, high]$ bounds. |
 
 ---
+
+## A.14 Modern Language Ergonomics & Tooling
+
+| Feature / Syntax | Example | Description |
+| :--- | :--- | :--- |
+| **Top-Level `const`** | `const MAX_RETRIES = 5;` | Module-level immutable constant, accessible across all functions, inlined at compile time with zero runtime overhead. |
+| **Namespace Operator (`::`)** | `Math::Clamp(val, 0, 10)` | Resolves static functions and namespaced methods across types and modules (`Type::Method(...)`). |
+| **Error Propagation (`?`)** | `let val = result?;` | Postfix unwrapping operator for `Result` and `Option`; unwraps `Ok`/`Some` or early-returns `Err`/`None`. |
+| **Pattern Matching (`match`)** | `match (val) { case 1 => { ... } default => { ... } }` | Native branching over scalar values, strings, and enum discriminants with clean syntax. |
+| **HTML Doc Generator** | `aks doc source.aks output.html` | Generates a dark-mode styled HTML documentation page for functions, structs, enums, and constants. |
+
+---
+
+## A.15 Verification, Synthesis, Cryptography, DST & Distributed Runtime Builtins
+
+| Function | Signature | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `TelescopeRun` | `TelescopeRun(src: str, fn: str, arg: int)` | `array` | Runs closed-form polynomial/XOR loop telescoping on MIR and returns $O(1)$ evaluation stats. |
+| `PccCertify` / `PccVerifyFile` | `PccCertify(src: str, out: str)` | `array` / `bool` | Emits and independently verifies Ed25519-signed `AKSPCC01` Proof-Carrying Code MIR certificates. |
+| `CtVerify` / `CtHarden` | `CtVerify(src: str, mask: int)` | `array` | Audits secret-tainted branches/divisions (`CtVerify`) and lowers branches to masks (`CtHarden`). |
+| `HybridInverseSolve` | `HybridInverseSolve(src: str, fn: str, target: float, ...)` | `array` | Solves degree-1/2 MIR inverse targets analytically in `0` iterations or falls back to CFG adjoint. |
+| `ReverseBlame` | `ReverseBlame(src: str, fn: str, ...)` | `array` | Ranks input parameter and capsule-event sensitivity deltas on MIR CFGs. |
+| `LiquidDispatch` / `WattSchedule` | `LiquidDispatch(...)` / `WattSchedule(...)` | `array` | Adaptive Scalar-to-AutoPar execution handoff and Energy-Delay Product (`Watts * Time^2`) scheduling. |
+| `GpuDispatch` | `GpuDispatch(src: str, fn: str, buf: array)` | `array` | Compiles MIR kernel to SPIR-V and executes via Vulkan compute pipeline. |
+| `PolicyCreate` / `PolicyRead` | `PolicyCreate(data, auth, max_reads)` | `array` | Manages `AKSPOL01` burn-after-$N$-read authenticated data capsules with tamper shredding. |
+| `MediaSign` / `MediaRedact` / `MediaVerify` | `MediaSign(buf, priv)` | `array` | Generates `AKSPRV01` buffer provenance seals and verifies authorized sub-region redactions. |
+| `CapDrop` / `CapMintLease` / `CapEvalIsolated` | `CapEvalIsolated(src, mask, req_proof)` | `array` | Enforces Zero-Trust MIR safety gates, signed capability leases, and least-privilege sub-VMs. |
+| `FheKeygen` / `FheEncrypt` / `FheAdd` / `FheMul` / `FheDecrypt` | `FheMul(fhe, c1, c2)` | `int` / `bool` | Negacyclic Ring-LWE BFV encrypted arithmetic and dot-product operations. |
+| `ZkPqRegister` / `ZkPqChallenge` / `ZkPqCreateProof` / `ZkPqVerifyProof` | `ZkPqVerifyProof(proof)` | `array` | RLWE-256 + origin-bound Fiat-Shamir Ed25519 single-use zero-knowledge authentication. |
+| `AssetConservationVerify` / `LedgerVerifyTxFlow` | `AssetConservationVerify(src)` | `array` | Verifies static linear asset conservation (0 double-spend/leak) and Blake2b double-entry ledgers. |
+| `CrdtNew` / `CrdtCounterAdd` / `CrdtSetAdd` / `CrdtMapPut` / `CrdtMerge` / `CrdtStateHash` | `CrdtMerge(dst, src)` | `int` / `bool` / `str` | Conflict-free replicated data types with order-independent Blake2b roots and `AKSCRT01` sync. |
+| `BridgeTransform` | `BridgeTransform(src_schema, dst_schema, vals)` | `array` | Synthesizes unit-converting schema bridges (`cents->usd`, `ms->s`) with dimension checking. |
+| `CausalDiagnosePatch` | `CausalDiagnosePatch(src, fn, pass, fail, safe)` | `array` | Isolates failing trace diffs and synthesizes PCC-certified MIR hot-patch guards. |
+| `DstSweepChaos` / `DstReplaySeed` / `DstRandFloat` / `DstClockNs` / `DstPacketDeliver` | `DstSweepChaos(src, seed, trials, pct)` | `array` | Deterministic Simulation Testing chaos sweep, virtual clock/PRNG control, and exact seed replay. |
+| `TeleportCheckpoint` / `TeleportRunAndMigrate` | `TeleportRunAndMigrate(host, port, src)` | `array` | Freezes mid-function VM frame/PC/stack into Ed25519 `AKSTEL01` bundle and resumes on TCP worker. |
+| `SecretVerifyProgram` / `SecretBind` / `SecretVerifyEqual` / `SecretHash` / `SecretDestroy` | `SecretVerifyProgram(src)` | `array` / `int` / `bool` | Static AST taint leak verifier and CSPRNG XOR-reblinded encrypted-RAM secret vault. |
+| `SynthCegisFn` | `SynthCegisFn(examples, inv_mask, depth)` | `array` | Bottom-up observational-equivalence CEGIS synthesizer emitting PCC-certified MIR. |
+| `WcetVerifyFn` | `WcetVerifyFn(src, fn, budget_ops)` | `array` | Static `@realtime` WCET verifier checking zero allocation, acyclic call graph, bounded loops, and op budget. |
+
+---
+
 # Appendix B: Virtual Machine Instruction Set & Opcode Reference
 
 This appendix details the complete Bytecode Instruction Set Architecture (ISA) implemented by the AKS stack/register-hybrid virtual machine (`src/vm.c`) and generated by the bytecode compiler (`src/compiler.c`), defined in [`include/opcode.h`](file:///c:/Users/winsiderss/Downloads/aks-lang/include/opcode.h).
@@ -5738,8 +5832,19 @@ Commands:
   bench <file>       Runs execution benchmarks with microsecond hardware timing.
   fmt <file>         Formats AKS source code in-place according to style standards.
   lint <file>        Performs static analysis to detect bugs and code smells.
-  emit-ir <file>     Emits unboxed LLVM Intermediate Representation (.ll).
-  emit-wat <file>    Emits WebAssembly Text representation (.wat).
+  compile-exe <file> Builds a standalone native executable via C99/AOT.
+  compile-llvm <file> Emits unboxed SSA LLVM Intermediate Representation (.ll).
+  compile-aot <file> Emits C99 or Wasm AOT code from lowered aksmir.
+  compile-nostd <f>  Compiles freestanding C99/binaries with zero hosted libc.
+  wasm <file>        Emits standalone WebAssembly/WASI modules with WIT metadata.
+  egraph <file>      Runs the Superblock E-Graph algebraic optimizer on aksmir.
+  telescope <file>   Folds polynomial/XOR loops into O(1) closed-form MIR.
+  inverse <file>     Solves symbolic & reverse-mode adjoint inverse problems.
+  offload <file>     Analyzes compute intensity, emits SPIR-V, and runs Vulkan compute.
+  pcc-emit <f>       Signs AKSPCC01 Ed25519 Proof-Carrying Code MIR certificates.
+  pcc-verify <f> <c> Independently verifies MIR digests & witnesses against AKSPCC01.
+  ct-verify <file>   Audits secret-tainted branches & applies branchless masking (--harden).
+  worker [port]      Starts an authenticated TCP compute & task-teleportation daemon.
   pkg <subcommand>   Manages packages and dependencies (init, install, pack).
   debug <file>       Launches script under the DAP interactive debugger.
   help [topic]       Displays built-in documentation across 12 systems topics.

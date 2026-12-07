@@ -30,18 +30,18 @@ flowchart TD
     AST --> DynamicPath["Dynamic & JIT Engine"]
     AST --> StaticPath["Static Type & AOT Engine"]
     
-    subgraph "Dynamic Execution Tier"
+    subgraph "Dynamic & Distributed Execution Tier"
         DynamicPath --> Compiler["Bytecode Compiler (src/compiler.c)"]
         Compiler --> Bytecode["AKS Bytecode Chunk"]
-        Bytecode --> VM["Stack/Register VM (src/vm.c)"]
-        Bytecode --> JIT["Tiered JIT (x86_64 / QBE / LLVM)"]
+        Bytecode --> VM["Stack/Register VM, DST & Teleportation (src/vm.c, dst_sim.c, task_teleport.c)"]
+        Bytecode --> JIT["Two-Tier SSA & Trace JIT (src/jit_regalloc.c, jitx64_method.c, jitarm64.c)"]
     end
     
-    subgraph "Static Ahead-of-Time Tier"
-        StaticPath --> Typer["HM Type Inference (src/typer.c)"]
-        Typer --> BorrowChecker["Affine Borrow Checker (src/compiler.c)"]
-        BorrowChecker --> AOTCodegen["LLVM IR / WAT Emitter (src/staticcodegen.c)"]
-        AOTCodegen --> NativeBin["Optimized Native Binary / .wasm"]
+    subgraph "Static MIR Verification & AOT Tier"
+        StaticPath --> Typer["HM Inference & Safety Gates (src/typer.c, borrowcheck.c, secret_taint.c, wcet_verify.c)"]
+        Typer --> MIR["aksmir SSA Optimizer (src/aksmir.c, mir_egraph.c, mir_telescope.c, mir_pcc_ct.c)"]
+        MIR --> AOTCodegen["LLVM / C99 / NoStd / WASM / SPIR-V (src/staticcodegen.c, aot_mir.c, spirvcodegen.c)"]
+        AOTCodegen --> NativeBin["Optimized Native Binary / .wasm / .spv"]
     end
 ```
 

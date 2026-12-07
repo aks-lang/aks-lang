@@ -1,6 +1,6 @@
 # The AKS Programming Language: Complete Guide & Systems Architecture Manual
 
-Welcome to the official manual for **AKS**, a high-performance systems and application programming language engineered for extreme hardware throughput, memory safety, and modern developer ergonomics.
+Welcome to the official manual for **AKS (`1.2.5+`)**, a systems and application programming language engineered for predictable hardware throughput, static and runtime memory safety, formal MIR verification, post-quantum cryptography, and deterministic distributed execution across `112` C source modules (`66` headers, `1,128` builtins).
 
 ---
 

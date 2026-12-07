@@ -41,20 +41,23 @@ Combining high-level expressiveness with systems-level mechanical sympathy, AKS 
 ## Architectural Highlights
 
 - **Multi-Tier Execution & Compilation Pipeline**:
-  - Hybrid stack/register bytecode Virtual Machine with inline caching and async `io_uring`/IOCP I/O integration.
+  - Hybrid stack/register bytecode Virtual Machine with inline caching, live task teleportation checkpoints (`AKSTEL01`), Deterministic Simulation Testing (`AksDstContext`), and async `io_uring`/IOCP I/O integration.
   - Two-tier native JIT (`--jit`) combining hot-loop trace compilation with CFG Cytron SSA method compilation (`JitOptimizeMethodSSA`, linear-scan register allocation) on x86-64 and ARM64.
-  - Mid-level SSA IR (`aksmir`) with `mem2reg`, dominators, LICM, GVN, leaf inlining, and loop vectorization targeting LLVM IR (`compile-llvm`), standalone C99 (`compile-exe`, `compile-aot`), freestanding kernels (`compile-nostd`), WebAssembly/WASI (`wasm`), MLIR dialects, and SPIR-V.
+  - Mid-level SSA IR (`aksmir`) with `mem2reg`, dominators, LICM, GVN, superblock E-Graph equality saturation, affine difference-bound proof elision, closed-form polynomial/XOR loop telescoping, reverse-mode autodiff, Vulkan SPIR-V GPU offload, LLVM IR (`compile-llvm`), standalone C99 (`compile-exe`, `compile-aot`), freestanding kernels (`compile-nostd`), WebAssembly/WASI (`wasm`), and MLIR dialects.
 - **Hybrid Deterministic & Cycle-Safe Memory Model**:
-  - Affine borrow checker with non-lexical lifetimes and zero-overhead move semantics.
+  - Affine borrow checker with non-lexical lifetimes, zero-overhead move semantics, and static linear asset conservation checking (`AssetConservationVerify`).
   - Explicit region scopes (`region (r) { ... }`) with bump arena allocation and `O(1)` reset (`r.Reset()`).
   - Guaranteed scope-exit cleanup via `defer`, transactional error unwinding via `errdefer`, and deterministic `Drop` lifecycle hooks.
   - Atomic reference counting paired with an incremental Bacon-Rajan suspect-root cycle collector and built-in ASan/TSan instrumentation (`--sanitize=address,thread`).
-- **Dual-Mode Static & Dynamic Typing**:
-  - Seamless transition from rapid dynamic scripting to strict static verification (`--strict-types`).
-  - Hindley-Milner inference, AST refinement predicates (`{...}`), incremental signature caching (`--incremental`), algebraic data types, dependent array shapes, and contract checks (`requires` / `ensures`).
-- **Hardware Acceleration & Concurrency**:
-  - 256-bit AVX/AVX2 vector acceleration, native unboxed vector primitives (`Vec2`, `Vec3`, `Vec4`), and component swizzling (`.xyzw`).
-  - Shared-nothing Actor model (`actor`, `Spawn`, `Send`, `Call`), structured concurrency (`nursery`), green fibers, channels/select, and lock-free primitives (Treiber stacks, MPSC queues, work-stealing deques, hazard pointers).
+- **Dual-Mode Static Typing, Synthesis & Formal Verification**:
+  - Seamless transition from rapid dynamic scripting to strict static verification (`--strict-types`), Hindley-Milner inference, AST refinement predicates (`{...}`), incremental signature caching (`--incremental`), ADTs, dependent array shapes, and contracts (`requires` / `ensures`).
+  - Static `@realtime` WCET & zero-allocation verification (`WcetVerifyFn`), offline CEGIS program synthesis (`SynthCegisFn`), counterfactual causal MIR hot-patch repair (`CausalDiagnosePatch`), and Ed25519-signed Proof-Carrying Code (`AKSPCC01`).
+- **Cryptographic Compute, Security & Taint Isolation**:
+  - Information-flow `secret` taint verifier blocking print/net/FS/branch leaks alongside CSPRNG XOR-reblinded encrypted RAM (`SecretVerifyProgram`, `SecretBind`), constant-time branchless MIR hardening (`aks ct-verify --harden`), Zero-Trust capability leases (`CapMintLease`), burn-after-$N$ policy capsules (`AKSPOL01`), and verifiable media redaction (`AKSPRV01`).
+  - Native negacyclic Ring-LWE BFV homomorphic compute (`FheKeygen`..`FheMul`) and post-quantum RLWE-256 + Ed25519 origin-bound zero-knowledge auth (`ZkPqRegister`..`ZkPqVerifyProof`).
+- **Hardware Acceleration, CRDT Fabric & Distributed Mesh**:
+  - 256-bit AVX/AVX2 vector acceleration, native unboxed vector primitives (`Vec2`, `Vec3`, `Vec4`), component swizzling (`.xyzw`), and borrow-proven multi-thread AutoPar reductions.
+  - Shared-nothing Actor model (`actor`, `Spawn`, `Send`, `Call`), structured concurrency (`nursery`), green fibers, channels/select, lock-free primitives, conflict-free replicated data types (`CrdtNew`/`CrdtMerge`), UDP/TCP compute worker mesh (`aks worker`, `AKSW01`), and mid-function task teleportation (`TeleportRunAndMigrate`).
 
 > See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full compiler, MIR, JIT, and runtime module breakdown.
 
@@ -464,6 +467,25 @@ fn broadcast(speaker: dyn Greeter, target: string) -> string {
 let bot = new FriendlyBot();
 bot.greet = fn(n: string) -> string { return "Hello, " + n + "!"; };
 let res = broadcast(bot as dyn Greeter, "World"); // "Hello, World!"
+
+// 23. Taint-Verified Secret Vault & Blinded Encrypted RAM
+let sh = SecretBind("service_signing_secret");
+let verified = SecretVerifyEqual(sh, "service_signing_secret"); // constant-time + re-blinded
+let digest = SecretHash(sh);
+SecretDestroy(sh);
+
+// 24. Ring-LWE BFV Homomorphic Encrypted Computation
+let fhe = FheKeygen();
+let enc_sum = FheAdd(FheEncrypt(fhe, 14), FheEncrypt(fhe, 6));
+let enc_prod = FheMul(fhe, enc_sum, FheEncrypt(fhe, 9));
+let plain = FheDecrypt(fhe, enc_prod); // 180 computed directly on ciphertexts
+FheFree(fhe);
+
+// 25. Offline CEGIS Program Synthesis & Static @realtime WCET Verification
+let syn = SynthCegisFn([[0, 0, 0], [1, 0, 1], [1, 1, 4], [2, 3, 25]], 5, 3);
+// syn[7] -> "((x + y) * (x + y))", syn[2] -> true (AKSPCC01 Ed25519 certified)
+let wcet = WcetVerifyFn("fn tick(n: int): int { let mut s = 0; let mut i = 0; while (i < 16) { s = s + i; i = i + 1; } return s; }", "tick", 200);
+// wcet[0] -> true (0 heap allocs, acyclic, bounded, ops <= budget)
 ```
 
 ---
@@ -528,9 +550,9 @@ Generated artifacts in `build/`:
 
 | Path | Description |
 | :--- | :--- |
-| [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, stdlib, and CLI toolchain (`84` files, all $\le 3,500$ LOC) |
-| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, and platform abstraction headers (`40` files) |
-| [`tests/`](tests/) | Native C unit/protocol tests (`StaticModeTests.c`, `TestProtocols.c`) and AKS regression suites |
+| [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, verification/crypto engines, stdlib, and CLI toolchain (`112` files, all $\le 3,500$ LOC) |
+| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`66` files) |
+| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `82` checks, `TestProtocols.c`) and AKS runtime suites |
 | [`book/`](book/) | Complete 20-chapter technical reference book and appendices ([Master Index](book/README.md)) |
 | [`editors/`](editors/) | Official VS Code extension (`LSP` + `DAP`) and Neovim Lua plugin |
 | [`tree-sitter-aks/`](tree-sitter-aks/) | Tree-sitter grammar and syntax highlighting queries |
@@ -552,8 +574,19 @@ AKS ships with a complete toolchain out of the box:
 | **`run`** | `aks run <file.aks> [--sanitize=address,thread]` | Compiles and executes in memory via VM/JIT with memory/thread sanitizers. |
 | **`watch`** | `aks watch <file.aks>` | Watches source file and hot-reloads on modification. |
 | **`compile-exe`**| `aks compile-exe <file.aks> -o <out.exe>` | Generates a standalone native Windows executable. |
+| **`compile-llvm`**| `aks compile-llvm <file.aks> -o <out.ll>` | Emits unboxed SSA LLVM Intermediate Representation. |
+| **`compile-aot`**| `aks compile-aot <file.aks> -o <out> [--target c-code\|wasm]` | Emits standalone C99 / Wasm source from `aksmir`. |
+| **`compile-nostd`**| `aks compile-nostd <file.aks> -o <out>` | Compiles freestanding C99/binaries with zero hosted libc dependencies. |
 | **`static`** | `aks static build <file.aks> -o <out.exe>` | Direct LLVM IR compilation with zero VM overhead. |
 | **`wasm`** | `aks wasm <file.aks> [-o <out.wasm>]` | Emits direct WebAssembly 1.0/WASI Preview 2 binary module with WIT metadata. |
+| **`egraph`** | `aks egraph <file.aks> [--dump]` | Runs the Superblock E-Graph optimizer on lowered `aksmir`. |
+| **`telescope`** | `aks telescope <file.aks> [--dump]` | Analyzes and folds polynomial/XOR loops into $O(1)$ closed-form MIR. |
+| **`inverse`** | `aks inverse <file.aks> --fn <name> --target <val>` | Solves symbolic & reverse-mode adjoint inverse queries over MIR. |
+| **`offload`** | `aks offload <file.aks> [--fn <name>] [-o <spv>] [--exec]` | Scores compute intensity, emits SPIR-V, and runs Vulkan compute pipelines. |
+| **`pcc-emit`** | `aks pcc-emit <file.aks> [-o <cert.akspcc>]` | Generates an Ed25519-signed `AKSPCC01` Proof-Carrying Code certificate. |
+| **`pcc-verify`** | `aks pcc-verify <file.aks> <cert.akspcc>` | Independently verifies MIR digest and algebraic witnesses against `AKSPCC01`. |
+| **`ct-verify`** | `aks ct-verify <file.aks> [--harden]` | Audits secret-tainted branches/divisions and applies branchless masking. |
+| **`worker`** | `aks worker [port] [--max <n>]` | Starts an authenticated TCP compute/teleportation worker daemon. |
 | **`targets`** | `aks targets` | Displays supported cross-compilation target triples and CPU architectures. |
 | **`profile`** | `aks profile <file.aks> [-o <out.svg>]` | Instruction profiling and interactive SVG execution flamegraph generation. |
 | **`test`** | `aks test [file.aks] [--coverage[=lcov\|html]]` | Discovers and executes tests with text, LCOV, or HTML coverage reporting. |

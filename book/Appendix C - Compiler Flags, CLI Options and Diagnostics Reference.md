@@ -17,8 +17,19 @@ Commands:
   bench <file>       Runs execution benchmarks with microsecond hardware timing.
   fmt <file>         Formats AKS source code in-place according to style standards.
   lint <file>        Performs static analysis to detect bugs and code smells.
-  emit-ir <file>     Emits unboxed LLVM Intermediate Representation (.ll).
-  emit-wat <file>    Emits WebAssembly Text representation (.wat).
+  compile-exe <file> Builds a standalone native executable via C99/AOT.
+  compile-llvm <file> Emits unboxed SSA LLVM Intermediate Representation (.ll).
+  compile-aot <file> Emits C99 or Wasm AOT code from lowered aksmir.
+  compile-nostd <f>  Compiles freestanding C99/binaries with zero hosted libc.
+  wasm <file>        Emits standalone WebAssembly/WASI modules with WIT metadata.
+  egraph <file>      Runs the Superblock E-Graph algebraic optimizer on aksmir.
+  telescope <file>   Folds polynomial/XOR loops into O(1) closed-form MIR.
+  inverse <file>     Solves symbolic & reverse-mode adjoint inverse problems.
+  offload <file>     Analyzes compute intensity, emits SPIR-V, and runs Vulkan compute.
+  pcc-emit <f>       Signs AKSPCC01 Ed25519 Proof-Carrying Code MIR certificates.
+  pcc-verify <f> <c> Independently verifies MIR digests & witnesses against AKSPCC01.
+  ct-verify <file>   Audits secret-tainted branches & applies branchless masking (--harden).
+  worker [port]      Starts an authenticated TCP compute & task-teleportation daemon.
   pkg <subcommand>   Manages packages and dependencies (init, install, pack).
   debug <file>       Launches script under the DAP interactive debugger.
   help [topic]       Displays built-in documentation across 12 systems topics.

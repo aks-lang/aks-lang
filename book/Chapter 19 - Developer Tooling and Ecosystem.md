@@ -469,21 +469,49 @@ aks tutorial verify
 
 ---
 
-## 19.15 Summary & Next Steps
+## 19.15 Verification, Optimization & Distributed Runtime CLI (`aksmir`)
+
+The `aks` driver directly exposes the compiler's `aksmir` optimization, synthesis, proof, and distributed worker subsystems:
+
+```cmd
+# Superblock E-Graph algebraic optimizer & closed-form loop telescoping
+aks egraph src/kernel.aks --dump
+aks telescope src/kernel.aks --dump
+
+# Hybrid symbolic + reverse-mode adjoint inverse problem solver
+aks inverse src/model.aks --fn loss_fn --target 25.0 --init 3.0,1.0
+
+# Roofline GPU offload intensity analyzer, SPIR-V emitter & Vulkan compute dispatch
+aks offload src/kernel.aks --fn loop_kernel -o kernel.spv
+aks offload src/kernel.aks --fn loop_kernel --exec --buf 1,2,3,4
+
+# Ed25519 Proof-Carrying Code (AKSPCC01) & constant-time branchless hardening
+aks pcc-emit src/verified.aks -o verified.akspcc
+aks pcc-verify src/verified.aks verified.akspcc
+aks ct-verify src/crypto.aks --harden
+
+# Authenticated TCP compute offload & live task teleportation worker node
+aks worker 7799
+```
+
+---
+
+## 19.16 Summary & Next Steps
 
 In this chapter, we explored:
 1. The Language Server Protocol (`aksls.exe`) JSON-RPC engine and IDE integration.
-2. The Debug Adapter Protocol (`dap.c`) stepping, variable inspection, and breakpoint mechanics.
+2. The Debug Adapter Protocol (`dap.c`) stepping, variable inspection, time-travel replay, and breakpoint mechanics.
 3. Automated code formatting (`aksfmt`) and static analysis (`akslint`).
-4. Package management and `aks.toml` project manifests.
-5. The 4 compilation backends: Bytecode VM, LLVM AOT, WebAssembly WAT, and Tiered JIT.
+4. Package management and `aks.toml` / `aks.json` project manifests.
+5. Compilation targets: Bytecode VM, Two-Tier SSA JIT, LLVM AOT, C99 AOT, WebAssembly WAT/WASI, MLIR, and SPIR-V.
 6. Writing and registering custom native C functions inside the AKS core engine.
-7. The dynamic in-memory tracing JIT compiler engine with call-site tiering and hot-loop execution (`--jit`).
+7. The dynamic in-memory tracing & Cytron SSA method JIT compiler (`--jit`).
 8. The module dependency graph, circular import detection, and parallel compilation scaling (`--parallel`, `-j`).
-9. Virtual machine subsystem modularization architecture.
+9. Virtual machine subsystem modularization architecture (`112` C modules, all $\le 3,500$ LOC).
 10. Parser statement synchronization (`ParseSynchronize`), caret context rendering (`^~~~`), and fuzzy symbol suggestions.
 11. Multi-suite benchmark runner (`aks bench [file | dir] --save --compare`).
-12. Ahead-of-time bare-metal static compilation targets (`compile-exe`, `compile-aot`, `compile-llvm`, `compile-nostd`, `wasm`).
+12. Ahead-of-time static compilation targets (`compile-exe`, `compile-aot`, `compile-llvm`, `compile-nostd`, `wasm`).
 13. Interactive learning engine (`aks help`, `aks examples`, `aks tutorial`).
+14. `aksmir` CLI workflows (`egraph`, `telescope`, `inverse`, `offload`, `pcc-emit`, `pcc-verify`, `ct-verify`, `worker`).
 
 Proceed to [Chapter 20: Practical Cookbook & Real-World Projects](Chapter%2020%20-%20Cookbook%20and%20Real-World%20Projects.md) to explore complete production-grade projects written in AKS.

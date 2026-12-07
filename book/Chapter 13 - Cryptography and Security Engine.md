@@ -165,7 +165,36 @@ print("Current 2FA TOTP Code: " + token); // e.g. "482910"
 
 ---
 
-## 13.7 Summary & Next Steps
+## 13.7 Homomorphic Compute (BFV RLWE), PQ Auth & Blinded Secret Vault
+
+Beyond standard primitives, AKS integrates higher-level cryptographic compute, post-quantum authentication, and static information-flow taint isolation directly into the runtime:
+
+### 13.7.1 Ring-LWE BFV Homomorphic Encrypted Compute (`src/fhe_compute.c`)
+Evaluate additions, subtractions, scalar multiplications, ciphertext-ciphertext multiplications (with relinearization), and dot products over encrypted integers:
+
+```aks
+let fhe = FheKeygen();
+let ca = FheEncrypt(fhe, 14);
+let cb = FheEncrypt(fhe, 6);
+let cc = FheEncrypt(fhe, 9);
+let cprod = FheMul(fhe, FheAdd(ca, cb), cc);
+print(FheDecrypt(fhe, cprod)); // 180
+FheFree(fhe);
+```
+
+### 13.7.2 Zero-Knowledge PQ-RLWE Identity Auth (`src/zk_pq_auth.c`)
+Combines RLWE-256 key encapsulation with origin-bound Ed25519 Fiat-Shamir single-use proofs to prevent cross-origin phishing and replay attacks (`ZkPqRegister`, `ZkPqChallenge`, `ZkPqCreateProof`, `ZkPqVerifyProof`).
+
+### 13.7.3 Information-Flow Secret Taint Verifier & Blinded RAM (`src/secret_taint.c`)
+`SecretVerifyProgram(src)` statically rejects AST flows that expose tainted values via `print`, filesystem/network/process sinks, secret-dependent branches/indices, or unsanitized returns. Runtime handles (`SecretBind`, `SecretVerifyEqual`, `SecretHash`, `SecretDestroy`) store secrets XOR-blinded against fresh CSPRNG pads, rotate blinding masks on every constant-time operation, and call `AksCryptoSecureZero` upon cleanup.
+
+### 13.7.4 Proof-Carrying Code (`AKSPCC01`), Constant-Time Hardening & Data Capsules
+- **Ed25519 MIR Certificates & Branchless Hardening (`src/mir_pcc_ct.c`):** `aks pcc-emit` / `aks pcc-verify` sign and verify MIR proof witnesses; `aks ct-verify --harden` eliminates secret-dependent branch leaks.
+- **Policy Data Capsules & Media Provenance (`src/policy_capsule.c`, `src/media_provenance.c`):** Enforce burn-after-$N$-read rules (`AKSPOL01`) and tamper-evident redaction (`AKSPRV01`).
+
+---
+
+## 13.8 Summary & Next Steps
 
 In this chapter, we explored:
 1. Fast non-cryptographic (xxHash3) and cryptographic (SHA-256, SHA-3, BLAKE2b) hashes.
@@ -174,5 +203,6 @@ In this chapter, we explored:
 4. AES-256-CBC and XChaCha20-Poly1305 AEAD symmetric encryption.
 5. Asymmetric X25519 key agreements and Ed25519 digital signatures.
 6. RFC 6238 TOTP two-factor authentication tokens.
+7. BFV homomorphic compute, PQ-RLWE zero-knowledge auth, blinded secret taint vaults, `AKSPCC01` PCC certificates, and constant-time hardening.
 
 Proceed to [Chapter 14: SIMD Hardware Acceleration & High-Performance Computing](Chapter%2014%20-%20SIMD%20and%20Hardware%20Acceleration.md) to explore AVX/AVX2 vector primitives, FMA dot products, and BMI2 bit manipulation.
