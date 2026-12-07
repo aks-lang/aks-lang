@@ -54,6 +54,12 @@ VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
   t->tracestartoffset = 0;
   t->recordedtrace = NULL;
   t->tracestepcount = 0;
+  t->cap_enforced = vm ? vm->default_cap_enforced : 0;
+  t->cap_mask = (vm && vm->default_cap_enforced) ? vm->default_cap_mask : 0x7Fu;
+  if (vm && vm->maintask && vm->maintask->cap_enforced) {
+    t->cap_enforced = 1;
+    t->cap_mask &= vm->maintask->cap_mask;
+  }
 
   // Start with minimal stack and let StackEnsure/FrameEnsure grow on demand.
   // This reduces initial per-task memory from 512KB to ~8KB (97% reduction),

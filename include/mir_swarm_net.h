@@ -13,7 +13,25 @@ typedef struct {
     double rtt_ms;
     double worker_exec_ms;
     char receipt_hex[33];
+    char peer_ip[48];
+    uint16_t peer_port;
 } AksRemoteOffloadReport;
+
+typedef struct {
+    char ip[48];
+    uint16_t tcp_port;
+    uint16_t cpu_cores;
+    uint64_t node_id;
+    double rtt_ms;
+} AksSwarmPeerInfo;
+
+typedef struct {
+    int ok;
+    int cluster_cache_hit;
+    int64_t result_i64;
+    double rtt_ms;
+    char sem_hash_hex[33];
+} AksClusterSemReport;
 
 /* Blocking server loop: listens on host:port (port=0 picks OS ephemeral port).
  * If bound_port_out != NULL, writes actual bound port before accepting clients.
@@ -33,5 +51,22 @@ void AksWorkerJoinThread(void);
 int AksRemoteOffloadExec(const char *host, uint16_t port,
                          const char *src, const char *fn_name, int64_t arg,
                          AksRemoteOffloadReport *report_out);
+
+/* Real UDP LAN/loopback Peer Discovery Beacon ("AKSD01") + Discovery Probe + AutoOffload */
+int AksMeshBeaconStart(const char *bind_host, uint16_t udp_port,
+                       uint16_t tcp_worker_port, uint16_t *bound_udp_port_out);
+void AksMeshBeaconStop(void);
+int AksMeshDiscoverPeers(const char *probe_host, uint16_t udp_port, int timeout_ms,
+                         AksSwarmPeerInfo *out_peers, int max_peers);
+int AksMeshAutoOffload(const char *probe_host, uint16_t udp_port, int timeout_ms,
+                       const char *src, const char *fn_name, int64_t arg,
+                       AksRemoteOffloadReport *report_out);
+
+/* Cluster-Wide Algebraic Execution Memory (AKSM01/AKSM02 over TCP):
+ * Normalizes src/fn_name via canonical E-Graph + Telescoping SHA-512 hash, queries peer's
+ * semantic memo cache first, and optionally computes+populates cluster memo on miss. */
+int AksClusterSemanticEval(const char *host, uint16_t tcp_port,
+                           const char *src, const char *fn_name, int64_t arg,
+                           int allow_remote_compute, AksClusterSemReport *report_out);
 
 #endif

@@ -1086,7 +1086,16 @@ StdlibModuleFn AksStdlibLookupHandler(const char *name) {
 
 int AksExecuteStdlibHashed(VM *vm, VMTask *task, FnProto *callee, const char *name,
                            int argc, AKSValue **stacktopptr) {
+  extern int AksCapCheckAndReport(void *task_ptr, const char *name);
   const char *lookup = callee ? callee->name : name;
+  if (task && task->cap_enforced && lookup && !AksCapCheckAndReport(task, lookup)) {
+    for (int i = 0; i < argc; i++) {
+      AKSValue v = (*stacktopptr)[-1];
+      *stacktopptr -= 1;
+      ValFree(&v);
+    }
+    return -1;
+  }
   StdlibModuleFn fn = AksStdlibLookupHandler(lookup);
   if (fn) {
     if (callee) callee->stdlib_handler = (int (*)(void *, void *, const char *, int, void *))fn;

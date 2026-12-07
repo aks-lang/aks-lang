@@ -166,6 +166,10 @@ struct VMTask {
     void *active_capsule;
     int capsule_mode;
     int owns_capsule;
+    uint32_t cap_mask;
+    int cap_enforced;
+    int cap_denied_count;
+    char last_cap_denied[128];
 };
 
 struct VMChannel {
@@ -355,6 +359,8 @@ typedef struct {
     void *san_state;
     void *san_lock;
     int is_nested_subvm;
+    uint32_t default_cap_mask;
+    int default_cap_enforced;
     VMMethodCacheEntry method_cache[VM_METHOD_CACHE_SIZE];
 } VM;
 

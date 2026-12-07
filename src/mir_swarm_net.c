@@ -13,6 +13,7 @@ typedef SOCKET AksSockT;
 #else
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -170,8 +171,82 @@ static int ExecuteRemoteKernel(const char *src, const char *fn_name, int64_t arg
 }
 
 static void HandleWorkerClient(AksSockT cs) {
+    char magic[6];
+    if (!RecvAll(cs, (uint8_t *)magic, 6)) {
+        AksCloseSock(cs);
+        return;
+    }
+
+    if (memcmp(magic, "AKSM01", 6) == 0) {
+        typedef struct {
+            char magic[6];
+            uint16_t flags;
+            int64_t arg;
+            uint8_t sem_hash[32];
+            uint32_t fn_len;
+            uint32_t src_len;
+        } SemReqFull;
+        typedef struct {
+            char magic[6];
+            uint16_t ok;
+            uint16_t cache_hit;
+            int64_t result;
+            uint64_t exec_ns;
+        } SemRespHdr;
+
+        SemReqFull bh;
+        memcpy(bh.magic, magic, 6);
+        if (!RecvAll(cs, ((uint8_t *)&bh) + 6, sizeof(bh) - 6) ||
+            bh.fn_len > 256 || bh.src_len > (1u << 20)) {
+            AksCloseSock(cs);
+            return;
+        }
+        char *fn_name = bh.fn_len > 0 ? (char *)malloc(bh.fn_len + 1) : NULL;
+        char *src = bh.src_len > 0 ? (char *)malloc(bh.src_len + 1) : NULL;
+        int rx_ok = 1;
+        if (bh.fn_len > 0) {
+            rx_ok = rx_ok && fn_name && RecvAll(cs, (uint8_t *)fn_name, bh.fn_len);
+            if (fn_name) fn_name[bh.fn_len] = '\0';
+        }
+        if (bh.src_len > 0) {
+            rx_ok = rx_ok && src && RecvAll(cs, (uint8_t *)src, bh.src_len);
+            if (src) src[bh.src_len] = '\0';
+        }
+
+        double t0 = SwarmNowMs();
+        SemRespHdr sresp;
+        memset(&sresp, 0, sizeof(sresp));
+        memcpy(sresp.magic, "AKSM02", 6);
+        int64_t cval = 0;
+        if (rx_ok && AksSemanticMemoLookup(bh.sem_hash, bh.arg, &cval)) {
+            double dt = SwarmNowMs() - t0;
+            sresp.ok = 1;
+            sresp.cache_hit = 1;
+            sresp.result = cval;
+            sresp.exec_ns = (uint64_t)(dt > 0.0 ? dt * 1e6 : 1.0);
+        } else if (rx_ok && (bh.flags & 1u) && fn_name && src) {
+            int64_t res = 0; uint64_t ns = 0; int evts = 0;
+            if (ExecuteRemoteKernel(src, fn_name, bh.arg, &res, &ns, &evts)) {
+                AksSemanticMemoStore(bh.sem_hash, bh.arg, res);
+                sresp.ok = 1;
+                sresp.cache_hit = 0;
+                sresp.result = res;
+                sresp.exec_ns = ns;
+            }
+        }
+        SendAll(cs, (const uint8_t *)&sresp, sizeof(sresp));
+        free(fn_name); free(src);
+        AksCloseSock(cs);
+        return;
+    }
+
+    if (memcmp(magic, "AKSW01", 6) != 0) {
+        AksCloseSock(cs);
+        return;
+    }
     AksReqHdr hdr;
-    if (!RecvAll(cs, (uint8_t *)&hdr, sizeof(hdr)) || memcmp(hdr.magic, "AKSW01", 6) != 0) {
+    memcpy(hdr.magic, magic, 6);
+    if (!RecvAll(cs, ((uint8_t *)&hdr) + 6, sizeof(hdr) - 6)) {
         AksCloseSock(cs);
         return;
     }
@@ -389,6 +464,8 @@ int AksRemoteOffloadExec(const char *host, uint16_t port,
             rep.result_i64 = resp.result;
             rep.rtt_ms = rtt;
             rep.worker_exec_ms = (double)resp.exec_ns * 1e-6;
+            snprintf(rep.peer_ip, sizeof(rep.peer_ip), "%s", host);
+            rep.peer_port = port;
             for (int i = 0; i < 16; i++) {
                 snprintf(rep.receipt_hex + i * 2, 3, "%02x", resp.receipt[i]);
             }
@@ -396,4 +473,309 @@ int AksRemoteOffloadExec(const char *host, uint16_t port,
     }
     if (report_out) *report_out = rep;
     return rep.executed_remotely && rep.verified_receipt;
+}
+
+/* ============================================================================
+ * Distributed UDP Peer Discovery + Cluster Algebraic Execution Memory
+ * ============================================================================ */
+typedef struct {
+    char magic[7];      /* "AKSD01!" */
+    uint16_t tcp_port;
+    uint16_t cpu_cores;
+    uint64_t node_id;
+} AksBeaconReply;
+
+static AksSockT g_beacon_sock = AKS_INVALID_SOCK;
+static uint16_t g_beacon_tcp_port = 0;
+static volatile long g_beacon_stop = 0;
+static uint64_t g_beacon_node_id = 0;
+#ifdef _WIN32
+static HANDLE g_beacon_th = NULL;
+static DWORD WINAPI BeaconProc(LPVOID arg)
+#else
+static pthread_t g_beacon_th;
+static int g_beacon_th_ok = 0;
+static void *BeaconProc(void *arg)
+#endif
+{
+    (void)arg;
+    uint16_t cores = 1;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0) cores = (uint16_t)si.dwNumberOfProcessors;
+#else
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nc > 0) cores = (uint16_t)nc;
+#endif
+    while (!g_beacon_stop) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(g_beacon_sock, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 50000; /* 50ms clean wakeup */
+        int n = select((int)g_beacon_sock + 1, &rfds, NULL, NULL, &tv);
+        if (n <= 0 || !FD_ISSET(g_beacon_sock, &rfds)) continue;
+        char probe[32];
+        struct sockaddr_in from;
+        socklen_t flen = (socklen_t)sizeof(from);
+        int got = (int)recvfrom(g_beacon_sock, probe, sizeof(probe), 0, (struct sockaddr *)&from, &flen);
+        if (got >= 7 && memcmp(probe, "AKSD01?", 7) == 0) {
+            AksBeaconReply rep;
+            memset(&rep, 0, sizeof(rep));
+            memcpy(rep.magic, "AKSD01!", 7);
+            rep.tcp_port = g_beacon_tcp_port;
+            rep.cpu_cores = cores;
+            rep.node_id = g_beacon_node_id;
+            sendto(g_beacon_sock, (const char *)&rep, sizeof(rep), 0,
+                   (const struct sockaddr *)&from, flen);
+        }
+    }
+    AksCloseSock(g_beacon_sock);
+    g_beacon_sock = AKS_INVALID_SOCK;
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+int AksMeshBeaconStart(const char *bind_host, uint16_t udp_port,
+                       uint16_t tcp_worker_port, uint16_t *bound_udp_port_out) {
+    AksMeshBeaconStop();
+    SwarmNetInit();
+    AksSockT s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == AKS_INVALID_SOCK) return 0;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(udp_port);
+    if (bind_host && bind_host[0] && strcmp(bind_host, "0.0.0.0") != 0) {
+        inet_pton(AF_INET, bind_host, &addr.sin_addr);
+    } else {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        AksCloseSock(s);
+        return 0;
+    }
+    struct sockaddr_in bound;
+    socklen_t blen = (socklen_t)sizeof(bound);
+    if (getsockname(s, (struct sockaddr *)&bound, &blen) == 0 && bound_udp_port_out) {
+        *bound_udp_port_out = ntohs(bound.sin_port);
+    }
+    AksCryptoRandomBytes((uint8_t *)&g_beacon_node_id, sizeof(g_beacon_node_id));
+    g_beacon_sock = s;
+    g_beacon_tcp_port = tcp_worker_port;
+    g_beacon_stop = 0;
+#ifdef _WIN32
+    g_beacon_th = CreateThread(NULL, 0, BeaconProc, NULL, 0, NULL);
+    return g_beacon_th != NULL;
+#else
+    g_beacon_th_ok = (pthread_create(&g_beacon_th, NULL, BeaconProc, NULL) == 0);
+    return g_beacon_th_ok;
+#endif
+}
+
+void AksMeshBeaconStop(void) {
+    g_beacon_stop = 1;
+#ifdef _WIN32
+    if (g_beacon_th) {
+        WaitForSingleObject(g_beacon_th, INFINITE);
+        CloseHandle(g_beacon_th);
+        g_beacon_th = NULL;
+    }
+#else
+    if (g_beacon_th_ok) {
+        pthread_join(g_beacon_th, NULL);
+        g_beacon_th_ok = 0;
+    }
+#endif
+    if (g_beacon_sock != AKS_INVALID_SOCK) {
+        AksCloseSock(g_beacon_sock);
+        g_beacon_sock = AKS_INVALID_SOCK;
+    }
+}
+
+int AksMeshDiscoverPeers(const char *probe_host, uint16_t udp_port, int timeout_ms,
+                         AksSwarmPeerInfo *out_peers, int max_peers) {
+    if (udp_port == 0 || !out_peers || max_peers <= 0) return 0;
+    if (timeout_ms <= 0) timeout_ms = 200;
+    SwarmNetInit();
+    AksSockT s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == AKS_INVALID_SOCK) return 0;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&yes, sizeof(yes));
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(udp_port);
+    const char *target = (probe_host && probe_host[0]) ? probe_host : "255.255.255.255";
+    inet_pton(AF_INET, target, &dst.sin_addr);
+
+    double t0 = SwarmNowMs();
+    const char probe[7] = { 'A','K','S','D','0','1','?' };
+    sendto(s, probe, sizeof(probe), 0, (const struct sockaddr *)&dst, sizeof(dst));
+
+    int count = 0;
+    double deadline = t0 + (double)timeout_ms;
+    while (count < max_peers) {
+        double rem = deadline - SwarmNowMs();
+        if (rem <= 0.0) break;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv;
+        tv.tv_sec = (long)(rem / 1000.0);
+        tv.tv_usec = (long)((rem - (double)tv.tv_sec * 1000.0) * 1000.0);
+        int n = select((int)s + 1, &rfds, NULL, NULL, &tv);
+        if (n <= 0 || !FD_ISSET(s, &rfds)) break;
+
+        AksBeaconReply rep;
+        struct sockaddr_in from;
+        socklen_t flen = (socklen_t)sizeof(from);
+        int got = (int)recvfrom(s, (char *)&rep, sizeof(rep), 0, (struct sockaddr *)&from, &flen);
+        if (got >= (int)sizeof(AksBeaconReply) && memcmp(rep.magic, "AKSD01!", 7) == 0 && rep.tcp_port > 0) {
+            char ip[48] = {0};
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            int dup = 0;
+            for (int i = 0; i < count; i++) {
+                if (out_peers[i].node_id == rep.node_id && out_peers[i].tcp_port == rep.tcp_port) {
+                    dup = 1; break;
+                }
+            }
+            if (!dup) {
+                snprintf(out_peers[count].ip, sizeof(out_peers[count].ip), "%s", ip);
+                out_peers[count].tcp_port = rep.tcp_port;
+                out_peers[count].cpu_cores = rep.cpu_cores;
+                out_peers[count].node_id = rep.node_id;
+                out_peers[count].rtt_ms = SwarmNowMs() - t0;
+                count++;
+                /* For unicast loopback discovery, return promptly once peer answered */
+                if (strcmp(target, "127.0.0.1") == 0) break;
+            }
+        }
+    }
+    AksCloseSock(s);
+    return count;
+}
+
+int AksMeshAutoOffload(const char *probe_host, uint16_t udp_port, int timeout_ms,
+                       const char *src, const char *fn_name, int64_t arg,
+                       AksRemoteOffloadReport *report_out) {
+    AksSwarmPeerInfo peers[8];
+    int found = AksMeshDiscoverPeers(probe_host, udp_port, timeout_ms, peers, 8);
+    if (found <= 0) {
+        if (report_out) memset(report_out, 0, sizeof(*report_out));
+        return 0;
+    }
+    int best = 0;
+    for (int i = 1; i < found; i++) {
+        if (peers[i].rtt_ms < peers[best].rtt_ms) best = i;
+    }
+    return AksRemoteOffloadExec(peers[best].ip, peers[best].tcp_port,
+                                src, fn_name, arg, report_out);
+}
+
+int AksClusterSemanticEval(const char *host, uint16_t tcp_port,
+                           const char *src, const char *fn_name, int64_t arg,
+                           int allow_remote_compute, AksClusterSemReport *report_out) {
+    AksClusterSemReport rep;
+    memset(&rep, 0, sizeof(rep));
+    if (!host || !host[0] || tcp_port == 0 || !src || !fn_name) {
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+
+    SwarmParseLock();
+    int perr = 0;
+    Node *prog = Parse(src, &perr);
+    MIRModule *mir = (!perr && prog) ? MIRLowerProgram(prog, NULL) : NULL;
+    if (prog) NodeFree(prog);
+    SwarmParseUnlock();
+    if (!mir) {
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+
+    uint8_t sem_hash[32] = {0};
+    uint64_t digest64 = 0;
+    int h_ok = AksMirSemanticHash(mir, fn_name, sem_hash, &digest64);
+    MIRFreeModule(mir);
+    if (!h_ok) {
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+    for (int i = 0; i < 16; i++) snprintf(rep.sem_hash_hex + i * 2, 3, "%02x", sem_hash[i]);
+
+    SwarmNetInit();
+    double t0 = SwarmNowMs();
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)tcp_port);
+    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+    AksSockT s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == AKS_INVALID_SOCK || connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        if (s != AKS_INVALID_SOCK) AksCloseSock(s);
+        freeaddrinfo(res);
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+    freeaddrinfo(res);
+
+    typedef struct {
+        char magic[6];
+        uint16_t flags;
+        int64_t arg;
+        uint8_t sem_hash[32];
+        uint32_t fn_len;
+        uint32_t src_len;
+    } SemReqFull;
+    typedef struct {
+        char magic[6];
+        uint16_t ok;
+        uint16_t cache_hit;
+        int64_t result;
+        uint64_t exec_ns;
+    } SemRespFull;
+
+    SemReqFull req;
+    memset(&req, 0, sizeof(req));
+    memcpy(req.magic, "AKSM01", 6);
+    req.flags = allow_remote_compute ? 1u : 0u;
+    req.arg = arg;
+    memcpy(req.sem_hash, sem_hash, 32);
+    size_t flen = allow_remote_compute ? strlen(fn_name) : 0;
+    size_t slen = allow_remote_compute ? strlen(src) : 0;
+    req.fn_len = (uint32_t)flen;
+    req.src_len = (uint32_t)slen;
+
+    SemRespFull resp;
+    memset(&resp, 0, sizeof(resp));
+    int io_ok = SendAll(s, (const uint8_t *)&req, sizeof(req));
+    if (io_ok && flen > 0) io_ok = SendAll(s, (const uint8_t *)fn_name, flen);
+    if (io_ok && slen > 0) io_ok = SendAll(s, (const uint8_t *)src, slen);
+    if (io_ok) io_ok = RecvAll(s, (uint8_t *)&resp, sizeof(resp));
+    AksCloseSock(s);
+    rep.rtt_ms = SwarmNowMs() - t0;
+
+    if (io_ok && memcmp(resp.magic, "AKSM02", 6) == 0 && resp.ok == 1) {
+        rep.ok = 1;
+        rep.cluster_cache_hit = resp.cache_hit ? 1 : 0;
+        rep.result_i64 = resp.result;
+    }
+    if (report_out) *report_out = rep;
+    return rep.ok;
 }

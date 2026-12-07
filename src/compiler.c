@@ -2600,6 +2600,24 @@ Compiler *CompNew(void) {
     CompNewFn(c, "RemoteOffload");
     CompNewFn(c, "CtVerify");
     CompNewFn(c, "CtHarden");
+    CompNewFn(c, "PolicySeal");
+    CompNewFn(c, "PolicyOpen");
+    CompNewFn(c, "PolicyShred");
+    CompNewFn(c, "ProvenanceSign");
+    CompNewFn(c, "ProvenanceRedact");
+    CompNewFn(c, "ProvenanceVerify");
+    CompNewFn(c, "MirSafetyVerify");
+    CompNewFn(c, "CapDrop");
+    CompNewFn(c, "CapGetMask");
+    CompNewFn(c, "CapHas");
+    CompNewFn(c, "CapMintLease");
+    CompNewFn(c, "CapVerifyLease");
+    CompNewFn(c, "CapEvalIsolated");
+    CompNewFn(c, "MeshNodeStart");
+    CompNewFn(c, "MeshDiscoverPeers");
+    CompNewFn(c, "MeshAutoOffload");
+    CompNewFn(c, "MeshNodeStop");
+    CompNewFn(c, "ClusterSemanticEval");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

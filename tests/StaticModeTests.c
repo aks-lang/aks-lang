@@ -33,6 +33,10 @@ const char *gProgramName = "aks_static_tests";
 #include "mir_telescope.h"
 #include "mir_pcc_ct.h"
 #include "mir_hybrid_inv.h"
+#include "policy_capsule.h"
+#include "media_provenance.h"
+#include "cap_sandbox.h"
+#include "mir_swarm_net.h"
 #include "mir_liquid.h"
 #include "mir_multiverse.h"
 #include "mir_swarm_net.h"
@@ -1668,5 +1672,116 @@ static void test_mir_runtime_advanced_passes(void) {
         if (prog) NodeFree(prog);
         test("Constant-Time Taint & Branchless Lowering: flags secret branch leak & hardens",
              !pre_safe && pre.branch_leaks >= 1 && post_safe && post.branch_leaks == 0 && post.branches_hardened >= 1);
+    }
+
+    /* 13. Policy-Bound Self-Shredding Data Capsules (AKSPOL01) */
+    {
+        const char *secret = "TOP-SECRET-AXIS-KEY-9941";
+        PolicyCapsuleSpec pol = { 2, 60000, 0, "alice-device-key" };
+        uint8_t *blob = NULL; size_t blen = 0; char cid[33] = {0};
+        int sealed = (AksPolicySeal((const uint8_t *)secret, strlen(secret), &pol, &blob, &blen, cid) == POLICY_OK);
+        uint8_t *p1 = NULL, *p2 = NULL, *p3 = NULL; size_t l1 = 0, l2 = 0, l3 = 0;
+        PolicyOpenReport r_bad = {0}, r1 = {0}, r2 = {0}, r3 = {0};
+        int st_bad = sealed ? AksPolicyOpen(blob, blen, "eve-attacker", &p1, &l1, &r_bad) : 0;
+        if (p1) free(p1);
+        int st1 = sealed ? AksPolicyOpen(blob, blen, "alice-device-key", &p1, &l1, &r1) : -1;
+        int ok1 = (st1 == POLICY_OK && p1 && strcmp((const char *)p1, secret) == 0 && r1.reads_remaining == 1);
+        if (p1) free(p1);
+        int st2 = sealed ? AksPolicyOpen(blob, blen, "alice-device-key", &p2, &l2, &r2) : -1;
+        int ok2 = (st2 == POLICY_OK && p2 && strcmp((const char *)p2, secret) == 0 && r2.shredded == 1);
+        if (p2) free(p2);
+        int st3 = sealed ? AksPolicyOpen(blob, blen, "alice-device-key", &p3, &l3, &r3) : 0;
+        if (p3) free(p3);
+        free(blob);
+
+        /* Also verify 1-bit tamper auto-shredding */
+        uint8_t *tblob = NULL; size_t tblen = 0; char tcid[33] = {0};
+        int t_sealed = (AksPolicySeal((const uint8_t *)"TAMPER-TEST", 11, &pol, &tblob, &tblen, tcid) == POLICY_OK);
+        if (t_sealed && tblen > 230) tblob[tblen - 1] ^= 0x01;
+        PolicyOpenReport rt = {0}; uint8_t *tp = NULL; size_t tpl = 0;
+        int st_tamper = t_sealed ? AksPolicyOpen(tblob, tblen, "alice-device-key", &tp, &tpl, &rt) : 0;
+        free(tp); free(tblob);
+        test("Policy Data Capsules (AKSPOL01): enforces auth, burn-after-2-reads, and tamper shred",
+             sealed && st_bad == POLICY_ERR_UNAUTHORIZED && ok1 && ok2 &&
+             st3 == POLICY_ERR_SHREDDED && st_tamper == POLICY_ERR_TAMPERED && rt.shredded);
+    }
+
+    /* 14. Merkle + Ed25519 Provenance & Privacy Redaction Proofs (AKSPRV01) */
+    {
+        uint8_t frame[256];
+        for (int i = 0; i < 256; i++) frame[i] = (uint8_t)((i * 17 + 5) & 0xFF);
+        uint8_t *seal = NULL; size_t slen = 0;
+        ProvenanceReport r_orig = {0}, r_red = {0}, r_fake = {0};
+        int s_ok = AksProvenanceSign(frame, sizeof(frame), 64, 42, "camera-frame", &seal, &slen, &r_orig);
+        uint32_t red_idx[1] = { 1 };
+        uint8_t *rdata = NULL, *rseal = NULL; size_t rslen = 0;
+        int rd_ok = s_ok ? AksProvenanceRedact(frame, sizeof(frame), seal, slen, red_idx, 1, &rdata, &rseal, &rslen) : 0;
+        int vr_ok = rd_ok ? AksProvenanceVerify(rdata, sizeof(frame), rseal, rslen, &r_red) : 0;
+        int vr_fake = 1;
+        if (vr_ok) {
+            rdata[200] ^= 0x01; /* mutate unredacted chunk 3 */
+            vr_fake = AksProvenanceVerify(rdata, sizeof(frame), rseal, rslen, &r_fake);
+        }
+        free(seal); free(rdata); free(rseal);
+        test("Media Provenance & Redaction (AKSPRV01): verifies redacted buffer & rejects 1-bit splice",
+             s_ok && r_orig.verified && rd_ok && vr_ok && r_red.verified &&
+             r_red.unredacted_chunks == 3 && r_red.redacted_chunks == 1 && !vr_fake);
+    }
+
+    /* 15. Static MIR Proof Gate + VM Capability Sandbox */
+    {
+        int eh1 = 0, eh2 = 0;
+        Node *bad_p = Parse("fn unguarded(x: int): int { return 100 / x; }\n", &eh1);
+        Node *good_p = Parse("fn guarded(x: int): int { if (x != 0) { return 100 / x; } return -1; }\n", &eh2);
+        MIRModule *bad_m = (!eh1 && bad_p) ? MIRLowerProgram(bad_p, NULL) : NULL;
+        MIRModule *good_m = (!eh2 && good_p) ? MIRLowerProgram(good_p, NULL) : NULL;
+        AksMirSafetyReport s_bad = {0}, s_good = {0};
+        int bad_ok = bad_m ? AksMirVerifySafetyGate(bad_m, NULL, 0, &s_bad) : 1;
+        int good_ok = good_m ? AksMirVerifySafetyGate(good_m, NULL, 0, &s_good) : 0;
+        if (bad_m) MIRFreeModule(bad_m);
+        if (good_m) MIRFreeModule(good_m);
+        if (bad_p) NodeFree(bad_p);
+        if (good_p) NodeFree(good_p);
+
+        AksSandboxedEvalReport cap_blk = {0}, cap_ok = {0};
+        int ev_blk = AksEvalSandboxedSource("let v = GetEnv(\"PATH\"); let __aks_cap_ret = 1;", AKS_CAP_FS_READ, 1, &cap_blk);
+        int ev_ok = AksEvalSandboxedSource("fn add1(n: int): int { return n + 1; }\nlet __aks_cap_ret = add1(41);", AKS_CAP_NONE, 1, &cap_ok);
+
+        uint8_t *lease = NULL; size_t llen = 0; uint32_t out_m = 0;
+        int lm_ok = AksCapMintLease(AKS_CAP_FS_READ | AKS_CAP_NET, 10000, &lease, &llen);
+        int lv_ok = (lm_ok && lease) ? AksCapVerifyLease(lease, llen, &out_m) : 0;
+        if (lm_ok && lease) lease[30] ^= 0xFF;
+        int lv_bad = (lm_ok && lease) ? AksCapVerifyLease(lease, llen, &out_m) : 1;
+        free(lease);
+
+        test("MIR Safety Gate & VM Capability Sandbox: blocks unguarded div & env access",
+             !bad_ok && s_bad.violations >= 1 && good_ok && s_good.safe &&
+             !ev_blk && cap_blk.blocked_by_cap && ev_ok && cap_ok.result_i64 == 42 &&
+             lm_ok && lv_ok && !lv_bad);
+    }
+
+    /* 16. Mesh UDP Peer Discovery + Cluster Algebraic Execution Memory */
+    {
+        uint16_t tcp_p = 0, udp_p = 0;
+        int w_ok = AksWorkerStartThread("127.0.0.1", 0, 3, &tcp_p);
+        int b_ok = (w_ok && tcp_p > 0) ? AksMeshBeaconStart("127.0.0.1", 0, tcp_p, &udp_p) : 0;
+        AksSwarmPeerInfo peers[4];
+        int pcnt = b_ok ? AksMeshDiscoverPeers("127.0.0.1", udp_p, 400, peers, 4) : 0;
+        AksRemoteOffloadReport arep = {0};
+        int auto_ok = (pcnt > 0) ? AksMeshAutoOffload("127.0.0.1", udp_p, 400,
+            "fn fsum(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n",
+            "fsum", 1000, &arep) : 0;
+
+        AksClusterSemReport c1 = {0}, c2 = {0};
+        int cs1 = b_ok ? AksClusterSemanticEval("127.0.0.1", tcp_p,
+            "fn m1(a: int): int { return (a * 2) + (a * 3); }\n", "m1", 11, 1, &c1) : 0;
+        int cs2 = b_ok ? AksClusterSemanticEval("127.0.0.1", tcp_p,
+            "fn m2(q: int): int { return ((q - 9) + 9) * (1 + 4); }\n", "m2", 11, 0, &c2) : 0;
+
+        AksMeshBeaconStop();
+        if (w_ok) AksWorkerJoinThread();
+        test("Mesh UDP Discovery & Cluster Semantic Cache: discovers peer & hits equivalent hash over TCP",
+             w_ok && b_ok && pcnt >= 1 && auto_ok && arep.result_i64 == 499500LL &&
+             cs1 && cs2 && !c1.cluster_cache_hit && c2.cluster_cache_hit && c2.result_i64 == 55);
     }
 }

@@ -1,0 +1,95 @@
+print("Running Security, Provenance, Sandbox & Distributed Mesh Verification Suite...");
+
+// 1. Policy-Bound Self-Shredding Data Capsules (AKSPOL01)
+let seal = PolicySeal("BANK-WIRE-AUTH-991", "device-alice", 2, 60000);
+if (seal[0] != true) { panic("PolicySeal failed"); }
+let cid = seal[1];
+let blob_hex = seal[2];
+
+let bad_open = PolicyOpen(blob_hex, "intruder-eve");
+if (bad_open[0] != false) { panic("PolicyOpen allowed wrong principal"); }
+
+let open1 = PolicyOpen(blob_hex, "device-alice");
+if (open1[0] != true || open1[2] != "BANK-WIRE-AUTH-991" || open1[4] != 1) {
+    panic("PolicyOpen read 1 failed");
+}
+let open2 = PolicyOpen(blob_hex, "device-alice");
+if (open2[0] != true || open2[2] != "BANK-WIRE-AUTH-991" || open2[5] != true) {
+    panic("PolicyOpen read 2 burn failed");
+}
+let open3 = PolicyOpen(blob_hex, "device-alice");
+if (open3[0] != false || open3[5] != true) {
+    panic("PolicyOpen did not shred after max_reads");
+}
+print("  [AKS] PolicyCapsule burn-after-2-reads cid=");
+print(cid);
+
+// 2. Cryptographic Media Provenance & Privacy Redaction Proofs (AKSPRV01)
+let frame_str = "FRAME01_UNREDACTED_HEADER__SENSITIVE_FACE_BOX_CHUNK_64_BYTES____TRAILING_VERIFIED_PIXEL_DATA";
+let rs = ProvenanceSign(frame_str, 32, 101, "camera-frame");
+if (rs[0] != true || rs[4] < 2) { panic("ProvenanceSign failed"); }
+let red = ProvenanceRedact(rs[2], rs[1], [1]);
+if (red[0] != true) { panic("ProvenanceRedact failed"); }
+let rv = ProvenanceVerify(red[1], red[2]);
+if (rv[0] != true || rv[2] != 1 || rv[3] != "camera-frame") {
+    panic("ProvenanceVerify failed");
+}
+print("  [AKS] MediaProvenance verified unredacted/redacted=");
+print(rv[1]);
+print(rv[2]);
+
+// 3. Static MIR Proof Gate + VM Capability Sandbox
+let gate_bad = MirSafetyVerify("fn bad(x: int): int { return 100 / x; }\n");
+let gate_ok = MirSafetyVerify("fn safe(x: int): int { if (x != 0) { return 100 / x; } return 0; }\n");
+if (gate_bad[0] != false || gate_bad[1] < 1 || gate_ok[0] != true) {
+    panic("MirSafetyVerify failed");
+}
+let cap_blk = CapEvalIsolated("let e = GetEnv(\"PATH\"); let __aks_cap_ret = 1;", 1, true);
+let cap_run = CapEvalIsolated("fn sq(n: int): int { return n * n; }\nlet __aks_cap_ret = sq(9);", 0, true);
+if (cap_blk[0] != false || cap_blk[1] != true || cap_run[0] != true || cap_run[3] != 81) {
+    panic("CapEvalIsolated failed");
+}
+let lease = CapMintLease(5, 10000);
+let lver = CapVerifyLease(lease);
+if (lver[0] != true || lver[1] != 5) { panic("CapMint/VerifyLease failed"); }
+
+let new_mask = CapDrop(8);
+if (CapHas(8) != false) { panic("CapDrop did not remove ENV bit"); }
+let denied = false;
+try {
+    let e = GetEnv("PATH");
+} catch (err) {
+    denied = true;
+}
+if (denied != true) { panic("Capability sandbox did not block GetEnv after CapDrop"); }
+print("  [AKS] CapabilitySandbox mask=");
+print(new_mask);
+
+// 4. Mesh UDP Peer Discovery + Cluster Algebraic Execution Memory
+let ports = MeshNodeStart(3);
+let tcp_p = ports[0];
+let udp_p = ports[1];
+if (tcp_p <= 0 || udp_p <= 0) { panic("MeshNodeStart failed"); }
+
+let peers = MeshDiscoverPeers("127.0.0.1", udp_p, 400);
+if (len(peers) < 1 || peers[0][1] != tcp_p) { panic("MeshDiscoverPeers failed"); }
+
+let auto = MeshAutoOffload("127.0.0.1", udp_p,
+    "fn work(n: int): int { let mut s = 0; let mut i = 0; while (i < n) { s = s + i; i = i + 1; } return s; }\n",
+    "work", 1000);
+if (auto[0] != true || auto[1] != true || auto[2] != 499500) {
+    panic("MeshAutoOffload failed");
+}
+
+let c1 = ClusterSemanticEval("127.0.0.1", tcp_p,
+    "fn s1(a: int): int { return (a * 2) + (a * 3); }\n", "s1", 12, true);
+let c2 = ClusterSemanticEval("127.0.0.1", tcp_p,
+    "fn s2(q: int): int { return ((q - 9) + 9) * (1 + 4); }\n", "s2", 12, false);
+let stopped = MeshNodeStop();
+if (stopped != true || c1[0] != true || c2[0] != true || c2[1] != true || c2[2] != 60) {
+    panic("ClusterSemanticEval failed");
+}
+print("  [AKS] MeshDiscovery+ClusterSemanticHit val=");
+print(c2[2]);
+
+print("All Security, Provenance, Sandbox & Distributed Mesh Tests Passed!");

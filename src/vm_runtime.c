@@ -3168,6 +3168,16 @@ static FastBuiltinFn FindFastBuiltin(const char *name) {
 
 int VMDispatchFastOrStdlib(VM *vm, VMTask *task, FnProto *callee,
                            const char *name, int argc, AKSValue **stacktopptr) {
+  extern int AksCapCheckAndReport(void *task_ptr, const char *name);
+  const char *cap_name = callee ? callee->name : name;
+  if (task && task->cap_enforced && cap_name && !AksCapCheckAndReport(task, cap_name)) {
+    for (int i = 0; i < argc; i++) {
+      AKSValue v = (*stacktopptr)[-1];
+      *stacktopptr -= 1;
+      ValFree(&v);
+    }
+    return -1;
+  }
   if (callee) {
     if (callee->fast_handler) {
       return ((FastBuiltinFn)callee->fast_handler)(vm, task, argc, stacktopptr);

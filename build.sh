@@ -124,6 +124,9 @@ COMMON_SRCS=(
     src/mir_liquid.c
     src/mir_multiverse.c
     src/mir_swarm_net.c
+    src/policy_capsule.c
+    src/media_provenance.c
+    src/cap_sandbox.c
     src/stdlib_frontier.c
 )
 
