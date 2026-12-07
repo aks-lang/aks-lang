@@ -45,6 +45,11 @@ const char *gProgramName = "aks_static_tests";
 #include "crdt_fabric.h"
 #include "semantic_bridge.h"
 #include "causal_repair.h"
+#include "dst_sim.h"
+#include "task_teleport.h"
+#include "secret_taint.h"
+#include "cegis_synth.h"
+#include "wcet_verify.h"
 #include "vm_internal.h"
 #include "bench.h"
 #include "parser.h"
@@ -1937,5 +1942,98 @@ static void test_mir_runtime_advanced_passes(void) {
         test("Causal Root-Cause & Hot-Patch Synthesis: isolates div0, patches MIR, 0 regressions, PCC certified",
              ok && cr.localized && cr.repaired && cr.safety_verified && cr.pcc_certified &&
              cr.regressions == 0 && cr.passing_checked == 3 && cr.failing_healed == 1);
+    }
+
+    /* 23. Deterministic Simulation Testing (DST) + Chaos Sweep & Replay */
+    {
+        const char *dst_prog =
+            "let mut c0 = TimerNowNanos();\n"
+            "let mut r = DstRandFloat();\n"
+            "let mut d = 0;\n"
+            "let mut i = 0;\n"
+            "while (i < 4) { if (DstPacketDeliver()) { d = d + 1; } i = i + 1; }\n"
+            "let mut c1 = TimerNowNanos();\n"
+            "let __aks_dst_ret = (c1 > c0 ? d : -1);\n";
+        AksDstReport sw = {0}, r1 = {0}, r2 = {0};
+        int ok_sw = AksDstSweepChaos(dst_prog, 4242ULL, 8, 40, &sw);
+        int ok_r1 = AksDstRunSingleSeed(dst_prog, 7777ULL, 40, &r1);
+        int ok_r2 = AksDstRunSingleSeed(dst_prog, 7777ULL, 40, &r2);
+        test("DST Chaos Sweep & Replay: 8 seeded trials inject faults & exact seed reproduces bit-identical trace",
+             ok_sw && sw.passed_all && !sw.bug_found && sw.total_faults_injected > 0 &&
+             ok_r1 && ok_r2 && r1.trace_hash == r2.trace_hash && r1.result_i64 == r2.result_i64);
+    }
+
+    /* 24. Live Mid-Function Bytecode Task Teleportation over TCP */
+    {
+        uint16_t tcp_p = 0;
+        int w_ok = AksWorkerStartThread("127.0.0.1", 0, 1, &tcp_p);
+        const char *tel_prog =
+            "fn work_stage(base: int): int {\n"
+            "    let mut x = base;\n"
+            "    let mut i = 1;\n"
+            "    while (i <= 5) {\n"
+            "        x = x + (i * 10);\n"
+            "        if (i == 2) { __aks_tel_steps = x; TeleportCheckpoint(); }\n"
+            "        i = i + 1;\n"
+            "    }\n"
+            "    return x;\n"
+            "}\n"
+            "let mut __aks_tel_steps = 0;\n"
+            "let __aks_tel_ret = work_stage(5);\n";
+        AksTeleportReport trep = {0};
+        int t_ok = (w_ok && tcp_p > 0) ? AksTeleportRunAndMigrate("127.0.0.1", tcp_p, tel_prog, &trep) : 0;
+        if (w_ok) AksWorkerJoinThread();
+        test("Live Task Teleportation: freezes mid-loop frame+PC+stack, verifies Ed25519 sig & finishes on worker VM",
+             w_ok && t_ok && trep.checkpoint_hit && trep.migrated_remotely &&
+             trep.verified_signature && trep.resumed_frame_count >= 2 &&
+             trep.local_steps_before_pause == 35 && trep.final_result_i64 == 155);
+    }
+
+    /* 25. Secret Information-Flow Taint Verifier & Blinded Encrypted-RAM Vault */
+    {
+        AksSecretVerifyReport r_ok = {0}, r_bad = {0}, r_br = {0};
+        int ok1 = AksSecretVerifyProgram(
+            "fn ok(secret_k: str, inp: str): bool { let ok = SecretVerifyEqual(secret_k, inp); return ok; }\n", &r_ok);
+        int bad1 = AksSecretVerifyProgram(
+            "fn bad(secret_k: str): int { let s = secret_k; print(s); return 0; }\n", &r_bad);
+        int br1 = AksSecretVerifyProgram(
+            "fn side(secret_tok: int): int { if (secret_tok > 5) { return 1; } return 0; }\n", &r_br);
+        uint32_t h1 = AksSecretBind((const uint8_t *)"top_secret_pw", 13);
+        int cmp_ok = AksSecretVerifyEqual(h1, (const uint8_t *)"top_secret_pw", 13);
+        int cmp_bad = AksSecretVerifyEqual(h1, (const uint8_t *)"wrong_pw", 8);
+        char dhex[65] = {0};
+        int h_ok = AksSecretHashHex(h1, dhex);
+        int d_ok = AksSecretDestroy(h1);
+        test("Secret Taint & Blinded RAM: blocks print/branch leaks, re-blinds & constant-time verifies vault",
+             ok1 && !bad1 && r_bad.leak_count >= 1 && !br1 && r_br.leak_count >= 1 &&
+             h1 != 0 && cmp_ok && !cmp_bad && h_ok && strlen(dhex) == 64 && d_ok &&
+             AksSecretActiveSlotCount() == 0);
+    }
+
+    /* 26. Offline CEGIS Program Synthesizer with Invariants & PCC */
+    {
+        AksSynthExample exs[4] = {
+            {0, 0, 0}, {1, 0, 1}, {1, 2, 5}, {3, 4, 25}
+        };
+        AksSynthReport srep = {0};
+        int sok = AksCegisSynthesize(exs, 4, SYNTH_INV_NONNEG | SYNTH_INV_COMMUTATIVE, 3, &srep);
+        test("Offline CEGIS Synthesizer: synthesizes & invariant-verifies x*x+y*y with PCC cert",
+             sok && srep.synthesized && srep.verified && srep.pcc_certified &&
+             srep.candidates_explored > 0 && strlen(srep.formula) > 0);
+    }
+
+    /* 27. Static @realtime WCET & Zero-Allocation Verifier */
+    {
+        const char *src =
+            "fn rt_clean(a: int): int { let mut s = a; let mut i = 0; while (i < 8) { s = s + i; i = i + 1; } return s; }\n"
+            "fn rt_heap(a: int): int { let xs = [1, 2, 3]; return xs[0] + a; }\n"
+            "fn rt_rec(a: int): int { if (a <= 0) { return 0; } return rt_rec(a - 1); }\n";
+        AksWcetReport wg = {0}, wh = {0}, wr = {0};
+        int ok_g = AksWcetVerifyFunction(src, "rt_clean", 150, &wg);
+        int ok_h = AksWcetVerifyFunction(src, "rt_heap", 150, &wh);
+        int ok_r = AksWcetVerifyFunction(src, "rt_rec", 150, &wr);
+        test("Static @realtime WCET Verifier: accepts bounded zero-alloc kernel & rejects heap alloc / recursion",
+             ok_g && wg.zero_alloc && wg.acyclic_calls && wg.bounded_loops &&
+             !ok_h && !wh.zero_alloc && !ok_r && !wr.acyclic_calls);
     }
 }

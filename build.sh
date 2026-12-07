@@ -133,6 +133,11 @@ COMMON_SRCS=(
     src/crdt_fabric.c
     src/semantic_bridge.c
     src/causal_repair.c
+    src/dst_sim.c
+    src/task_teleport.c
+    src/secret_taint.c
+    src/cegis_synth.c
+    src/wcet_verify.c
     src/stdlib_frontier.c
     src/stdlib_frontier_ext.c
 )

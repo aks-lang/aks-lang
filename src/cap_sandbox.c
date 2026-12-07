@@ -486,7 +486,8 @@ static int HasSubstr(const char *s, const char *sub) {
 }
 
 uint32_t AksCapRequiredForStdlib(const char *name) {
-    if (!name || !name[0]) return AKS_CAP_EMPTY;
+  if (!name || !name[0])
+    return AKS_CAP_EMPTY;
 
   /* Net */
   if (HasPrefix(name, "Socket") || HasPrefix(name, "Tcp") ||
@@ -495,7 +496,8 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
       HasPrefix(name, "Dns") || HasPrefix(name, "RawDns") ||
       HasPrefix(name, "Ntp") || HasPrefix(name, "Network") ||
       HasPrefix(name, "RemoteOffload") || HasPrefix(name, "Mesh") ||
-      HasPrefix(name, "WorkerLoopback") || HasPrefix(name, "ClusterSemantic")) {
+      HasPrefix(name, "WorkerLoopback") || HasPrefix(name, "ClusterSemantic") ||
+      HasPrefix(name, "TeleportRun")) {
     return AKS_CAP_NET;
   }
 
@@ -547,7 +549,7 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
     return AKS_CAP_POLICY;
   }
 
-    return AKS_CAP_EMPTY;
+  return AKS_CAP_EMPTY;
 }
 
 const char *AksCapMaskToString(uint32_t mask, char *buf, size_t buf_len) {
@@ -576,11 +578,14 @@ const char *AksCapMaskToString(uint32_t mask, char *buf, size_t buf_len) {
 }
 
 int AksCapCheckAndReport(void *task_ptr, const char *name) {
-    VMTask *task = (VMTask *)task_ptr;
-    if (!task || !task->cap_enforced || !name) return 1;
-    uint32_t req = AksCapRequiredForStdlib(name);
-    if (req == AKS_CAP_EMPTY) return 1;
-    if ((task->cap_mask & req) == req) return 1;
+  VMTask *task = (VMTask *)task_ptr;
+  if (!task || !task->cap_enforced || !name)
+    return 1;
+  uint32_t req = AksCapRequiredForStdlib(name);
+  if (req == AKS_CAP_EMPTY)
+    return 1;
+  if ((task->cap_mask & req) == req)
+    return 1;
 
   char req_str[64];
   AksCapMaskToString(req, req_str, sizeof(req_str));

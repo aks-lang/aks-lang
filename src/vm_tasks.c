@@ -56,6 +56,8 @@ VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
   t->tracestepcount = 0;
   t->cap_enforced = vm ? vm->default_cap_enforced : 0;
   t->cap_mask = (vm && vm->default_cap_enforced) ? vm->default_cap_mask : 0x7Fu;
+  t->teleport_paused = 0;
+  t->dst_ctx = vm ? vm->dst_ctx : NULL;
   if (vm && vm->maintask && vm->maintask->cap_enforced) {
     t->cap_enforced = 1;
     t->cap_mask &= vm->maintask->cap_mask;

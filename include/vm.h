@@ -170,6 +170,8 @@ struct VMTask {
     int cap_enforced;
     int cap_denied_count;
     char last_cap_denied[128];
+    int teleport_paused;
+    void *dst_ctx;
 };
 
 struct VMChannel {
@@ -361,6 +363,8 @@ typedef struct {
     int is_nested_subvm;
     uint32_t default_cap_mask;
     int default_cap_enforced;
+    int disable_reg_vm;
+    void *dst_ctx;
     VMMethodCacheEntry method_cache[VM_METHOD_CACHE_SIZE];
 } VM;
 

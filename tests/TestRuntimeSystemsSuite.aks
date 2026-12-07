@@ -1,0 +1,145 @@
+print("Running Runtime Systems Verification Suite (DST, Task Teleportation, Secret Taint, CEGIS, WCET)...");
+
+// 1. Deterministic Simulation Testing (DST) + Chaos Sweep + Exact Seed Replay
+let dst_src = "
+let mut delivered = 0;
+let mut clock0 = TimerNowNanos();
+let mut rsum = 0;
+let mut i = 0;
+while (i < 6) {
+    if (DstPacketDeliver()) { delivered = delivered + 1; }
+    let rf = DstRandFloat();
+    if (rf > 0.5) { rsum = rsum + 1; }
+    i = i + 1;
+}
+let mut clock1 = TimerNowNanos();
+if (clock1 <= clock0) { panic(\"DST virtual clock did not advance\"); }
+let __aks_dst_ret = delivered * 100 + rsum;
+";
+let sweep = DstSweepChaos(dst_src, 1337, 12, 35);
+if (sweep[0] != true || sweep[1] != false || sweep[3] != 12 || sweep[4] <= 0) {
+    panic("DstSweepChaos expected clean 12-trial chaos run with fault injections");
+}
+let rep1 = DstReplaySeed(dst_src, 9001, 35);
+let rep2 = DstReplaySeed(dst_src, 9001, 35);
+if (rep1[5] != rep2[5] || rep1[6] != rep2[6] || rep1[4] != rep2[4]) {
+    panic("DstReplaySeed failed exact bit-identical replay");
+}
+print("  [AKS] DST chaos_faults=");
+print(sweep[4]);
+
+// 2. Live Mid-Function Bytecode Task Teleportation over TCP Worker
+let ports = MeshNodeStart(1);
+if (ports[0] <= 0) { panic("MeshNodeStart failed for teleport worker"); }
+let tel_src = "
+fn compute_stage(base: int, n: int): int {
+    let mut acc = base;
+    let mut i = 1;
+    while (i <= n) {
+        acc = acc + i * 10;
+        if (i == 3) {
+            __aks_tel_steps = acc;
+            TeleportCheckpoint();
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+let mut __aks_tel_steps = 0;
+let __aks_tel_ret = compute_stage(7, 6);
+";
+let tel = TeleportRunAndMigrate("127.0.0.1", ports[0], tel_src);
+MeshNodeStop();
+// 7 + 10*(1+2+3+4+5+6) = 7 + 210 = 217; steps at pause (i==3) = 7 + 10*(1+2+3) = 67
+if (tel[0] != true || tel[1] != true || tel[2] != true ||
+    tel[5] != 67 || tel[6] != 217 || tel[3] < 2) {
+    panic("TeleportRunAndMigrate mid-function state migration mismatch");
+}
+print("  [AKS] Teleportation resumed_frames=");
+print(tel[3]);
+
+// 3. Taint-Tracked Encrypted-RAM `secret` Verifier & Blinded Vault
+let safe_secret_prog = "
+fn auth(secret_key: str, candidate: str): bool {
+    let digest = SecretHash(secret_key);
+    let ok = SecretVerifyEqual(secret_key, candidate);
+    print(digest);
+    return ok;
+}
+";
+let leaky_secret_prog = "
+fn bad_auth(secret_key: str): int {
+    let copy = secret_key;
+    print(copy);
+    return 0;
+}
+";
+let branch_secret_prog = "
+fn side_channel(secret_tok: int): int {
+    if (secret_tok > 0) { return 1; }
+    return 0;
+}
+";
+let sv_ok = SecretVerifyProgram(safe_secret_prog);
+let sv_leak = SecretVerifyProgram(leaky_secret_prog);
+let sv_branch = SecretVerifyProgram(branch_secret_prog);
+if (sv_ok[0] != true || sv_ok[3] != 0 || sv_leak[0] != false || sv_leak[3] < 1 || sv_branch[0] != false) {
+    panic("SecretVerifyProgram flow analysis check failed");
+}
+let sh = SecretBind("ultra_secret_token_2026");
+if (!SecretVerifyEqual(sh, "ultra_secret_token_2026") || SecretVerifyEqual(sh, "wrong_token")) {
+    panic("SecretVerifyEqual failed");
+}
+let digest_hex = SecretHash(sh);
+if (Length(digest_hex) != 64 || !SecretDestroy(sh)) {
+    panic("SecretHash / SecretDestroy failed");
+}
+print("  [AKS] SecretVault digest=");
+print(digest_hex);
+
+// 4. Offline CEGIS Program Synthesizer (with Invariants & Ed25519 PCC)
+let exs = [
+    [0, 0, 0],
+    [1, 0, 1],
+    [0, 1, 1],
+    [1, 1, 4],
+    [2, 3, 25]
+];
+// Inv mask: NONNEG (1) | COMMUTATIVE (4) = 5 -> (x + y) * (x + y)
+let syn = SynthCegisFn(exs, 5, 3);
+if (syn[0] != true || syn[1] != true || syn[2] != true || syn[3] <= 0) {
+    panic("SynthCegisFn synthesis/verification failed");
+}
+print("  [AKS] CEGIS synthesized=");
+print(syn[7]);
+
+// 5. Static @realtime WCET & Zero-Allocation Verifier
+let rt_prog = "
+fn rt_good(n: int): int {
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < 16) {
+        sum = sum + (i * 2);
+        i = i + 1;
+    }
+    return sum;
+}
+fn rt_alloc(n: int): int {
+    let arr = [1, 2, 3];
+    return arr[0];
+}
+fn rt_rec(n: int): int {
+    if (n <= 0) { return 0; }
+    return rt_rec(n - 1);
+}
+";
+let wg = WcetVerifyFn(rt_prog, "rt_good", 200);
+let wa = WcetVerifyFn(rt_prog, "rt_alloc", 200);
+let wr = WcetVerifyFn(rt_prog, "rt_rec", 200);
+if (wg[0] != true || wg[1] != true || wg[2] != true || wg[3] != true ||
+    wa[0] != false || wa[1] != false || wr[0] != false || wr[2] != false) {
+    panic("WcetVerifyFn verification rules failed");
+}
+print("  [AKS] WCET worst_case_ops=");
+print(wg[8]);
+print("ALL RUNTIME SYSTEMS VERIFICATION TESTS PASSED!");

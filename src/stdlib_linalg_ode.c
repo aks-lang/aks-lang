@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
 #include "effect_replay.h"
+#include "dst_sim.h"
 
 int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr) {
   (void)vm;
@@ -2157,7 +2158,9 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc, AKS
       return -1;
     }
     double r = 0.0;
-    if (task && task->active_capsule && task->capsule_mode == 2) {
+    if (task && task->dst_ctx) {
+      r = AksDstNextFloat01((AksDstContext *)task->dst_ctx);
+    } else if (task && task->active_capsule && task->capsule_mode == 2) {
       if (!AksCapsuleReplayNextFloat((AksEffectCapsule *)task->active_capsule, &r)) {
         r = (double)rand() / RAND_MAX;
       }

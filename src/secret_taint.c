@@ -1,0 +1,527 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+/* clang-format off */
+#include "aks_plat.h"
+#include "secret_taint.h"
+#include "crypto_internal.h"
+/* clang-format on */
+#include "ast.h"
+#include "parser.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------------- */
+/* 1. Static AST Taint & Side-Channel Verifier                                */
+/* ------------------------------------------------------------------------- */
+
+#define MAX_TAINT_VARS 256
+
+typedef struct {
+    char names[MAX_TAINT_VARS][64];
+    uint8_t tainted[MAX_TAINT_VARS];
+    int count;
+    int is_secret_fn;
+    AksSecretVerifyReport *rep;
+} TaintScope;
+
+static void TaintSet(TaintScope *sc, const char *name, int is_tainted, char *first_name_out) {
+    if (!sc || !name || !name[0]) return;
+    if (first_name_out && is_tainted) snprintf(first_name_out, 64, "%.63s", name);
+    for (int i = 0; i < sc->count; i++) {
+        if (strcmp(sc->names[i], name) == 0) {
+            if (is_tainted && !sc->tainted[i]) sc->rep->secret_vars_tracked++;
+            sc->tainted[i] = (uint8_t)(is_tainted ? 1 : 0);
+            return;
+        }
+    }
+    if (sc->count < MAX_TAINT_VARS) {
+        snprintf(sc->names[sc->count], 64, "%.63s", name);
+        sc->tainted[sc->count] = (uint8_t)(is_tainted ? 1 : 0);
+        sc->count++;
+        if (is_tainted) sc->rep->secret_vars_tracked++;
+    }
+}
+
+static int TaintLookup(const TaintScope *sc, const char *name) {
+    if (!sc || !name) return 0;
+    for (int i = sc->count - 1; i >= 0; i--) {
+        if (strcmp(sc->names[i], name) == 0) return sc->tainted[i] != 0;
+    }
+    if (strncmp(name, "secret_", 7) == 0 || strcmp(name, "secret") == 0) return 1;
+    return 0;
+}
+
+static int HasPrefix(const char *s, const char *p) {
+    return s && p && strncmp(s, p, strlen(p)) == 0;
+}
+
+static int IsSanitizerFn(const char *fn) {
+    if (!fn) return 0;
+    return strcmp(fn, "SecretHash") == 0 ||
+           strcmp(fn, "SecretVerifyEqual") == 0 ||
+           strcmp(fn, "SecretMac") == 0 ||
+           strcmp(fn, "SecretDestroy") == 0 ||
+           strcmp(fn, "PolicySeal") == 0;
+}
+
+static int IsSecretSourceFn(const char *fn) {
+    if (!fn) return 0;
+    return strcmp(fn, "SecretBind") == 0 ||
+           strcmp(fn, "SecretWrap") == 0 ||
+           strcmp(fn, "SecretMint") == 0 ||
+           strcmp(fn, "SecretUnseal") == 0;
+}
+
+static int IsForbiddenLeakSinkFn(const char *fn) {
+    if (!fn) return 0;
+    return strcmp(fn, "WriteFile") == 0 || strcmp(fn, "AppendFile") == 0 ||
+           strcmp(fn, "FsWrite") == 0 || strcmp(fn, "SaveFile") == 0 ||
+           strcmp(fn, "WriteBytes") == 0 || strcmp(fn, "LogInfo") == 0 ||
+           strcmp(fn, "LogWarn") == 0 || strcmp(fn, "LogError") == 0 ||
+           HasPrefix(fn, "SocketSend") || HasPrefix(fn, "TcpSend") ||
+           HasPrefix(fn, "UdpSend") || HasPrefix(fn, "TlsSend") ||
+           HasPrefix(fn, "HttpPost") || HasPrefix(fn, "HttpGet") ||
+           HasPrefix(fn, "HttpRequest") || HasPrefix(fn, "WinHttp") ||
+           HasPrefix(fn, "ProcessSpawn") || HasPrefix(fn, "ProcessExec") ||
+           HasPrefix(fn, "EnvSet") || HasPrefix(fn, "FfiCall");
+}
+
+static void RecordLeak(TaintScope *sc, int line, const char *sink, const char *var) {
+    if (!sc || !sc->rep) return;
+    sc->rep->leak_count++;
+    if (sc->rep->first_leak_line == 0) {
+        sc->rep->first_leak_line = line;
+        snprintf(sc->rep->first_sink, sizeof(sc->rep->first_sink), "%.63s", sink ? sink : "unknown");
+        snprintf(sc->rep->first_leak_var, sizeof(sc->rep->first_leak_var), "%.63s",
+                 (var && var[0]) ? var : "secret_expr");
+    }
+}
+
+static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t clen) {
+    if (!n) return 0;
+    sc->rep->flows_checked++;
+    switch (n->type) {
+    case NIDENT:
+        if (TaintLookup(sc, n->sval)) {
+            if (culprit && clen > 0) snprintf(culprit, clen, "%.63s", n->sval);
+            return 1;
+        }
+        return 0;
+    case NINT: case NFLOAT: case NBOOL: case NSTR: case NNULL:
+        return 0;
+    case NUNOP:
+        return CheckExprTaint(n->unop.operand, sc, culprit, clen);
+    case NBINOP: {
+        char lc[64] = {0}, rc[64] = {0};
+        int lt = CheckExprTaint(n->binop.left, sc, lc, sizeof(lc));
+        int rt = CheckExprTaint(n->binop.right, sc, rc, sizeof(rc));
+        if (lt && culprit && clen > 0) snprintf(culprit, clen, "%.63s", lc);
+        else if (rt && culprit && clen > 0) snprintf(culprit, clen, "%.63s", rc);
+        return lt || rt;
+    }
+    case NTERNARY: {
+        char cc[64] = {0};
+        if (CheckExprTaint(n->ternary.cond, sc, cc, sizeof(cc))) {
+            RecordLeak(sc, n->line, "secret_branch", cc);
+        }
+        int tt = CheckExprTaint(n->ternary.tval, sc, culprit, clen);
+        int ft = CheckExprTaint(n->ternary.fval, sc, culprit, clen);
+        return tt || ft;
+    }
+    case NCALL: {
+        const char *fname = (n->call.callee && n->call.callee->type == NIDENT)
+                                ? n->call.callee->sval : NULL;
+        if (IsSecretSourceFn(fname)) {
+            if (culprit && clen > 0) snprintf(culprit, clen, "%.60s()", fname);
+            return 1;
+        }
+        int any_arg_tainted = 0;
+        char ac[64] = {0};
+        for (int i = 0; i < n->call.argc; i++) {
+            char tmp[64] = {0};
+            if (CheckExprTaint(n->call.args[i], sc, tmp, sizeof(tmp))) {
+                any_arg_tainted = 1;
+                if (!ac[0]) snprintf(ac, sizeof(ac), "%.63s", tmp);
+            }
+        }
+        if (IsSanitizerFn(fname)) {
+            return 0; /* Declassified via constant-time compare / hash / MAC */
+        }
+        if (any_arg_tainted && IsForbiddenLeakSinkFn(fname)) {
+            RecordLeak(sc, n->line, fname ? fname : "sink_call", ac);
+        }
+        if (any_arg_tainted && culprit && clen > 0) snprintf(culprit, clen, "%.63s", ac);
+        return any_arg_tainted;
+    }
+    case NINDEX:
+        if (CheckExprTaint(n->index.idx, sc, culprit, clen)) {
+            RecordLeak(sc, n->line, "secret_index", culprit);
+            return 1;
+        }
+        return CheckExprTaint(n->index.arr, sc, culprit, clen);
+    case NMEMBER:
+        return CheckExprTaint(n->member.obj, sc, culprit, clen);
+    case NARRLIT: {
+        int any = 0;
+        for (int i = 0; i < n->arrlit.count; i++) {
+            if (CheckExprTaint(n->arrlit.elems[i], sc, culprit, clen)) any = 1;
+        }
+        return any;
+    }
+    case NCOALESCE: {
+        int l = CheckExprTaint(n->coalesce.left, sc, culprit, clen);
+        int r = CheckExprTaint(n->coalesce.right, sc, culprit, clen);
+        return l || r;
+    }
+    case NCAST:
+        return CheckExprTaint(n->refnode.expr, sc, culprit, clen);
+    default:
+        return 0;
+    }
+}
+
+static void CheckStmtTaint(const Node *n, TaintScope *sc) {
+    if (!n) return;
+    switch (n->type) {
+    case NPROGRAM:
+    case NBLOCK:
+        for (int i = 0; i < n->block.count; i++) {
+            CheckStmtTaint(n->block.stmts[i], sc);
+        }
+        break;
+    case NVARDECL:
+    case NCONSTDECL: {
+        char c[64] = {0};
+        int t = CheckExprTaint(n->decl.init, sc, c, sizeof(c));
+        if (!t && n->decl.tname &&
+            (strcmp(n->decl.tname, "secret") == 0 || strstr(n->decl.tname, "Secret") != NULL)) {
+            t = 1;
+        }
+        TaintSet(sc, n->decl.name, t, NULL);
+        break;
+    }
+    case NASSIGN: {
+        char c[64] = {0};
+        int t = CheckExprTaint(n->assign.value, sc, c, sizeof(c));
+        if (n->assign.target && n->assign.target->type == NIDENT) {
+            TaintSet(sc, n->assign.target->sval, t, NULL);
+        }
+        break;
+    }
+    case NEXPRSTMT: {
+        char c[64] = {0};
+        (void)CheckExprTaint(n->single.expr, sc, c, sizeof(c));
+        break;
+    }
+    case NPRINT: {
+        char c[64] = {0};
+        if (CheckExprTaint(n->single.expr, sc, c, sizeof(c))) {
+            RecordLeak(sc, n->line, "print", c);
+        }
+        break;
+    }
+    case NRETURN: {
+        char c[64] = {0};
+        if (CheckExprTaint(n->single.expr, sc, c, sizeof(c)) && !sc->is_secret_fn) {
+            RecordLeak(sc, n->line, "public_return", c);
+        }
+        break;
+    }
+    case NIF: {
+        char c[64] = {0};
+        if (CheckExprTaint(n->ifn.cond, sc, c, sizeof(c))) {
+            RecordLeak(sc, n->line, "secret_branch", c);
+        }
+        CheckStmtTaint(n->ifn.then, sc);
+        CheckStmtTaint(n->ifn.els, sc);
+        break;
+    }
+    case NWHILE: {
+        char c[64] = {0};
+        if (CheckExprTaint(n->whilen.cond, sc, c, sizeof(c))) {
+            RecordLeak(sc, n->line, "secret_branch", c);
+        }
+        CheckStmtTaint(n->whilen.body, sc);
+        break;
+    }
+    case NFOR: {
+        CheckStmtTaint(n->forn.init, sc);
+        char c[64] = {0};
+        if (CheckExprTaint(n->forn.cond, sc, c, sizeof(c))) {
+            RecordLeak(sc, n->line, "secret_branch", c);
+        }
+        CheckStmtTaint(n->forn.post, sc);
+        CheckStmtTaint(n->forn.body, sc);
+        break;
+    }
+    case NFORIN:
+        CheckStmtTaint(n->forin.body, sc);
+        break;
+    case NMATCH: {
+        char c[64] = {0};
+        if (CheckExprTaint(n->match.expr, sc, c, sizeof(c))) {
+            RecordLeak(sc, n->line, "secret_branch", c);
+        }
+        for (int i = 0; i < n->match.count; i++) {
+            CheckStmtTaint(n->match.bodies[i], sc);
+        }
+        break;
+    }
+    case NFNDECL: {
+        TaintScope fn_sc;
+        memset(&fn_sc, 0, sizeof(fn_sc));
+        fn_sc.rep = sc->rep;
+        fn_sc.is_secret_fn =
+            (n->fn.ret && strcmp(n->fn.ret, "secret") == 0) ||
+            (n->fn.name && HasPrefix(n->fn.name, "Secret"));
+        for (int i = 0; i < n->fn.pc; i++) {
+            int p_tainted = 0;
+            if (n->fn.ptypes && n->fn.ptypes[i] &&
+                (strcmp(n->fn.ptypes[i], "secret") == 0 || strstr(n->fn.ptypes[i], "Secret") != NULL)) {
+                p_tainted = 1;
+            }
+            if (n->fn.pnames && n->fn.pnames[i] &&
+                (HasPrefix(n->fn.pnames[i], "secret_") || strcmp(n->fn.pnames[i], "secret") == 0)) {
+                p_tainted = 1;
+            }
+            if (n->fn.pnames && n->fn.pnames[i]) {
+                TaintSet(&fn_sc, n->fn.pnames[i], p_tainted, NULL);
+            }
+        }
+        CheckStmtTaint(n->fn.body, &fn_sc);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
+    AksSecretVerifyReport rep;
+    memset(&rep, 0, sizeof(rep));
+    if (!src || !src[0]) {
+        snprintf(rep.summary, sizeof(rep.summary), "Empty source passed to SecretVerifyProgram");
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+    int had_err = 0;
+    Node *ast = Parse(src, &had_err);
+    if (!ast || had_err) {
+        if (ast) NodeFree(ast);
+        snprintf(rep.summary, sizeof(rep.summary), "Syntax error while parsing secret policy AST");
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+
+    TaintScope root;
+    memset(&root, 0, sizeof(root));
+    root.rep = &rep;
+    CheckStmtTaint(ast, &root);
+    NodeFree(ast);
+
+    rep.clean = (rep.leak_count == 0) ? 1 : 0;
+    if (rep.clean) {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Verified: %d secret slot(s), %d flow checks, 0 leaks",
+                 rep.secret_vars_tracked, rep.flows_checked);
+    } else {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Blocked %d secret leak(s): first at line %d via %.31s (%.31s)",
+                 rep.leak_count, rep.first_leak_line, rep.first_sink, rep.first_leak_var);
+    }
+    if (report_out) *report_out = rep;
+    return rep.clean;
+}
+
+/* ------------------------------------------------------------------------- */
+/* 2. Blinded Encrypted-RAM Secret Vault                                     */
+/* ------------------------------------------------------------------------- */
+
+#define MAX_SECRET_SLOTS 128
+
+typedef struct {
+    uint32_t handle;
+    uint8_t *masked;
+    uint8_t *pad;
+    size_t len;
+    int active;
+} BlindedSecretSlot;
+
+static BlindedSecretSlot g_vault[MAX_SECRET_SLOTS];
+static uint32_t g_next_secret_handle = 1;
+static CRITICAL_SECTION g_vault_lock;
+static int g_vault_lock_init = 0;
+
+static void VaultEnsureInit(void) {
+    if (!g_vault_lock_init) {
+        InitializeCriticalSection(&g_vault_lock);
+        g_vault_lock_init = 1;
+    }
+}
+
+#define MutexLockNative(p) EnterCriticalSection(p)
+#define MutexUnlockNative(p) LeaveCriticalSection(p)
+
+static void ReblindSlotLocked(BlindedSecretSlot *sl) {
+    if (!sl || !sl->active || sl->len == 0) return;
+    uint8_t *delta = (uint8_t *)malloc(sl->len);
+    if (!delta) return;
+    AksCryptoRandomBytes(delta, (uint64_t)sl->len);
+    for (size_t i = 0; i < sl->len; i++) {
+        sl->masked[i] ^= delta[i];
+        sl->pad[i] ^= delta[i];
+    }
+    AksCryptoSecureZero(delta, sl->len);
+    free(delta);
+}
+
+static BlindedSecretSlot *FindSlotLocked(uint32_t h) {
+    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+        if (g_vault[i].active && g_vault[i].handle == h) return &g_vault[i];
+    }
+    return NULL;
+}
+
+uint32_t AksSecretBind(const uint8_t *plaintext, size_t len) {
+    if (!plaintext) return 0;
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    int idx = -1;
+    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+        if (!g_vault[i].active) { idx = i; break; }
+    }
+    if (idx < 0) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    size_t alloc_len = len > 0 ? len : 1;
+    uint8_t *masked = (uint8_t *)malloc(alloc_len);
+    uint8_t *pad = (uint8_t *)malloc(alloc_len);
+    if (!masked || !pad) {
+        free(masked); free(pad);
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    AksCryptoRandomBytes(pad, (uint64_t)alloc_len);
+    for (size_t i = 0; i < len; i++) {
+        masked[i] = (uint8_t)(plaintext[i] ^ pad[i]);
+    }
+    if (len == 0) masked[0] = pad[0];
+
+    uint32_t h = g_next_secret_handle++;
+    if (g_next_secret_handle == 0) g_next_secret_handle = 1;
+    g_vault[idx].handle = h;
+    g_vault[idx].masked = masked;
+    g_vault[idx].pad = pad;
+    g_vault[idx].len = len;
+    g_vault[idx].active = 1;
+    MutexUnlockNative(&g_vault_lock);
+    return h;
+}
+
+int AksSecretVerifyEqual(uint32_t handle, const uint8_t *candidate, size_t cand_len) {
+    if (!candidate) return 0;
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    BlindedSecretSlot *sl = FindSlotLocked(handle);
+    if (!sl) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    /* Constant-time bytewise XOR fold without early exit */
+    volatile uint8_t diff = (uint8_t)(sl->len != cand_len ? 1 : 0);
+    size_t n = sl->len < cand_len ? sl->len : cand_len;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t plain_b = (uint8_t)(sl->masked[i] ^ sl->pad[i]);
+        diff |= (uint8_t)(plain_b ^ candidate[i]);
+    }
+    ReblindSlotLocked(sl);
+    MutexUnlockNative(&g_vault_lock);
+    return diff == 0;
+}
+
+int AksSecretVerifyHandlesEqual(uint32_t h1, uint32_t h2) {
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    BlindedSecretSlot *s1 = FindSlotLocked(h1);
+    BlindedSecretSlot *s2 = FindSlotLocked(h2);
+    if (!s1 || !s2) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    volatile uint8_t diff = (uint8_t)(s1->len != s2->len ? 1 : 0);
+    size_t n = s1->len < s2->len ? s1->len : s2->len;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t b1 = (uint8_t)(s1->masked[i] ^ s1->pad[i]);
+        uint8_t b2 = (uint8_t)(s2->masked[i] ^ s2->pad[i]);
+        diff |= (uint8_t)(b1 ^ b2);
+    }
+    ReblindSlotLocked(s1);
+    if (s2 != s1) ReblindSlotLocked(s2);
+    MutexUnlockNative(&g_vault_lock);
+    return diff == 0;
+}
+
+int AksSecretHashHex(uint32_t handle, char out_hex[65]) {
+    if (!out_hex) return 0;
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    BlindedSecretSlot *sl = FindSlotLocked(handle);
+    if (!sl) {
+        MutexUnlockNative(&g_vault_lock);
+        out_hex[0] = '\0';
+        return 0;
+    }
+    size_t alloc_len = sl->len > 0 ? sl->len : 1;
+    uint8_t *tmp = (uint8_t *)malloc(alloc_len);
+    if (!tmp) {
+        MutexUnlockNative(&g_vault_lock);
+        out_hex[0] = '\0';
+        return 0;
+    }
+    for (size_t i = 0; i < sl->len; i++) {
+        tmp[i] = (uint8_t)(sl->masked[i] ^ sl->pad[i]);
+    }
+    uint8_t digest[32];
+    Blake2b(tmp, sl->len, digest, 32);
+    AksCryptoSecureZero(tmp, alloc_len);
+    free(tmp);
+    ReblindSlotLocked(sl);
+    MutexUnlockNative(&g_vault_lock);
+    HexEncodeC(digest, 32, out_hex);
+    out_hex[64] = '\0';
+    return 1;
+}
+
+int AksSecretDestroy(uint32_t handle) {
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    BlindedSecretSlot *sl = FindSlotLocked(handle);
+    if (!sl) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    size_t alloc_len = sl->len > 0 ? sl->len : 1;
+    if (sl->masked) {
+        AksCryptoSecureZero(sl->masked, alloc_len);
+        free(sl->masked);
+    }
+    if (sl->pad) {
+        AksCryptoSecureZero(sl->pad, alloc_len);
+        free(sl->pad);
+    }
+    memset(sl, 0, sizeof(*sl));
+    MutexUnlockNative(&g_vault_lock);
+    return 1;
+}
+
+size_t AksSecretActiveSlotCount(void) {
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    size_t c = 0;
+    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+        if (g_vault[i].active) c++;
+    }
+    MutexUnlockNative(&g_vault_lock);
+    return c;
+}

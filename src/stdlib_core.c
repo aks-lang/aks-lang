@@ -2,6 +2,7 @@
 #include "vm_stdlib.h"
 #include "reflect.h"
 #include "effect_replay.h"
+#include "dst_sim.h"
 
 
 int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
@@ -508,7 +509,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
   case 'T': {
     if (strcmp(name, "TimerNowNanos") == 0) {
       int64_t nanos = 0;
-      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &nanos)) {
+      if (task && task->dst_ctx) {
+        nanos = AksDstAdvanceClockNs((AksDstContext *)task->dst_ctx, 1000);
+      } else if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &nanos)) {
 #ifdef _WIN32
         static LARGE_INTEGER freq = {0};
         LARGE_INTEGER cnt;
@@ -533,7 +536,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       return 1;
     } else if (strcmp(name, "TimerNowMicros") == 0) {
       int64_t micros = 0;
-      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &micros)) {
+      if (task && task->dst_ctx) {
+        micros = AksDstAdvanceClockNs((AksDstContext *)task->dst_ctx, 1000000) / 1000;
+      } else if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &micros)) {
 #ifdef _WIN32
         LARGE_INTEGER freq, cnt;
         QueryPerformanceFrequency(&freq);
@@ -554,7 +559,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       return 1;
     } else if (strcmp(name, "TimerNowMillis") == 0) {
       int64_t millis = 0;
-      if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &millis)) {
+      if (task && task->dst_ctx) {
+        millis = AksDstAdvanceClockNs((AksDstContext *)task->dst_ctx, 1000000) / 1000000;
+      } else if (!task || !AksTaskReplayInt(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &millis)) {
 #ifdef _WIN32
         LARGE_INTEGER freq, cnt;
         QueryPerformanceFrequency(&freq);
@@ -584,7 +591,9 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
         return -1;
       }
       double secs = 0.0;
-      if (!task || !AksTaskReplayFloat(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &secs)) {
+      if (task && task->dst_ctx) {
+        secs = (double)AksDstAdvanceClockNs((AksDstContext *)task->dst_ctx, 1000000) * 1e-9;
+      } else if (!task || !AksTaskReplayFloat(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, &secs)) {
         secs = (double)clock() / CLOCKS_PER_SEC;
         if (task) AksTaskRecordFloat(task->active_capsule, task->capsule_mode, AKS_EVT_CLOCK, "clock", secs);
       }

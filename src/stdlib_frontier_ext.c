@@ -9,6 +9,11 @@
 #include "crdt_fabric.h"
 #include "semantic_bridge.h"
 #include "causal_repair.h"
+#include "dst_sim.h"
+#include "task_teleport.h"
+#include "secret_taint.h"
+#include "cegis_synth.h"
+#include "wcet_verify.h"
 #include "crypto_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -542,6 +547,256 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         ra->items[6] = ValStr(rep.root_cause);
         ra->items[7] = ValStr(rep.cert_digest_hex);
         ra->count = 8;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+
+    /* 7. Deterministic Simulation Testing (DST) & Chaos Replay */
+    if (strcmp(name, "DstSweepChaos") == 0 && argc >= 4) {
+        AKSValue chaos_v = (*stacktopptr)[-1];
+        AKSValue trials_v = (*stacktopptr)[-2];
+        AKSValue seed_v = (*stacktopptr)[-3];
+        AKSValue src_v = (*stacktopptr)[-4];
+        *stacktopptr -= 4;
+        AksDstReport rep = {0};
+        AksDstSweepChaos(ExtCStr(src_v), (uint64_t)ValToInt(seed_v),
+                         (int)ValToInt(trials_v), (int)ValToInt(chaos_v), &rep);
+        ValFree(&src_v); ValFree(&seed_v); ValFree(&trials_v); ValFree(&chaos_v);
+        AKSValue res = ValArr(8);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(rep.passed_all);
+        ra->items[1] = ValBool(rep.bug_found);
+        ra->items[2] = ValInt((int64_t)rep.failing_seed);
+        ra->items[3] = ValInt(rep.trials_run);
+        ra->items[4] = ValInt((int64_t)rep.total_faults_injected);
+        ra->items[5] = ValInt((int64_t)rep.trace_hash);
+        ra->items[6] = ValInt(rep.result_i64);
+        ra->items[7] = ValStr(rep.error_msg);
+        ra->count = 8;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+    if (strcmp(name, "DstReplaySeed") == 0 && argc >= 3) {
+        AKSValue chaos_v = (*stacktopptr)[-1];
+        AKSValue seed_v = (*stacktopptr)[-2];
+        AKSValue src_v = (*stacktopptr)[-3];
+        *stacktopptr -= 3;
+        AksDstReport rep = {0};
+        AksDstRunSingleSeed(ExtCStr(src_v), (uint64_t)ValToInt(seed_v),
+                            (int)ValToInt(chaos_v), &rep);
+        ValFree(&src_v); ValFree(&seed_v); ValFree(&chaos_v);
+        AKSValue res = ValArr(8);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(rep.passed_all);
+        ra->items[1] = ValBool(rep.bug_found);
+        ra->items[2] = ValInt((int64_t)rep.failing_seed);
+        ra->items[3] = ValInt(rep.trials_run);
+        ra->items[4] = ValInt((int64_t)rep.total_faults_injected);
+        ra->items[5] = ValInt((int64_t)rep.trace_hash);
+        ra->items[6] = ValInt(rep.result_i64);
+        ra->items[7] = ValStr(rep.error_msg);
+        ra->count = 8;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+    if (strcmp(name, "DstRandFloat") == 0) {
+        for (int i = 0; i < argc; i++) { AKSValue v = (*stacktopptr)[-1 - i]; ValFree(&v); }
+        *stacktopptr -= argc;
+        double r = (task && task->dst_ctx)
+                       ? AksDstNextFloat01((AksDstContext *)task->dst_ctx)
+                       : 0.0;
+        *(*stacktopptr)++ = ValFloat(r);
+        return 1;
+    }
+    if (strcmp(name, "DstClockNs") == 0) {
+        for (int i = 0; i < argc; i++) { AKSValue v = (*stacktopptr)[-1 - i]; ValFree(&v); }
+        *stacktopptr -= argc;
+        int64_t ns = (task && task->dst_ctx)
+                         ? AksDstAdvanceClockNs((AksDstContext *)task->dst_ctx, 1000)
+                         : 0;
+        *(*stacktopptr)++ = ValInt(ns);
+        return 1;
+    }
+    if (strcmp(name, "DstPacketDeliver") == 0) {
+        for (int i = 0; i < argc; i++) { AKSValue v = (*stacktopptr)[-1 - i]; ValFree(&v); }
+        *stacktopptr -= argc;
+        int deliv = (task && task->dst_ctx)
+                        ? AksDstShouldDeliverPacket((AksDstContext *)task->dst_ctx)
+                        : 1;
+        *(*stacktopptr)++ = ValBool(deliv);
+        return 1;
+    }
+
+    /* 8. Live Mid-Function Task Teleportation */
+    if (strcmp(name, "TeleportCheckpoint") == 0) {
+        for (int i = 0; i < argc; i++) { AKSValue v = (*stacktopptr)[-1 - i]; ValFree(&v); }
+        *stacktopptr -= argc;
+        if (task) task->teleport_paused = 1;
+        *(*stacktopptr)++ = ValBool(1);
+        return 1;
+    }
+    if (strcmp(name, "TeleportRunAndMigrate") == 0 && argc >= 2) {
+        AksTeleportReport rep = {0};
+        if (argc >= 3) {
+            AKSValue src_v = (*stacktopptr)[-1];
+            AKSValue port_v = (*stacktopptr)[-2];
+            AKSValue host_v = (*stacktopptr)[-3];
+            *stacktopptr -= 3;
+            AksTeleportRunAndMigrate(ExtCStr(host_v), (uint16_t)ValToInt(port_v),
+                                     ExtCStr(src_v), &rep);
+            ValFree(&host_v); ValFree(&port_v); ValFree(&src_v);
+        } else {
+            AKSValue src_v = (*stacktopptr)[-1];
+            AKSValue port_v = (*stacktopptr)[-2];
+            *stacktopptr -= 2;
+            AksTeleportRunAndMigrate("127.0.0.1", (uint16_t)ValToInt(port_v),
+                                     ExtCStr(src_v), &rep);
+            ValFree(&port_v); ValFree(&src_v);
+        }
+        AKSValue res = ValArr(8);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(rep.migrated_remotely);
+        ra->items[1] = ValBool(rep.checkpoint_hit);
+        ra->items[2] = ValBool(rep.verified_signature);
+        ra->items[3] = ValInt(rep.resumed_frame_count);
+        ra->items[4] = ValInt(rep.resumed_pc);
+        ra->items[5] = ValInt(rep.local_steps_before_pause);
+        ra->items[6] = ValInt(rep.final_result_i64);
+        ra->items[7] = ValStr(rep.receipt_hex);
+        ra->count = 8;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+
+    /* 9. Taint-Tracked Encrypted-RAM `secret` Verifier & Blinded Vault */
+    if (strcmp(name, "SecretVerifyProgram") == 0 && argc >= 1) {
+        AKSValue src_v = (*stacktopptr)[-1];
+        *stacktopptr -= 1;
+        AksSecretVerifyReport rep = {0};
+        int ok = AksSecretVerifyProgram(ExtCStr(src_v), &rep);
+        ValFree(&src_v);
+        AKSValue res = ValArr(8);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(ok);
+        ra->items[1] = ValInt(rep.secret_vars_tracked);
+        ra->items[2] = ValInt(rep.flows_checked);
+        ra->items[3] = ValInt(rep.leak_count);
+        ra->items[4] = ValInt(rep.first_leak_line);
+        ra->items[5] = ValStr(rep.first_sink);
+        ra->items[6] = ValStr(rep.first_leak_var);
+        ra->items[7] = ValStr(rep.summary);
+        ra->count = 8;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+    if (strcmp(name, "SecretBind") == 0 && argc >= 1) {
+        AKSValue sv = (*stacktopptr)[-1];
+        *stacktopptr -= 1;
+        const char *p = ExtCStr(sv);
+        uint32_t h = AksSecretBind((const uint8_t *)p, strlen(p));
+        ValFree(&sv);
+        *(*stacktopptr)++ = ValInt((int64_t)h);
+        return 1;
+    }
+    if (strcmp(name, "SecretVerifyEqual") == 0 && argc >= 2) {
+        AKSValue cand_v = (*stacktopptr)[-1];
+        AKSValue h_v = (*stacktopptr)[-2];
+        *stacktopptr -= 2;
+        uint32_t h1 = (uint32_t)ValToInt(h_v);
+        int eq = 0;
+        if (ValKind(cand_v) == VALINT) {
+            eq = AksSecretVerifyHandlesEqual(h1, (uint32_t)ValToInt(cand_v));
+        } else {
+            const char *c = ExtCStr(cand_v);
+            eq = AksSecretVerifyEqual(h1, (const uint8_t *)c, strlen(c));
+        }
+        ValFree(&h_v); ValFree(&cand_v);
+        *(*stacktopptr)++ = ValBool(eq);
+        return 1;
+    }
+    if (strcmp(name, "SecretHash") == 0 && argc >= 1) {
+        AKSValue h_v = (*stacktopptr)[-1];
+        *stacktopptr -= 1;
+        char hex[65] = {0};
+        AksSecretHashHex((uint32_t)ValToInt(h_v), hex);
+        ValFree(&h_v);
+        *(*stacktopptr)++ = ValStr(hex);
+        return 1;
+    }
+    if (strcmp(name, "SecretDestroy") == 0 && argc >= 1) {
+        AKSValue h_v = (*stacktopptr)[-1];
+        *stacktopptr -= 1;
+        int ok = AksSecretDestroy((uint32_t)ValToInt(h_v));
+        ValFree(&h_v);
+        *(*stacktopptr)++ = ValBool(ok);
+        return 1;
+    }
+
+    /* 10. Offline CEGIS Program Synthesizer */
+    if (strcmp(name, "SynthCegisFn") == 0 && argc >= 3) {
+        AKSValue depth_v = (*stacktopptr)[-1];
+        AKSValue inv_v = (*stacktopptr)[-2];
+        AKSValue ex_v = (*stacktopptr)[-3];
+        *stacktopptr -= 3;
+        AksSynthExample exs[32];
+        int nex = 0;
+        if (ValKind(ex_v) == VALARR && ValToArr(ex_v)) {
+            AKSArray *a = ValToArr(ex_v);
+            for (int i = 0; i < a->count && nex < 32; i++) {
+                if (ValKind(a->items[i]) == VALARR && ValToArr(a->items[i]) && ValToArr(a->items[i])->count >= 3) {
+                    AKSArray *row = ValToArr(a->items[i]);
+                    exs[nex].x = ValToInt(row->items[0]);
+                    exs[nex].y = ValToInt(row->items[1]);
+                    exs[nex].expected = ValToInt(row->items[2]);
+                    nex++;
+                }
+            }
+        }
+        AksSynthReport rep = {0};
+        int ok = AksCegisSynthesize(exs, nex, (uint32_t)ValToInt(inv_v),
+                                    (int)ValToInt(depth_v), &rep);
+        ValFree(&ex_v); ValFree(&inv_v); ValFree(&depth_v);
+        AKSValue res = ValArr(10);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(ok);
+        ra->items[1] = ValBool(rep.verified);
+        ra->items[2] = ValBool(rep.pcc_certified);
+        ra->items[3] = ValInt(rep.candidates_explored);
+        ra->items[4] = ValInt(rep.pruned_by_obs_equiv);
+        ra->items[5] = ValInt(rep.cegis_iterations);
+        ra->items[6] = ValInt(rep.counterexamples_found);
+        ra->items[7] = ValStr(rep.formula);
+        ra->items[8] = ValStr(rep.aks_source);
+        ra->items[9] = ValStr(rep.pcc_hex);
+        ra->count = 10;
+        *(*stacktopptr)++ = res;
+        return 1;
+    }
+
+    /* 11. Static @realtime WCET & Zero-Allocation Verifier */
+    if (strcmp(name, "WcetVerifyFn") == 0 && argc >= 3) {
+        AKSValue budget_v = (*stacktopptr)[-1];
+        AKSValue fn_v = (*stacktopptr)[-2];
+        AKSValue src_v = (*stacktopptr)[-3];
+        *stacktopptr -= 3;
+        AksWcetReport rep = {0};
+        int ok = AksWcetVerifyFunction(ExtCStr(src_v), ExtCStr(fn_v),
+                                       ValToInt(budget_v), &rep);
+        ValFree(&src_v); ValFree(&fn_v); ValFree(&budget_v);
+        AKSValue res = ValArr(11);
+        AKSArray *ra = ValToArr(res);
+        ra->items[0] = ValBool(ok);
+        ra->items[1] = ValBool(rep.zero_alloc);
+        ra->items[2] = ValBool(rep.acyclic_calls);
+        ra->items[3] = ValBool(rep.bounded_loops);
+        ra->items[4] = ValInt(rep.alloc_violations);
+        ra->items[5] = ValBool(rep.has_recursion);
+        ra->items[6] = ValInt(rep.unbounded_loops);
+        ra->items[7] = ValInt(rep.telescoped_loops);
+        ra->items[8] = ValInt(rep.worst_case_ops);
+        ra->items[9] = ValInt(rep.budget_ops);
+        ra->items[10] = ValStr(rep.first_violation);
+        ra->count = 11;
         *(*stacktopptr)++ = res;
         return 1;
     }

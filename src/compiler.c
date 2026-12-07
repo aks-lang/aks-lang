@@ -2641,6 +2641,20 @@ Compiler *CompNew(void) {
     CompNewFn(c, "CrdtFree");
     CompNewFn(c, "BridgeTransform");
     CompNewFn(c, "CausalDiagnosePatch");
+    CompNewFn(c, "TeleportCheckpoint");
+    CompNewFn(c, "TeleportRunAndMigrate");
+    CompNewFn(c, "DstSweepChaos");
+    CompNewFn(c, "DstReplaySeed");
+    CompNewFn(c, "DstRandFloat");
+    CompNewFn(c, "DstClockNs");
+    CompNewFn(c, "DstPacketDeliver");
+    CompNewFn(c, "SecretVerifyProgram");
+    CompNewFn(c, "SecretBind");
+    CompNewFn(c, "SecretVerifyEqual");
+    CompNewFn(c, "SecretHash");
+    CompNewFn(c, "SecretDestroy");
+    CompNewFn(c, "SynthCegisFn");
+    CompNewFn(c, "WcetVerifyFn");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

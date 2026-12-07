@@ -27,6 +27,7 @@ typedef int AksSockT;
 /* clang-format on */
 
 #include "mir_swarm_net.h"
+#include "task_teleport.h"
 #include "mir_autopar.h"
 #include "mir_telescope.h"
 #include "mir_multiverse.h"
@@ -236,6 +237,50 @@ static void HandleWorkerClient(AksSockT cs) {
         }
         SendAll(cs, (const uint8_t *)&sresp, sizeof(sresp));
         free(fn_name); free(src);
+        AksCloseSock(cs);
+        return;
+    }
+
+    if (memcmp(magic, "AKST01", 6) == 0) {
+        typedef struct {
+            char magic[6];     /* "AKST01" */
+            uint16_t flags;
+            uint32_t blob_len;
+        } TelReqHdr;
+
+        typedef struct {
+            char magic[6];     /* "AKST02" */
+            uint16_t ok;
+            uint32_t frames;
+            int32_t pc;
+            int64_t final_result;
+            uint8_t digest[32];
+        } TelRespHdr;
+
+        TelReqHdr thdr;
+        memcpy(thdr.magic, magic, 6);
+        TelRespHdr tresp;
+        memset(&tresp, 0, sizeof(tresp));
+        memcpy(tresp.magic, "AKST02", 6);
+
+        if (RecvAll(cs, ((uint8_t *)&thdr) + 6, sizeof(thdr) - 6) &&
+            thdr.blob_len > 0 && thdr.blob_len <= (16u << 20)) {
+            uint8_t *blob = (uint8_t *)malloc(thdr.blob_len);
+            if (blob && RecvAll(cs, blob, thdr.blob_len)) {
+                int ok = 0, fc = 0, pc = 0;
+                int64_t fres = 0;
+                uint8_t dig[32] = {0};
+                if (AksTeleportExecuteBlob(blob, thdr.blob_len, &ok, &fc, &pc, &fres, dig)) {
+                    tresp.ok = (uint16_t)(ok ? 1 : 0);
+                    tresp.frames = (uint32_t)fc;
+                    tresp.pc = (int32_t)pc;
+                    tresp.final_result = fres;
+                    memcpy(tresp.digest, dig, 32);
+                }
+            }
+            free(blob);
+            SendAll(cs, (const uint8_t *)&tresp, sizeof(tresp));
+        }
         AksCloseSock(cs);
         return;
     }

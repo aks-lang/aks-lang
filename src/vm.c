@@ -199,7 +199,7 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
 #define PEEK() (*(stacktop - 1))
 
   RegInst *regip = NULL;
-  if (frame->fn->regcode && vm->jitmode == 0) {
+  if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
     goto enter_register_interpreter;
   }
 
@@ -235,7 +235,7 @@ enter_stack_interpreter: for (;;) {
       task->stackarenatop = task->arenatops[lastframecount];
     }
   }
-  if (frame->fn->regcode && vm->jitmode == 0) {
+  if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
     goto enter_register_interpreter;
   }
   if (task->state == 3) {
@@ -1261,9 +1261,13 @@ enter_stack_interpreter: for (;;) {
       RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
              &frameslots);
       continue;
-    } else if (res == 1) {
-      // stdlib call completed
-    } else {
+      } else if (res == 1) {
+        if (task->teleport_paused) {
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
       if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
           ValToInt(stacktop[-1]) >= 4096) {
         int64_t par_res = 0;
@@ -1530,9 +1534,13 @@ enter_stack_interpreter: for (;;) {
       RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
              &frameslots);
       continue;
-    } else if (res == 1) {
-      // stdlib call completed
-    } else {
+      } else if (res == 1) {
+        if (task->teleport_paused) {
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
       if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
           ValToInt(stacktop[-1]) >= 4096) {
         int64_t par_res = 0;
@@ -1872,9 +1880,13 @@ enter_stack_interpreter: for (;;) {
       RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
              &frameslots);
       continue;
-    } else if (res == 1) {
-      // stdlib call completed
-    } else {
+      } else if (res == 1) {
+        if (task->teleport_paused) {
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
       if (task->framecount >= MAXFRAMES) {
         RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
                &frame, &frameslots);
@@ -1996,6 +2008,10 @@ enter_stack_interpreter: for (;;) {
       frame = &task->frames[task->framecount - 1];
       ip = frame->ip;
       frameslots = task->stack + frame->slotsbase;
+      if (task->teleport_paused) {
+        task->stacktop = (int)(stacktop - task->stack);
+        return 1;
+      }
     } else {
       while (task->tryhandlercount > 0 &&
              task->tryhandlers[task->tryhandlercount - 1].frameindex ==
@@ -2072,7 +2088,7 @@ enter_stack_interpreter: for (;;) {
         exit(1);
       }
 
-      if (frame->fn->regcode && vm->jitmode == 0) {
+      if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
         uint8_t *call_ip = NULL;
         uint8_t *ip_val = frame->ip;
         if (ip_val >= frame->fn->chunk.code &&
@@ -2162,7 +2178,7 @@ enter_stack_interpreter: for (;;) {
         exit(1);
       }
 
-      if (frame->fn->regcode && vm->jitmode == 0) {
+      if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
         uint8_t *call_ip = NULL;
         uint8_t *ip_val = frame->ip;
         if (ip_val >= frame->fn->chunk.code &&
