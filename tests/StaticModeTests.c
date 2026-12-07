@@ -39,7 +39,12 @@ const char *gProgramName = "aks_static_tests";
 #include "mir_swarm_net.h"
 #include "mir_liquid.h"
 #include "mir_multiverse.h"
-#include "mir_swarm_net.h"
+#include "fhe_compute.h"
+#include "zk_pq_auth.h"
+#include "linear_ledger.h"
+#include "crdt_fabric.h"
+#include "semantic_bridge.h"
+#include "causal_repair.h"
 #include "vm_internal.h"
 #include "bench.h"
 #include "parser.h"
@@ -1745,7 +1750,7 @@ static void test_mir_runtime_advanced_passes(void) {
 
         AksSandboxedEvalReport cap_blk = {0}, cap_ok = {0};
         int ev_blk = AksEvalSandboxedSource("let v = GetEnv(\"PATH\"); let __aks_cap_ret = 1;", AKS_CAP_FS_READ, 1, &cap_blk);
-        int ev_ok = AksEvalSandboxedSource("fn add1(n: int): int { return n + 1; }\nlet __aks_cap_ret = add1(41);", AKS_CAP_NONE, 1, &cap_ok);
+        int ev_ok = AksEvalSandboxedSource("fn add1(n: int): int { return n + 1; }\nlet __aks_cap_ret = add1(41);", AKS_CAP_EMPTY, 1, &cap_ok);
 
         uint8_t *lease = NULL; size_t llen = 0; uint32_t out_m = 0;
         int lm_ok = AksCapMintLease(AKS_CAP_FS_READ | AKS_CAP_NET, 10000, &lease, &llen);
@@ -1783,5 +1788,154 @@ static void test_mir_runtime_advanced_passes(void) {
         test("Mesh UDP Discovery & Cluster Semantic Cache: discovers peer & hits equivalent hash over TCP",
              w_ok && b_ok && pcnt >= 1 && auto_ok && arep.result_i64 == 499500LL &&
              cs1 && cs2 && !c1.cluster_cache_hit && c2.cluster_cache_hit && c2.result_i64 == 55);
+    }
+
+    /* 17. BFV Ring-LWE Homomorphic Encrypted Compute */
+    {
+        FheSecretKey sk; FheEvalKey ek;
+        AksFheKeygen(&sk, &ek);
+        FheCiphertext c1, c2, c3, csum, cprod, va[2], vb[2], cdot;
+        AksFheEncrypt(&ek, 12, &c1);
+        AksFheEncrypt(&ek, 7, &c2);
+        AksFheEncrypt(&ek, 5, &c3);
+        AksFheAdd(&c1, &c2, &csum);
+        AksFheMul(&ek, &csum, &c3, &cprod); /* (12 + 7) * 5 = 95 encrypted */
+        int64_t dec_prod = AksFheDecrypt(&sk, &cprod);
+
+        AksFheEncrypt(&ek, 3, &va[0]); AksFheEncrypt(&ek, 4, &va[1]);
+        AksFheEncrypt(&ek, 10, &vb[0]); AksFheEncrypt(&ek, 20, &vb[1]);
+        AksFheDotProduct(&ek, va, vb, 2, &cdot); /* 3*10 + 4*20 = 110 */
+        int64_t dec_dot = AksFheDecrypt(&sk, &cdot);
+        test("BFV RLWE Homomorphic Encryption: encrypted add/mul (12+7)*5=95 & dot_prod=110",
+             dec_prod == 95 && dec_dot == 110);
+    }
+
+    /* 18. Zero-Knowledge + Post-Quantum RLWE-256 Identity Auth */
+    {
+        uint8_t pk_id[32], sk_id[64], client_k[32];
+        int gen_ok = AksZkPqGenerateIdentity(pk_id, sk_id);
+        int reg_ok = gen_ok && AksZkPqRegisterUser("alice", pk_id);
+        AksAuthChallenge chal = {0}; uint64_t ctx1 = 0, ctx2 = 0;
+        int ch_ok = reg_ok && AksZkPqIssueChallenge("https://bank.example", 60000, &chal, &ctx1);
+        AksAuthProof pr_ok = {0}, pr_phish = {0};
+        int cr_ok = ch_ok && AksZkPqCreateProof("alice", sk_id, &chal, "https://bank.example", &pr_ok, client_k);
+        AksAuthVerifyReport r_good = {0}, r_replay = {0}, r_phish = {0};
+        int v_ok = cr_ok && AksZkPqVerifyProof(ctx1, &pr_ok, &r_good);
+        int v_rep = AksZkPqVerifyProof(ctx1, &pr_ok, &r_replay); /* replay blocked */
+
+        int ch2_ok = AksZkPqIssueChallenge("https://bank.example", 60000, &chal, &ctx2);
+        int cr_p = ch2_ok && AksZkPqCreateProof("alice", sk_id, &chal, "https://evil-phish.example", &pr_phish, client_k);
+        int v_p = cr_p ? AksZkPqVerifyProof(ctx2, &pr_phish, &r_phish) : 1;
+
+        test("Zero-Knowledge PQ-RLWE Identity Auth: verifies proof & session key, blocks replay & phishing",
+             v_ok && r_good.authenticated && r_good.pq_session_matched &&
+             !v_rep && r_replay.replay_blocked && !v_p);
+    }
+
+    /* 19. Linear Asset Conservation Verifier & Double-Entry Ledger */
+    {
+        AksAssetVerifyReport rep_good = {0}, rep_dbl = {0}, rep_leak = {0};
+        int g_ok = AksMirVerifyAssetConservation(
+            "fn pay(): int {\n"
+            "  let vault = AssetMint(500);\n"
+            "  AssetTransfer(vault, \"merchant\");\n"
+            "  return 1;\n"
+            "}\n", &rep_good);
+        int d_ok = AksMirVerifyAssetConservation(
+            "fn bad_dbl(): int {\n"
+            "  let a = AssetMint(100);\n"
+            "  AssetTransfer(a, \"bob\");\n"
+            "  AssetTransfer(a, \"eve\");\n"
+            "  return 0;\n"
+            "}\n", &rep_dbl);
+        int l_ok = AksMirVerifyAssetConservation(
+            "fn bad_leak(): int {\n"
+            "  let a = AssetMint(100);\n"
+            "  return 0;\n"
+            "}\n", &rep_leak);
+
+        AksLedger *lg = AksLedgerCreate();
+        AksLedgerReport lr = {0};
+        int lflow = lg && AksLedgerMint(lg, "alice", 1000, &lr) &&
+                    AksLedgerTransfer(lg, "alice", "bob", 350, &lr) &&
+                    !AksLedgerTransfer(lg, "bob", "eve", 999, &lr) &&
+                    AksLedgerBurn(lg, "bob", 50, &lr) &&
+                    AksLedgerAudit(lg, &lr) && lr.total_supply == 950 &&
+                    AksLedgerBalance(lg, "alice") == 650 && AksLedgerBalance(lg, "bob") == 300;
+        AksLedgerFree(lg);
+        test("Linear Asset Conservation & Ledger Audit: rejects double-spend & drop-leak, enforces exact supply",
+             g_ok && !d_ok && rep_dbl.violations >= 1 && !l_ok && rep_leak.violations >= 1 && lflow);
+    }
+
+    /* 20. Algebraic CRDT Fabric (PN-Counter + OR-Set + LWW-Map Convergence) */
+    {
+        AksCrdtReplica ra, rb, rc;
+        AksCrdtInit(&ra, 1); AksCrdtInit(&rb, 2); AksCrdtInit(&rc, 3);
+        AksCrdtCounterAdd(&ra, 50); AksCrdtCounterAdd(&rb, -15); AksCrdtCounterAdd(&rc, 10);
+        AksCrdtSetAdd(&ra, "doc_v1"); AksCrdtSetAdd(&rb, "doc_v2");
+        AksCrdtSetAdd(&rc, "temp"); AksCrdtSetRemove(&rc, "temp");
+        AksCrdtMapPut(&ra, "title", "Alpha", 10);
+        AksCrdtMapPut(&rb, "title", "Beta", 20);
+
+        /* Merge in different orders on clone1 vs clone2 */
+        AksCrdtReplica m1 = ra, m2 = rc;
+        AksCrdtMerge(&m1, &rb); AksCrdtMerge(&m1, &rc);
+        AksCrdtMerge(&m2, &rb); AksCrdtMerge(&m2, &ra);
+
+        char h1[65] = {0}, h2[65] = {0};
+        AksCrdtStateHash(&m1, h1); AksCrdtStateHash(&m2, h2);
+        uint8_t *wire = NULL; size_t wlen = 0;
+        int ser_ok = AksCrdtSerialize(&m1, &wire, &wlen);
+        AksCrdtReplica m3; AksCrdtInit(&m3, 9);
+        int des_ok = ser_ok && AksCrdtMergeBytes(&m3, wire, wlen);
+        free(wire);
+        char h3[65] = {0}; AksCrdtStateHash(&m3, h3);
+
+        test("CRDT Replicated Fabric: associative/commutative merge + identical Blake2b root",
+             strcmp(h1, h2) == 0 && strcmp(h1, h3) == 0 && des_ok &&
+             AksCrdtCounterValue(&m1) == 45 && AksCrdtSetCount(&m1) == 2 &&
+             !AksCrdtSetContains(&m1, "temp") && strcmp(AksCrdtMapGet(&m1, "title"), "Beta") == 0);
+    }
+
+    /* 21. Self-Synthesizing Semantic Schema Bridge */
+    {
+        SemSchema src = {0}, dst = {0}, bad_dst = {0};
+        snprintf(src.fields[0].name, 48, "cust_id"); src.fields[0].type = SEM_TY_INT; src.fields[0].unit = UNIT_NONE; src.fields[0].required = 1;
+        snprintf(src.fields[1].name, 48, "amount_cents"); src.fields[1].type = SEM_TY_INT; src.fields[1].unit = UNIT_CENTS; src.fields[1].required = 1;
+        snprintf(src.fields[2].name, 48, "dur_ms"); src.fields[2].type = SEM_TY_INT; src.fields[2].unit = UNIT_MS; src.fields[2].required = 1;
+        src.field_count = 3;
+
+        snprintf(dst.fields[0].name, 48, "duration"); dst.fields[0].type = SEM_TY_FLOAT; dst.fields[0].unit = UNIT_SEC; dst.fields[0].required = 1;
+        snprintf(dst.fields[1].name, 48, "customerId"); dst.fields[1].type = SEM_TY_INT; dst.fields[1].unit = UNIT_NONE; dst.fields[1].required = 1;
+        snprintf(dst.fields[2].name, 48, "amount"); dst.fields[2].type = SEM_TY_FLOAT; dst.fields[2].unit = UNIT_USD; dst.fields[2].required = 1;
+        dst.field_count = 3;
+
+        BridgePlan plan = {0}, bad_plan = {0};
+        int c_ok = AksBridgeCompilePlan(&src, &dst, &plan);
+        BridgeValue sv[3] = {0}, dv[3] = {0};
+        sv[0].type = SEM_TY_INT; sv[0].ival = 7781;
+        sv[1].type = SEM_TY_INT; sv[1].ival = 19950;
+        sv[2].type = SEM_TY_INT; sv[2].ival = 2500;
+        int e_ok = c_ok && AksBridgeExecute(&plan, sv, 3, dv, 3);
+
+        bad_dst = dst;
+        bad_dst.fields[2].unit = UNIT_METERS; /* cannot map cents -> meters */
+        int bad_ok = AksBridgeCompilePlan(&src, &bad_dst, &bad_plan);
+
+        test("Semantic Schema Bridge: aligns reordered fields + converts units (cents->usd, ms->s) & rejects dim mismatch",
+             c_ok && e_ok && dv[1].ival == 7781 &&
+             fabs(dv[2].fval - 199.5) < 1e-6 && fabs(dv[0].fval - 2.5) < 1e-6 && !bad_ok);
+    }
+
+    /* 22. Causal Root-Cause Trace Differencing & Verified MIR Hot-Patch */
+    {
+        const char *buggy = "fn ratio(x: int): int { return (x * 10) + (100 / x); }\n";
+        int64_t pass_a[3] = { 1, 2, 5 };
+        int64_t fail_a[1] = { 0 };
+        AksCausalRepairReport cr = {0};
+        int ok = AksCausalDiagnoseAndPatch(buggy, "ratio", pass_a, 3, fail_a, 1, -1, &cr);
+        test("Causal Root-Cause & Hot-Patch Synthesis: isolates div0, patches MIR, 0 regressions, PCC certified",
+             ok && cr.localized && cr.repaired && cr.safety_verified && cr.pcc_certified &&
+             cr.regressions == 0 && cr.passing_checked == 3 && cr.failing_healed == 1);
     }
 }

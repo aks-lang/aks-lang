@@ -1,0 +1,102 @@
+print("Running Cryptographic Compute, Zero-Knowledge Auth, Conservation, CRDT, Bridge & Causal Repair Suite...");
+
+// 1. BFV RLWE Homomorphic Encrypted Compute
+let fhe = FheKeygen();
+if (fhe < 0) { panic("FheKeygen failed"); }
+let ca = FheEncrypt(fhe, 14);
+let cb = FheEncrypt(fhe, 6);
+let cc = FheEncrypt(fhe, 9);
+let csum = FheAdd(ca, cb);
+let cprod = FheMul(fhe, csum, cc);
+let dec = FheDecrypt(fhe, cprod);
+FheFree(fhe);
+if (dec != 180) { panic("FheMul decrypted mismatch"); }
+print("  [AKS] FheBFV (14+6)*9 encrypted result=");
+print(dec);
+
+// 2. Zero-Knowledge Post-Quantum RLWE-256 Identity Auth
+let uid = ZkPqRegister("alice");
+let chal = ZkPqChallenge("https://portal.example", 60000);
+let prf = ZkPqCreateProof(uid, chal, "https://portal.example");
+let v1 = ZkPqVerifyProof(prf);
+let v_rep = ZkPqVerifyProof(prf);
+if (v1[0] != true || v1[1] != true || v1[2] != true || v_rep[0] != false || v_rep[3] != true) {
+    panic("ZkPqVerifyProof auth/replay check failed");
+}
+let ch2 = ZkPqChallenge("https://portal.example", 60000);
+let prf_bad = ZkPqCreateProof(uid, ch2, "https://phish.example");
+let v_phish = ZkPqVerifyProof(prf_bad);
+if (v_phish[0] != false) { panic("ZkPqVerifyProof failed to reject cross-origin proof"); }
+print("  [AKS] ZkPqAuth session=");
+print(v1[4]);
+
+// 3. Linear Asset Conservation & Double-Entry Audit
+let asset_ok = AssetConservationVerify("fn tx(): int { let a = AssetMint(250); AssetTransfer(a, \"treasury\"); return 1; }\n");
+let asset_dbl = AssetConservationVerify("fn tx(): int { let a = AssetMint(100); AssetTransfer(a, \"x\"); AssetTransfer(a, \"y\"); return 1; }\n");
+let asset_leak = AssetConservationVerify("fn tx(): int { let a = AssetMint(100); return 0; }\n");
+if (asset_ok[0] != true || asset_dbl[0] != false || asset_leak[0] != false) {
+    panic("AssetConservationVerify failed");
+}
+let lres = LedgerVerifyTxFlow(1000, 350, 50);
+if (lres[0] != true || lres[1] != 950 || lres[2] != 650 || lres[3] != 300) {
+    panic("LedgerVerifyTxFlow conservation failed");
+}
+print("  [AKS] LinearLedger total_supply=");
+print(lres[1]);
+
+// 4. Language-Native Algebraic CRDT Fabric
+let r1 = CrdtNew(1);
+let r2 = CrdtNew(2);
+CrdtCounterAdd(r1, 40);
+CrdtCounterAdd(r2, -12);
+CrdtSetAdd(r1, "node-a");
+CrdtSetAdd(r2, "node-b");
+CrdtSetAdd(r2, "ephemeral");
+CrdtSetRemove(r2, "ephemeral");
+CrdtMapPut(r1, "status", "draft", 10);
+CrdtMapPut(r2, "status", "published", 25);
+
+let r3 = CrdtNew(3);
+CrdtMerge(r3, r1);
+CrdtMerge(r3, r2);
+CrdtMerge(r1, r2);
+if (CrdtStateHash(r1) != CrdtStateHash(r3)) { panic("CRDT hash convergence mismatch"); }
+let insp = CrdtInspect(r3, "node-b", "status");
+if (insp[0] != 28 || insp[1] != true || insp[2] != 2 || insp[3] != "published") {
+    panic("CrdtInspect state mismatch");
+}
+CrdtFree(r1); CrdtFree(r2); CrdtFree(r3);
+print("  [AKS] CRDT converged counter=");
+print(insp[0]);
+
+// 5. Self-Synthesizing Semantic Schema Bridge
+// Types: 0=INT, 1=FLOAT, 2=STR, 3=BOOL | Units: 0=NONE, 1=USD, 2=CENTS, 3=SEC, 4=MS
+let s_schema = [
+    ["cust_id", "", 0, 0, true],
+    ["amount_cents", "", 0, 2, true],
+    ["dur_ms", "", 0, 4, true]
+];
+let d_schema = [
+    ["duration", "", 1, 3, true],
+    ["customerId", "", 0, 0, true],
+    ["amount", "", 1, 1, true]
+];
+let br = BridgeTransform(s_schema, d_schema, [9001, 4995, 1500]);
+if (br[0] != true || br[1] < 2) { panic("BridgeTransform compile/exec failed"); }
+let outv = br[2];
+if (outv[1] != 9001 || outv[2] < 49.94 || outv[2] > 49.96 || outv[0] < 1.49 || outv[0] > 1.51) {
+    panic("BridgeTransform output mismatch");
+}
+print("  [AKS] SemanticBridge USD=");
+print(outv[2]);
+
+// 6. Causal Root-Cause Diagnosis & Verified MIR Hot-Patch
+let cr = CausalDiagnosePatch("fn scale_div(x: int): int { return (x * 5) + (120 / x); }\n",
+                             "scale_div", [2, 4, 6], [0], -1);
+if (cr[0] != true || cr[1] != true || cr[2] != true || cr[3] != true || cr[4] != 0 || cr[5] != 1) {
+    panic("CausalDiagnosePatch failed");
+}
+print("  [AKS] CausalRepair digest=");
+print(cr[7]);
+
+print("All Cryptographic, Conservation, CRDT, Bridge & Causal Repair Tests Passed!");

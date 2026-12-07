@@ -2618,6 +2618,29 @@ Compiler *CompNew(void) {
     CompNewFn(c, "MeshAutoOffload");
     CompNewFn(c, "MeshNodeStop");
     CompNewFn(c, "ClusterSemanticEval");
+    CompNewFn(c, "FheKeygen");
+    CompNewFn(c, "FheEncrypt");
+    CompNewFn(c, "FheAdd");
+    CompNewFn(c, "FheMul");
+    CompNewFn(c, "FheDecrypt");
+    CompNewFn(c, "FheFree");
+    CompNewFn(c, "ZkPqRegister");
+    CompNewFn(c, "ZkPqChallenge");
+    CompNewFn(c, "ZkPqCreateProof");
+    CompNewFn(c, "ZkPqVerifyProof");
+    CompNewFn(c, "AssetConservationVerify");
+    CompNewFn(c, "LedgerVerifyTxFlow");
+    CompNewFn(c, "CrdtNew");
+    CompNewFn(c, "CrdtCounterAdd");
+    CompNewFn(c, "CrdtSetAdd");
+    CompNewFn(c, "CrdtSetRemove");
+    CompNewFn(c, "CrdtMapPut");
+    CompNewFn(c, "CrdtMerge");
+    CompNewFn(c, "CrdtStateHash");
+    CompNewFn(c, "CrdtInspect");
+    CompNewFn(c, "CrdtFree");
+    CompNewFn(c, "BridgeTransform");
+    CompNewFn(c, "CausalDiagnosePatch");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

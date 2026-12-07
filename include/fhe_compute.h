@@ -1,0 +1,51 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#ifndef FHE_COMPUTE_H
+#define FHE_COMPUTE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define FHE_RING_N   64
+#define FHE_MOD_Q    281474976710597ULL  /* 48-bit prime: 2^48 - 59 */
+#define FHE_PLAIN_T  65537ULL            /* Fermat prime F4 */
+
+typedef struct {
+    uint64_t coeff[FHE_RING_N];
+} FhePoly;
+
+typedef struct {
+    FhePoly s;
+} FheSecretKey;
+
+typedef struct {
+    FhePoly pk0;
+    FhePoly pk1;
+    FhePoly rlk0[2]; /* 2-limb base-2^24 relinearization key for s^2 */
+    FhePoly rlk1[2];
+} FheEvalKey;
+
+typedef struct {
+    FhePoly c0;
+    FhePoly c1;
+} FheCiphertext;
+
+/* Generates fresh RLWE secret key s (ternary), public key (pk0, pk1), and relinearization key. */
+void AksFheKeygen(FheSecretKey *sk_out, FheEvalKey *ek_out);
+
+/* Encrypts an integer plaintext m mod FHE_PLAIN_T under public key with CSPRNG RLWE noise. */
+void AksFheEncrypt(const FheEvalKey *ek, int64_t msg, FheCiphertext *ct_out);
+
+/* Decrypts ciphertext mod FHE_PLAIN_T using secret key (handles negative encoded values cleanly). */
+int64_t AksFheDecrypt(const FheSecretKey *sk, const FheCiphertext *ct);
+
+/* Homomorphic ciphertext addition, subtraction, scalar multiply, and relinearized ciphertext multiply. */
+void AksFheAdd(const FheCiphertext *a, const FheCiphertext *b, FheCiphertext *out);
+void AksFheSub(const FheCiphertext *a, const FheCiphertext *b, FheCiphertext *out);
+void AksFheMulPlain(const FheCiphertext *a, int64_t scalar, FheCiphertext *out);
+void AksFheMul(const FheEvalKey *ek, const FheCiphertext *a, const FheCiphertext *b, FheCiphertext *out);
+
+/* Computes encrypted dot product Sum_i (a[i] * b[i]) without decrypting any element. */
+void AksFheDotProduct(const FheEvalKey *ek, const FheCiphertext *a, const FheCiphertext *b,
+                      int count, FheCiphertext *out);
+
+#endif

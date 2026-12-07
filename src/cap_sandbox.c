@@ -1,15 +1,15 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
-#include "aks_plat.h"
 #include "cap_sandbox.h"
-#include "mir_verify_opt.h"
-#include "mir_pcc_ct.h"
-#include "crypto_internal.h"
-#include "parser.h"
+#include "aks_plat.h"
 #include "compiler.h"
+#include "crypto_internal.h"
+#include "mir_pcc_ct.h"
+#include "mir_verify_opt.h"
+#include "opcode.h"
+#include "parser.h"
+#include "prelude.h"
 #include "vm.h"
 #include "vm_internal.h"
-#include "opcode.h"
-#include "prelude.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,18 +28,19 @@ extern int gBorrowCheckerEnabled;
 
 static int64_t CapNowUnixMs(void) {
 #ifdef _WIN32
-    FILETIME ft;
-    ULARGE_INTEGER uli;
-    GetSystemTimeAsFileTime(&ft);
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    const uint64_t epoch_diff = 116444736000000000ULL;
-    if (uli.QuadPart <= epoch_diff) return 0;
-    return (int64_t)((uli.QuadPart - epoch_diff) / 10000ULL);
+  FILETIME ft;
+  ULARGE_INTEGER uli;
+  GetSystemTimeAsFileTime(&ft);
+  uli.LowPart = ft.dwLowDateTime;
+  uli.HighPart = ft.dwHighDateTime;
+  const uint64_t epoch_diff = 116444736000000000ULL;
+  if (uli.QuadPart <= epoch_diff)
+    return 0;
+  return (int64_t)((uli.QuadPart - epoch_diff) / 10000ULL);
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 #endif
 }
 
@@ -47,468 +48,549 @@ static uint8_t g_cap_lease_secret[32];
 static volatile long g_cap_secret_init = 0;
 
 static void EnsureLeaseSecret(void) {
-    for (;;) {
+  for (;;) {
 #ifdef _WIN32
-        long st = InterlockedCompareExchange(&g_cap_secret_init, 1, 0);
+    long st = InterlockedCompareExchange(&g_cap_secret_init, 1, 0);
 #else
-        long st = __sync_val_compare_and_swap(&g_cap_secret_init, 0, 1);
+    long st = __sync_val_compare_and_swap(&g_cap_secret_init, 0, 1);
 #endif
-        if (st == 0) {
-            AksCryptoRandomBytes(g_cap_lease_secret, sizeof(g_cap_lease_secret));
+    if (st == 0) {
+      AksCryptoRandomBytes(g_cap_lease_secret, sizeof(g_cap_lease_secret));
 #ifdef _WIN32
-            InterlockedExchange(&g_cap_secret_init, 2);
+      InterlockedExchange(&g_cap_secret_init, 2);
 #else
-            __sync_synchronize();
-            __sync_lock_test_and_set(&g_cap_secret_init, 2);
+      __sync_synchronize();
+      __sync_lock_test_and_set(&g_cap_secret_init, 2);
 #endif
-            return;
-        }
-        if (g_cap_secret_init == 2) return;
+      return;
     }
+    if (g_cap_secret_init == 2)
+      return;
+  }
 }
 
-static void RecordViolation(AksMirSafetyReport *rep, const MIRFunc *fn, int bb, int inst, const char *msg) {
-    rep->violations++;
-    if (rep->violations == 1) {
-        rep->bb_idx = bb;
-        rep->inst_idx = inst;
-        if (fn && fn->name) snprintf(rep->fn_name, sizeof(rep->fn_name), "%s", fn->name);
-        snprintf(rep->first_reason, sizeof(rep->first_reason), "%s", msg ? msg : "MIR safety violation");
-    }
+static void RecordViolation(AksMirSafetyReport *rep, const MIRFunc *fn, int bb,
+                            int inst, const char *msg) {
+  rep->violations++;
+  if (rep->violations == 1) {
+    rep->bb_idx = bb;
+    rep->inst_idx = inst;
+    if (fn && fn->name)
+      snprintf(rep->fn_name, sizeof(rep->fn_name), "%s", fn->name);
+    snprintf(rep->first_reason, sizeof(rep->first_reason), "%s",
+             msg ? msg : "MIR safety violation");
+  }
 }
 
 static int IsIntTypeKind(MIRTypeKind k) {
-    return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 || k == MIR_TY_ANY || k == MIR_TY_VOID;
+  return k == MIR_TY_I1 || k == MIR_TY_I32 || k == MIR_TY_I64 ||
+         k == MIR_TY_ANY || k == MIR_TY_VOID;
 }
 
 static int PropagateVregFactsForBlock(const MIRFunc *fn, int nv,
                                       uint8_t *is_const, int64_t *cval,
                                       uint8_t *is_nz, int *assumptions_out,
                                       AksMirSafetyReport *rep, int bb_idx) {
-    const MIRBlock *bb = &fn->blocks[bb_idx];
-    for (int i = 0; i < bb->inst_count; i++) {
-        const MIRInst *in = &bb->insts[i];
-        int d = in->dst;
-        switch (in->op) {
-            case MIR_CONST_INT:
-            case MIR_CONST_BOOL:
-                if (d >= 0 && d < nv) {
-                    is_const[d] = 1;
-                    cval[d] = in->ival;
-                    is_nz[d] = (in->ival != 0) ? 1 : 0;
-                }
-                break;
-            case MIR_LOAD:
-                if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
-                    if (is_nz[in->lhs]) is_nz[d] = 1;
-                    if (is_const[in->lhs]) {
-                        is_const[d] = 1;
-                        cval[d] = cval[in->lhs];
-                    }
-                }
-                break;
-            case MIR_STORE:
-                if (in->lhs >= 0 && in->lhs < nv) {
-                    int r = in->rhs;
-                    is_nz[in->lhs] = (r >= 0 && r < nv) ? is_nz[r] : 0;
-                    is_const[in->lhs] = (r >= 0 && r < nv) ? is_const[r] : 0;
-                    cval[in->lhs] = (r >= 0 && r < nv) ? cval[r] : 0;
-                }
-                break;
-            case MIR_CAST:
-                if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
-                    if (is_nz[in->lhs]) is_nz[d] = 1;
-                    if (is_const[in->lhs]) {
-                        is_const[d] = 1;
-                        cval[d] = cval[in->lhs];
-                    }
-                }
-                break;
-            case MIR_ADD:
-            case MIR_SUB:
-            case MIR_MUL:
-                if (d >= 0 && d < nv &&
-                    in->lhs >= 0 && in->lhs < nv && is_const[in->lhs] &&
-                    in->rhs >= 0 && in->rhs < nv && is_const[in->rhs]) {
-                    is_const[d] = 1;
-                    if (in->op == MIR_ADD) cval[d] = cval[in->lhs] + cval[in->rhs];
-                    else if (in->op == MIR_SUB) cval[d] = cval[in->lhs] - cval[in->rhs];
-                    else cval[d] = cval[in->lhs] * cval[in->rhs];
-                    is_nz[d] = (cval[d] != 0) ? 1 : 0;
-                } else if (d >= 0 && d < nv && in->op == MIR_MUL &&
-                           in->lhs >= 0 && in->lhs < nv && is_nz[in->lhs] &&
-                           in->rhs >= 0 && in->rhs < nv && is_nz[in->rhs]) {
-                    is_nz[d] = 1;
-                }
-                break;
-            case MIR_ASSUME:
-                if (in->lhs >= 0 && in->lhs < nv) {
-                    (*assumptions_out)++;
-                }
-                break;
-            case MIR_DIV:
-            case MIR_MOD: {
-                if (IsIntTypeKind(in->ty.kind)) {
-                    int r = in->rhs;
-                    if (r < 0 || r >= nv) {
-                        RecordViolation(rep, fn, bb_idx, i, "invalid divisor vreg index");
-                    } else if (is_const[r] && cval[r] == 0) {
-                        RecordViolation(rep, fn, bb_idx, i, "proven integer division/modulo by zero");
-                    } else if (!is_nz[r]) {
-                        RecordViolation(rep, fn, bb_idx, i, "unproven integer divisor (missing non-zero guard or requires proof)");
-                    } else if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv && is_const[in->lhs] && is_const[r] && cval[r] != 0) {
-                        if (!(cval[in->lhs] == INT64_MIN && cval[r] == -1)) {
-                            is_const[d] = 1;
-                            cval[d] = (in->op == MIR_DIV) ? (cval[in->lhs] / cval[r]) : (cval[in->lhs] % cval[r]);
-                            is_nz[d] = (cval[d] != 0) ? 1 : 0;
-                        }
-                    }
-                }
-                break;
-            }
-            case MIR_SHL:
-            case MIR_SHR: {
-                int r = in->rhs;
-                if (r >= 0 && r < nv && is_const[r]) {
-                    if (cval[r] < 0 || cval[r] >= 64) {
-                        RecordViolation(rep, fn, bb_idx, i, "bit shift width outside safe [0, 63] range");
-                    }
-                }
-                break;
-            }
-            case MIR_BR:
-                if (in->target_bb < 0 || in->target_bb >= fn->block_count) {
-                    RecordViolation(rep, fn, bb_idx, i, "branch target basic block out of bounds");
-                }
-                break;
-            case MIR_CONDBR:
-                if (in->target_bb < 0 || in->target_bb >= fn->block_count ||
-                    in->else_bb < 0 || in->else_bb >= fn->block_count) {
-                    RecordViolation(rep, fn, bb_idx, i, "conditional branch target basic block out of bounds");
-                }
-                break;
-            default:
-                break;
+  const MIRBlock *bb = &fn->blocks[bb_idx];
+  for (int i = 0; i < bb->inst_count; i++) {
+    const MIRInst *in = &bb->insts[i];
+    int d = in->dst;
+    switch (in->op) {
+    case MIR_CONST_INT:
+    case MIR_CONST_BOOL:
+      if (d >= 0 && d < nv) {
+        is_const[d] = 1;
+        cval[d] = in->ival;
+        is_nz[d] = (in->ival != 0) ? 1 : 0;
+      }
+      break;
+    case MIR_LOAD:
+      if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
+        if (is_nz[in->lhs])
+          is_nz[d] = 1;
+        if (is_const[in->lhs]) {
+          is_const[d] = 1;
+          cval[d] = cval[in->lhs];
         }
+      }
+      break;
+    case MIR_STORE:
+      if (in->lhs >= 0 && in->lhs < nv) {
+        int r = in->rhs;
+        is_nz[in->lhs] = (r >= 0 && r < nv) ? is_nz[r] : 0;
+        is_const[in->lhs] = (r >= 0 && r < nv) ? is_const[r] : 0;
+        cval[in->lhs] = (r >= 0 && r < nv) ? cval[r] : 0;
+      }
+      break;
+    case MIR_CAST:
+      if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv) {
+        if (is_nz[in->lhs])
+          is_nz[d] = 1;
+        if (is_const[in->lhs]) {
+          is_const[d] = 1;
+          cval[d] = cval[in->lhs];
+        }
+      }
+      break;
+    case MIR_ADD:
+    case MIR_SUB:
+    case MIR_MUL:
+      if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv &&
+          is_const[in->lhs] && in->rhs >= 0 && in->rhs < nv &&
+          is_const[in->rhs]) {
+        is_const[d] = 1;
+        if (in->op == MIR_ADD)
+          cval[d] = cval[in->lhs] + cval[in->rhs];
+        else if (in->op == MIR_SUB)
+          cval[d] = cval[in->lhs] - cval[in->rhs];
+        else
+          cval[d] = cval[in->lhs] * cval[in->rhs];
+        is_nz[d] = (cval[d] != 0) ? 1 : 0;
+      } else if (d >= 0 && d < nv && in->op == MIR_MUL && in->lhs >= 0 &&
+                 in->lhs < nv && is_nz[in->lhs] && in->rhs >= 0 &&
+                 in->rhs < nv && is_nz[in->rhs]) {
+        is_nz[d] = 1;
+      }
+      break;
+    case MIR_ASSUME:
+      if (in->lhs >= 0 && in->lhs < nv) {
+        (*assumptions_out)++;
+      }
+      break;
+    case MIR_DIV:
+    case MIR_MOD: {
+      if (IsIntTypeKind(in->ty.kind)) {
+        int r = in->rhs;
+        if (r < 0 || r >= nv) {
+          RecordViolation(rep, fn, bb_idx, i, "invalid divisor vreg index");
+        } else if (is_const[r] && cval[r] == 0) {
+          RecordViolation(rep, fn, bb_idx, i,
+                          "proven integer division/modulo by zero");
+        } else if (!is_nz[r]) {
+          RecordViolation(rep, fn, bb_idx, i,
+                          "unproven integer divisor (missing non-zero guard or "
+                          "requires proof)");
+        } else if (d >= 0 && d < nv && in->lhs >= 0 && in->lhs < nv &&
+                   is_const[in->lhs] && is_const[r] && cval[r] != 0) {
+          if (!(cval[in->lhs] == INT64_MIN && cval[r] == -1)) {
+            is_const[d] = 1;
+            cval[d] = (in->op == MIR_DIV) ? (cval[in->lhs] / cval[r])
+                                          : (cval[in->lhs] % cval[r]);
+            is_nz[d] = (cval[d] != 0) ? 1 : 0;
+          }
+        }
+      }
+      break;
     }
-    return 1;
+    case MIR_SHL:
+    case MIR_SHR: {
+      int r = in->rhs;
+      if (r >= 0 && r < nv && is_const[r]) {
+        if (cval[r] < 0 || cval[r] >= 64) {
+          RecordViolation(rep, fn, bb_idx, i,
+                          "bit shift width outside safe [0, 63] range");
+        }
+      }
+      break;
+    }
+    case MIR_BR:
+      if (in->target_bb < 0 || in->target_bb >= fn->block_count) {
+        RecordViolation(rep, fn, bb_idx, i,
+                        "branch target basic block out of bounds");
+      }
+      break;
+    case MIR_CONDBR:
+      if (in->target_bb < 0 || in->target_bb >= fn->block_count ||
+          in->else_bb < 0 || in->else_bb >= fn->block_count) {
+        RecordViolation(rep, fn, bb_idx, i,
+                        "conditional branch target basic block out of bounds");
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  return 1;
 }
 
-static void MarkNzWithSlot(int v, int nv, const int *load_slot, const uint8_t *slot_mutable, uint8_t *is_nz) {
-    if (v < 0 || v >= nv) return;
-    is_nz[v] = 1;
-    int s = load_slot ? load_slot[v] : -1;
-    if (s >= 0 && s < nv && (!slot_mutable || !slot_mutable[s])) {
-        is_nz[s] = 1;
-    }
+static void MarkNzWithSlot(int v, int nv, const int *load_slot,
+                           const uint8_t *slot_mutable, uint8_t *is_nz) {
+  if (v < 0 || v >= nv)
+    return;
+  is_nz[v] = 1;
+  int s = load_slot ? load_slot[v] : -1;
+  if (s >= 0 && s < nv && (!slot_mutable || !slot_mutable[s])) {
+    is_nz[s] = 1;
+  }
 }
 
-/* Looks at the terminating MIR_CONDBR in pred_bb and sees if taking edge -> cur_bb
- * strictly implies a vreg is non-zero (e.g. x > 0, x >= 1, x != 0 on true edge;
- * or x == 0 on false edge; or x < 0 on true edge). */
+/* Looks at the terminating MIR_CONDBR in pred_bb and sees if taking edge ->
+ * cur_bb strictly implies a vreg is non-zero (e.g. x > 0, x >= 1, x != 0 on
+ * true edge; or x == 0 on false edge; or x < 0 on true edge). */
 static void InferEdgeNonZeroFact(const MIRFunc *fn, int pred_bb, int cur_bb,
                                  const uint8_t *is_const, const int64_t *cval,
-                                 const int *load_slot, const uint8_t *slot_mutable,
-                                 uint8_t *is_nz, int nv) {
-    if (pred_bb < 0 || pred_bb >= fn->block_count) return;
-    const MIRBlock *pb = &fn->blocks[pred_bb];
-    if (pb->inst_count <= 0) return;
-    const MIRInst *term = &pb->insts[pb->inst_count - 1];
-    if (term->op != MIR_CONDBR) return;
-    int taken_true = (term->target_bb == cur_bb && term->else_bb != cur_bb);
-    int taken_false = (term->else_bb == cur_bb && term->target_bb != cur_bb);
-    if (!taken_true && !taken_false) return;
+                                 const int *load_slot,
+                                 const uint8_t *slot_mutable, uint8_t *is_nz,
+                                 int nv) {
+  if (pred_bb < 0 || pred_bb >= fn->block_count)
+    return;
+  const MIRBlock *pb = &fn->blocks[pred_bb];
+  if (pb->inst_count <= 0)
+    return;
+  const MIRInst *term = &pb->insts[pb->inst_count - 1];
+  if (term->op != MIR_CONDBR)
+    return;
+  int taken_true = (term->target_bb == cur_bb && term->else_bb != cur_bb);
+  int taken_false = (term->else_bb == cur_bb && term->target_bb != cur_bb);
+  if (!taken_true && !taken_false)
+    return;
 
-    int cond_v = term->cond;
-    for (int j = pb->inst_count - 2; j >= 0; j--) {
-        const MIRInst *ci = &pb->insts[j];
-        if (ci->dst != cond_v) continue;
-        int lhs = ci->lhs, rhs = ci->rhs;
-        if (lhs < 0 || lhs >= nv || rhs < 0 || rhs >= nv) break;
-        if (taken_true) {
-            if (ci->op == MIR_NEQ && ((is_const[rhs] && cval[rhs] == 0) || (is_const[lhs] && cval[lhs] == 0))) {
-                int nz_v = (is_const[rhs] && cval[rhs] == 0) ? lhs : rhs;
-                MarkNzWithSlot(nz_v, nv, load_slot, slot_mutable, is_nz);
-            } else if ((ci->op == MIR_GT || ci->op == MIR_GTE) && is_const[rhs]) {
-                if ((ci->op == MIR_GT && cval[rhs] >= 0) || (ci->op == MIR_GTE && cval[rhs] >= 1)) {
-                    MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-                }
-            } else if ((ci->op == MIR_LT || ci->op == MIR_LTE) && is_const[rhs]) {
-                if ((ci->op == MIR_LT && cval[rhs] <= 0) || (ci->op == MIR_LTE && cval[rhs] <= -1)) {
-                    MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-                }
-            }
-        } else if (taken_false) {
-            if (ci->op == MIR_EQ && ((is_const[rhs] && cval[rhs] == 0) || (is_const[lhs] && cval[lhs] == 0))) {
-                int nz_v = (is_const[rhs] && cval[rhs] == 0) ? lhs : rhs;
-                MarkNzWithSlot(nz_v, nv, load_slot, slot_mutable, is_nz);
-            } else if ((ci->op == MIR_LT || ci->op == MIR_LTE) && is_const[rhs]) {
-                if ((ci->op == MIR_LTE && cval[rhs] >= 0) || (ci->op == MIR_LT && cval[rhs] >= 1)) {
-                    MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-                }
-            }
+  int cond_v = term->cond;
+  for (int j = pb->inst_count - 2; j >= 0; j--) {
+    const MIRInst *ci = &pb->insts[j];
+    if (ci->dst != cond_v)
+      continue;
+    int lhs = ci->lhs, rhs = ci->rhs;
+    if (lhs < 0 || lhs >= nv || rhs < 0 || rhs >= nv)
+      break;
+    if (taken_true) {
+      if (ci->op == MIR_NEQ && ((is_const[rhs] && cval[rhs] == 0) ||
+                                (is_const[lhs] && cval[lhs] == 0))) {
+        int nz_v = (is_const[rhs] && cval[rhs] == 0) ? lhs : rhs;
+        MarkNzWithSlot(nz_v, nv, load_slot, slot_mutable, is_nz);
+      } else if ((ci->op == MIR_GT || ci->op == MIR_GTE) && is_const[rhs]) {
+        if ((ci->op == MIR_GT && cval[rhs] >= 0) ||
+            (ci->op == MIR_GTE && cval[rhs] >= 1)) {
+          MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
         }
-        break;
+      } else if ((ci->op == MIR_LT || ci->op == MIR_LTE) && is_const[rhs]) {
+        if ((ci->op == MIR_LT && cval[rhs] <= 0) ||
+            (ci->op == MIR_LTE && cval[rhs] <= -1)) {
+          MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+        }
+      }
+    } else if (taken_false) {
+      if (ci->op == MIR_EQ && ((is_const[rhs] && cval[rhs] == 0) ||
+                               (is_const[lhs] && cval[lhs] == 0))) {
+        int nz_v = (is_const[rhs] && cval[rhs] == 0) ? lhs : rhs;
+        MarkNzWithSlot(nz_v, nv, load_slot, slot_mutable, is_nz);
+      } else if ((ci->op == MIR_LT || ci->op == MIR_LTE) && is_const[rhs]) {
+        if ((ci->op == MIR_LTE && cval[rhs] >= 0) ||
+            (ci->op == MIR_LT && cval[rhs] >= 1)) {
+          MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+        }
+      }
     }
+    break;
+  }
 }
 
-/* Also recognize MIR_ASSUME condition comparison patterns (e.g. requires x >= 1 or x != 0) */
+/* Also recognize MIR_ASSUME condition comparison patterns (e.g. requires x >= 1
+ * or x != 0) */
 static void ScanAssumptionsInBlock(const MIRBlock *bb, int nv,
                                    const uint8_t *is_const, const int64_t *cval,
-                                   const int *load_slot, const uint8_t *slot_mutable,
+                                   const int *load_slot,
+                                   const uint8_t *slot_mutable,
                                    uint8_t *is_nz) {
-    for (int i = 0; i < bb->inst_count; i++) {
-        if (bb->insts[i].op != MIR_ASSUME) continue;
-        int cv = bb->insts[i].lhs;
-        for (int j = i - 1; j >= 0; j--) {
-            const MIRInst *ci = &bb->insts[j];
-            if (ci->dst != cv) continue;
-            int lhs = ci->lhs, rhs = ci->rhs;
-            if (lhs < 0 || lhs >= nv || rhs < 0 || rhs >= nv) break;
-            if (ci->op == MIR_NEQ && is_const[rhs] && cval[rhs] == 0) MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-            else if (ci->op == MIR_GT && is_const[rhs] && cval[rhs] >= 0) MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-            else if (ci->op == MIR_GTE && is_const[rhs] && cval[rhs] >= 1) MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-            else if (ci->op == MIR_LT && is_const[rhs] && cval[rhs] <= 0) MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-            else if (ci->op == MIR_LTE && is_const[rhs] && cval[rhs] <= -1) MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
-            break;
-        }
+  for (int i = 0; i < bb->inst_count; i++) {
+    if (bb->insts[i].op != MIR_ASSUME)
+      continue;
+    int cv = bb->insts[i].lhs;
+    for (int j = i - 1; j >= 0; j--) {
+      const MIRInst *ci = &bb->insts[j];
+      if (ci->dst != cv)
+        continue;
+      int lhs = ci->lhs, rhs = ci->rhs;
+      if (lhs < 0 || lhs >= nv || rhs < 0 || rhs >= nv)
+        break;
+      if (ci->op == MIR_NEQ && is_const[rhs] && cval[rhs] == 0)
+        MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+      else if (ci->op == MIR_GT && is_const[rhs] && cval[rhs] >= 0)
+        MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+      else if (ci->op == MIR_GTE && is_const[rhs] && cval[rhs] >= 1)
+        MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+      else if (ci->op == MIR_LT && is_const[rhs] && cval[rhs] <= 0)
+        MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+      else if (ci->op == MIR_LTE && is_const[rhs] && cval[rhs] <= -1)
+        MarkNzWithSlot(lhs, nv, load_slot, slot_mutable, is_nz);
+      break;
     }
+  }
 }
 
-int AksMirVerifySafetyGate(MIRModule *m,
-                           const uint8_t *optional_pcc, size_t optional_pcc_len,
+int AksMirVerifySafetyGate(MIRModule *m, const uint8_t *optional_pcc,
+                           size_t optional_pcc_len,
                            AksMirSafetyReport *report_out) {
-    AksMirSafetyReport rep;
-    memset(&rep, 0, sizeof(rep));
-    rep.bb_idx = -1;
-    rep.inst_idx = -1;
-    if (!m || m->func_count <= 0) {
-        snprintf(rep.first_reason, sizeof(rep.first_reason), "null or empty MIR module");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
+  AksMirSafetyReport rep;
+  memset(&rep, 0, sizeof(rep));
+  rep.bb_idx = -1;
+  rep.inst_idx = -1;
+  if (!m || m->func_count <= 0) {
+    snprintf(rep.first_reason, sizeof(rep.first_reason),
+             "null or empty MIR module");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
 
-    if (!MIRVerify(m, NULL)) {
-        rep.violations++;
-        snprintf(rep.first_reason, sizeof(rep.first_reason), "structural MIRVerify failed");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
+  if (!MIRVerify(m, NULL)) {
+    rep.violations++;
+    snprintf(rep.first_reason, sizeof(rep.first_reason),
+             "structural MIRVerify failed");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
 
-    if (optional_pcc && optional_pcc_len > 0) {
-        AksPccReport pcc_rep = {0};
-        if (!AksPccVerifyCertificate(m, optional_pcc, optional_pcc_len, &pcc_rep) || !pcc_rep.verified) {
-            rep.violations++;
-            snprintf(rep.first_reason, sizeof(rep.first_reason), "Ed25519 AKSPCC01 certificate verification failed");
-            if (report_out) *report_out = rep;
-            return 0;
+  if (optional_pcc && optional_pcc_len > 0) {
+    AksPccReport pcc_rep = {0};
+    if (!AksPccVerifyCertificate(m, optional_pcc, optional_pcc_len, &pcc_rep) ||
+        !pcc_rep.verified) {
+      rep.violations++;
+      snprintf(rep.first_reason, sizeof(rep.first_reason),
+               "Ed25519 AKSPCC01 certificate verification failed");
+      if (report_out)
+        *report_out = rep;
+      return 0;
+    }
+    rep.pcc_verified = 1;
+  }
+
+  MIRPromoteMemToReg(m);
+  MIRInsertPhis(m);
+  MIRProofStats pstats = {0};
+  MIRPropagateProofsAndElide(m, &pstats);
+  rep.assumptions_verified = pstats.assumptions_consumed +
+                             pstats.checks_elided + pstats.branches_folded;
+
+  for (int f = 0; f < m->func_count; f++) {
+    const MIRFunc *fn = &m->funcs[f];
+    if (fn->unsupported_nodes > 0) {
+      RecordViolation(&rep, fn, 0, 0,
+                      "contains unsupported/unverified AST/MIR nodes");
+      continue;
+    }
+    int nv = fn->next_vreg > 0 ? fn->next_vreg : 1;
+    if (nv > 65536)
+      nv = 65536;
+    uint8_t *is_const = (uint8_t *)calloc((size_t)nv, 1);
+    int64_t *cval = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
+    uint8_t *is_nz = (uint8_t *)calloc((size_t)nv, 1);
+    int *load_slot = (int *)malloc((size_t)nv * sizeof(int));
+    uint8_t *slot_mutable = (uint8_t *)calloc((size_t)nv, 1);
+    int *store_cnt = (int *)calloc((size_t)nv, sizeof(int));
+    if (!is_const || !cval || !is_nz || !load_slot || !slot_mutable ||
+        !store_cnt) {
+      free(is_const);
+      free(cval);
+      free(is_nz);
+      free(load_slot);
+      free(slot_mutable);
+      free(store_cnt);
+      RecordViolation(&rep, fn, 0, 0, "out of memory during verification");
+      break;
+    }
+    for (int v = 0; v < nv; v++)
+      load_slot[v] = -1;
+
+    /* Pass 1: collect constants, load->slot aliases, and slot mutability */
+    for (int b = 0; b < fn->block_count; b++) {
+      const MIRBlock *bb = &fn->blocks[b];
+      for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        if ((in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) &&
+            in->dst >= 0 && in->dst < nv) {
+          is_const[in->dst] = 1;
+          cval[in->dst] = in->ival;
+          is_nz[in->dst] = (in->ival != 0) ? 1 : 0;
+        } else if (in->op == MIR_LOAD && in->dst >= 0 && in->dst < nv &&
+                   in->lhs >= 0 && in->lhs < nv) {
+          load_slot[in->dst] = in->lhs;
+        } else if (in->op == MIR_STORE && in->lhs >= 0 && in->lhs < nv) {
+          store_cnt[in->lhs]++;
+          if (store_cnt[in->lhs] > 1 || b > 0)
+            slot_mutable[in->lhs] = 1;
+          if (in->rhs >= 0 && in->rhs < nv && load_slot[in->rhs] < 0)
+            load_slot[in->rhs] = in->lhs;
+        } else if (in->op == MIR_ADDR_OF && in->lhs >= 0 && in->lhs < nv) {
+          slot_mutable[in->lhs] = 1;
         }
-        rep.pcc_verified = 1;
+      }
+    }
+    /* Entry block assumptions hold across dominated body */
+    if (fn->block_count > 0) {
+      ScanAssumptionsInBlock(&fn->blocks[0], nv, is_const, cval, load_slot,
+                             slot_mutable, is_nz);
     }
 
-    MIRPromoteMemToReg(m);
-    MIRInsertPhis(m);
-    MIRProofStats pstats = {0};
-    MIRPropagateProofsAndElide(m, &pstats);
-    rep.assumptions_verified = pstats.assumptions_consumed + pstats.checks_elided + pstats.branches_folded;
-
-    for (int f = 0; f < m->func_count; f++) {
-        const MIRFunc *fn = &m->funcs[f];
-        if (fn->unsupported_nodes > 0) {
-            RecordViolation(&rep, fn, 0, 0, "contains unsupported/unverified AST/MIR nodes");
+    /* Pass 2: verify block-by-block with temporary block/edge non-zero scoping
+     */
+    uint8_t *blk_nz = (uint8_t *)malloc((size_t)nv);
+    uint8_t *blk_kc = (uint8_t *)malloc((size_t)nv);
+    int64_t *blk_cv = (int64_t *)malloc((size_t)nv * sizeof(int64_t));
+    if (blk_nz && blk_kc && blk_cv) {
+      for (int b = 0; b < fn->block_count; b++) {
+        memcpy(blk_nz, is_nz, (size_t)nv);
+        memcpy(blk_kc, is_const, (size_t)nv);
+        memcpy(blk_cv, cval, (size_t)nv * sizeof(int64_t));
+        const MIRBlock *bb = &fn->blocks[b];
+        /* Find unique CFG predecessor directly from branch instructions */
+        int uniq_pred = -1, pred_cnt = 0;
+        for (int pb = 0; pb < fn->block_count; pb++) {
+          const MIRBlock *pblk = &fn->blocks[pb];
+          if (pblk->inst_count <= 0)
             continue;
+          const MIRInst *pt = &pblk->insts[pblk->inst_count - 1];
+          if (pt->op == MIR_BR && pt->target_bb == b) {
+            uniq_pred = pb;
+            pred_cnt++;
+          } else if (pt->op == MIR_CONDBR &&
+                     (pt->target_bb == b || pt->else_bb == b)) {
+            uniq_pred = pb;
+            pred_cnt++;
+          }
         }
-        int nv = fn->next_vreg > 0 ? fn->next_vreg : 1;
-        if (nv > 65536) nv = 65536;
-        uint8_t *is_const = (uint8_t *)calloc((size_t)nv, 1);
-        int64_t *cval = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
-        uint8_t *is_nz = (uint8_t *)calloc((size_t)nv, 1);
-        int *load_slot = (int *)malloc((size_t)nv * sizeof(int));
-        uint8_t *slot_mutable = (uint8_t *)calloc((size_t)nv, 1);
-        int *store_cnt = (int *)calloc((size_t)nv, sizeof(int));
-        if (!is_const || !cval || !is_nz || !load_slot || !slot_mutable || !store_cnt) {
-            free(is_const); free(cval); free(is_nz); free(load_slot); free(slot_mutable); free(store_cnt);
-            RecordViolation(&rep, fn, 0, 0, "out of memory during verification");
-            break;
+        if (pred_cnt == 1 && uniq_pred >= 0) {
+          InferEdgeNonZeroFact(fn, uniq_pred, b, blk_kc, blk_cv, load_slot,
+                               slot_mutable, blk_nz, nv);
         }
-        for (int v = 0; v < nv; v++) load_slot[v] = -1;
-
-        /* Pass 1: collect constants, load->slot aliases, and slot mutability */
-        for (int b = 0; b < fn->block_count; b++) {
-            const MIRBlock *bb = &fn->blocks[b];
-            for (int i = 0; i < bb->inst_count; i++) {
-                const MIRInst *in = &bb->insts[i];
-                if ((in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) && in->dst >= 0 && in->dst < nv) {
-                    is_const[in->dst] = 1;
-                    cval[in->dst] = in->ival;
-                    is_nz[in->dst] = (in->ival != 0) ? 1 : 0;
-                } else if (in->op == MIR_LOAD && in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv) {
-                    load_slot[in->dst] = in->lhs;
-                } else if (in->op == MIR_STORE && in->lhs >= 0 && in->lhs < nv) {
-                    store_cnt[in->lhs]++;
-                    if (store_cnt[in->lhs] > 1 || b > 0) slot_mutable[in->lhs] = 1;
-                    if (in->rhs >= 0 && in->rhs < nv && load_slot[in->rhs] < 0) load_slot[in->rhs] = in->lhs;
-                } else if (in->op == MIR_ADDR_OF && in->lhs >= 0 && in->lhs < nv) {
-                    slot_mutable[in->lhs] = 1;
-                }
-            }
-        }
-        /* Entry block assumptions hold across dominated body */
-        if (fn->block_count > 0) {
-            ScanAssumptionsInBlock(&fn->blocks[0], nv, is_const, cval, load_slot, slot_mutable, is_nz);
-        }
-
-        /* Pass 2: verify block-by-block with temporary block/edge non-zero scoping */
-        uint8_t *blk_nz = (uint8_t *)malloc((size_t)nv);
-        uint8_t *blk_kc = (uint8_t *)malloc((size_t)nv);
-        int64_t *blk_cv = (int64_t *)malloc((size_t)nv * sizeof(int64_t));
-        if (blk_nz && blk_kc && blk_cv) {
-            for (int b = 0; b < fn->block_count; b++) {
-                memcpy(blk_nz, is_nz, (size_t)nv);
-                memcpy(blk_kc, is_const, (size_t)nv);
-                memcpy(blk_cv, cval, (size_t)nv * sizeof(int64_t));
-                const MIRBlock *bb = &fn->blocks[b];
-                /* Find unique CFG predecessor directly from branch instructions */
-                int uniq_pred = -1, pred_cnt = 0;
-                for (int pb = 0; pb < fn->block_count; pb++) {
-                    const MIRBlock *pblk = &fn->blocks[pb];
-                    if (pblk->inst_count <= 0) continue;
-                    const MIRInst *pt = &pblk->insts[pblk->inst_count - 1];
-                    if (pt->op == MIR_BR && pt->target_bb == b) {
-                        uniq_pred = pb; pred_cnt++;
-                    } else if (pt->op == MIR_CONDBR && (pt->target_bb == b || pt->else_bb == b)) {
-                        uniq_pred = pb; pred_cnt++;
-                    }
-                }
-                if (pred_cnt == 1 && uniq_pred >= 0) {
-                    InferEdgeNonZeroFact(fn, uniq_pred, b, blk_kc, blk_cv, load_slot, slot_mutable, blk_nz, nv);
-                }
-                ScanAssumptionsInBlock(bb, nv, blk_kc, blk_cv, load_slot, slot_mutable, blk_nz);
-                PropagateVregFactsForBlock(fn, nv, blk_kc, blk_cv, blk_nz,
-                                           &rep.assumptions_verified, &rep, b);
-            }
-        }
-        free(blk_nz); free(blk_kc); free(blk_cv);
-        free(is_const); free(cval); free(is_nz);
-        free(load_slot); free(slot_mutable); free(store_cnt);
+        ScanAssumptionsInBlock(bb, nv, blk_kc, blk_cv, load_slot, slot_mutable,
+                               blk_nz);
+        PropagateVregFactsForBlock(fn, nv, blk_kc, blk_cv, blk_nz,
+                                   &rep.assumptions_verified, &rep, b);
+      }
     }
+    free(blk_nz);
+    free(blk_kc);
+    free(blk_cv);
+    free(is_const);
+    free(cval);
+    free(is_nz);
+    free(load_slot);
+    free(slot_mutable);
+    free(store_cnt);
+  }
 
-    rep.safe = (rep.violations == 0) ? 1 : 0;
-    if (report_out) *report_out = rep;
-    return rep.safe;
+  rep.safe = (rep.violations == 0) ? 1 : 0;
+  if (report_out)
+    *report_out = rep;
+  return rep.safe;
 }
 
 static int HasPrefix(const char *s, const char *p) {
-    return s && p && strncmp(s, p, strlen(p)) == 0;
+  return s && p && strncmp(s, p, strlen(p)) == 0;
 }
 
 static int HasSubstr(const char *s, const char *sub) {
-    return s && sub && strstr(s, sub) != NULL;
+  return s && sub && strstr(s, sub) != NULL;
 }
 
 uint32_t AksCapRequiredForStdlib(const char *name) {
-    if (!name || !name[0]) return AKS_CAP_NONE;
+    if (!name || !name[0]) return AKS_CAP_EMPTY;
 
-    /* Net */
-    if (HasPrefix(name, "Socket") || HasPrefix(name, "Tcp") || HasPrefix(name, "Udp") ||
-        HasPrefix(name, "Tls") || HasPrefix(name, "Http") || HasPrefix(name, "WinHttp") ||
-        HasPrefix(name, "Dns") || HasPrefix(name, "RawDns") || HasPrefix(name, "Ntp") ||
-        HasPrefix(name, "Network") || HasPrefix(name, "RemoteOffload") ||
-        HasPrefix(name, "Mesh") || HasPrefix(name, "WorkerLoopback") ||
-        HasPrefix(name, "ClusterSemantic")) {
-        return AKS_CAP_NET;
-    }
+  /* Net */
+  if (HasPrefix(name, "Socket") || HasPrefix(name, "Tcp") ||
+      HasPrefix(name, "Udp") || HasPrefix(name, "Tls") ||
+      HasPrefix(name, "Http") || HasPrefix(name, "WinHttp") ||
+      HasPrefix(name, "Dns") || HasPrefix(name, "RawDns") ||
+      HasPrefix(name, "Ntp") || HasPrefix(name, "Network") ||
+      HasPrefix(name, "RemoteOffload") || HasPrefix(name, "Mesh") ||
+      HasPrefix(name, "WorkerLoopback") || HasPrefix(name, "ClusterSemantic")) {
+    return AKS_CAP_NET;
+  }
 
-    /* Process */
-    if (HasPrefix(name, "Process") || HasPrefix(name, "JobObject") ||
-        HasPrefix(name, "Subprocess") || strcmp(name, "Exec") == 0 ||
-        strcmp(name, "ShellExec") == 0 || strcmp(name, "KillProcess") == 0 ||
-        HasPrefix(name, "ChildProcess")) {
-        return AKS_CAP_PROCESS;
-    }
+  /* Process */
+  if (HasPrefix(name, "Process") || HasPrefix(name, "JobObject") ||
+      HasPrefix(name, "Subprocess") || strcmp(name, "Exec") == 0 ||
+      strcmp(name, "ShellExec") == 0 || strcmp(name, "KillProcess") == 0 ||
+      HasPrefix(name, "ChildProcess")) {
+    return AKS_CAP_PROCESS;
+  }
 
-    /* Env */
-    if (strcmp(name, "GetEnv") == 0 || strcmp(name, "SetEnv") == 0 ||
-        strcmp(name, "EnvGet") == 0 || strcmp(name, "EnvSet") == 0 ||
-        HasPrefix(name, "Environment")) {
-        return AKS_CAP_ENV;
-    }
+  /* Env */
+  if (strcmp(name, "GetEnv") == 0 || strcmp(name, "SetEnv") == 0 ||
+      strcmp(name, "EnvGet") == 0 || strcmp(name, "EnvSet") == 0 ||
+      HasPrefix(name, "Environment")) {
+    return AKS_CAP_ENV;
+  }
 
-    /* FFI / Raw Memory Port */
-    if (HasPrefix(name, "FFILoad") || HasPrefix(name, "NativeCall") ||
-        HasPrefix(name, "CImport") || HasPrefix(name, "InPort") ||
-        HasPrefix(name, "OutPort") || HasPrefix(name, "Mmio")) {
-        return AKS_CAP_FFI;
-    }
+  /* FFI / Raw Memory Port */
+  if (HasPrefix(name, "FFILoad") || HasPrefix(name, "NativeCall") ||
+      HasPrefix(name, "CImport") || HasPrefix(name, "InPort") ||
+      HasPrefix(name, "OutPort") || HasPrefix(name, "Mmio")) {
+    return AKS_CAP_FFI;
+  }
 
-    /* Filesystem Write vs Read */
-    if (HasPrefix(name, "WriteFile") || HasPrefix(name, "SparseFile") ||
-        HasPrefix(name, "OsSymlink") || HasPrefix(name, "OsHardLink") ||
-        HasPrefix(name, "FileLock")) {
-        return AKS_CAP_FS_WRITE;
+  /* Filesystem Write vs Read */
+  if (HasPrefix(name, "WriteFile") || HasPrefix(name, "SparseFile") ||
+      HasPrefix(name, "OsSymlink") || HasPrefix(name, "OsHardLink") ||
+      HasPrefix(name, "FileLock")) {
+    return AKS_CAP_FS_WRITE;
+  }
+  if (strcmp(name, "ReadFile") == 0 || HasPrefix(name, "ReadFile")) {
+    return AKS_CAP_FS_READ;
+  }
+  if (HasPrefix(name, "FileSystem") || HasPrefix(name, "Directory") ||
+      HasPrefix(name, "FileWatcher")) {
+    if (HasSubstr(name, "Write") || HasSubstr(name, "Create") ||
+        HasSubstr(name, "Delete") || HasSubstr(name, "Remove") ||
+        HasSubstr(name, "Append") || HasSubstr(name, "Copy") ||
+        HasSubstr(name, "Move") || HasSubstr(name, "Rename") ||
+        HasSubstr(name, "Mkdir") || HasSubstr(name, "Touch")) {
+      return AKS_CAP_FS_WRITE;
     }
-    if (strcmp(name, "ReadFile") == 0 || HasPrefix(name, "ReadFile")) {
-        return AKS_CAP_FS_READ;
-    }
-    if (HasPrefix(name, "FileSystem") || HasPrefix(name, "Directory") || HasPrefix(name, "FileWatcher")) {
-        if (HasSubstr(name, "Write") || HasSubstr(name, "Create") ||
-            HasSubstr(name, "Delete") || HasSubstr(name, "Remove") ||
-            HasSubstr(name, "Append") || HasSubstr(name, "Copy") ||
-            HasSubstr(name, "Move") || HasSubstr(name, "Rename") ||
-            HasSubstr(name, "Mkdir") || HasSubstr(name, "Touch")) {
-            return AKS_CAP_FS_WRITE;
-        }
-        return AKS_CAP_FS_READ;
-    }
+    return AKS_CAP_FS_READ;
+  }
 
-    /* Policy-bound data capsule operations */
-    if (HasPrefix(name, "Policy")) {
-        return AKS_CAP_POLICY;
-    }
+  /* Policy-bound data capsule operations */
+  if (HasPrefix(name, "Policy")) {
+    return AKS_CAP_POLICY;
+  }
 
-    return AKS_CAP_NONE;
+    return AKS_CAP_EMPTY;
 }
 
 const char *AksCapMaskToString(uint32_t mask, char *buf, size_t buf_len) {
-    if (!buf || buf_len == 0) return "";
-    buf[0] = '\0';
-    const struct { uint32_t bit; const char *name; } tbl[] = {
-        { AKS_CAP_FS_READ,  "FS_READ" },
-        { AKS_CAP_FS_WRITE, "FS_WRITE" },
-        { AKS_CAP_NET,      "NET" },
-        { AKS_CAP_ENV,      "ENV" },
-        { AKS_CAP_PROCESS,  "PROCESS" },
-        { AKS_CAP_FFI,      "FFI" },
-        { AKS_CAP_POLICY,   "POLICY" }
-    };
-    int first = 1;
-    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-        if (mask & tbl[i].bit) {
-            if (!first) strncat(buf, "|", buf_len - strlen(buf) - 1);
-            strncat(buf, tbl[i].name, buf_len - strlen(buf) - 1);
-            first = 0;
-        }
+  if (!buf || buf_len == 0)
+    return "";
+  buf[0] = '\0';
+  const struct {
+    uint32_t bit;
+    const char *name;
+  } tbl[] = {{AKS_CAP_FS_READ, "FS_READ"}, {AKS_CAP_FS_WRITE, "FS_WRITE"},
+             {AKS_CAP_NET, "NET"},         {AKS_CAP_ENV, "ENV"},
+             {AKS_CAP_PROCESS, "PROCESS"}, {AKS_CAP_FFI, "FFI"},
+             {AKS_CAP_POLICY, "POLICY"}};
+  int first = 1;
+  for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+    if (mask & tbl[i].bit) {
+      if (!first)
+        strncat(buf, "|", buf_len - strlen(buf) - 1);
+      strncat(buf, tbl[i].name, buf_len - strlen(buf) - 1);
+      first = 0;
     }
-    if (first) snprintf(buf, buf_len, "NONE");
-    return buf;
+  }
+  if (first)
+    snprintf(buf, buf_len, "NONE");
+  return buf;
 }
 
 int AksCapCheckAndReport(void *task_ptr, const char *name) {
     VMTask *task = (VMTask *)task_ptr;
     if (!task || !task->cap_enforced || !name) return 1;
     uint32_t req = AksCapRequiredForStdlib(name);
-    if (req == AKS_CAP_NONE) return 1;
+    if (req == AKS_CAP_EMPTY) return 1;
     if ((task->cap_mask & req) == req) return 1;
 
-    char req_str[64];
-    AksCapMaskToString(req, req_str, sizeof(req_str));
-    snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
-             "Capability denied: '%.128s' requires %.63s", name, req_str);
-    snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
-             "Capability denied: '%.48s' requires %.48s", name, req_str);
-    task->cap_denied_count++;
-    task->haserror = 1;
-    return 0;
+  char req_str[64];
+  AksCapMaskToString(req, req_str, sizeof(req_str));
+  snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+           "Capability denied: '%.128s' requires %.63s", name, req_str);
+  snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
+           "Capability denied: '%.48s' requires %.48s", name, req_str);
+  task->cap_denied_count++;
+  task->haserror = 1;
+  return 0;
 }
 
 /* Lease blob layout ("AKSCAP01", 56 bytes):
@@ -518,165 +600,196 @@ int AksCapCheckAndReport(void *task_ptr, const char *name) {
  * [20..23] reserved/flags (u32)
  * [24..55] Blake2b MAC(g_cap_lease_secret[32] || bytes[0..23], 32)
  */
-int AksCapMintLease(uint32_t cap_mask, int64_t ttl_ms,
-                    uint8_t **out_lease, size_t *out_len) {
-    if (!out_lease || !out_len) return 0;
-    EnsureLeaseSecret();
-    uint8_t *blob = (uint8_t *)calloc(1, 56);
-    if (!blob) return 0;
-    int64_t exp_ms = ttl_ms > 0 ? (CapNowUnixMs() + ttl_ms) : 0;
-    uint32_t masked = cap_mask & AKS_CAP_ALL;
-    uint32_t flags = 1u;
-    memcpy(blob, "AKSCAP01", 8);
-    memcpy(blob + 8, &masked, 4);
-    memcpy(blob + 12, &exp_ms, 8);
-    memcpy(blob + 20, &flags, 4);
+int AksCapMintLease(uint32_t cap_mask, int64_t ttl_ms, uint8_t **out_lease,
+                    size_t *out_len) {
+  if (!out_lease || !out_len)
+    return 0;
+  EnsureLeaseSecret();
+  uint8_t *blob = (uint8_t *)calloc(1, 56);
+  if (!blob)
+    return 0;
+  int64_t exp_ms = ttl_ms > 0 ? (CapNowUnixMs() + ttl_ms) : 0;
+  uint32_t masked = cap_mask & AKS_CAP_ALL;
+  uint32_t flags = 1u;
+  memcpy(blob, "AKSCAP01", 8);
+  memcpy(blob + 8, &masked, 4);
+  memcpy(blob + 12, &exp_ms, 8);
+  memcpy(blob + 20, &flags, 4);
 
-    uint8_t mac_in[32 + 24];
-    memcpy(mac_in, g_cap_lease_secret, 32);
-    memcpy(mac_in + 32, blob, 24);
-    Blake2b(mac_in, sizeof(mac_in), blob + 24, 32);
-    AksCryptoSecureZero(mac_in, sizeof(mac_in));
+  uint8_t mac_in[32 + 24];
+  memcpy(mac_in, g_cap_lease_secret, 32);
+  memcpy(mac_in + 32, blob, 24);
+  Blake2b(mac_in, sizeof(mac_in), blob + 24, 32);
+  AksCryptoSecureZero(mac_in, sizeof(mac_in));
 
-    *out_lease = blob;
-    *out_len = 56;
-    return 1;
+  *out_lease = blob;
+  *out_len = 56;
+  return 1;
 }
 
-int AksCapVerifyLease(const uint8_t *lease, size_t lease_len, uint32_t *out_mask) {
-    if (!lease || lease_len != 56 || memcmp(lease, "AKSCAP01", 8) != 0) return 0;
-    EnsureLeaseSecret();
+int AksCapVerifyLease(const uint8_t *lease, size_t lease_len,
+                      uint32_t *out_mask) {
+  if (!lease || lease_len != 56 || memcmp(lease, "AKSCAP01", 8) != 0)
+    return 0;
+  EnsureLeaseSecret();
 
-    uint8_t mac_in[32 + 24], exp_mac[32];
-    memcpy(mac_in, g_cap_lease_secret, 32);
-    memcpy(mac_in + 32, lease, 24);
-    Blake2b(mac_in, sizeof(mac_in), exp_mac, 32);
-    AksCryptoSecureZero(mac_in, sizeof(mac_in));
+  uint8_t mac_in[32 + 24], exp_mac[32];
+  memcpy(mac_in, g_cap_lease_secret, 32);
+  memcpy(mac_in + 32, lease, 24);
+  Blake2b(mac_in, sizeof(mac_in), exp_mac, 32);
+  AksCryptoSecureZero(mac_in, sizeof(mac_in));
 
-    uint8_t diff = 0;
-    for (int i = 0; i < 32; i++) diff |= (uint8_t)(exp_mac[i] ^ lease[24 + i]);
-    AksCryptoSecureZero(exp_mac, sizeof(exp_mac));
-    if (diff != 0) return 0;
+  uint8_t diff = 0;
+  for (int i = 0; i < 32; i++)
+    diff |= (uint8_t)(exp_mac[i] ^ lease[24 + i]);
+  AksCryptoSecureZero(exp_mac, sizeof(exp_mac));
+  if (diff != 0)
+    return 0;
 
-    int64_t exp_ms = 0;
-    uint32_t masked = 0;
-    memcpy(&masked, lease + 8, 4);
-    memcpy(&exp_ms, lease + 12, 8);
-    if (exp_ms > 0 && CapNowUnixMs() > exp_ms) return 0;
+  int64_t exp_ms = 0;
+  uint32_t masked = 0;
+  memcpy(&masked, lease + 8, 4);
+  memcpy(&exp_ms, lease + 12, 8);
+  if (exp_ms > 0 && CapNowUnixMs() > exp_ms)
+    return 0;
 
-    if (out_mask) *out_mask = masked & AKS_CAP_ALL;
-    return 1;
+  if (out_mask)
+    *out_mask = masked & AKS_CAP_ALL;
+  return 1;
 }
 
 int AksEvalSandboxedSource(const char *src, uint32_t allowed_caps,
                            int require_mir_proof,
                            AksSandboxedEvalReport *report_out) {
-    AksSandboxedEvalReport rep;
-    memset(&rep, 0, sizeof(rep));
-    if (!src || !src[0]) {
-        snprintf(rep.error_msg, sizeof(rep.error_msg), "empty source");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
+  AksSandboxedEvalReport rep;
+  memset(&rep, 0, sizeof(rep));
+  if (!src || !src[0]) {
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "empty source");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
 
-    int parse_err = 0;
-    Node *prog = Parse(src, &parse_err);
-    if (parse_err || !prog) {
-        if (prog) NodeFree(prog);
-        snprintf(rep.error_msg, sizeof(rep.error_msg), "parse error");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
+  int parse_err = 0;
+  Node *prog = Parse(src, &parse_err);
+  if (parse_err || !prog) {
+    if (prog)
+      NodeFree(prog);
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "parse error");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
 
-    if (require_mir_proof) {
-        MIRModule *mir = MIRLowerProgram(prog, NULL);
-        if (mir && mir->func_count == 0) {
-            MIRFreeModule(mir);
-            mir = NULL;
-            size_t wlen = strlen(src) + 64;
-            char *wsrc = (char *)malloc(wlen);
-            if (wsrc) {
-                snprintf(wsrc, wlen, "fn __aks_sbx_entry() {\n%s\n}\n", src);
-                int werr = 0;
-                Node *wprog = Parse(wsrc, &werr);
-                if (!werr && wprog) mir = MIRLowerProgram(wprog, NULL);
-                if (wprog) NodeFree(wprog);
-                free(wsrc);
-            }
+  if (require_mir_proof) {
+    MIRModule *mir = MIRLowerProgram(prog, NULL);
+    if (mir && mir->func_count == 0) {
+      MIRFreeModule(mir);
+      mir = NULL;
+      size_t wlen = strlen(src) + 64;
+      char *wsrc = (char *)malloc(wlen);
+      if (wsrc) {
+        snprintf(wsrc, wlen, "fn __aks_sbx_entry() {\n%s\n}\n", src);
+        int werr = 0;
+        Node *wprog = Parse(wsrc, &werr);
+        if (!werr && wprog)
+          mir = MIRLowerProgram(wprog, NULL);
+        if (wprog)
+          NodeFree(wprog);
+        free(wsrc);
+      }
+    }
+    AksMirSafetyReport srep = {0};
+    int safe = mir ? AksMirVerifySafetyGate(mir, NULL, 0, &srep) : 0;
+    if (mir)
+      MIRFreeModule(mir);
+    if (!safe) {
+      NodeFree(prog);
+      rep.rejected_by_proof = 1;
+      snprintf(rep.error_msg, sizeof(rep.error_msg),
+               "MIR proof gate rejected: %s",
+               srep.first_reason[0] ? srep.first_reason : "unsafe MIR");
+      if (report_out)
+        *report_out = rep;
+      return 0;
+    }
+  }
+
+  int saved_imm = gImmutableByDefault, saved_ty = gTypeCheckingEnabled,
+      saved_br = gBorrowCheckerEnabled;
+  gImmutableByDefault = 0;
+  gTypeCheckingEnabled = 0;
+  gBorrowCheckerEnabled = 0;
+
+  Compiler *comp = CompNew();
+  int err1 = 0, loaded = 0;
+  VM *vm = NULL;
+  Node *p_ast = Parse(AKSPRELUDE, &err1);
+  if (comp && !err1 && p_ast && CompCompile(comp, p_ast)) {
+    if (comp->fns[0]->chunk.count > 0 &&
+        comp->fns[0]->chunk.code[comp->fns[0]->chunk.count - 1] == OPHALT) {
+      comp->fns[0]->chunk.count--;
+    }
+    if (CompCompile(comp, prog)) {
+      vm = VMNew();
+      if (vm) {
+        vm->is_nested_subvm = 1;
+        vm->default_cap_enforced = 1;
+        vm->default_cap_mask = allowed_caps & AKS_CAP_ALL;
+        if (VMLoadMem(vm, comp)) {
+          loaded = 1;
+        } else {
+          VMFree(vm);
+          vm = NULL;
         }
-        AksMirSafetyReport srep = {0};
-        int safe = mir ? AksMirVerifySafetyGate(mir, NULL, 0, &srep) : 0;
-        if (mir) MIRFreeModule(mir);
-        if (!safe) {
-            NodeFree(prog);
-            rep.rejected_by_proof = 1;
-            snprintf(rep.error_msg, sizeof(rep.error_msg), "MIR proof gate rejected: %s",
-                     srep.first_reason[0] ? srep.first_reason : "unsafe MIR");
-            if (report_out) *report_out = rep;
-            return 0;
-        }
+      }
     }
+  }
+  if (p_ast)
+    NodeFree(p_ast);
+  NodeFree(prog);
+  if (comp)
+    CompFree(comp);
+  gImmutableByDefault = saved_imm;
+  gTypeCheckingEnabled = saved_ty;
+  gBorrowCheckerEnabled = saved_br;
 
-    int saved_imm = gImmutableByDefault, saved_ty = gTypeCheckingEnabled, saved_br = gBorrowCheckerEnabled;
-    gImmutableByDefault = 0; gTypeCheckingEnabled = 0; gBorrowCheckerEnabled = 0;
+  if (!loaded || !vm) {
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "compile/load failed");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
 
-    Compiler *comp = CompNew();
-    int err1 = 0, loaded = 0;
-    VM *vm = NULL;
-    Node *p_ast = Parse(AKSPRELUDE, &err1);
-    if (comp && !err1 && p_ast && CompCompile(comp, p_ast)) {
-        if (comp->fns[0]->chunk.count > 0 &&
-            comp->fns[0]->chunk.code[comp->fns[0]->chunk.count - 1] == OPHALT) {
-            comp->fns[0]->chunk.count--;
-        }
-        if (CompCompile(comp, prog)) {
-            vm = VMNew();
-            if (vm) {
-                vm->is_nested_subvm = 1;
-                vm->default_cap_enforced = 1;
-                vm->default_cap_mask = allowed_caps & AKS_CAP_ALL;
-                if (VMLoadMem(vm, comp)) {
-                    loaded = 1;
-                } else {
-                    VMFree(vm);
-                    vm = NULL;
-                }
-            }
-        }
+  int run_ok = VMRun(vm);
+  rep.executed = 1;
+  int has_err = (!run_ok || (vm->maintask && vm->maintask->haserror) ||
+                 vm->shouldterminate);
+  rep.has_error = has_err ? 1 : 0;
+  if (vm->maintask && vm->maintask->cap_denied_count > 0) {
+    rep.blocked_by_cap = 1;
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "%.127s",
+             vm->maintask->last_cap_denied);
+  } else if (vm->maintask && vm->maintask->stdlib_error_message[0]) {
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "%.255s",
+             vm->maintask->stdlib_error_message);
+  }
+  if (!rep.has_error) {
+    for (int g = vm->globalcount - 1; g >= 0; g--) {
+      if (vm->globals[g].name &&
+          strcmp(vm->globals[g].name, "__aks_cap_ret") == 0) {
+        AKSValue v = vm->globals[g].val;
+        if (ValKind(v) == VALINT || ValKind(v) == VALBOOL)
+          rep.result_i64 = ValToInt(v);
+        else if (ValKind(v) == VALFLOAT)
+          rep.result_i64 = (int64_t)ValToFloat(v);
+        break;
+      }
     }
-    if (p_ast) NodeFree(p_ast);
-    NodeFree(prog);
-    if (comp) CompFree(comp);
-    gImmutableByDefault = saved_imm; gTypeCheckingEnabled = saved_ty; gBorrowCheckerEnabled = saved_br;
+  }
 
-    if (!loaded || !vm) {
-        snprintf(rep.error_msg, sizeof(rep.error_msg), "compile/load failed");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
-
-    int run_ok = VMRun(vm);
-    rep.executed = 1;
-    int has_err = (!run_ok || (vm->maintask && vm->maintask->haserror) || vm->shouldterminate);
-    rep.has_error = has_err ? 1 : 0;
-    if (vm->maintask && vm->maintask->cap_denied_count > 0) {
-        rep.blocked_by_cap = 1;
-        snprintf(rep.error_msg, sizeof(rep.error_msg), "%.127s", vm->maintask->last_cap_denied);
-    } else if (vm->maintask && vm->maintask->stdlib_error_message[0]) {
-        snprintf(rep.error_msg, sizeof(rep.error_msg), "%.255s", vm->maintask->stdlib_error_message);
-    }
-    if (!rep.has_error) {
-        for (int g = vm->globalcount - 1; g >= 0; g--) {
-            if (vm->globals[g].name && strcmp(vm->globals[g].name, "__aks_cap_ret") == 0) {
-                AKSValue v = vm->globals[g].val;
-                if (ValKind(v) == VALINT || ValKind(v) == VALBOOL) rep.result_i64 = ValToInt(v);
-                else if (ValKind(v) == VALFLOAT) rep.result_i64 = (int64_t)ValToFloat(v);
-                break;
-            }
-        }
-    }
-
-    VMFree(vm);
-    if (report_out) *report_out = rep;
-    return !rep.has_error;
+  VMFree(vm);
+  if (report_out)
+    *report_out = rep;
+  return !rep.has_error;
 }

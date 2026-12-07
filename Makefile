@@ -118,7 +118,14 @@ COMMON_SRCS := \
 	src/policy_capsule.c \
 	src/media_provenance.c \
 	src/cap_sandbox.c \
-	src/stdlib_frontier.c
+	src/fhe_compute.c \
+	src/zk_pq_auth.c \
+	src/linear_ledger.c \
+	src/crdt_fabric.c \
+	src/semantic_bridge.c \
+	src/causal_repair.c \
+	src/stdlib_frontier.c \
+	src/stdlib_frontier_ext.c
 
 BUILD_DIR := build
 OBJ_DIR := $(BUILD_DIR)/obj

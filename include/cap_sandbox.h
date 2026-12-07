@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AKS_CAP_NONE      0u
+#define AKS_CAP_EMPTY     0u
 #define AKS_CAP_FS_READ   (1u << 0)
 #define AKS_CAP_FS_WRITE  (1u << 1)
 #define AKS_CAP_NET       (1u << 2)

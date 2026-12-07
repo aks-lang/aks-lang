@@ -183,6 +183,7 @@ rm -f build/test_mir.spv
 ./build/aks run tests/TestMirRuntimeAdv.aks
 rm -f build/test_adv.akspcc
 ./build/aks run tests/TestSecurityAndMeshSuite.aks
+./build/aks run tests/TestAdvancedSystemsSuite.aks
 ./build/aks telescope tests/TestMirPasses.aks
 ./build/aks pcc-emit tests/TestMirPasses.aks -o build/test_cli.akspcc
 ./build/aks pcc-verify tests/TestMirPasses.aks build/test_cli.akspcc
