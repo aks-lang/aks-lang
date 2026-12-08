@@ -42,18 +42,20 @@ Token Consume(Parser *p) {
   return old;
 }
 void EmitUnclosedDelimiterDiagnostic(const Parser *p) {
-  if (!p || p->delim_depth <= 0) return;
+  if (!p || p->delim_depth <= 0)
+    return;
   DelimSpan top = p->delim_stack[p->delim_depth - 1];
   if (g_current_file[0] != '\0' && top.line > 0) {
     Diagnostic d;
     char msg[128];
     snprintf(msg, sizeof(msg), "unclosed delimiter '%c'", top.type);
     DiagnosticInit(&d, DIAG_ERROR, "E0001", msg);
-    DiagnosticAddSpan(&d, g_current_file, top.line, top.col > 0 ? top.col : 1, 1,
-                      "unclosed block or group opened here", 1);
+    DiagnosticAddSpan(&d, g_current_file, top.line, top.col > 0 ? top.col : 1,
+                      1, "unclosed block or group opened here", 1);
     DiagnosticEmit(&d);
   }
-  fprintf(stderr, "  --> Note: Unclosed delimiter '%c' opened on line %d, column %d\n",
+  fprintf(stderr,
+          "  --> Note: Unclosed delimiter '%c' opened on line %d, column %d\n",
           top.type, top.line, top.col);
 }
 
@@ -69,7 +71,8 @@ Token Expect(Parser *p, TType t) {
             "Syntax error on line %d: expected '%s' (%d) but found '%s' (%d)\n",
             p->cur.line, ToktypeName(t), t, ToktypeName(p->cur.type),
             p->cur.type);
-        if (p->delim_depth > 0 && (t == TRBRACE || t == TRPAREN || t == TRBRACKET || p->cur.type == TEOF)) {
+        if (p->delim_depth > 0 && (t == TRBRACE || t == TRPAREN ||
+                                   t == TRBRACKET || p->cur.type == TEOF)) {
           EmitUnclosedDelimiterDiagnostic(p);
         }
       } else if (p->error_count == 50) {
@@ -90,22 +93,22 @@ void ParseSynchronize(Parser *p) {
       return;
     }
     switch (p->cur.type) {
-      case TFN:
-      case TLET:
-      case TCONST:
-      case TIF:
-      case TWHILE:
-      case TFOR:
-      case TRETURN:
-      case TSTRUCT:
-      case TENUM:
-      case TIMPORT:
-      case TTYPE:
-      case TINTERFACE:
-      case TRBRACE:
-        return;
-      default:
-        break;
+    case TFN:
+    case TLET:
+    case TCONST:
+    case TIF:
+    case TWHILE:
+    case TFOR:
+    case TRETURN:
+    case TSTRUCT:
+    case TENUM:
+    case TIMPORT:
+    case TTYPE:
+    case TINTERFACE:
+    case TRBRACE:
+      return;
+    default:
+      break;
     }
     Token discard = Consume(p);
     TokFree(&discard);
@@ -214,7 +217,8 @@ static void ParseBaseType(Parser *p, TypeStr *ts) {
     TokFree(&arrow);
 
     ParseUnionType(p, ts);
-  } else if (Check(p, TDYN) || (Check(p, TIDENT) && strcmp(p->cur.val, "dyn") == 0)) {
+  } else if (Check(p, TDYN) ||
+             (Check(p, TIDENT) && strcmp(p->cur.val, "dyn") == 0)) {
     Token dyn = Consume(p);
     TypeStrAppend(ts, "dyn ");
     TokFree(&dyn);
@@ -248,7 +252,8 @@ static void ParseBaseType(Parser *p, TypeStr *ts) {
     Token tok = Consume(p);
     if (!p->suppresserrors) {
       if (p->error_count < 50) {
-        fprintf(stderr, "Syntax error on line %d: expected type but found '%s'\n",
+        fprintf(stderr,
+                "Syntax error on line %d: expected type but found '%s'\n",
                 tok.line, tok.val);
       } else if (p->error_count == 50) {
         fprintf(stderr, "... (further syntax errors suppressed)\n");
@@ -387,29 +392,31 @@ Node *ParseInterpolatedStr(const char *str, int line) {
     n->sval = strdup(str);
     return n;
   }
+  const char *exprstart = p + brace_len;
+  const char *exprend = FindIntErpEnd(exprstart);
+  if (!exprend) {
+    Node *n = NodeNew(NSTR, line);
+    n->sval = strdup(str);
+    return n;
+  }
   size_t prefixlen = p - start;
   char *prefix = malloc(prefixlen + 1);
   memcpy(prefix, start, prefixlen);
   prefix[prefixlen] = '\0';
   Node *prefixnode = NodeNew(NSTR, line);
   prefixnode->sval = prefix;
-
-  const char *exprstart = p + brace_len;
-  const char *exprend = FindIntErpEnd(exprstart);
-  if (!exprend) {
-    free(prefix);
-    Node *n = NodeNew(NSTR, line);
-    n->sval = strdup(str);
-    return n;
-  }
   const char *colon = NULL;
   int paren_depth = 0;
   int bracket_depth = 0;
   for (const char *c = exprstart; c < exprend; c++) {
-    if (*c == '(') paren_depth++;
-    else if (*c == ')') paren_depth--;
-    else if (*c == '[') bracket_depth++;
-    else if (*c == ']') bracket_depth--;
+    if (*c == '(')
+      paren_depth++;
+    else if (*c == ')')
+      paren_depth--;
+    else if (*c == '[')
+      bracket_depth++;
+    else if (*c == ']')
+      bracket_depth--;
     else if (*c == ':' && paren_depth == 0 && bracket_depth == 0) {
       colon = c;
       break;
@@ -517,7 +524,8 @@ Node *ParseBlock(Parser *p) {
     }
     if (blk->block.count == cap) {
       int ncap = cap * 2;
-      Node **ns = (Node **)realloc(blk->block.stmts, (size_t)ncap * sizeof(Node *));
+      Node **ns =
+          (Node **)realloc(blk->block.stmts, (size_t)ncap * sizeof(Node *));
       if (!ns) {
         NodeFree(s);
         break;
@@ -651,7 +659,8 @@ Node *ParseVar(Parser *p, int isconst) {
   }
 
   char *name = NULL;
-  if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
+  if (Check(p, TIDENT) || Check(p, TACTOR) ||
+      (p->cur.val && p->cur.type >= 0)) {
     Token nm = Consume(p);
     name = strdup(nm.val);
     TokFree(&nm);
@@ -709,7 +718,8 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
     }
     if (Check(p, TLPAREN)) {
       // Tuple pattern parameter: fn foo((a, b))
-      Token lp_pat = Consume(p); TokFree(&lp_pat);
+      Token lp_pat = Consume(p);
+      TokFree(&lp_pat);
       char synth[64];
       snprintf(synth, sizeof(synth), "__aks_pat_arg_%d", pc);
       pnames[pc] = strdup(synth);
@@ -726,18 +736,23 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
         }
         TokFree(&sub_id);
         if (Check(p, TCOLON)) {
-          Token col = Consume(p); TokFree(&col);
+          Token col = Consume(p);
+          TokFree(&col);
           char *sub_type = ParseType(p);
-          if (sub_type) free(sub_type);
+          if (sub_type)
+            free(sub_type);
         }
         if (!Check(p, TRPAREN)) {
-          Token cm = Expect(p, TCOMMA); TokFree(&cm);
+          Token cm = Expect(p, TCOMMA);
+          TokFree(&cm);
         }
       }
-      Token rp_pat = Expect(p, TRPAREN); TokFree(&rp_pat);
+      Token rp_pat = Expect(p, TRPAREN);
+      TokFree(&rp_pat);
     } else if (Check(p, TLBRACE)) {
       // Struct pattern parameter: fn foo({ x, y })
-      Token lb_pat = Consume(p); TokFree(&lb_pat);
+      Token lb_pat = Consume(p);
+      TokFree(&lb_pat);
       char synth[64];
       snprintf(synth, sizeof(synth), "__aks_pat_arg_%d", pc);
       pnames[pc] = strdup(synth);
@@ -747,7 +762,8 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
         char *source_field = strdup(sub_id.val);
         TokFree(&sub_id);
         if (Check(p, TCOLON)) {
-          Token col = Consume(p); TokFree(&col);
+          Token col = Consume(p);
+          TokFree(&col);
           if (Check(p, TIDENT)) {
             Token renamed = Consume(p);
             free(target_var);
@@ -755,7 +771,8 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
             TokFree(&renamed);
           } else {
             char *sub_type = ParseType(p);
-            if (sub_type) free(sub_type);
+            if (sub_type)
+              free(sub_type);
           }
         }
         if (destruct_count < 64) {
@@ -767,10 +784,12 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
           destruct_count++;
         }
         if (!Check(p, TRBRACE)) {
-          Token cm = Expect(p, TCOMMA); TokFree(&cm);
+          Token cm = Expect(p, TCOMMA);
+          TokFree(&cm);
         }
       }
-      Token rb_pat = Expect(p, TRBRACE); TokFree(&rb_pat);
+      Token rb_pat = Expect(p, TRBRACE);
+      TokFree(&rb_pat);
     } else {
       Token pn = Expect(p, TIDENT);
       pnames[pc] = strdup(pn.val);
@@ -812,18 +831,23 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
     char effbuf[512] = "";
     while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
       Token en = Expect(p, TIDENT);
-      if (effbuf[0] != '\0' && strlen(effbuf) + 2 < sizeof(effbuf)) strcat(effbuf, ",");
+      if (effbuf[0] != '\0' && strlen(effbuf) + 2 < sizeof(effbuf))
+        strcat(effbuf, ",");
       strncat(effbuf, en.val, sizeof(effbuf) - strlen(effbuf) - 1);
       TokFree(&en);
       if (Check(p, TCOLONCOLON)) {
-        Token cc = Consume(p); TokFree(&cc);
+        Token cc = Consume(p);
+        TokFree(&cc);
         Token sub = Expect(p, TIDENT);
         strncat(effbuf, "::", sizeof(effbuf) - strlen(effbuf) - 1);
         strncat(effbuf, sub.val, sizeof(effbuf) - strlen(effbuf) - 1);
         TokFree(&sub);
       }
-      if (Check(p, TCOMMA)) { Token cm = Consume(p); TokFree(&cm); }
-      else break;
+      if (Check(p, TCOMMA)) {
+        Token cm = Consume(p);
+        TokFree(&cm);
+      } else
+        break;
     }
     Token rb = Expect(p, TRBRACE);
     TokFree(&rb);
@@ -834,35 +858,41 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
   int req_count = 0;
   Node **ensures = NULL;
   int ens_count = 0;
-  while (Check(p, TREQUIRES) || Check(p, TENSURES) ||
-         (Check(p, TIDENT) && (!strcmp(p->cur.val, "req") || !strcmp(p->cur.val, "ens") ||
-                               !strcmp(p->cur.val, "requires") || !strcmp(p->cur.val, "ensures")))) {
-      int is_req = (Check(p, TREQUIRES) || (Check(p, TIDENT) && (!strcmp(p->cur.val, "req") || !strcmp(p->cur.val, "requires"))));
-      Token kw = Consume(p);
-      TokFree(&kw);
-      Node *expr = NULL;
-      if (Check(p, TLBRACE)) {
-          Token lb = Consume(p);
-          TokFree(&lb);
-          expr = ParserExpr(p);
-          Token rb = Expect(p, TRBRACE);
-          TokFree(&rb);
-      } else {
-          expr = ParserExpr(p);
-      }
-      if (is_req) {
-          requires = realloc(requires, (req_count + 1) * sizeof(Node *));
-          requires[req_count++] = expr;
-      } else {
-          ensures = realloc(ensures, (ens_count + 1) * sizeof(Node *));
-          ensures[ens_count++] = expr;
-      }
+  while (
+      Check(p, TREQUIRES) || Check(p, TENSURES) ||
+      (Check(p, TIDENT) &&
+       (!strcmp(p->cur.val, "req") || !strcmp(p->cur.val, "ens") ||
+        !strcmp(p->cur.val, "requires") || !strcmp(p->cur.val, "ensures")))) {
+    int is_req = (Check(p, TREQUIRES) ||
+                  (Check(p, TIDENT) && (!strcmp(p->cur.val, "req") ||
+                                        !strcmp(p->cur.val, "requires"))));
+    Token kw = Consume(p);
+    TokFree(&kw);
+    Node *expr = NULL;
+    if (Check(p, TLBRACE)) {
+      Token lb = Consume(p);
+      TokFree(&lb);
+      expr = ParserExpr(p);
+      Token rb = Expect(p, TRBRACE);
+      TokFree(&rb);
+    } else {
+      expr = ParserExpr(p);
+    }
+    if (is_req) {
+      requires = realloc(requires, (req_count + 1) * sizeof(Node *));
+      requires[req_count++] = expr;
+    } else {
+      ensures = realloc(ensures, (ens_count + 1) * sizeof(Node *));
+      ensures[ens_count++] = expr;
+    }
   }
-  if (Check(p, TWHERE) || (Check(p, TIDENT) && strcmp(p->cur.val, "where") == 0)) {
+  if (Check(p, TWHERE) ||
+      (Check(p, TIDENT) && strcmp(p->cur.val, "where") == 0)) {
     Token wh = Consume(p);
     TokFree(&wh);
     if ((Check(p, TIDENT) || Check(p, TLIFETIME)) && Check2(p, TCOLON)) {
-      while ((Check(p, TIDENT) || Check(p, TLIFETIME)) && !Check(p, TLBRACE) && !Check(p, TEOF)) {
+      while ((Check(p, TIDENT) || Check(p, TLIFETIME)) && !Check(p, TLBRACE) &&
+             !Check(p, TEOF)) {
         Token param = Consume(p);
         TokFree(&param);
         if (Check(p, TCOLON)) {
@@ -900,7 +930,8 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
   }
   Node *body = NULL;
   if (Check(p, TFATARROW)) {
-    Token fa = Consume(p); TokFree(&fa);
+    Token fa = Consume(p);
+    TokFree(&fa);
     Node *expr = ParserExpr(p);
     Node *retnode = NodeNew(NRETURN, line);
     retnode->single.expr = expr;
@@ -912,7 +943,8 @@ Node *ParseFnBody(Parser *p, int line, char *fname) {
     body = ParseBlock(p);
   }
   if (destruct_count > 0 && body && body->type == NBLOCK) {
-    Node **new_stmts = malloc((body->block.count + destruct_count) * sizeof(Node *));
+    Node **new_stmts =
+        malloc((body->block.count + destruct_count) * sizeof(Node *));
     for (int d = 0; d < destruct_count; d++) {
       Node *vdecl = NodeNew(NVARDECL, line);
       vdecl->decl.name = destruct_bindings[d].var_name;
@@ -974,7 +1006,8 @@ Node *ParseFn(Parser *p) {
     isgen = 1;
   }
   Token nm;
-  if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
+  if (Check(p, TIDENT) || Check(p, TACTOR) ||
+      (p->cur.val && p->cur.type >= 0)) {
     nm = Consume(p);
   } else {
     nm = Expect(p, TIDENT);
@@ -984,7 +1017,8 @@ Node *ParseFn(Parser *p) {
     Token dot = Consume(p);
     TokFree(&dot);
     Token sub;
-    if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
+    if (Check(p, TIDENT) || Check(p, TACTOR) ||
+        (p->cur.val && p->cur.type >= 0)) {
       sub = Consume(p);
     } else {
       sub = Expect(p, TIDENT);
@@ -1009,7 +1043,9 @@ Node *ParseFn(Parser *p) {
         cap *= 2;
         tparams = realloc(tparams, cap * sizeof(char *));
       }
-      Token param = (Check(p, TLIFETIME) || Check(p, TIDENT)) ? Consume(p) : Expect(p, TIDENT);
+      Token param = (Check(p, TLIFETIME) || Check(p, TIDENT))
+                        ? Consume(p)
+                        : Expect(p, TIDENT);
       tparams[tpc++] = strdup(param.val);
       TokFree(&param);
       if (Check(p, TCOLON)) {
@@ -1041,12 +1077,15 @@ Node *ParseFn(Parser *p) {
 
 Node *ParseIf(Parser *p) {
   int line = p->cur.line;
-  Token kw = Consume(p); TokFree(&kw);
+  Token kw = Consume(p);
+  TokFree(&kw);
   Node *cond = NULL;
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     cond = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else {
     cond = ParserExpr(p);
   }
@@ -1067,12 +1106,15 @@ Node *ParseIf(Parser *p) {
 
 Node *ParseWhile(Parser *p) {
   int line = p->cur.line;
-  Token kw = Consume(p); TokFree(&kw);
+  Token kw = Consume(p);
+  TokFree(&kw);
   Node *cond = NULL;
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     cond = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else {
     cond = ParserExpr(p);
   }
@@ -1085,19 +1127,24 @@ Node *ParseWhile(Parser *p) {
 
 Node *ParseFor(Parser *p) {
   int line = p->cur.line;
-  Token kw = Consume(p); TokFree(&kw);
+  Token kw = Consume(p);
+  TokFree(&kw);
   int has_paren = 0;
   if (Check(p, TLPAREN)) {
     has_paren = 1;
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
   }
 
-  // for destructuring: for (let [a, b] in iter) or for ([a, b] in iter) or for (let {x, y} in iter)
+  // for destructuring: for (let [a, b] in iter) or for ([a, b] in iter) or for
+  // (let {x, y} in iter)
   int is_destruct_arr = 0;
   int is_destruct_obj = 0;
   if (Check(p, TLET)) {
-    if (p->peek.type == TLBRACKET || p->peek.type == TLPAREN) is_destruct_arr = 1;
-    else if (p->peek.type == TLBRACE) is_destruct_obj = 1;
+    if (p->peek.type == TLBRACKET || p->peek.type == TLPAREN)
+      is_destruct_arr = 1;
+    else if (p->peek.type == TLBRACE)
+      is_destruct_obj = 1;
   } else if (Check(p, TLBRACKET) || (has_paren && Check(p, TLPAREN))) {
     is_destruct_arr = 1;
   } else if (Check(p, TLBRACE)) {
@@ -1106,13 +1153,14 @@ Node *ParseFor(Parser *p) {
 
   if (is_destruct_arr || is_destruct_obj) {
     if (Check(p, TLET)) {
-      Token lt = Consume(p); TokFree(&lt);
+      Token lt = Consume(p);
+      TokFree(&lt);
     }
     char **names = NULL;
     char **keys = NULL;
     char **aliases = NULL;
     int count = 0, cap = 4;
-    
+
     if (is_destruct_arr) {
       Token open_tok = Consume(p);
       TType close_type = (open_tok.type == TLPAREN) ? TRPAREN : TRBRACKET;
@@ -1163,7 +1211,7 @@ Node *ParseFor(Parser *p) {
       Token rb = Expect(p, TRBRACE);
       TokFree(&rb);
     }
-    
+
     Token inkw = Expect(p, TIN);
     TokFree(&inkw);
     Node *iter = ParserExpr(p);
@@ -1172,11 +1220,11 @@ Node *ParseFor(Parser *p) {
       TokFree(&rp);
     }
     Node *body = ParseBlock(p);
-    
+
     static int g_forin_id = 0;
     char synth_var[64];
     snprintf(synth_var, sizeof(synth_var), "__iter_item_%d", ++g_forin_id);
-    
+
     Node *destruct = NULL;
     if (is_destruct_arr) {
       destruct = NodeNew(NDESTRUCTARR, line);
@@ -1192,10 +1240,12 @@ Node *ParseFor(Parser *p) {
       destruct->destructobj.value = NodeNew(NIDENT, line);
       destruct->destructobj.value->sval = strdup(synth_var);
     }
-    
+
     if (body->type == NBLOCK) {
-      body->block.stmts = realloc(body->block.stmts, (body->block.count + 1) * sizeof(Node *));
-      memmove(body->block.stmts + 1, body->block.stmts, body->block.count * sizeof(Node *));
+      body->block.stmts =
+          realloc(body->block.stmts, (body->block.count + 1) * sizeof(Node *));
+      memmove(body->block.stmts + 1, body->block.stmts,
+              body->block.count * sizeof(Node *));
       body->block.stmts[0] = destruct;
       body->block.count++;
     } else {
@@ -1206,7 +1256,7 @@ Node *ParseFor(Parser *p) {
       nb->block.stmts[1] = body;
       body = nb;
     }
-    
+
     Node *n = NodeNew(NFORIN, line);
     n->forin.var = strdup(synth_var);
     n->forin.iter = iter;
@@ -1220,14 +1270,18 @@ Node *ParseFor(Parser *p) {
       (Check2(p, TIN) || (p->cur.type == TIDENT && p->peek.type == TIN))) {
     char *var = NULL;
     if (Check(p, TLET)) {
-      Token kw2 = Consume(p); TokFree(&kw2);
+      Token kw2 = Consume(p);
+      TokFree(&kw2);
     }
     Token vt = Expect(p, TIDENT);
-    var = strdup(vt.val); TokFree(&vt);
-    Token inkw = Expect(p, TIN); TokFree(&inkw);
+    var = strdup(vt.val);
+    TokFree(&vt);
+    Token inkw = Expect(p, TIN);
+    TokFree(&inkw);
     Node *iter = ParserExpr(p);
     if (has_paren) {
-      Token rp = Expect(p, TRPAREN); TokFree(&rp);
+      Token rp = Expect(p, TRPAREN);
+      TokFree(&rp);
     }
     Node *body = ParseBlock(p);
     Node *n = NodeNew(NFORIN, line);
@@ -1266,8 +1320,8 @@ Node *ParseFor(Parser *p) {
   Node **invariants = NULL;
   int inv_count = 0;
   while (Match(p, TINVARIANT)) {
-      invariants = realloc(invariants, (inv_count + 1) * sizeof(Node *));
-      invariants[inv_count++] = ParserExpr(p);
+    invariants = realloc(invariants, (inv_count + 1) * sizeof(Node *));
+    invariants[inv_count++] = ParserExpr(p);
   }
   Node *body = ParseBlock(p);
   Node *n = NodeNew(NFOR, line);
@@ -1375,7 +1429,8 @@ Node *ParseStruct(Parser *p) {
   Node **methods = malloc(mcap * sizeof(Node *));
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
     if (Check(p, TFN)) {
-      Token fnkw = Consume(p); TokFree(&fnkw);
+      Token fnkw = Consume(p);
+      TokFree(&fnkw);
       Token mname = Expect(p, TIDENT);
       size_t len = strlen(sname) + 1 + strlen(mname.val) + 1;
       char *fullname = malloc(len);
@@ -1388,9 +1443,11 @@ Node *ParseStruct(Parser *p) {
       }
       methods[mcount++] = fndecl;
       if (Check(p, TSEMI)) {
-        Token sc = Consume(p); TokFree(&sc);
+        Token sc = Consume(p);
+        TokFree(&sc);
       } else if (Check(p, TCOMMA)) {
-        Token cm = Consume(p); TokFree(&cm);
+        Token cm = Consume(p);
+        TokFree(&cm);
       }
       continue;
     }
@@ -1401,9 +1458,11 @@ Node *ParseStruct(Parser *p) {
     TokFree(&co);
     char *ftype = ParseType(p);
     if (Check(p, TSEMI)) {
-      Token sc = Consume(p); TokFree(&sc);
+      Token sc = Consume(p);
+      TokFree(&sc);
     } else if (Check(p, TCOMMA)) {
-      Token cm = Consume(p); TokFree(&cm);
+      Token cm = Consume(p);
+      TokFree(&cm);
     }
     if (fc == fcap) {
       fcap *= 2;
@@ -1465,32 +1524,42 @@ Node *ParseActor(Parser *p) {
     if (Check(p, TFN) || Check(p, TASYNC)) {
       int is_async = 0;
       if (Check(p, TASYNC)) {
-        Token as = Consume(p); TokFree(&as);
+        Token as = Consume(p);
+        TokFree(&as);
         is_async = 1;
       }
-      Token fnkw = Expect(p, TFN); TokFree(&fnkw);
+      Token fnkw = Expect(p, TFN);
+      TokFree(&fnkw);
       Token mname = Expect(p, TIDENT);
       size_t len = strlen(aname) + 1 + strlen(mname.val) + 1;
       char *fullname = malloc(len);
       snprintf(fullname, len, "%s.%s", aname, mname.val);
       TokFree(&mname);
       Node *fndecl = ParseFnBody(p, p->cur.line, fullname);
-      if (is_async) fndecl->fn.isasync = 1;
+      if (is_async)
+        fndecl->fn.isasync = 1;
       if (fndecl->fn.pc == 0 || strcmp(fndecl->fn.pnames[0], "self") != 0) {
         char **new_pnames = malloc((fndecl->fn.pc + 1) * sizeof(char *));
         char **new_ptypes = malloc((fndecl->fn.pc + 1) * sizeof(char *));
-        Node **new_pdefaults = fndecl->fn.pdefaults ? malloc((fndecl->fn.pc + 1) * sizeof(Node *)) : NULL;
+        Node **new_pdefaults =
+            fndecl->fn.pdefaults ? malloc((fndecl->fn.pc + 1) * sizeof(Node *))
+                                 : NULL;
         new_pnames[0] = strdup("self");
         new_ptypes[0] = strdup(aname);
-        if (new_pdefaults) new_pdefaults[0] = NULL;
+        if (new_pdefaults)
+          new_pdefaults[0] = NULL;
         for (int k = 0; k < fndecl->fn.pc; k++) {
           new_pnames[k + 1] = fndecl->fn.pnames[k];
           new_ptypes[k + 1] = fndecl->fn.ptypes[k];
-          if (new_pdefaults && fndecl->fn.pdefaults) new_pdefaults[k + 1] = fndecl->fn.pdefaults[k];
+          if (new_pdefaults && fndecl->fn.pdefaults)
+            new_pdefaults[k + 1] = fndecl->fn.pdefaults[k];
         }
-        if (fndecl->fn.pnames) free(fndecl->fn.pnames);
-        if (fndecl->fn.ptypes) free(fndecl->fn.ptypes);
-        if (fndecl->fn.pdefaults) free(fndecl->fn.pdefaults);
+        if (fndecl->fn.pnames)
+          free(fndecl->fn.pnames);
+        if (fndecl->fn.ptypes)
+          free(fndecl->fn.ptypes);
+        if (fndecl->fn.pdefaults)
+          free(fndecl->fn.pdefaults);
         fndecl->fn.pnames = new_pnames;
         fndecl->fn.ptypes = new_ptypes;
         fndecl->fn.pdefaults = new_pdefaults;
@@ -1502,33 +1571,40 @@ Node *ParseActor(Parser *p) {
       }
       methods[mcount++] = fndecl;
       if (Check(p, TSEMI)) {
-        Token sc = Consume(p); TokFree(&sc);
+        Token sc = Consume(p);
+        TokFree(&sc);
       } else if (Check(p, TCOMMA)) {
-        Token cm = Consume(p); TokFree(&cm);
+        Token cm = Consume(p);
+        TokFree(&cm);
       }
       continue;
     }
     if (Check(p, TLET) || Check(p, TMUT)) {
-      Token letkw = Consume(p); TokFree(&letkw);
+      Token letkw = Consume(p);
+      TokFree(&letkw);
     }
     Token fn = Expect(p, TIDENT);
     char *fname = fn.val ? strdup(fn.val) : strdup("");
     TokFree(&fn);
     char *ftype = strdup("any");
     if (Check(p, TCOLON)) {
-      Token co = Consume(p); TokFree(&co);
+      Token co = Consume(p);
+      TokFree(&co);
       free(ftype);
       ftype = ParseType(p);
     }
     Node *fdef = NULL;
     if (Check(p, TEQ)) {
-      Token eq = Consume(p); TokFree(&eq);
+      Token eq = Consume(p);
+      TokFree(&eq);
       fdef = ParserExpr(p);
     }
     if (Check(p, TSEMI)) {
-      Token sc = Consume(p); TokFree(&sc);
+      Token sc = Consume(p);
+      TokFree(&sc);
     } else if (Check(p, TCOMMA)) {
-      Token cm = Consume(p); TokFree(&cm);
+      Token cm = Consume(p);
+      TokFree(&cm);
     }
     if (fc == fcap) {
       fcap *= 2;
@@ -1564,9 +1640,12 @@ Node *ParseEffect(Parser *p) {
   char *eff_name = strdup(ename.val);
   TokFree(&ename);
   if (Check(p, TLT)) {
-    Token lt = Consume(p); TokFree(&lt);
-    Token tp = Expect(p, TIDENT); TokFree(&tp);
-    Token gt = Expect(p, TGT); TokFree(&gt);
+    Token lt = Consume(p);
+    TokFree(&lt);
+    Token tp = Expect(p, TIDENT);
+    TokFree(&tp);
+    Token gt = Expect(p, TGT);
+    TokFree(&gt);
   }
   Token lb = Expect(p, TLBRACE);
   TokFree(&lb);
@@ -1574,7 +1653,8 @@ Node *ParseEffect(Parser *p) {
   char **opnames = malloc(opcap * sizeof(char *));
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
     if (Check(p, TFN)) {
-      Token fnkw = Consume(p); TokFree(&fnkw);
+      Token fnkw = Consume(p);
+      TokFree(&fnkw);
     }
     Token opTok = Expect(p, TIDENT);
     if (opcount == opcap) {
@@ -1584,22 +1664,29 @@ Node *ParseEffect(Parser *p) {
     opnames[opcount++] = strdup(opTok.val);
     TokFree(&opTok);
     if (Check(p, TLPAREN)) {
-      Token lp = Consume(p); TokFree(&lp);
+      Token lp = Consume(p);
+      TokFree(&lp);
       while (!Check(p, TRPAREN) && !Check(p, TEOF)) {
-        Token pt = Consume(p); TokFree(&pt);
+        Token pt = Consume(p);
+        TokFree(&pt);
       }
       if (Check(p, TRPAREN)) {
-        Token rp = Consume(p); TokFree(&rp);
+        Token rp = Consume(p);
+        TokFree(&rp);
       }
     }
     if (Check(p, TARROW) || Check(p, TFATARROW)) {
-      Token ar = Consume(p); TokFree(&ar);
-      if (Check(p, TIDENT) || Check(p, TSTR) || Check(p, TINT) || Check(p, TVOID)) {
-        Token rt = Consume(p); TokFree(&rt);
+      Token ar = Consume(p);
+      TokFree(&ar);
+      if (Check(p, TIDENT) || Check(p, TSTR) || Check(p, TINT) ||
+          Check(p, TVOID)) {
+        Token rt = Consume(p);
+        TokFree(&rt);
       }
     }
     if (Check(p, TSEMI)) {
-      Token sc = Consume(p); TokFree(&sc);
+      Token sc = Consume(p);
+      TokFree(&sc);
     }
   }
   Token rb = Expect(p, TRBRACE);
@@ -1622,7 +1709,8 @@ Node *ParsePerform(Parser *p) {
   char *effname = NULL;
   char *opname = NULL;
   if (Check(p, TDOT)) {
-    Token dot = Consume(p); TokFree(&dot);
+    Token dot = Consume(p);
+    TokFree(&dot);
     effname = strdup(firstTok.val);
     Token secondTok = Expect(p, TIDENT);
     opname = strdup(secondTok.val);
@@ -1634,7 +1722,8 @@ Node *ParsePerform(Parser *p) {
   int argcap = 4, argcount = 0;
   Node **args = malloc(argcap * sizeof(Node *));
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     while (!Check(p, TRPAREN) && !Check(p, TEOF)) {
       if (argcount == argcap) {
         argcap *= 2;
@@ -1642,12 +1731,14 @@ Node *ParsePerform(Parser *p) {
       }
       args[argcount++] = ParserExpr(p);
       if (Check(p, TCOMMA)) {
-        Token cm = Consume(p); TokFree(&cm);
+        Token cm = Consume(p);
+        TokFree(&cm);
       } else {
         break;
       }
     }
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   }
   Node *node = NodeNew(NPERFORM, line);
   node->performn.effectname = effname;
@@ -1663,16 +1754,20 @@ Node *ParseHandle(Parser *p) {
   TokFree(&hkw);
   Node *body = NULL;
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     body = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else {
     body = ParserExpr(p);
   }
   if (Check(p, TIDENT) && strcmp(p->cur.val, "with") == 0) {
-    Token wkw = Consume(p); TokFree(&wkw);
+    Token wkw = Consume(p);
+    TokFree(&wkw);
   }
-  Token lb = Expect(p, TLBRACE); TokFree(&lb);
+  Token lb = Expect(p, TLBRACE);
+  TokFree(&lb);
   int hcap = 4, hcount = 0;
   char **opnames = malloc(hcap * sizeof(char *));
   Node **handlers = malloc(hcap * sizeof(Node *));
@@ -1680,7 +1775,8 @@ Node *ParseHandle(Parser *p) {
     Token opTok = Expect(p, TIDENT);
     char *opname = NULL;
     if (Check(p, TDOT)) {
-      Token dot = Consume(p); TokFree(&dot);
+      Token dot = Consume(p);
+      TokFree(&dot);
       Token subTok = Expect(p, TIDENT);
       size_t len = strlen(opTok.val) + 1 + strlen(subTok.val) + 1;
       opname = malloc(len);
@@ -1694,7 +1790,8 @@ Node *ParseHandle(Parser *p) {
     char **pnames = malloc(pcap * sizeof(char *));
     char **ptypes = malloc(pcap * sizeof(char *));
     if (Check(p, TLPAREN)) {
-      Token lp = Consume(p); TokFree(&lp);
+      Token lp = Consume(p);
+      TokFree(&lp);
       while (!Check(p, TRPAREN) && !Check(p, TEOF)) {
         Token pt = Expect(p, TIDENT);
         if (pcount == pcap) {
@@ -1707,27 +1804,32 @@ Node *ParseHandle(Parser *p) {
         pcount++;
         TokFree(&pt);
         if (Check(p, TCOLON)) {
-          Token co = Consume(p); TokFree(&co);
-          free(ptypes[pcount-1]);
-          ptypes[pcount-1] = ParseType(p);
+          Token co = Consume(p);
+          TokFree(&co);
+          free(ptypes[pcount - 1]);
+          ptypes[pcount - 1] = ParseType(p);
         }
         if (Check(p, TCOMMA)) {
-          Token cm = Consume(p); TokFree(&cm);
+          Token cm = Consume(p);
+          TokFree(&cm);
         } else {
           break;
         }
       }
-      Token rp = Expect(p, TRPAREN); TokFree(&rp);
+      Token rp = Expect(p, TRPAREN);
+      TokFree(&rp);
     }
     if (Check(p, TFATARROW) || Check(p, TARROW)) {
-      Token fa = Consume(p); TokFree(&fa);
+      Token fa = Consume(p);
+      TokFree(&fa);
     }
     Node *hbody = NULL;
     if (Check(p, TLBRACE)) {
       hbody = ParseBlock(p);
     } else {
       Node *hexpr = ParserExpr(p);
-      if (hexpr && hexpr->type != NRETURN && hexpr->type != NRESUME && hexpr->type != NBLOCK) {
+      if (hexpr && hexpr->type != NRETURN && hexpr->type != NRESUME &&
+          hexpr->type != NBLOCK) {
         hbody = NodeNew(NRETURN, line);
         hbody->single.expr = hexpr;
       } else {
@@ -1753,7 +1855,7 @@ Node *ParseHandle(Parser *p) {
     handlerfn->fn.ens_count = 0;
     handlerfn->fn.tpc = 0;
     handlerfn->fn.tparams = NULL;
-    
+
     if (hcount == hcap) {
       hcap *= 2;
       opnames = realloc(opnames, hcap * sizeof(char *));
@@ -1763,10 +1865,12 @@ Node *ParseHandle(Parser *p) {
     handlers[hcount] = handlerfn;
     hcount++;
     if (Check(p, TCOMMA)) {
-      Token cm = Consume(p); TokFree(&cm);
+      Token cm = Consume(p);
+      TokFree(&cm);
     }
   }
-  Token rb = Expect(p, TRBRACE); TokFree(&rb);
+  Token rb = Expect(p, TRBRACE);
+  TokFree(&rb);
   Node *node = NodeNew(NHANDLE, line);
   node->handlen.body = body;
   node->handlen.opnames = opnames;
@@ -1781,11 +1885,13 @@ Node *ParseResume(Parser *p) {
   TokFree(&rkw);
   Node *expr = NULL;
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     if (!Check(p, TRPAREN)) {
       expr = ParserExpr(p);
     }
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else if (!Check(p, TSEMI) && !Check(p, TRBRACE) && !Check(p, TEOF)) {
     expr = ParserExpr(p);
   }
@@ -1802,9 +1908,11 @@ Node *ParseAtomic(Parser *p) {
   if (Check(p, TLBRACE)) {
     body = ParseBlock(p);
   } else if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     body = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else {
     body = ParseStmt(p);
   }
@@ -2156,9 +2264,11 @@ Node *ParsePatternMatch(Parser *p) {
   TokFree(&kw);
   Node *expr = NULL;
   if (Check(p, TLPAREN)) {
-    Token lp = Consume(p); TokFree(&lp);
+    Token lp = Consume(p);
+    TokFree(&lp);
     expr = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
   } else {
     expr = ParserExpr(p);
   }
@@ -2425,7 +2535,8 @@ Node *ParseInterface(Parser *p) {
   int assoccount = 0;
 
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
-    if (Check(p, TTYPE) || (Check(p, TIDENT) && strcmp(p->cur.val, "type") == 0)) {
+    if (Check(p, TTYPE) ||
+        (Check(p, TIDENT) && strcmp(p->cur.val, "type") == 0)) {
       Token ty = Consume(p);
       TokFree(&ty);
       Token nmtok = Expect(p, TIDENT);
@@ -2678,8 +2789,11 @@ Node *ParseDecoratedStmt(Parser *p) {
   for (int i = 0; i < dcount; i++) {
     Node *d = decos[i];
     const char *attr = NULL;
-    if (d && d->type == NIDENT) attr = d->sval;
-    else if (d && d->type == NCALL && d->call.callee && d->call.callee->type == NIDENT) attr = d->call.callee->sval;
+    if (d && d->type == NIDENT)
+      attr = d->sval;
+    else if (d && d->type == NCALL && d->call.callee &&
+             d->call.callee->type == NIDENT)
+      attr = d->call.callee->sval;
     if (attr) {
       if (decl->type == NSTRUCTDECL && strcmp(attr, "reflect") == 0) {
         decl->strct.is_reflect = 1;
@@ -2688,25 +2802,36 @@ Node *ParseDecoratedStmt(Parser *p) {
       }
       if (isfn && decl->type == NFNDECL) {
         int handled = 1;
-        if (strcmp(attr, "simd") == 0) decl->fn.is_simd = 1;
-        else if (strcmp(attr, "adaptive") == 0) decl->fn.is_adaptive = 1;
-        else if (strcmp(attr, "verify") == 0) decl->fn.is_verified = 1;
-        else if (strcmp(attr, "zkprove") == 0) decl->fn.is_zkprove = 1;
-        else if (strcmp(attr, "dp") == 0) decl->fn.is_dp = 1;
-        else if (strcmp(attr, "ephemeral") == 0) decl->fn.is_ephemeral = 1;
+        if (strcmp(attr, "simd") == 0)
+          decl->fn.is_simd = 1;
+        else if (strcmp(attr, "adaptive") == 0)
+          decl->fn.is_adaptive = 1;
+        else if (strcmp(attr, "verify") == 0)
+          decl->fn.is_verified = 1;
+        else if (strcmp(attr, "zkprove") == 0)
+          decl->fn.is_zkprove = 1;
+        else if (strcmp(attr, "dp") == 0)
+          decl->fn.is_dp = 1;
+        else if (strcmp(attr, "ephemeral") == 0)
+          decl->fn.is_ephemeral = 1;
         else if (strcmp(attr, "realtime") == 0) {
           decl->fn.is_realtime = 1;
-          if (d && d->type == NCALL && d->call.argc >= 1 &&
-              d->call.args[0] && d->call.args[0]->type == NINT) {
+          if (d && d->type == NCALL && d->call.argc >= 1 && d->call.args[0] &&
+              d->call.args[0]->type == NINT) {
             decl->fn.realtime_budget = d->call.args[0]->ival;
           }
-        }
-        else if (strcmp(attr, "intel_cet") == 0) decl->fn.sec_flags |= SEC_INTEL_CET;
-        else if (strcmp(attr, "arm_pac") == 0) decl->fn.sec_flags |= SEC_ARM_PAC;
-        else if (strcmp(attr, "enclave") == 0) decl->fn.sec_flags |= SEC_ENCLAVE;
-        else if (strcmp(attr, "tpm_seal") == 0) decl->fn.sec_flags |= SEC_TPM_SEAL;
-        else if (strcmp(attr, "stack_protect") == 0) decl->fn.sec_flags |= SEC_STACK_PROTECT;
-        else handled = 0;
+        } else if (strcmp(attr, "intel_cet") == 0)
+          decl->fn.sec_flags |= SEC_INTEL_CET;
+        else if (strcmp(attr, "arm_pac") == 0)
+          decl->fn.sec_flags |= SEC_ARM_PAC;
+        else if (strcmp(attr, "enclave") == 0)
+          decl->fn.sec_flags |= SEC_ENCLAVE;
+        else if (strcmp(attr, "tpm_seal") == 0)
+          decl->fn.sec_flags |= SEC_TPM_SEAL;
+        else if (strcmp(attr, "stack_protect") == 0)
+          decl->fn.sec_flags |= SEC_STACK_PROTECT;
+        else
+          handled = 0;
         if (handled) {
           NodeFree(d);
           continue;
@@ -2871,7 +2996,8 @@ Node *ParseTypeAlias(Parser *p, int isopaque) {
         cap *= 2;
         tparams = realloc(tparams, cap * sizeof(char *));
       }
-      Token tp = (Check(p, TLIFETIME) || Check(p, TIDENT)) ? Consume(p) : Expect(p, TIDENT);
+      Token tp = (Check(p, TLIFETIME) || Check(p, TIDENT)) ? Consume(p)
+                                                           : Expect(p, TIDENT);
       tparams[tpc++] = strdup(tp.val);
       TokFree(&tp);
       if (!Check(p, TGT)) {
@@ -2922,9 +3048,11 @@ Node *ParseTypeAlias(Parser *p, int isopaque) {
       TokFree(&tok);
       first = 0;
     }
-    size_t newlen = strlen(target) + 1 + strlen(varname) + 2 + strlen(varname) + 1 + strlen(clause) + 2;
+    size_t newlen = strlen(target) + 1 + strlen(varname) + 2 + strlen(varname) +
+                    1 + strlen(clause) + 2;
     char *newtarget = malloc(newlen);
-    snprintf(newtarget, newlen, "%s{%s: %s %s}", target, varname, varname, clause);
+    snprintf(newtarget, newlen, "%s{%s: %s %s}", target, varname, varname,
+             clause);
     free(target);
     free(clause);
     free(varname);
@@ -2948,27 +3076,27 @@ Node *ParseSelect(Parser *p) {
   TokFree(&kw);
   Token lb = Expect(p, TLBRACE);
   TokFree(&lb);
-  
+
   int cap = 4;
-  Node **cases = malloc(cap * sizeof(Node*));
-  Node **bodies = malloc(cap * sizeof(Node*));
+  Node **cases = malloc(cap * sizeof(Node *));
+  Node **bodies = malloc(cap * sizeof(Node *));
   int count = 0;
   Node *defaultbody = NULL;
-  
+
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
     if (count == cap) {
       cap *= 2;
-      cases = realloc(cases, cap * sizeof(Node*));
-      bodies = realloc(bodies, cap * sizeof(Node*));
+      cases = realloc(cases, cap * sizeof(Node *));
+      bodies = realloc(bodies, cap * sizeof(Node *));
     }
-    
+
     if (Match(p, TDEFAULT)) {
       Token fa = Expect(p, TFATARROW);
       TokFree(&fa);
       defaultbody = ParseBlock(p);
       continue;
     }
-    
+
     Token ctok = Expect(p, TCASE);
     TokFree(&ctok);
     Node *cnode = NULL;
@@ -2990,19 +3118,19 @@ Node *ParseSelect(Parser *p) {
     } else {
       cnode = ParserExpr(p);
     }
-    
+
     Token fa2 = Expect(p, TFATARROW);
     TokFree(&fa2);
     Node *bnode = ParseBlock(p);
-    
+
     cases[count] = cnode;
     bodies[count] = bnode;
     count++;
   }
-  
+
   Token rb = Expect(p, TRBRACE);
   TokFree(&rb);
-  
+
   Node *n = NodeNew(NSELECT, line);
   n->selectn.cases = cases;
   n->selectn.bodies = bodies;
@@ -3021,14 +3149,17 @@ Node *ParseChoreo(Parser *p) {
   TypeStr ts;
   TypeStrInit(&ts);
   TypeStrAppend(&ts, "choreo ");
-  if (nametok.val) TypeStrAppend(&ts, nametok.val);
+  if (nametok.val)
+    TypeStrAppend(&ts, nametok.val);
   TokFree(&nametok);
 
   /* Serialize role parameter list up to '{' */
   while (!Check(p, TLBRACE) && !Check(p, TEOF)) {
     Token tk = Consume(p);
-    if (tk.val) TypeStrAppend(&ts, tk.val);
-    if (tk.type == TCOMMA) TypeStrAppend(&ts, " ");
+    if (tk.val)
+      TypeStrAppend(&ts, tk.val);
+    if (tk.type == TCOMMA)
+      TypeStrAppend(&ts, " ");
     TokFree(&tk);
   }
   TypeStrAppend(&ts, " {\n");
@@ -3040,7 +3171,8 @@ Node *ParseChoreo(Parser *p) {
   while (depth > 0 && !Check(p, TEOF)) {
     Token tk = Consume(p);
     if (tk.type == TLBRACE) {
-      if (need_space) TypeStrAppend(&ts, " ");
+      if (need_space)
+        TypeStrAppend(&ts, " ");
       TypeStrAppend(&ts, "{\n");
       depth++;
       need_space = 0;
@@ -3067,8 +3199,10 @@ Node *ParseChoreo(Parser *p) {
       TypeStrAppend(&ts, tk.val ? tk.val : "");
       need_space = (tk.type == TRPAREN);
     } else {
-      if (need_space) TypeStrAppend(&ts, " ");
-      if (tk.val) TypeStrAppend(&ts, tk.val);
+      if (need_space)
+        TypeStrAppend(&ts, " ");
+      if (tk.val)
+        TypeStrAppend(&ts, tk.val);
       need_space = 1;
     }
     TokFree(&tk);
@@ -3082,20 +3216,25 @@ Node *ParseChoreo(Parser *p) {
 
 Node *ParseImpl(Parser *p) {
   int line = p->cur.line;
-  Token implkw = Consume(p); TokFree(&implkw);
+  Token implkw = Consume(p);
+  TokFree(&implkw);
   Token target = Expect(p, TIDENT);
   char *target_type = strdup(target.val);
   TokFree(&target);
-  Token lb = Expect(p, TLBRACE); TokFree(&lb);
+  Token lb = Expect(p, TLBRACE);
+  TokFree(&lb);
 
   int cap = 4, count = 0;
   Node **stmts = malloc(cap * sizeof(Node *));
 
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
     if (Check(p, TFN)) {
-      Token fnkw = Consume(p); TokFree(&fnkw);
+      Token fnkw = Consume(p);
+      TokFree(&fnkw);
       Token mname;
-      if (Check(p, TIDENT) || Check(p, TNEW) || (p->cur.val && !Check(p, TLPAREN) && !Check(p, TRBRACE) && !Check(p, TEOF))) {
+      if (Check(p, TIDENT) || Check(p, TNEW) ||
+          (p->cur.val && !Check(p, TLPAREN) && !Check(p, TRBRACE) &&
+           !Check(p, TEOF))) {
         mname = Consume(p);
       } else {
         mname = Expect(p, TIDENT);
@@ -3111,10 +3250,12 @@ Node *ParseImpl(Parser *p) {
       }
       stmts[count++] = fndecl;
     } else {
-      Token unk = Consume(p); TokFree(&unk);
+      Token unk = Consume(p);
+      TokFree(&unk);
     }
   }
-  Token rb = Expect(p, TRBRACE); TokFree(&rb);
+  Token rb = Expect(p, TRBRACE);
+  TokFree(&rb);
   free(target_type);
 
   Node *block = NodeNew(NBLOCK, line);
@@ -3180,4 +3321,3 @@ Node *ParseRegion(Parser *p) {
   n->region.body = body;
   return n;
 }
-

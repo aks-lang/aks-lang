@@ -2599,20 +2599,20 @@ enter_register_interpreter_loop:
   case regopthrow: {
 #endif
       AKSValue err = ValCopy(frameslots[curr_inst->src1]);
-      char *msgstr = NULL;
-      if (ValKind(err) == VALSTR) {
-        msgstr = strdup(ValToStrPtr(err)->data);
+      char msgbuf[512];
+      if (ValKind(err) == VALSTR && ValToStrPtr(err)) {
+        snprintf(msgbuf, sizeof(msgbuf), "%s", ValToStrPtr(err)->data);
       } else {
         AKSValue strval = ValToStr(err);
-        msgstr = strdup(ValToStrPtr(strval)->data);
+        snprintf(msgbuf, sizeof(msgbuf), "%s",
+                 ValToStrPtr(strval) ? ValToStrPtr(strval)->data : "Error");
         ValFree(&strval);
       }
       ValFree(&err);
       ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      RaiseX(vm, msgstr, &ip, &stacktop, &frame, &frameslots);
-      free(msgstr);
+      RaiseX(vm, msgbuf, &ip, &stacktop, &frame, &frameslots);
       continue;
       REG_DISPATCH_OR_BREAK();
     }

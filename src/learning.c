@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-
 extern const char *gProgramName;
 
 #ifndef _WIN32
@@ -2149,9 +2148,9 @@ void LearnTour(const char *stepstr) {
     printf("  let config = { \"host\": \"127.0.0.1\", \"port\": 8080 };\n");
     printf("\nType 'aks tour 3' to continue.\n");
   } else if (step == 3) {
-    printf("\033[33mStep 3: Functions, Closures & Stack Frames\033[0m\n");
-    printf("Functions are first-class; closures automatically lift open "
-           "upvalues to the heap.\n\n");
+    printf("\033[33mStep 3: Functions, First-Class Values & Stack Frames\033[0m\n");
+    printf("Functions are first-class values (`VALFN`) that can be passed to and "
+           "returned from higher-order functions.\n\n");
     printf("Code Example:\n");
     printf("  fn make_counter(init) {\n");
     printf("      let c = init;\n");
@@ -2232,17 +2231,14 @@ void LearnMigrate(const char *inputpath) {
     char migratedline[1024];
     snprintf(migratedline, sizeof(migratedline), "%s", line);
 
-    if (strstr(line, "double(inc(x))")) {
+    if (strstr(migratedline, "double(inc(x))")) {
       char *p = strstr(migratedline, "double(inc(x))");
       if (p) {
-        char temp[2048];
+        char temp[1024];
         *p = '\0';
-        snprintf(temp, sizeof(temp), "%s%s%s", migratedline, "x |> inc |> double", p + 14);
-        strcat(migrated, temp);
-        strcat(migrated, "\n");
+        snprintf(temp, sizeof(temp), "%.480s%s%.480s", migratedline, "x |> inc |> double", p + 14);
+        snprintf(migratedline, sizeof(migratedline), "%s", temp);
         migratedcount++;
-        line = strtok(NULL, "\n");
-        continue;
       }
     }
     strcat(migrated, migratedline);

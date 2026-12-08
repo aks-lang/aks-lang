@@ -210,9 +210,26 @@ set_target_properties(TestProtocols PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AKS_BUILD_DIR}/tests"
 )
 
+foreach(TEST_SUITE BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests DiffOracleTests FuzzTargets)
+  add_executable(${TEST_SUITE} tests/${TEST_SUITE}.c $<TARGET_OBJECTS:aks_common>)
+  target_include_directories(${TEST_SUITE} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(${TEST_SUITE} PRIVATE ${AKS_SYS_LIBS})
+  set_target_properties(${TEST_SUITE} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}/tests"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${AKS_BUILD_DIR}/tests"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AKS_BUILD_DIR}/tests"
+  )
+endforeach()
+
 enable_testing()
 add_test(NAME TestGenerics COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestGenerics.aks")
 add_test(NAME TestDynTraits COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDynTraits.aks")
 add_test(NAME TestCrypto COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/testCrypto.aks")
+add_test(NAME ConformanceSuite COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/ConformanceSuite.aks" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME TestProtocols COMMAND TestProtocols WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME BorrowCheckerTests COMMAND BorrowCheckerTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME TypeSystemTests COMMAND TypeSystemTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME StaticModeTests COMMAND StaticModeTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME DiffOracleTests COMMAND DiffOracleTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME FuzzTargets COMMAND FuzzTargets WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 

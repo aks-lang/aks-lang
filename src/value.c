@@ -1157,7 +1157,7 @@ void ValFreeFunc(AKSValue *v) {
                             }
                         }
                         for (int i = 0; i < obj->fieldcount; i++) {
-                            if (obj->fieldnames && obj->isstack != 1) free(obj->fieldnames[i]);
+                            if (obj->fieldnames) free(obj->fieldnames[i]);
                             ValFree(&obj->fieldvals[i]);
                         }
                         if (obj->fieldnames) free(obj->fieldnames);

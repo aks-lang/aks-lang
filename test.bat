@@ -125,6 +125,9 @@ build\tests\StdlibTests.exe || exit /b 1
 build\tests\EcosystemTests.exe || exit /b 1
 build\tests\UniqueFeaturesTests.exe || exit /b 1
 build\tests\StaticModeTests.exe || exit /b 1
+build\tests\DiffOracleTests.exe || exit /b 1
+build\tests\FuzzTargets.exe || exit /b 1
+build\aks.exe run tests\ConformanceSuite.aks || exit /b 1
 build\aks.exe run tests\TestMirPasses.aks || exit /b 1
 build\aks.exe egraph tests\TestMirPasses.aks || exit /b 1
 build\aks.exe inverse tests\TestMirPasses.aks --fn quad_fn --target 25.0 --init 3.0,1.0 || exit /b 1

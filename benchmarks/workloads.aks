@@ -1,0 +1,79 @@
+// Pure AKS workloads (no precompiled C kernels) for transparent apples-to-apples
+// runtime, JIT, and AOT comparison.
+
+struct BenchObj {
+    x: int;
+    y: int;
+    z: int;
+    w: int;
+}
+
+fn bench_matmul(n: int): float {
+    let total = n * n;
+    let a = [];
+    let b = [];
+    let c = [];
+    for (let i = 0; i < total; i = i + 1) {
+        append(a, ((i * 17) % 97) * 0.01);
+        append(b, ((i * 31) % 89) * 0.01);
+        append(c, 0.0);
+    }
+    for (let i = 0; i < n; i = i + 1) {
+        for (let k = 0; k < n; k = k + 1) {
+            let aik = a[i * n + k];
+            for (let j = 0; j < n; j = j + 1) {
+                let idx = i * n + j;
+                c[idx] = c[idx] + aik * b[k * n + j];
+            }
+        }
+    }
+    let mut sum = 0.0;
+    for (let i = 0; i < total; i = i + 1) {
+        sum = sum + c[i];
+    }
+    return sum;
+}
+
+fn bench_alloc(iters: int): int {
+    let mut acc = 0;
+    for (let i = 0; i < iters; i = i + 1) {
+        let o = BenchObj { x: i, y: i * 3, z: i ^ 85, w: 0 };
+        let w = o.x + o.y + o.z;
+        acc = acc + w;
+    }
+    return acc;
+}
+
+fn bench_hashmap(n: int): int {
+    let mp = HashMap();
+    for (let i = 0; i < n; i = i + 1) {
+        let k = i * 2654435761;
+        mp.Put(k, i);
+    }
+    let mut found = 0;
+    for (let i = 0; i < n; i = i + 1) {
+        let k = i * 2654435761;
+        let v = mp.Get(k);
+        if (v != null) {
+            found = found + v;
+            if ((i & 1) == 0) {
+                mp.Remove(k);
+            }
+        }
+    }
+    return found;
+}
+
+fn main() {
+    let t0 = TimerNowNanos();
+    let m = bench_matmul(64);
+    let t1 = TimerNowNanos();
+    let a = bench_alloc(50000);
+    let t2 = TimerNowNanos();
+    let h = bench_hashmap(20000);
+    let t3 = TimerNowNanos();
+    println("matmul=" + m + " alloc=" + a + " hashmap=" + h);
+    println("TIMING matmul_ms=" + ((t1 - t0) / 1000000.0) + " alloc_ms=" + ((t2 - t1) / 1000000.0) + " hashmap_ms=" + ((t3 - t2) / 1000000.0));
+}
+
+main();

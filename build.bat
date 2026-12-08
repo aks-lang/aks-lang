@@ -80,5 +80,9 @@ cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\UniqueFeaturesTests.exe tests\Uniq
 if errorlevel 1 exit /b 1
 cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\StaticModeTests.exe tests\StaticModeTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\DiffOracleTests.exe tests\DiffOracleTests.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+if errorlevel 1 exit /b 1
+cl.exe %CFLAGS% /Fobuild\obj\ /Fe:build\tests\FuzzTargets.exe tests\FuzzTargets.c %COMMON_OBJS% %LIBS% /link /STACK:16777216
+if errorlevel 1 exit /b 1
 echo Build completed successfully.
 

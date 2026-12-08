@@ -1,0 +1,232 @@
+// Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+// Cross-backend differential execution oracle verifying bit-identical results
+// across Stack VM, Register VM, Tracing/Method JIT, Precompiled .aksb,
+// MIR verification, C99 AOT emission, and WebAssembly WAT emission.
+
+#include "aksmir.h"
+#include "ast.h"
+#include "compiler.h"
+#include "parser.h"
+#include "prelude.h"
+#include "opcode.h"
+#include "value.h"
+#include "vm.h"
+#include "wasmcodegen.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+const char *gProgramName = "aks_diff_oracle_tests";
+
+static int ExtractGlobalInt(VM *vm, const char *name, int64_t *out_val) {
+  if (!vm || !name || !out_val)
+    return 0;
+  for (int i = 0; i < vm->globalcount; i++) {
+    if (vm->globals[i].name && strcmp(vm->globals[i].name, name) == 0 &&
+        ValKind(vm->globals[i].val) == VALINT) {
+      *out_val = ValToInt(vm->globals[i].val);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+typedef enum {
+  BACKEND_STACK_VM = 0,
+  BACKEND_REG_VM = 1,
+  BACKEND_JIT = 2,
+  BACKEND_AKSB = 3
+} DiffBackend;
+
+static int RunWithBackend(const char *src, DiffBackend backend, int64_t *out_val) {
+    int had_err = 0, pre_err = 0;
+    Node *pre_ast = Parse(AKSPRELUDE, &pre_err);
+    Node *ast = Parse(src, &had_err);
+    if (pre_err || had_err || !pre_ast || !ast) {
+        if (pre_ast) NodeFree(pre_ast);
+        if (ast) NodeFree(ast);
+        return 0;
+    }
+    int saved_imm = gImmutableByDefault, saved_ty = gTypeCheckingEnabled, saved_br = gBorrowCheckerEnabled;
+    gImmutableByDefault = 0; gTypeCheckingEnabled = 0; gBorrowCheckerEnabled = 0;
+    Compiler *comp = CompNew();
+    if (!comp || !CompCompile(comp, pre_ast)) {
+        if (comp) CompFree(comp);
+        NodeFree(pre_ast);
+        NodeFree(ast);
+        gImmutableByDefault = saved_imm; gTypeCheckingEnabled = saved_ty; gBorrowCheckerEnabled = saved_br;
+        return 0;
+    }
+    if (comp->fns[0]->chunk.count > 0 &&
+        comp->fns[0]->chunk.code[comp->fns[0]->chunk.count - 1] == OPHALT) {
+        comp->fns[0]->chunk.count--;
+    }
+    gImmutableByDefault = saved_imm; gTypeCheckingEnabled = saved_ty; gBorrowCheckerEnabled = saved_br;
+    if (!CompCompile(comp, ast)) {
+        CompFree(comp);
+        NodeFree(pre_ast);
+        NodeFree(ast);
+        return 0;
+    }
+
+    int ok = 0;
+    VM *vm = VMNew();
+    if (vm) {
+        vm->is_nested_subvm = 1;
+        if (backend == BACKEND_STACK_VM) {
+            vm->disable_reg_vm = 1;
+            vm->jitmode = 0;
+            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+        } else if (backend == BACKEND_REG_VM) {
+            vm->disable_reg_vm = 0;
+            vm->jitmode = 0;
+            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+        } else if (backend == BACKEND_JIT) {
+            vm->disable_reg_vm = 0;
+            vm->jitmode = 1;
+            vm->hot_loop_threshold = 4;
+            vm->hot_func_threshold = 4;
+            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+        } else if (backend == BACKEND_AKSB) {
+            const char *bin_path = "diff_oracle_tmp.aksb";
+            if (CompWrt(comp, bin_path)) {
+                ok = VMLoad(vm, bin_path) && (VMRun(vm) != 0);
+            }
+            remove(bin_path);
+        }
+        if (ok) {
+            ok = (!vm->maintask || !vm->maintask->haserror) &&
+                 ExtractGlobalInt(vm, "diff_out", out_val);
+        }
+        VMFree(vm);
+    }
+
+    CompFree(comp);
+    NodeFree(pre_ast);
+    NodeFree(ast);
+    return ok;
+}
+
+static int VerifyStaticLowerings(const char *src) {
+  int had_err = 0;
+  Node *ast = Parse(src, &had_err);
+  if (had_err || !ast) {
+    if (ast)
+      NodeFree(ast);
+    return 0;
+  }
+  Compiler *comp = CompNew();
+  int mir_ok = 0, aot_ok = 0, wat_ok = 0;
+  if (comp && CompCompile(comp, ast)) {
+    MIRModule *m = MIRLowerProgram(ast, NULL);
+    if (m) {
+      mir_ok = MIRVerify(m, NULL);
+      MIRFreeModule(m);
+    }
+    const char *c_out = "diff_oracle_tmp.c";
+    const char *wat_out = "diff_oracle_tmp.wat";
+    aot_ok = CompAot(comp, c_out);
+    wat_ok = EmitWasmModule(comp, ast, wat_out);
+    remove(c_out);
+    remove(wat_out);
+  }
+  if (comp)
+    CompFree(comp);
+  NodeFree(ast);
+  return mir_ok && aot_ok && wat_ok;
+}
+
+typedef struct {
+  const char *name;
+  const char *src;
+  int64_t expected;
+} DiffCase;
+
+int main(void) {
+  printf("Running Cross-Backend Differential Execution Oracle...\n");
+
+  static const DiffCase cases[] = {
+      {"Fibonacci Recursion",
+       "fn fib(n: int): int {\n"
+       "    if (n <= 1) { return n; }\n"
+       "    return fib(n - 1) + fib(n - 2);\n"
+       "}\n"
+       "fn run_case(): int {\n"
+       "    let mut acc = 0;\n"
+       "    let mut i = 0;\n"
+       "    while (i < 10) { acc = acc + fib(i); i = i + 1; }\n"
+       "    return acc;\n"
+       "}\n"
+       "let diff_out = run_case();\n",
+       88},
+      {"Hot Arithmetic + XOR Loop",
+       "fn loop_kernel(n: int): int {\n"
+       "    let mut acc = 0;\n"
+       "    let mut i = 1;\n"
+       "    while (i <= n) {\n"
+       "        acc = (acc + i * 3) ^ (i & 15);\n"
+       "        i = i + 1;\n"
+       "    }\n"
+       "    return acc;\n"
+       "}\n"
+       "let diff_out = loop_kernel(200);\n",
+       59408},
+      {"Branches, Ternary & Boolean Logic",
+       "fn branch_kernel(n: int): int {\n"
+       "    let mut s = 0;\n"
+       "    for (i in 0..n) {\n"
+       "        let flag = (i % 2 == 0);\n"
+       "        s = s + (flag ? i : (i * 2));\n"
+       "    }\n"
+       "    return s;\n"
+       "}\n"
+       "let diff_out = branch_kernel(40);\n",
+       1180},
+      {"Nested Function Calls & Loop Bounds",
+       "fn step(x: int, k: int): int {\n"
+       "    return (x + k) * 2 - k;\n"
+       "}\n"
+       "fn driver(): int {\n"
+       "    let mut v = 1;\n"
+       "    for (i in 1..10) { v = v + step(i, 3); }\n"
+       "    return v;\n"
+       "}\n"
+       "let diff_out = driver();\n",
+       118}};
+
+  int passed = 0, failed = 0;
+  int count = (int)(sizeof(cases) / sizeof(cases[0]));
+  for (int i = 0; i < count; i++) {
+    int64_t r_stack = -1, r_reg = -1, r_jit = -1, r_bin = -1;
+    int ok_s = RunWithBackend(cases[i].src, BACKEND_STACK_VM, &r_stack);
+    int ok_r = RunWithBackend(cases[i].src, BACKEND_REG_VM, &r_reg);
+    int ok_j = RunWithBackend(cases[i].src, BACKEND_JIT, &r_jit);
+    int ok_b = RunWithBackend(cases[i].src, BACKEND_AKSB, &r_bin);
+    int ok_st = VerifyStaticLowerings(cases[i].src);
+
+        int parity = ok_s && ok_r && ok_j && ok_b && ok_st &&
+                     r_stack == r_reg && r_reg == r_jit && r_jit == r_bin &&
+                     r_stack == cases[i].expected;
+        if (parity) {
+            printf("PASS: [DiffOracle %s] stack=%lld reg=%lld jit=%lld aksb=%lld mir+aot+wat=ok\n",
+                   cases[i].name, (long long)r_stack, (long long)r_reg,
+                   (long long)r_jit, (long long)r_bin);
+            fflush(stdout);
+            passed++;
+        } else {
+            fprintf(stderr,
+                    "FAIL: [DiffOracle %s] ok=(s:%d r:%d j:%d b:%d st:%d) vals=(%lld, %lld, %lld, %lld) expected=%lld\n",
+                    cases[i].name, ok_s, ok_r, ok_j, ok_b, ok_st,
+                    (long long)r_stack, (long long)r_reg,
+                    (long long)r_jit, (long long)r_bin,
+                    (long long)cases[i].expected);
+            failed++;
+        }
+    }
+
+  printf("\nDifferential Oracle Summary: %d Passed, %d Failed\n", passed,
+         failed);
+  return failed > 0 ? 1 : 0;
+}

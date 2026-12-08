@@ -20,6 +20,10 @@ AKS enforces defense-in-depth across static analysis, MIR proof verification, ru
 - **Runtime Sanitizers, DST & Supply Chain:**
   - Built-in address and thread sanitizer instrumentation (`--sanitize=address,thread` in [`src/vm_sanitizer.c`](src/vm_sanitizer.c)), coverage-guided fuzzing (`aks fuzz`), deterministic chaos fault simulation (`DstSweepChaos`), and CycloneDX 1.4 SBOM export (`aks sbom`).
 
+## Formal Threat Model & Maturity Classification
+
+For trust boundaries (`source`, `.aksb` bytecode, capability sandboxes, crypto/taint, worker mesh), explicit non-goals, and an honest breakdown of **Stable**, **Beta**, and **Experimental** subsystems, see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+
 ## Reporting a Vulnerability
 
 Please **do not open public GitHub issues** for suspected security vulnerabilities (including memory corruption in the VM/JIT, sandbox escapes, compiler code-execution bugs, or cryptographic defects).

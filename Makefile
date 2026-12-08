@@ -158,7 +158,7 @@ LIBDIR = $(PREFIX)/lib
 
 .PHONY: all clean test install
 
-TEST_BINS := $(TEST_BIN_DIR)/TestProtocols $(TEST_BIN_DIR)/BorrowCheckerTests $(TEST_BIN_DIR)/TypeSystemTests $(TEST_BIN_DIR)/StdlibTests $(TEST_BIN_DIR)/EcosystemTests $(TEST_BIN_DIR)/UniqueFeaturesTests $(TEST_BIN_DIR)/StaticModeTests $(TEST_BIN_DIR)/PerformanceTests
+TEST_BINS := $(TEST_BIN_DIR)/TestProtocols $(TEST_BIN_DIR)/BorrowCheckerTests $(TEST_BIN_DIR)/TypeSystemTests $(TEST_BIN_DIR)/StdlibTests $(TEST_BIN_DIR)/EcosystemTests $(TEST_BIN_DIR)/UniqueFeaturesTests $(TEST_BIN_DIR)/StaticModeTests $(TEST_BIN_DIR)/PerformanceTests $(TEST_BIN_DIR)/DiffOracleTests $(TEST_BIN_DIR)/FuzzTargets
 ifneq ($(strip $(SIMD_AVX2_FLAGS)),)
 TEST_BINS += $(TEST_BIN_DIR)/NativeBenchmarkProof $(TEST_BIN_DIR)/NativePiProof $(TEST_BIN_DIR)/IndustryBenchmarksNative
 endif

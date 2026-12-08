@@ -7,9 +7,14 @@
 [![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**AKS** is a high-performance, strongly typed systems and application programming language engineered from first principles for predictable hardware throughput, static and runtime memory safety, and modern developer ergonomics.
+**AKS** is a systems and application programming language engineered for **predictable performance**, **explicit ownership and deterministic resource lifecycles**, and a **unified developer toolchain** in a single native binary.
 
-Combining high-level expressiveness with systems-level mechanical sympathy, AKS delivers a multi-tier execution engine (stack/register VM, x86-64/ARM64 SSA JIT, and `aksmir`-driven AOT backends) alongside a self-contained toolchain in a single zero-dependency native binary.
+### Core Technical Pillars
+1. **Predictable Execution & Compilation:** Dual-tier bytecode VM (stack + register) with x86-64/ARM64 JIT and `aksmir` SSA compilation to C99, LLVM IR, freestanding NoStd C, WebAssembly/WASI, MLIR, and SPIR-V.
+2. **Explicit Ownership & Hybrid Memory Management:** Compile-time affine borrow checking (`E0382`/`E0499`/`E0502`), explicit arena regions (`region (r)`), scoped `defer`/`errdefer`, thread-safe atomic RC with static RC elision, and cycle collection.
+3. **Unified Single-Binary Toolchain:** Compiler, formatter (`aks fmt`), linter (`aks lint`), package manager (`aks pkg`), LSP (`aksls`), DAP, C-header binder (`aks bind`), fuzzing, SBOM export, and multi-target builders without external runtime dependencies.
+
+See [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) for the conformance & differential verification suite, [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for explicit trust boundaries and module maturity labels (`Stable` / `Beta` / `Experimental`), and [`benchmarks/README.md`](benchmarks/README.md) for transparent multi-language benchmark reproduction.
 
 ---
 

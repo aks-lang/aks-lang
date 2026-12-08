@@ -211,6 +211,9 @@ echo "Running C Unit & Editor Protocol tests..."
 ./build/tests/EcosystemTests
 ./build/tests/UniqueFeaturesTests
 ./build/tests/StaticModeTests
+./build/tests/DiffOracleTests
+./build/tests/FuzzTargets
+./build/aks run tests/ConformanceSuite.aks
 ./build/tests/TestProtocols
 
 echo "Running Industry Standard Benchmarks..."

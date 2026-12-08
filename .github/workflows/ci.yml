@@ -94,6 +94,38 @@ jobs:
           ./build/aks run my_aks_app/src/main.aks
           ./build/aks test my_aks_app/tests/main_test.aks
 
+  sanitizers-and-fuzz-linux:
+    name: Linux Ubuntu x64 (ASan + UBSan + Fuzz)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build essentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc clang liburing-dev
+
+      - name: Build and run ASan + UBSan + LeakSanitizer gates
+        run: |
+          sed -E 's|^CFLAGS=.*|CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -Iinclude -fPIC"|' build.sh > /tmp/build_asan.sh
+          bash /tmp/build_asan.sh
+          export AKS_ALLOW_UNSAFE_FFI=1
+          export ASAN_OPTIONS=detect_leaks=1
+          ./build/tests/FuzzTargets
+          ./build/tests/DiffOracleTests
+          ./build/tests/BorrowCheckerTests
+          ./build/tests/TypeSystemTests
+          ./build/tests/StdlibTests
+          ./build/tests/EcosystemTests
+          ./build/tests/UniqueFeaturesTests
+          ./build/aks run tests/ConformanceSuite.aks
+          ./build/aks run --sanitize=address,thread tests/TestSanitizers.aks
+          ./build/aks run tests/testCrypto.aks
+          ./build/aks run tests/TestNextGenBreakthroughs.aks
+          ./build/aks run tests/TestRuntimeSystemsSuite.aks
+
   build-and-test-macos:
     name: macOS ARM64 (Apple Clang)
     runs-on: macos-latest

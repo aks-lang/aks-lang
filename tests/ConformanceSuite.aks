@@ -1,0 +1,202 @@
+// AKS Core Language Conformance Suite (CONF-01 .. CONF-08)
+// Every assertion maps directly to a documented rule in docs/CONFORMANCE.md.
+
+// --- CONF-01: Scalar Arithmetic, Booleans & Strings ---
+fn test_conf01_scalars() {
+    let a = 10;
+    let b = 3;
+    assert(a + b == 13, "CONF-01: int add");
+    assert(a - b == 7, "CONF-01: int sub");
+    assert(a * b == 30, "CONF-01: int mul");
+    assert(a / b == 3, "CONF-01: int div");
+    assert(a % b == 1, "CONF-01: int mod");
+    assert((-a) == -10, "CONF-01: unary neg");
+
+    let f = 2.5 + 1.25;
+    assert(f > 3.74 && f < 3.76, "CONF-01: float arithmetic");
+
+    let t = true;
+    let fl = false;
+    assert(t && !fl, "CONF-01: bool logic");
+    assert((fl ? 10 : 20) == 20, "CONF-01: bool false ternary");
+    assert((t ? 10 : 20) == 10, "CONF-01: bool true ternary");
+
+    let s = "hello";
+    assert(s + " world" == "hello world", "CONF-01: string concat");
+}
+
+// --- CONF-02: Control Flow, Range Iteration & Short-Circuit Semantics ---
+fn bump_true(arr) {
+    arr[0] = arr[0] + 1;
+    return true;
+}
+
+fn test_conf02_control_flow() {
+    let mut sum = 0;
+    for (i in 0..5) {
+        sum = sum + i;
+    }
+    assert(sum == 10, "CONF-02: half-open range loop");
+
+    let mut w = 0;
+    let mut acc = 1;
+    while (w < 4) {
+        acc = acc * 2;
+        w = w + 1;
+    }
+    assert(acc == 16, "CONF-02: while loop");
+
+    let counter = [0];
+    let sc1 = false && bump_true(counter);
+    assert(!sc1 && counter[0] == 0, "CONF-02: short-circuit &&");
+    let sc2 = true || bump_true(counter);
+    assert(sc2 && counter[0] == 0, "CONF-02: short-circuit ||");
+}
+
+// --- CONF-03: Functions, First-Class Values & Recursion ---
+fn conf_fib(n: int) -> int {
+    if (n <= 1) { return n; }
+    return conf_fib(n - 1) + conf_fib(n - 2);
+}
+
+fn add_one(x: int) -> int {
+    return x + 1;
+}
+
+fn apply_twice(f, x: int) -> int {
+    return f(f(x));
+}
+
+fn test_conf03_functions() {
+    assert(conf_fib(10) == 55, "CONF-03: recursion");
+    assert(apply_twice(add_one, 40) == 42, "CONF-03: higher-order function call");
+}
+
+// --- CONF-04: Aggregates, Slices, Maps & Structs ---
+struct ConfVec {
+    x: int;
+    y: int;
+}
+
+fn ConfVec.dot(self, other) -> int {
+    return self.x * other.x + self.y * other.y;
+}
+
+fn test_conf04_aggregates() {
+    let arr = [10, 20, 30, 40];
+    let sl = arr[1..3];
+    assert(Length(sl) == 2 && sl[0] == 20 && sl[1] == 30, "CONF-04: array slice");
+
+    let dval = match (arr) {
+        [first, second, ..rest] => first + second + Length(rest),
+        _ => 0
+    };
+    assert(dval == 32, "CONF-04: array pattern destructure");
+
+    let v1 = ConfVec { x: 3, y: 4 };
+    let v2 = ConfVec { ...v1, y: 5 };
+    assert(v2.x == 3 && v2.y == 5, "CONF-04: struct spread");
+    assert(v1.dot(v2) == 29, "CONF-04: struct method");
+
+    let m = { "alpha": 1, "beta": 2 };
+    assert(m["alpha"] + m["beta"] == 3, "CONF-04: map literal lookup");
+}
+
+// --- CONF-05: ADTs & Exhaustive Pattern Matching ---
+enum ConfOutcome {
+    Ok(int),
+    Pair(int, int),
+    Empty
+};
+
+fn eval_outcome(o) {
+    return match (o) {
+        ConfOutcome.Ok(v) if v > 10 => v * 2,
+        ConfOutcome.Ok(v) => v,
+        ConfOutcome.Pair(a, b) => a + b,
+        ConfOutcome.Empty => 0
+    };
+}
+
+fn test_conf05_adts() {
+    assert(eval_outcome(ConfOutcome.Ok(12)) == 24, "CONF-05: match guard");
+    assert(eval_outcome(ConfOutcome.Ok(5)) == 5, "CONF-05: match binding");
+    assert(eval_outcome(ConfOutcome.Pair(19, 23)) == 42, "CONF-05: tuple enum variant");
+    assert(eval_outcome(ConfOutcome.Empty) == 0, "CONF-05: unit enum variant");
+}
+
+// --- CONF-06: Deterministic Cleanup (defer & regions) ---
+fn helper_defer(log) {
+    defer { append(log, 3); }
+    defer { append(log, 2); }
+    append(log, 1);
+}
+
+fn test_conf06_resources() {
+    let log = [];
+    helper_defer(log);
+    assert(Length(log) == 3 && log[0] == 1 && log[1] == 2 && log[2] == 3, "CONF-06: LIFO defer order");
+
+    let mut region_sum = 0;
+    region (arena) {
+        let tmp = [5, 6, 7];
+        region_sum = tmp[0] + tmp[1] + tmp[2];
+    }
+    assert(region_sum == 18, "CONF-06: scoped region block");
+}
+
+// --- CONF-07: Concurrency (spawn, await, channel, mutex) ---
+fn worker_add(ch, m, shared, n) {
+    for (i in 0..n) {
+        lock(m);
+        shared[0] = shared[0] + 1;
+        unlock(m);
+    }
+    Send(ch, n);
+}
+
+fn test_conf07_concurrency() {
+    let ch = Channel(4);
+    let m = mutex();
+    let shared = [0];
+    let t1 = spawn worker_add(ch, m, shared, 15);
+    let t2 = spawn worker_add(ch, m, shared, 15);
+    await t1;
+    await t2;
+    let c1 = Receive(ch);
+    let c2 = Receive(ch);
+    assert(shared[0] == 30 && c1 + c2 == 30, "CONF-07: mutex + channel fairness");
+}
+
+// --- CONF-08: Verified Contracts & Error Handling ---
+fn safe_div(a: int, b: int) -> int
+    requires b != 0
+    ensures result * b <= a
+{
+    return a / b;
+}
+
+fn test_conf08_contracts_errors() {
+    assert(safe_div(20, 4) == 5, "CONF-08: pre/post-condition contract");
+    let mut caught = false;
+    try {
+        throw "expected_fault";
+    } catch (e) {
+        caught = (e == "expected_fault");
+    }
+    assert(caught, "CONF-08: structured try/catch");
+}
+
+fn main() {
+    test_conf01_scalars();
+    test_conf02_control_flow();
+    test_conf03_functions();
+    test_conf04_aggregates();
+    test_conf05_adts();
+    test_conf06_resources();
+    test_conf07_concurrency();
+    test_conf08_contracts_errors();
+    println("ALL CONFORMANCE TESTS PASSED (CONF-01..CONF-08)");
+}
+
+main();

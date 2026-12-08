@@ -206,7 +206,7 @@ if [ -n "$AVX2_SRC_FLAGS" ]; then
 fi
 
 echo "Linking test suites..."
-for suite in BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests PerformanceTests; do
+for suite in BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests PerformanceTests DiffOracleTests FuzzTargets; do
     $CC $CFLAGS "tests/${suite}.c" "${COMMON_OBJS[@]}" $LIBS -o "build/tests/${suite}"
 done
 
