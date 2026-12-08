@@ -69,4 +69,19 @@ int AksClusterSemanticEval(const char *host, uint16_t tcp_port,
                            const char *src, const char *fn_name, int64_t arg,
                            int allow_remote_compute, AksClusterSemReport *report_out);
 
+/* Worker authentication and remote-exec access control helpers */
+void AksSwarmSetAllowRemoteExec(int allow);
+int AksSwarmGetAllowRemoteExec(void);
+int AksSwarmSetClusterKeyHex(const char *secret);
+void AksSwarmComputePacketMac(const char *domain,
+                              const void *hdr_prefix, size_t hdr_len,
+                              const uint8_t *p1, size_t l1,
+                              const uint8_t *p2, size_t l2,
+                              uint8_t out_mac[32]);
+int AksSwarmVerifyPacketMac(const char *domain,
+                            const void *hdr_prefix, size_t hdr_len,
+                            const uint8_t *p1, size_t l1,
+                            const uint8_t *p2, size_t l2,
+                            const uint8_t mac[32]);
+
 #endif

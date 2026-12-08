@@ -92,6 +92,10 @@ static int CompileSandboxedVM(const char *src, const char *fn_name, int64_t arg,
                     vm->permissions = PERMREAD;
                     vm->hot_loop_threshold = 0x3FFFFFFF;
                     vm->hot_func_threshold = 0x3FFFFFFF;
+                    if (vm->maintask) {
+                        vm->maintask->cap_enforced = 1;
+                        vm->maintask->cap_mask = 0;
+                    }
                 }
                 if (VMLoadMem(vm, comp)) {
                     *out_vm = vm;
@@ -123,6 +127,10 @@ static int ExecSandboxedRun(const char *src, const char *fn_name, int64_t arg,
         vm->maintask->active_capsule = cap;
         vm->maintask->capsule_mode = 1;
         vm->maintask->owns_capsule = 0;
+        if (read_only_sandbox) {
+            vm->maintask->cap_enforced = 1;
+            vm->maintask->cap_mask = 0;
+        }
         AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "arg0", 1, arg);
     }
 

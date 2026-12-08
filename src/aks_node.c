@@ -63,13 +63,27 @@ static napi_value JS_RunAKS(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value argv[1];
     p_napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc < 1) {
+        napi_value err_res;
+        p_napi_create_int32(env, -1, &err_res);
+        return err_res;
+    }
 
-    char source[4096];
+    size_t source_len = 0;
+    p_napi_get_value_string_utf8(env, argv[0], NULL, 0, &source_len);
+    char *source = (char *)malloc(source_len + 1);
+    if (!source) {
+        napi_value oom_res;
+        p_napi_create_int32(env, -1, &oom_res);
+        return oom_res;
+    }
     size_t read_bytes = 0;
-    p_napi_get_value_string_utf8(env, argv[0], source, sizeof(source), &read_bytes);
+    p_napi_get_value_string_utf8(env, argv[0], source, source_len + 1, &read_bytes);
+    source[read_bytes < source_len + 1 ? read_bytes : source_len] = '\0';
 
-    extern int AKSRunSource(const char *source);
-    int res = AKSRunSource(source);
+    extern int AKSRunSourceOneshot(const char *source);
+    int res = AKSRunSourceOneshot(source);
+    free(source);
 
     napi_value js_res;
     p_napi_create_int32(env, res, &js_res);

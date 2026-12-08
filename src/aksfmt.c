@@ -35,12 +35,15 @@ typedef struct {
 } FmtToken;
 
 static const char *keywords[] = {
-    "let", "const", "fn", "return", "if", "else", "while", "for", "in",
-    "print", "input", "true", "false", "null", "struct", "new", "import",
-    "as", "break", "continue", "try", "catch", "throw", "switch", "case",
+    "let", "const", "fn", "def", "return", "if", "else", "while", "for", "in",
+    "print", "println", "input", "true", "false", "null", "struct", "new", "import",
+    "use", "as", "break", "continue", "try", "catch", "throw", "switch", "case",
     "default", "enum", "yield", "int", "float", "string", "bool", "void",
-    "async", "await", "spawn", "match", "implements", "interface", "where",
-    "type", "mut", "select", NULL
+    "async", "await", "spawn", "match", "implements", "impl", "interface", "trait",
+    "where", "type", "typedef", "mut", "select", "pub", "private", "internal",
+    "asm", "__asm__", "gpu", "dyn", "move", "actor", "defer", "errdefer",
+    "module", "region", "effect", "handle", "perform", "resume", "atomic",
+    "unsafe", "ensures", "requires", "invariant", "comptime", "nursery", NULL
 };
 
 static int IsKeyWord(const char *name) {
@@ -159,8 +162,9 @@ static FmtToken *FmtTokenize(const char *src, int *count_out) {
             continue;
         }
         
-        if (c == '"') {
+        if (c == '"' || ((c == 'f' || c == 'r' || c == 'F' || c == 'R') && src[pos + 1] == '"')) {
             size_t start = pos;
+            if (c != '"') pos++;
             int is_triple = (src[pos + 1] == '"' && src[pos + 2] == '"');
             if (is_triple) {
                 pos += 3;

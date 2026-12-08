@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define PQ_RING_N 256
+#define PQ_RING_N 512
 #define PQ_MOD_Q  12289U
 
 typedef struct {
@@ -51,13 +51,13 @@ typedef struct {
     char failure_reason[128];
 } AksAuthVerifyReport;
 
-/* Standalone RLWE-256 Post-Quantum KEM primitives */
+/* Standalone RLWE-512 Post-Quantum KEM primitives */
 void AksPqKemKeygen(PqKemPublicKey *pk_out, PqKemSecretKey *sk_out);
 void AksPqKemEncaps(const PqKemPublicKey *pk, PqKemCiphertext *ct_out, uint8_t shared_secret_out[32]);
 void AksPqKemDecaps(const PqKemSecretKey *sk, const PqKemPublicKey *pk,
                     const PqKemCiphertext *ct, uint8_t shared_secret_out[32]);
 
-/* Origin-bound, passwordless Zero-Knowledge + Post-Quantum authentication */
+/* Origin-bound, passwordless Ed25519 Fiat-Shamir (proof of key knowledge) + RLWE-512 PQ authentication */
 int AksZkPqGenerateIdentity(uint8_t pk_id[32], uint8_t sk_id[64]);
 int AksZkPqRegisterUser(const char *username, const uint8_t pk_id[32]);
 int AksZkPqIssueChallenge(const char *origin, int64_t ttl_ms,

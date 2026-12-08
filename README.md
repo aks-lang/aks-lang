@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/version-v1.2.6-informational.svg)](VERSION)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20ARM64-blue.svg)](#quick-start)
 [![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
-[![License](https://img.shields.io/badge/license-Strict%20Proprietary%20%28All%20Rights%20Reserved%29-red.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **AKS** is a high-performance, strongly typed systems and application programming language engineered from first principles for predictable hardware throughput, static and runtime memory safety, and modern developer ergonomics.
 
@@ -694,6 +694,6 @@ Consolidated edition: [The AKS Book (Complete)](book/The%20AKS%20Book.md)
 
 ## Copyright & License
 
-Copyright (c) 2026 **Anoop Kumar Sharma**. All rights reserved.
+Copyright (c) 2026 **Anoop Kumar Sharma**.
 
-This project is protected under a strict proprietary license. Unauthorized copying, distribution, reverse engineering, commercial exploitation, or incorporation into automated datasets is strictly prohibited. See [`LICENSE`](LICENSE) for complete legal terms.
+This project is open-source software licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full license text.

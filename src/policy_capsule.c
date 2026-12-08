@@ -41,9 +41,9 @@ typedef struct {
     int in_use;
 } PolicyLedgerEntry;
 
-#define POLICY_LEDGER_CAP 1024
-static PolicyLedgerEntry g_policy_ledger[POLICY_LEDGER_CAP];
-static uint32_t g_policy_next_evict = 0;
+#define POLICY_LEDGER_INIT_CAP 1024
+static PolicyLedgerEntry *g_policy_ledger = NULL;
+static int g_policy_ledger_cap = 0;
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_policy_cs;
@@ -70,7 +70,8 @@ static int CtEqualBytes(const uint8_t *a, const uint8_t *b, size_t n) {
 }
 
 static PolicyLedgerEntry *LedgerFindLocked(const uint8_t id[16]) {
-    for (int i = 0; i < POLICY_LEDGER_CAP; i++) {
+    if (!g_policy_ledger) return NULL;
+    for (int i = 0; i < g_policy_ledger_cap; i++) {
         if (g_policy_ledger[i].in_use && memcmp(g_policy_ledger[i].capsule_id, id, 16) == 0) {
             return &g_policy_ledger[i];
         }
@@ -79,9 +80,14 @@ static PolicyLedgerEntry *LedgerFindLocked(const uint8_t id[16]) {
 }
 
 static PolicyLedgerEntry *LedgerAllocLocked(const uint8_t id[16], const uint8_t master[32], uint32_t max_reads) {
+    if (!g_policy_ledger) {
+        g_policy_ledger = (PolicyLedgerEntry *)calloc(POLICY_LEDGER_INIT_CAP, sizeof(PolicyLedgerEntry));
+        if (!g_policy_ledger) return NULL;
+        g_policy_ledger_cap = POLICY_LEDGER_INIT_CAP;
+    }
     PolicyLedgerEntry *e = LedgerFindLocked(id);
     if (!e) {
-        for (int i = 0; i < POLICY_LEDGER_CAP; i++) {
+        for (int i = 0; i < g_policy_ledger_cap; i++) {
             if (!g_policy_ledger[i].in_use) {
                 e = &g_policy_ledger[i];
                 break;
@@ -89,9 +95,24 @@ static PolicyLedgerEntry *LedgerAllocLocked(const uint8_t id[16], const uint8_t 
         }
     }
     if (!e) {
-        e = &g_policy_ledger[g_policy_next_evict % POLICY_LEDGER_CAP];
-        g_policy_next_evict++;
-        AksCryptoSecureZero(e, sizeof(*e));
+        for (int i = 0; i < g_policy_ledger_cap; i++) {
+            if (g_policy_ledger[i].in_use && g_policy_ledger[i].shredded) {
+                e = &g_policy_ledger[i];
+                AksCryptoSecureZero(e, sizeof(*e));
+                break;
+            }
+        }
+    }
+    if (!e) {
+        int new_cap = g_policy_ledger_cap * 2;
+        PolicyLedgerEntry *nb = (PolicyLedgerEntry *)realloc(
+            g_policy_ledger, (size_t)new_cap * sizeof(PolicyLedgerEntry));
+        if (!nb) return NULL;
+        memset(nb + g_policy_ledger_cap, 0,
+               (size_t)(new_cap - g_policy_ledger_cap) * sizeof(PolicyLedgerEntry));
+        e = &nb[g_policy_ledger_cap];
+        g_policy_ledger = nb;
+        g_policy_ledger_cap = new_cap;
     }
     memcpy(e->capsule_id, id, 16);
     memcpy(e->master_secret, master, 32);

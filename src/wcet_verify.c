@@ -33,23 +33,114 @@ static int FindMirFunc(const MIRModule *m, const char *name) {
     return -1;
 }
 
-static int CheckAstAllocationsAndBounds(const Node *n, const char *fn_name,
-                                        int *out_ast_allocs,
-                                        int64_t *out_ast_loop_bound,
-                                        int *out_ast_unbounded) {
+static int AstAssignsVar(const Node *n, const char *var) {
+    if (!n || !var) return 0;
+    switch (n->type) {
+    case NASSIGN:
+        if (n->assign.target && n->assign.target->type == NIDENT &&
+            n->assign.target->sval && strcmp(n->assign.target->sval, var) == 0) {
+            return 1;
+        }
+        return AstAssignsVar(n->assign.value, var);
+    case NINC:
+    case NDEC:
+        if (n->incdec.expr && n->incdec.expr->type == NIDENT &&
+            n->incdec.expr->sval && strcmp(n->incdec.expr->sval, var) == 0) {
+            return 1;
+        }
+        return 0;
+    case NBLOCK:
+        for (int i = 0; i < n->block.count; i++) {
+            if (AstAssignsVar(n->block.stmts[i], var)) return 1;
+        }
+        return 0;
+    case NIF:
+        return AstAssignsVar(n->ifn.then, var) || AstAssignsVar(n->ifn.els, var);
+    case NWHILE:
+        return AstAssignsVar(n->whilen.body, var);
+    case NFOR:
+        return AstAssignsVar(n->forn.body, var);
+    case NFORIN:
+        if (n->forin.var && strcmp(n->forin.var, var) == 0) return 1;
+        return AstAssignsVar(n->forin.body, var);
+    default:
+        return 0;
+    }
+}
+
+/* Verifies that every modification to `var` inside `n` strictly increases `var` by constant k >= 1. */
+static int AstCountPositiveIndSteps(const Node *n, const char *var, int *invalid_mod) {
+    if (!n || !var) return 0;
+    int inc = 0;
+    switch (n->type) {
+    case NINC:
+        if (n->incdec.expr && n->incdec.expr->type == NIDENT &&
+            n->incdec.expr->sval && strcmp(n->incdec.expr->sval, var) == 0) {
+            return 1;
+        }
+        return 0;
+    case NDEC:
+        if (n->incdec.expr && n->incdec.expr->type == NIDENT &&
+            n->incdec.expr->sval && strcmp(n->incdec.expr->sval, var) == 0) {
+            *invalid_mod = 1;
+        }
+        return 0;
+    case NASSIGN:
+        if (n->assign.target && n->assign.target->type == NIDENT &&
+            n->assign.target->sval && strcmp(n->assign.target->sval, var) == 0) {
+            const Node *v = n->assign.value;
+            if (v && v->type == NBINOP && v->binop.op && strcmp(v->binop.op, "+") == 0 &&
+                v->binop.left && v->binop.left->type == NIDENT && v->binop.left->sval &&
+                strcmp(v->binop.left->sval, var) == 0 &&
+                v->binop.right && v->binop.right->type == NINT && v->binop.right->ival >= 1) {
+                return 1;
+            }
+            *invalid_mod = 1;
+            return 0;
+        }
+        return AstCountPositiveIndSteps(n->assign.value, var, invalid_mod);
+    case NBLOCK:
+        for (int i = 0; i < n->block.count; i++) {
+            inc += AstCountPositiveIndSteps(n->block.stmts[i], var, invalid_mod);
+        }
+        return inc;
+    case NIF:
+        /* Conditional step might not execute every iteration */
+        if (AstAssignsVar(n->ifn.then, var) || AstAssignsVar(n->ifn.els, var)) {
+            *invalid_mod = 1;
+        }
+        return 0;
+    case NWHILE:
+        if (AstAssignsVar(n->whilen.body, var)) *invalid_mod = 1;
+        return 0;
+    case NFOR:
+        if (AstAssignsVar(n->forn.body, var)) *invalid_mod = 1;
+        return 0;
+    case NEXPRSTMT:
+        return AstCountPositiveIndSteps(n->single.expr, var, invalid_mod);
+    default:
+        return 0;
+    }
+}
+
+static int CheckAstAllocationsAndBoundsRec(const Node *n, const char *fn_name,
+                                           int64_t nest_mult,
+                                           int *out_ast_allocs,
+                                           int64_t *out_ast_loop_bound,
+                                           int *out_ast_unbounded) {
     if (!n) return 0;
     if (fn_name) {
         if (n->type == NPROGRAM || n->type == NBLOCK) {
             for (int i = 0; i < n->block.count; i++) {
-                if (CheckAstAllocationsAndBounds(n->block.stmts[i], fn_name,
-                                                 out_ast_allocs, out_ast_loop_bound, out_ast_unbounded))
+                if (CheckAstAllocationsAndBoundsRec(n->block.stmts[i], fn_name, nest_mult,
+                                                    out_ast_allocs, out_ast_loop_bound, out_ast_unbounded))
                     return 1;
             }
             return 0;
         }
         if (n->type == NFNDECL && n->fn.name && strcmp(n->fn.name, fn_name) == 0) {
-            (void)CheckAstAllocationsAndBounds(n->fn.body, NULL,
-                                               out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+            (void)CheckAstAllocationsAndBoundsRec(n->fn.body, NULL, nest_mult,
+                                                  out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
             return 1;
         }
         return 0;
@@ -58,59 +149,126 @@ static int CheckAstAllocationsAndBounds(const Node *n, const char *fn_name,
     switch (n->type) {
     case NARRLIT:
     case NMAPLIT:
+    case NSTRUCTINIT:
+    case NTUPLE:
     case NNEW:
     case NSPAWN:
         (*out_ast_allocs)++;
         break;
     case NBLOCK:
         for (int i = 0; i < n->block.count; i++) {
-            CheckAstAllocationsAndBounds(n->block.stmts[i], NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+            CheckAstAllocationsAndBoundsRec(n->block.stmts[i], NULL, nest_mult,
+                                            out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         }
         break;
     case NIF:
-        CheckAstAllocationsAndBounds(n->ifn.then, NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
-        CheckAstAllocationsAndBounds(n->ifn.els, NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->ifn.cond, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->ifn.then, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->ifn.els, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         break;
     case NWHILE: {
-        /* Try simple constant bound extraction: while (i < K) where i is const-initialized */
         int bounded = 0;
-        if (n->whilen.cond && n->whilen.cond->type == NBINOP &&
+        int64_t span = 1;
+        if (n->whilen.cond && n->whilen.cond->type == NBINOP && n->whilen.cond->binop.op &&
+            (strcmp(n->whilen.cond->binop.op, "<") == 0 || strcmp(n->whilen.cond->binop.op, "<=") == 0) &&
+            n->whilen.cond->binop.left && n->whilen.cond->binop.left->type == NIDENT &&
+            n->whilen.cond->binop.left->sval &&
             n->whilen.cond->binop.right && n->whilen.cond->binop.right->type == NINT &&
             n->whilen.cond->binop.right->ival >= 0 && n->whilen.cond->binop.right->ival <= 1000000) {
-            int64_t b = n->whilen.cond->binop.right->ival;
-            if (b > *out_ast_loop_bound) *out_ast_loop_bound = b;
-            bounded = 1;
+            int invalid_mod = 0;
+            int steps = AstCountPositiveIndSteps(n->whilen.body, n->whilen.cond->binop.left->sval, &invalid_mod);
+            if (!invalid_mod && steps >= 1) {
+                span = n->whilen.cond->binop.right->ival + 1;
+                if (span < 1) span = 1;
+                bounded = 1;
+            }
         }
         if (!bounded) (*out_ast_unbounded)++;
-        CheckAstAllocationsAndBounds(n->whilen.body, NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        int64_t child_mult = (nest_mult > 1000000000LL / (span > 0 ? span : 1))
+                             ? 1000000000LL : nest_mult * span;
+        if (child_mult > *out_ast_loop_bound) *out_ast_loop_bound = child_mult;
+        CheckAstAllocationsAndBoundsRec(n->whilen.body, NULL, child_mult,
+                                        out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         break;
     }
     case NFOR: {
         int bounded = 0;
-        if (n->forn.cond && n->forn.cond->type == NBINOP &&
+        int64_t span = 1;
+        if (n->forn.cond && n->forn.cond->type == NBINOP && n->forn.cond->binop.op &&
+            (strcmp(n->forn.cond->binop.op, "<") == 0 || strcmp(n->forn.cond->binop.op, "<=") == 0) &&
+            n->forn.cond->binop.left && n->forn.cond->binop.left->type == NIDENT &&
+            n->forn.cond->binop.left->sval &&
             n->forn.cond->binop.right && n->forn.cond->binop.right->type == NINT &&
             n->forn.cond->binop.right->ival >= 0 && n->forn.cond->binop.right->ival <= 1000000) {
+            const char *iv = n->forn.cond->binop.left->sval;
             int64_t initv = 0;
+            int has_init = 0;
             if (n->forn.init && (n->forn.init->type == NVARDECL || n->forn.init->type == NCONSTDECL) &&
+                n->forn.init->decl.name && strcmp(n->forn.init->decl.name, iv) == 0 &&
                 n->forn.init->decl.init && n->forn.init->decl.init->type == NINT) {
                 initv = n->forn.init->decl.init->ival;
+                has_init = 1;
             }
-            int64_t span = n->forn.cond->binop.right->ival - initv + 1;
-            if (span < 1) span = 1;
-            if (span > *out_ast_loop_bound) *out_ast_loop_bound = span;
-            bounded = 1;
+            int invalid_post = 0;
+            int post_inc = AstCountPositiveIndSteps(n->forn.post, iv, &invalid_post);
+            if (has_init && !invalid_post && post_inc >= 1 && !AstAssignsVar(n->forn.body, iv)) {
+                span = n->forn.cond->binop.right->ival - initv + 1;
+                if (span < 1) span = 1;
+                bounded = 1;
+            }
         }
         if (!bounded) (*out_ast_unbounded)++;
-        CheckAstAllocationsAndBounds(n->forn.body, NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        int64_t child_mult = (nest_mult > 1000000000LL / (span > 0 ? span : 1))
+                             ? 1000000000LL : nest_mult * span;
+        if (child_mult > *out_ast_loop_bound) *out_ast_loop_bound = child_mult;
+        CheckAstAllocationsAndBoundsRec(n->forn.body, NULL, child_mult,
+                                        out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        break;
+    }
+    case NFORIN: {
+        int64_t span = 1;
+        if (n->forin.iter && n->forin.iter->type == NRANGE &&
+            n->forin.iter->range.start && n->forin.iter->range.start->type == NINT &&
+            n->forin.iter->range.end && n->forin.iter->range.end->type == NINT &&
+            n->forin.iter->range.end->ival - n->forin.iter->range.start->ival <= 1000000) {
+            span = n->forin.iter->range.end->ival - n->forin.iter->range.start->ival + 1;
+            if (span < 1) span = 1;
+        } else {
+            (*out_ast_unbounded)++;
+        }
+        int64_t child_mult = (nest_mult > 1000000000LL / (span > 0 ? span : 1))
+                             ? 1000000000LL : nest_mult * span;
+        if (child_mult > *out_ast_loop_bound) *out_ast_loop_bound = child_mult;
+        CheckAstAllocationsAndBoundsRec(n->forin.body, NULL, child_mult,
+                                        out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         break;
     }
     case NVARDECL:
     case NCONSTDECL:
-        CheckAstAllocationsAndBounds(n->decl.init, NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->decl.init, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        break;
+    case NASSIGN:
+        CheckAstAllocationsAndBoundsRec(n->assign.target, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->assign.value, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        break;
+    case NRETURN:
+    case NPRINT:
+    case NEXPRSTMT:
+        CheckAstAllocationsAndBoundsRec(n->single.expr, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        break;
+    case NBINOP:
+        CheckAstAllocationsAndBoundsRec(n->binop.left, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->binop.right, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        break;
+    case NTERNARY:
+        CheckAstAllocationsAndBoundsRec(n->ternary.cond, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->ternary.tval, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+        CheckAstAllocationsAndBoundsRec(n->ternary.fval, NULL, nest_mult, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         break;
     case NCALL:
         for (int i = 0; i < n->call.argc; i++) {
-            CheckAstAllocationsAndBounds(n->call.args[i], NULL, out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
+            CheckAstAllocationsAndBoundsRec(n->call.args[i], NULL, nest_mult,
+                                            out_ast_allocs, out_ast_loop_bound, out_ast_unbounded);
         }
         break;
     default:
@@ -130,6 +288,7 @@ static int64_t MirOpWeight(MIROp op) {
 }
 
 static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_state,
+                                  int64_t *memo_ops, int *reachable_backedges,
                                   int ast_unbounded_loops, int64_t ast_loop_bound,
                                   AksWcetReport *rep) {
     if (fidx < 0 || fidx >= m->func_count) return 0;
@@ -142,7 +301,7 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
         }
         return 0;
     }
-    if (visit_state[fidx] == 2) return 0;
+    if (visit_state[fidx] == 2) return memo_ops[fidx];
     visit_state[fidx] = 1;
 
     const MIRFunc *fn = &m->funcs[fidx];
@@ -166,12 +325,15 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                 }
             }
         }
-        if (is_backedge && ast_unbounded_loops > 0) {
-            rep->unbounded_loops++;
-            if (!rep->first_violation[0]) {
-                snprintf(rep->first_violation, sizeof(rep->first_violation),
-                         "Unbounded loop remaining in @realtime function '%.63s'",
-                         fn->name ? fn->name : "<anon>");
+        if (is_backedge) {
+            if (reachable_backedges) (*reachable_backedges)++;
+            if (ast_unbounded_loops > 0) {
+                rep->unbounded_loops++;
+                if (!rep->first_violation[0]) {
+                    snprintf(rep->first_violation, sizeof(rep->first_violation),
+                             "Unbounded loop remaining in @realtime function '%.63s'",
+                             fn->name ? fn->name : "<anon>");
+                }
             }
         }
 
@@ -188,6 +350,12 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                              "Heap/async allocation op %s forbidden in @realtime",
                              MIROpName(in->op));
                 }
+            } else if (in->op == MIR_CALL_INDIRECT) {
+                rep->alloc_violations++;
+                if (!rep->first_violation[0]) {
+                    snprintf(rep->first_violation, sizeof(rep->first_violation),
+                             "Indirect dynamic function call forbidden in @realtime");
+                }
             } else if (in->op == MIR_CALL && in->sval) {
                 if (IsAllocatingStdlibFn(in->sval)) {
                     rep->alloc_violations++;
@@ -198,7 +366,8 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                 } else {
                     int callee_idx = FindMirFunc(m, in->sval);
                     if (callee_idx >= 0) {
-                        bb_ops += AnalyzeMirFuncWcet(m, callee_idx, visit_state, 0, 1, rep);
+                        bb_ops += AnalyzeMirFuncWcet(m, callee_idx, visit_state, memo_ops,
+                                                     reachable_backedges, 0, 1, rep);
                     } else if (!IsSafeLeafBuiltin(in->sval)) {
                         rep->alloc_violations++;
                         if (!rep->first_violation[0]) {
@@ -215,6 +384,7 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
 
     free(idom);
     visit_state[fidx] = 2;
+    memo_ops[fidx] = total_ops;
     return total_ops;
 }
 
@@ -232,7 +402,7 @@ static int WcetVerifyAstInternal(Node *program_ast, const char *fn_name,
 
     int ast_allocs = 0, ast_unbounded = 0;
     int64_t ast_loop_bound = 1;
-    CheckAstAllocationsAndBounds(program_ast, fn_name, &ast_allocs, &ast_loop_bound, &ast_unbounded);
+    CheckAstAllocationsAndBoundsRec(program_ast, fn_name, 1, &ast_allocs, &ast_loop_bound, &ast_unbounded);
     rep.alloc_violations += ast_allocs;
     if (ast_allocs > 0) {
         snprintf(rep.first_violation, sizeof(rep.first_violation),
@@ -261,20 +431,18 @@ static int WcetVerifyAstInternal(Node *program_ast, const char *fn_name,
         return 0;
     }
 
-    uint8_t *visit = (uint8_t *)calloc((size_t)(m->func_count > 0 ? m->func_count : 1), 1);
-    if (visit) {
-        rep.worst_case_ops = AnalyzeMirFuncWcet(m, fidx, visit, ast_unbounded, ast_loop_bound, &rep);
-        free(visit);
+    int reachable_backedges = 0;
+    size_t nf = (size_t)(m->func_count > 0 ? m->func_count : 1);
+    uint8_t *visit = (uint8_t *)calloc(nf, 1);
+    int64_t *memo_ops = (int64_t *)calloc(nf, sizeof(int64_t));
+    if (visit && memo_ops) {
+        rep.worst_case_ops = AnalyzeMirFuncWcet(m, fidx, visit, memo_ops, &reachable_backedges,
+                                                ast_unbounded, ast_loop_bound, &rep);
     }
+    free(visit);
+    free(memo_ops);
 
-    int remaining_backedges = 0;
-    const MIRFunc *target = &m->funcs[fidx];
-    for (int b = 0; b < target->block_count; b++) {
-        for (int s = 0; s < target->blocks[b].succ_count; s++) {
-            if (target->blocks[b].succs[s] <= b) remaining_backedges++;
-        }
-    }
-    if (remaining_backedges == 0) rep.unbounded_loops = 0;
+    if (reachable_backedges == 0) rep.unbounded_loops = 0;
 
     MIRFreeModule(m);
 

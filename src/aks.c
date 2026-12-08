@@ -19,6 +19,21 @@ extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 
+#ifdef _WIN32
+static volatile LONG g_aks_prelude_lock = 0;
+static void AksLockPrelude(void) {
+    while (InterlockedCompareExchange(&g_aks_prelude_lock, 1, 0) != 0) Sleep(0);
+}
+static void AksUnlockPrelude(void) {
+    InterlockedExchange(&g_aks_prelude_lock, 0);
+}
+#else
+#include <pthread.h>
+static pthread_mutex_t g_aks_prelude_lock = PTHREAD_MUTEX_INITIALIZER;
+static void AksLockPrelude(void) { pthread_mutex_lock(&g_aks_prelude_lock); }
+static void AksUnlockPrelude(void) { pthread_mutex_unlock(&g_aks_prelude_lock); }
+#endif
+
 AksVmT *AKSNewVM(void) {
     return (AksVmT*)VMNew();
 }
@@ -31,7 +46,8 @@ int AKSRunSource(AksVmT *vm, const char *source) {
     VM *aksVM = (VM*)vm;
     Compiler *aksCompiler = CompNew();
     int parseError = 0;
-    
+
+    AksLockPrelude();
     int savedImmutable = gImmutableByDefault;
     int savedType = gTypeCheckingEnabled;
     int savedBorrow = gBorrowCheckerEnabled;
@@ -46,6 +62,7 @@ int AKSRunSource(AksVmT *vm, const char *source) {
         gImmutableByDefault = savedImmutable;
         gTypeCheckingEnabled = savedType;
         gBorrowCheckerEnabled = savedBorrow;
+        AksUnlockPrelude();
         return -1;
     }
     if (!CompCompile(aksCompiler, preludeAst)) {
@@ -54,6 +71,7 @@ int AKSRunSource(AksVmT *vm, const char *source) {
         gImmutableByDefault = savedImmutable;
         gTypeCheckingEnabled = savedType;
         gBorrowCheckerEnabled = savedBorrow;
+        AksUnlockPrelude();
         return -2;
     }
     NodeFree(preludeAst);
@@ -64,6 +82,7 @@ int AKSRunSource(AksVmT *vm, const char *source) {
     gImmutableByDefault = savedImmutable;
     gTypeCheckingEnabled = savedType;
     gBorrowCheckerEnabled = savedBorrow;
+    AksUnlockPrelude();
 
     Node *programast = Parse(source, &parseError);
     if (parseError || !programast) {
@@ -145,12 +164,23 @@ int AKSRunSourceOneshot(const char *source) {
     args.source = source;
     args.result = -1;
 
+#ifdef _WIN32
     HANDLE hThread = CreateThread(NULL, 16 * 1024 * 1024, OneShotThreadFunc, &args, 0, NULL);
     if (!hThread) {
         return -5;
     }
     WaitForSingleObject(hThread, INFINITE);
     CloseHandle(hThread);
+#else
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -5;
+    pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+    int cr = pthread_create(&tid, &attr, OneShotThreadFunc, &args);
+    pthread_attr_destroy(&attr);
+    if (cr != 0) return -5;
+    pthread_join(tid, NULL);
+#endif
     return args.result;
 }
 

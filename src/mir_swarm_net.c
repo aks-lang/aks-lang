@@ -83,6 +83,115 @@ static void SwarmParseLock(void) { pthread_mutex_lock(&g_swm_mtx); }
 static void SwarmParseUnlock(void) { pthread_mutex_unlock(&g_swm_mtx); }
 #endif
 
+static int g_swarm_allow_remote_exec = 0;
+static int g_swarm_key_inited = 0;
+static int g_swarm_key_explicit = 0;
+static uint8_t g_swarm_cluster_key[32] = {0};
+
+static void EnsureSwarmClusterKeyLocked(void) {
+    if (g_swarm_key_inited) return;
+    const char *envk = getenv("AKS_WORKER_KEY");
+    if (envk && envk[0]) {
+        const char *dom = "AKS-SWARM-KEY-V1:";
+        size_t dl = strlen(dom), kl = strlen(envk);
+        uint8_t *buf = (uint8_t *)malloc(dl + kl);
+        if (buf) {
+            memcpy(buf, dom, dl);
+            memcpy(buf + dl, envk, kl);
+            Blake2b(buf, dl + kl, g_swarm_cluster_key, 32);
+            AksCryptoSecureZero(buf, dl + kl);
+            free(buf);
+            g_swarm_key_explicit = 1;
+        }
+    } else {
+        AksCryptoRandomBytes(g_swarm_cluster_key, sizeof(g_swarm_cluster_key));
+        g_swarm_key_explicit = 0;
+    }
+    g_swarm_key_inited = 1;
+}
+
+void AksSwarmSetAllowRemoteExec(int allow) {
+    SwarmParseLock();
+    g_swarm_allow_remote_exec = allow ? 1 : 0;
+    SwarmParseUnlock();
+}
+
+int AksSwarmGetAllowRemoteExec(void) {
+    SwarmParseLock();
+    int v = g_swarm_allow_remote_exec;
+    SwarmParseUnlock();
+    return v;
+}
+
+int AksSwarmSetClusterKeyHex(const char *secret) {
+    if (!secret || !secret[0]) return 0;
+    const char *dom = "AKS-SWARM-KEY-V1:";
+    size_t dl = strlen(dom), sl = strlen(secret);
+    uint8_t *buf = (uint8_t *)malloc(dl + sl);
+    if (!buf) return 0;
+    memcpy(buf, dom, dl);
+    memcpy(buf + dl, secret, sl);
+    SwarmParseLock();
+    Blake2b(buf, dl + sl, g_swarm_cluster_key, 32);
+    g_swarm_key_inited = 1;
+    g_swarm_key_explicit = 1;
+    SwarmParseUnlock();
+    AksCryptoSecureZero(buf, dl + sl);
+    free(buf);
+    return 1;
+}
+
+void AksSwarmComputePacketMac(const char *domain,
+                              const void *hdr_prefix, size_t hdr_len,
+                              const uint8_t *p1, size_t l1,
+                              const uint8_t *p2, size_t l2,
+                              uint8_t out_mac[32]) {
+    if (!out_mac) return;
+    memset(out_mac, 0, 32);
+    SwarmParseLock();
+    EnsureSwarmClusterKeyLocked();
+    uint8_t kcopy[32];
+    memcpy(kcopy, g_swarm_cluster_key, 32);
+    SwarmParseUnlock();
+
+    const char *dom = domain ? domain : "AKSW";
+    size_t dlen = strlen(dom);
+    size_t tot = 32 + dlen + (hdr_prefix ? hdr_len : 0) + (p1 ? l1 : 0) + (p2 ? l2 : 0);
+    uint8_t *msg = (uint8_t *)malloc(tot);
+    if (msg) {
+        size_t pos = 0;
+        memcpy(msg + pos, kcopy, 32); pos += 32;
+        memcpy(msg + pos, dom, dlen); pos += dlen;
+        if (hdr_prefix && hdr_len > 0) { memcpy(msg + pos, hdr_prefix, hdr_len); pos += hdr_len; }
+        if (p1 && l1 > 0) { memcpy(msg + pos, p1, l1); pos += l1; }
+        if (p2 && l2 > 0) { memcpy(msg + pos, p2, l2); pos += l2; }
+        Blake2b(msg, pos, out_mac, 32);
+        AksCryptoSecureZero(msg, tot);
+        free(msg);
+    }
+    AksCryptoSecureZero(kcopy, sizeof(kcopy));
+}
+
+int AksSwarmVerifyPacketMac(const char *domain,
+                            const void *hdr_prefix, size_t hdr_len,
+                            const uint8_t *p1, size_t l1,
+                            const uint8_t *p2, size_t l2,
+                            const uint8_t mac[32]) {
+    if (!mac) return 0;
+    uint8_t expected[32];
+    AksSwarmComputePacketMac(domain, hdr_prefix, hdr_len, p1, l1, p2, l2, expected);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= (uint8_t)(expected[i] ^ mac[i]);
+    AksCryptoSecureZero(expected, sizeof(expected));
+    return diff == 0;
+}
+
+static int SwarmIsLoopbackHost(const char *host) {
+    if (!host || !host[0]) return 1;
+    return strcmp(host, "127.0.0.1") == 0 || strcmp(host, "localhost") == 0 ||
+           strcmp(host, "::1") == 0;
+}
+
 static int SendAll(AksSockT s, const uint8_t *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
@@ -112,6 +221,7 @@ typedef struct {
     uint32_t fn_len;
     uint32_t src_len;
     uint8_t digest[64];
+    uint8_t auth_mac[32];
 } AksReqHdr;
 
 typedef struct {
@@ -186,6 +296,7 @@ static void HandleWorkerClient(AksSockT cs) {
             uint8_t sem_hash[32];
             uint32_t fn_len;
             uint32_t src_len;
+            uint8_t auth_mac[32];
         } SemReqFull;
         typedef struct {
             char magic[6];
@@ -214,21 +325,44 @@ static void HandleWorkerClient(AksSockT cs) {
             if (src) src[bh.src_len] = '\0';
         }
 
+        int mac_ok = rx_ok && AksSwarmVerifyPacketMac(
+            "AKSM01", &bh, offsetof(SemReqFull, auth_mac),
+            (const uint8_t *)fn_name, bh.fn_len,
+            (const uint8_t *)src, bh.src_len, bh.auth_mac);
+
         double t0 = SwarmNowMs();
         SemRespHdr sresp;
         memset(&sresp, 0, sizeof(sresp));
         memcpy(sresp.magic, "AKSM02", 6);
         int64_t cval = 0;
-        if (rx_ok && AksSemanticMemoLookup(bh.sem_hash, bh.arg, &cval)) {
+        if (mac_ok && AksSemanticMemoLookup(bh.sem_hash, bh.arg, &cval)) {
             double dt = SwarmNowMs() - t0;
             sresp.ok = 1;
             sresp.cache_hit = 1;
             sresp.result = cval;
             sresp.exec_ns = (uint64_t)(dt > 0.0 ? dt * 1e6 : 1.0);
-        } else if (rx_ok && (bh.flags & 1u) && fn_name && src) {
+        } else if (mac_ok && (bh.flags & 1u) && fn_name && src) {
+            /* Compute authoritative semantic hash server-side before trusting cache key */
+            uint8_t server_hash[32] = {0};
+            uint64_t d64 = 0;
+            SwarmParseLock();
+            int perr = 0;
+            Node *sp = Parse(src, &perr);
+            MIRModule *sm = (!perr && sp) ? MIRLowerProgram(sp, NULL) : NULL;
+            if (sp) NodeFree(sp);
+            SwarmParseUnlock();
+            int h_match = 0;
+            if (sm) {
+                if (AksMirSemanticHash(sm, fn_name, server_hash, &d64)) {
+                    uint8_t hdiff = 0;
+                    for (int i = 0; i < 32; i++) hdiff |= (uint8_t)(server_hash[i] ^ bh.sem_hash[i]);
+                    h_match = (hdiff == 0);
+                }
+                MIRFreeModule(sm);
+            }
             int64_t res = 0; uint64_t ns = 0; int evts = 0;
-            if (ExecuteRemoteKernel(src, fn_name, bh.arg, &res, &ns, &evts)) {
-                AksSemanticMemoStore(bh.sem_hash, bh.arg, res);
+            if (h_match && ExecuteRemoteKernel(src, fn_name, bh.arg, &res, &ns, &evts)) {
+                AksSemanticMemoStore(server_hash, bh.arg, res);
                 sresp.ok = 1;
                 sresp.cache_hit = 0;
                 sresp.result = res;
@@ -246,6 +380,7 @@ static void HandleWorkerClient(AksSockT cs) {
             char magic[6];     /* "AKST01" */
             uint16_t flags;
             uint32_t blob_len;
+            uint8_t auth_mac[32];
         } TelReqHdr;
 
         typedef struct {
@@ -266,7 +401,9 @@ static void HandleWorkerClient(AksSockT cs) {
         if (RecvAll(cs, ((uint8_t *)&thdr) + 6, sizeof(thdr) - 6) &&
             thdr.blob_len > 0 && thdr.blob_len <= (16u << 20)) {
             uint8_t *blob = (uint8_t *)malloc(thdr.blob_len);
-            if (blob && RecvAll(cs, blob, thdr.blob_len)) {
+            if (blob && RecvAll(cs, blob, thdr.blob_len) &&
+                AksSwarmVerifyPacketMac("AKST01", &thdr, offsetof(TelReqHdr, auth_mac),
+                                        blob, thdr.blob_len, NULL, 0, thdr.auth_mac)) {
                 int ok = 0, fc = 0, pc = 0;
                 int64_t fres = 0;
                 uint8_t dig[32] = {0};
@@ -314,7 +451,9 @@ static void HandleWorkerClient(AksSockT cs) {
     memset(&resp, 0, sizeof(resp));
     memcpy(resp.magic, "AKSR01", 6);
 
-    if (r_ok) {
+    if (r_ok && AksSwarmVerifyPacketMac("AKSW01", &hdr, offsetof(AksReqHdr, auth_mac),
+                                        (const uint8_t *)fn_name, hdr.fn_len,
+                                        (const uint8_t *)src, hdr.src_len, hdr.auth_mac)) {
         uint8_t check_h[64];
         AksCryptoHash(check_h, (const uint8_t *)src, (uint64_t)hdr.src_len);
         if (memcmp(check_h, hdr.digest, 64) == 0) {
@@ -339,6 +478,16 @@ static void HandleWorkerClient(AksSockT cs) {
 
 static AksSockT BindTcpListener(const char *bind_host, uint16_t port, uint16_t *bound_port_out) {
     SwarmNetInit();
+    SwarmParseLock();
+    EnsureSwarmClusterKeyLocked();
+    int allow_remote = g_swarm_allow_remote_exec && g_swarm_key_explicit;
+    SwarmParseUnlock();
+
+    if (!SwarmIsLoopbackHost(bind_host) && !allow_remote) {
+        fprintf(stderr, "Security error: non-loopback worker bind '%s' requires --allow-remote-exec with an explicit --worker-key or AKS_WORKER_KEY.\n",
+                bind_host ? bind_host : "");
+        return AKS_INVALID_SOCK;
+    }
     AksSockT ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls == AKS_INVALID_SOCK) return AKS_INVALID_SOCK;
     int yes = 1;
@@ -350,8 +499,10 @@ static AksSockT BindTcpListener(const char *bind_host, uint16_t port, uint16_t *
     addr.sin_port = htons(port);
     if (bind_host && bind_host[0] && strcmp(bind_host, "0.0.0.0") != 0) {
         inet_pton(AF_INET, bind_host, &addr.sin_addr);
-    } else {
+    } else if (bind_host && strcmp(bind_host, "0.0.0.0") == 0) {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else {
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     }
 
     if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(ls, 16) != 0) {
@@ -490,6 +641,9 @@ int AksRemoteOffloadExec(const char *host, uint16_t port,
     req.fn_len = (uint32_t)fn_len;
     req.src_len = (uint32_t)src_len;
     AksCryptoHash(req.digest, (const uint8_t *)src, (uint64_t)src_len);
+    AksSwarmComputePacketMac("AKSW01", &req, offsetof(AksReqHdr, auth_mac),
+                             (const uint8_t *)fn_name, fn_len,
+                             (const uint8_t *)src, src_len, req.auth_mac);
 
     AksRespHdr resp;
     memset(&resp, 0, sizeof(resp));
@@ -791,6 +945,7 @@ int AksClusterSemanticEval(const char *host, uint16_t tcp_port,
         uint8_t sem_hash[32];
         uint32_t fn_len;
         uint32_t src_len;
+        uint8_t auth_mac[32];
     } SemReqFull;
     typedef struct {
         char magic[6];
@@ -810,6 +965,9 @@ int AksClusterSemanticEval(const char *host, uint16_t tcp_port,
     size_t slen = allow_remote_compute ? strlen(src) : 0;
     req.fn_len = (uint32_t)flen;
     req.src_len = (uint32_t)slen;
+    AksSwarmComputePacketMac("AKSM01", &req, offsetof(SemReqFull, auth_mac),
+                             flen > 0 ? (const uint8_t *)fn_name : NULL, flen,
+                             slen > 0 ? (const uint8_t *)src : NULL, slen, req.auth_mac);
 
     SemRespFull resp;
     memset(&resp, 0, sizeof(resp));

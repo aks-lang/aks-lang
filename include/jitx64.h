@@ -57,5 +57,7 @@ AKSValue JITHelperLte(AKSValue a, AKSValue b);
 AKSValue JITHelperGte(AKSValue a, AKSValue b);
 AKSValue JITHelperNeq(AKSValue a, AKSValue b);
 int JITHelperIsTruthy(AKSValue v);
+AKSValue JITHelperCopyVal(AKSValue v);
+void JITHelperFreeVal(AKSValue v);
 
 #endif

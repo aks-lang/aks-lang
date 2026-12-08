@@ -34,12 +34,15 @@ typedef struct {
 } FmtToken;
 
 static const char *keywords[] = {
-    "let", "const", "fn", "return", "if", "else", "while", "for", "in",
-    "print", "input", "true", "false", "null", "struct", "new", "import",
-    "as", "break", "continue", "try", "catch", "throw", "switch", "case",
+    "let", "const", "fn", "def", "return", "if", "else", "while", "for", "in",
+    "print", "println", "input", "true", "false", "null", "struct", "new", "import",
+    "use", "as", "break", "continue", "try", "catch", "throw", "switch", "case",
     "default", "enum", "yield", "int", "float", "string", "bool", "void",
-    "async", "await", "spawn", "match", "implements", "interface", "where",
-    "type", "mut", "select", NULL
+    "async", "await", "spawn", "match", "implements", "impl", "interface", "trait",
+    "where", "type", "typedef", "mut", "select", "pub", "private", "internal",
+    "asm", "__asm__", "gpu", "dyn", "move", "actor", "defer", "errdefer",
+    "module", "region", "effect", "handle", "perform", "resume", "atomic",
+    "unsafe", "ensures", "requires", "invariant", "comptime", "nursery", NULL
 };
 
 static int IsKeyWord(const char *name) {
@@ -53,7 +56,7 @@ static int IsBinopSymbol(const char *val) {
     static const char *binops[] = {
         "=", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=",
         "&&", "||", "+=", "-=", "*=", "/=", "%=", "->", "=>", "??", "?.",
-        "..", "...", "&", "|", "^", "|>", NULL
+        "..", "...", "&", "|", "^", "|>", ">>", "<<", NULL
     };
     for (int i = 0; binops[i]; i++) {
         if (strcmp(binops[i], val) == 0) return 1;
@@ -159,25 +162,46 @@ static FmtToken *LintTokenize(const char *src, int *count_out) {
             continue;
         }
         
-        if (c == '"') {
+        if (c == '"' || ((c == 'f' || c == 'r' || c == 'F' || c == 'R') && src[pos + 1] == '"')) {
             size_t start = pos;
-            pos++;
-            col++;
-            while (src[pos] && src[pos] != '"') {
-                if (src[pos] == '\\' && src[pos + 1]) {
-                    pos += 2;
-                    col += 2;
-                } else {
-                    if (src[pos] == '\n') {
-                        line++;
-                        col = 1;
-                    } else {
-                        col++;
+            if (c != '"') { pos++; col++; }
+            int is_triple = (src[pos + 1] == '"' && src[pos + 2] == '"');
+            if (is_triple) {
+                pos += 3;
+                col += 3;
+                while (src[pos]) {
+                    if (src[pos] == '"' && src[pos + 1] == '"' && src[pos + 2] == '"') {
+                        pos += 3;
+                        col += 3;
+                        break;
                     }
-                    pos++;
+                    if (src[pos] == '\\' && src[pos + 1]) {
+                        pos += 2;
+                        col += 2;
+                    } else {
+                        if (src[pos] == '\n') { line++; col = 1; } else { col++; }
+                        pos++;
+                    }
                 }
+            } else {
+                pos++;
+                col++;
+                while (src[pos] && src[pos] != '"') {
+                    if (src[pos] == '\\' && src[pos + 1]) {
+                        pos += 2;
+                        col += 2;
+                    } else {
+                        if (src[pos] == '\n') {
+                            line++;
+                            col = 1;
+                        } else {
+                            col++;
+                        }
+                        pos++;
+                    }
+                }
+                if (src[pos] == '"') { pos++; col++; }
             }
-            if (src[pos] == '"') { pos++; col++; }
             size_t len = pos - start;
             char *str_val = malloc(len + 1);
             memcpy(str_val, src + start, len);
@@ -203,7 +227,7 @@ static FmtToken *LintTokenize(const char *src, int *count_out) {
             { "<=", FMT_SYMBOL }, { ">=", FMT_SYMBOL }, { "&&", FMT_SYMBOL },
             { "||", FMT_SYMBOL }, { "->", FMT_SYMBOL }, { "=>", FMT_SYMBOL },
             { "??", FMT_SYMBOL }, { "?.", FMT_SYMBOL }, { "..", FMT_SYMBOL },
-            { "...", FMT_SYMBOL }, { "|>", FMT_SYMBOL },
+            { "...", FMT_SYMBOL }, { "|>", FMT_SYMBOL }, { ">>", FMT_SYMBOL }, { "<<", FMT_SYMBOL },
             { "(", FMT_LPAREN },  { ")", FMT_RPAREN },
             { "{", FMT_LBRACE },  { "}", FMT_RBRACE },
             { "[", FMT_LBRACKET }, { "]", FMT_RBRACKET },

@@ -1136,7 +1136,10 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue sock_val = POP();
 
     int sock = (int)ValToInt(sock_val);
-    const char *hostname = ValToStrPtr(hostname_val)->data;
+    const char *hostname =
+        (ValKind(hostname_val) == VALSTR && ValToStrPtr(hostname_val))
+            ? ValToStrPtr(hostname_val)->data
+            : "";
     int is_server = ValToBool(is_server_val);
 
     int tls_id = CreateTLSContext((SOCKET)sock, is_server);
@@ -1166,8 +1169,14 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue dataval = POP();
     AKSValue tls_id_val = POP();
     int tls_id = (int)ValToInt(tls_id_val);
-    const char *data = ValToStrPtr(dataval)->data;
-    int len = ValToStrPtr(dataval)->len;
+    const char *data =
+        (ValKind(dataval) == VALSTR && ValToStrPtr(dataval))
+            ? ValToStrPtr(dataval)->data
+            : "";
+    int len =
+        (ValKind(dataval) == VALSTR && ValToStrPtr(dataval))
+            ? ValToStrPtr(dataval)->len
+            : 0;
 
     int sent = TLSSendData(tls_id, data, len);
     PUSH(ValInt(sent));
@@ -1187,12 +1196,21 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue tls_id_val = POP();
     int tls_id = (int)ValToInt(tls_id_val);
     int max_len = (int)ValToInt(maxval);
+    if (max_len <= 0 || max_len > (16 << 20)) {
+      ValFree(&maxval);
+      ValFree(&tls_id_val);
+      PUSH(ValStr(""));
+      *stacktopptr = stacktop;
+      return 1;
+    }
 
-    char *buf = malloc(max_len + 1);
-    int recvd = TLSRecvData(tls_id, buf, max_len);
+    char *buf = malloc((size_t)max_len + 1);
+    int recvd = buf ? TLSRecvData(tls_id, buf, max_len) : -1;
     if (recvd <= 0) {
       PUSH(ValStr(""));
     } else {
+      if (recvd > max_len)
+        recvd = max_len;
       buf[recvd] = '\0';
       AKSValue strval = ValStr(buf);
       ValToStrPtr(strval)->len = recvd;

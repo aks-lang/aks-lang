@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "effect_replay.h"
 
 int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr,
                    CallFrame **frameptr, AKSValue **frameslotsptr) {
@@ -49,7 +50,7 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr
                 c->blockedwriters[m] = c->blockedwriters[m + 1];
               }
               c->writercount--;
-      SYNC_OUT(); return 1;
+              break;
             }
           }
         } else {
@@ -59,7 +60,7 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr
                 c->blockedreaders[m] = c->blockedreaders[m + 1];
               }
               c->readercount--;
-      SYNC_OUT(); return 1;
+              break;
             }
           }
         }
@@ -148,12 +149,12 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr
       if (task->select_ops[i].is_send) {
         if (c->isclosed || c->count < c->capacity) {
           chosen_ready = i;
-      SYNC_OUT(); return 1;
+          break;
         }
       } else {
         if (c->count > 0 || c->isclosed) {
           chosen_ready = i;
-      SYNC_OUT(); return 1;
+          break;
         }
       }
     }
@@ -829,6 +830,371 @@ const char *StackOpName(int op) {
   default:
     return "UNKNOWN";
   }
+}
+
+int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
+                    AKSValue **stacktopptr, CallFrame **frameptr,
+                    AKSValue **frameslotsptr, const char *opname) {
+  AKSValue *stacktop = *stacktopptr;
+  if (stacktop - task->stack < 2)
+    return 0;
+  AKSValue a = stacktop[-2];
+  if (ValKind(a) == VALSTRUCT && ValToObj(a)) {
+    int ovidx = -1;
+    for (int i = 0; i < ValToObj(a)->fieldcount; i++) {
+      if (strcmp(ValToObj(a)->fieldnames[i], opname) == 0) {
+        ovidx = i;
+        break;
+      }
+    }
+    if (ovidx >= 0 &&
+        (ValKind(ValToObj(a)->fieldvals[ovidx]) == VALFN ||
+         ValKind(ValToObj(a)->fieldvals[ovidx]) == VALBOUNDMETHOD)) {
+      AKSValue valb = *--stacktop;
+      AKSValue vala = *--stacktop;
+      *stacktop++ = vala;
+      *stacktop++ = valb;
+      AKSValue callee = ValCopy(ValToObj(a)->fieldvals[ovidx]);
+      if (ValKind(callee) == VALFN) {
+        FnProto *calleefn = vm->fns[ValToFn(callee)];
+        task->stacktop = (int)(stacktop - task->stack);
+        int res = VMDispatchFastOrStdlib(vm, task, calleefn, calleefn->name, 2, &stacktop);
+        if (res == 0) {
+          if (task->framecount >= MAXFRAMES || stacktop >= task->stack + MAXSTACK) {
+            ValFree(&callee);
+            VMRaiseEx(vm, task, "stack overflow", ipptr, &stacktop, frameptr, frameslotsptr);
+            *stacktopptr = stacktop;
+            return 1;
+          }
+          AKSValue *canarypos = stacktop - 2;
+          for (AKSValue *p = stacktop; p > canarypos; p--) {
+            *p = *(p - 1);
+          }
+          *canarypos = ValInt(vm->stackcanary);
+          stacktop++;
+
+          (*frameptr)->ip = *ipptr;
+          if (task->framecount >= task->framecap) {
+            int _fi = (int)(*frameptr - task->frames);
+            VMFrameEnsure(task, task->framecount);
+            *frameptr = task->frames + _fi;
+            *frameslotsptr = task->stack + (*frameptr)->slotsbase;
+          }
+          CallFrame *newframe = &task->frames[task->framecount++];
+          newframe->fn = calleefn;
+          newframe->ip = calleefn->chunk.code;
+          newframe->slotsbase = (int)(stacktop - task->stack) - 2;
+          newframe->argc = 2;
+          *frameptr = newframe;
+          *ipptr = newframe->ip;
+          *frameslotsptr = task->stack + newframe->slotsbase;
+        }
+      }
+      ValFree(&callee);
+      *stacktopptr = stacktop;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
+                   AKSValue **stacktopptr, CallFrame **frameptr,
+                   AKSValue **frameslotsptr, char *err_out, size_t err_cap) {
+  uint8_t *ip = *ipptr;
+  AKSValue *stacktop = *stacktopptr;
+  CallFrame *frame = *frameptr;
+  AKSValue *frameslots = *frameslotsptr;
+  AKSValue *stacklimit = task->stack + task->stackcap;
+#define EFF_POP() (*--stacktop)
+#define EFF_PUSH(val) do { \
+    if (stacktop >= stacklimit) { \
+      ptrdiff_t _so = stacktop - task->stack; \
+      ptrdiff_t _fo = frameslots - task->stack; \
+      VMStackEnsure(task, (int)_so + 1); \
+      stacktop = task->stack + _so; \
+      frameslots = task->stack + _fo; \
+      stacklimit = task->stack + task->stackcap; \
+    } \
+    *stacktop++ = (val); \
+  } while (0)
+
+  if (op == OP_EFFECT_PUSH) {
+    AKSValue hmap = EFF_POP();
+    if (TaskEnsureEffectHandlerCap(task)) {
+      int idx = task->effect_handler_count++;
+      task->effect_handlers[idx] = hmap;
+      task->effect_handler_frames[idx] = task->framecount;
+      if (idx >= 0 && idx < 32) task->effect_handler_mask &= ~(1u << idx);
+    } else {
+      ValFree(&hmap);
+    }
+  } else if (op == OP_EFFECT_POP) {
+    if (task->effect_handler_count > 0) {
+      int idx = --task->effect_handler_count;
+      if (idx >= 0 && idx < 32) task->effect_handler_mask &= ~(1u << idx);
+      ValFree(&task->effect_handlers[idx]);
+    }
+  } else if (op == OP_EFFECT_RESUME) {
+    if (task->cont_depth > 0) {
+      VMContFrame *cf = &task->cont_stack[--task->cont_depth];
+      AKSValue rval = (stacktop > task->stack) ? EFF_POP() : ValNull();
+      if (cf->saved_stack && cf->saved_frames &&
+          cf->saved_stack_len >= 0 && cf->saved_frame_len > 0) {
+        if (cf->saved_stack_len + 8 >= task->stackcap) {
+          VMStackEnsure(task, cf->saved_stack_len + 8);
+          stacklimit = task->stack + task->stackcap;
+        }
+        int cur_top = (int)(stacktop - task->stack);
+        for (int s = 0; s < cur_top; s++) {
+          ValFree(&task->stack[s]);
+        }
+        for (int s = 0; s < cf->saved_stack_len; s++) {
+          task->stack[s] = cf->saved_stack[s];
+        }
+        free(cf->saved_stack);
+        cf->saved_stack = NULL;
+        memcpy(task->frames, cf->saved_frames, (size_t)cf->saved_frame_len * sizeof(CallFrame));
+        free(cf->saved_frames);
+        cf->saved_frames = NULL;
+        ValFree(&cf->resume_val);
+
+        task->stacktop = cf->saved_stack_len;
+        stacktop = task->stack + task->stacktop;
+        task->framecount = cf->saved_frame_len;
+        task->effect_handler_mask = cf->saved_mask;
+        if (task->framecount >= 0 && task->framecount < MAXFRAMES) {
+          task->stackarenatop = task->arenatops[task->framecount];
+        }
+        frame = &task->frames[task->framecount - 1];
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+
+        if (task->active_capsule && task->capsule_mode == 2) {
+          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
+          if (cap->cursor < cap->count && cap->events[cap->cursor].kind == AKS_EVT_EFFECT_RESUME) {
+            AksCapsuleValKind vk = cap->events[cap->cursor].val_kind;
+            if (vk == AKS_CAP_FLOAT) {
+              double fv = 0.0;
+              if (AksCapsuleReplayNextFloat(cap, &fv)) { ValFree(&rval); rval = ValFloat(fv); }
+            } else if (vk == AKS_CAP_STR) {
+              const char *sv = NULL;
+              if (AksCapsuleReplayNextStr(cap, &sv) && sv) { ValFree(&rval); rval = ValStr(sv); }
+            } else if (vk == AKS_CAP_INT) {
+              int64_t iv = 0;
+              if (AksCapsuleReplayNextInt(cap, &iv)) { ValFree(&rval); rval = ValInt(iv); }
+            }
+          }
+        } else if (task->active_capsule && task->capsule_mode == 1) {
+          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
+          if (ValKind(rval) == VALFLOAT) {
+            AksCapsuleRecordFloat(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToFloat(rval));
+          } else if (ValKind(rval) == VALSTR && ValToStrPtr(rval)) {
+            AksCapsuleRecordStr(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToStrPtr(rval)->data);
+          } else {
+            int64_t iv = (ValKind(rval) == VALINT || ValKind(rval) == VALBOOL) ? ValToInt(rval) : 0;
+            AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, iv);
+          }
+        }
+        cf->saved_stack_len = 0;
+        cf->saved_frame_len = 0;
+        cf->resumed = 1;
+        EFF_PUSH(rval);
+      } else {
+        EFF_PUSH(rval);
+      }
+    }
+  } else if (op == OP_EFFECT_PERFORM) {
+    uint16_t strid = (uint16_t)((ip[0] << 8) | ip[1]);
+    ip += 2;
+    uint8_t argc = *ip++;
+    const char *opname = (strid < (uint16_t)vm->strcount && vm->strpool[strid]) ? vm->strpool[strid] : "";
+    const char *bare_op = strrchr(opname, '.');
+    bare_op = bare_op ? (bare_op + 1) : opname;
+
+    AKSValue handler_fn = ValNull();
+    int found_depth = -1;
+    for (int h = task->effect_handler_count - 1; h >= 0; h--) {
+      if (h < 32 && (task->effect_handler_mask & (1u << h))) continue;
+      AKSValue hm = task->effect_handlers[h];
+      if (ValKind(hm) == VALSTRUCT && ValToObj(hm)) {
+        AKSStruct *st = ValToObj(hm);
+        for (int f = 0; f < st->fieldcount; f++) {
+          if (st->fieldnames[f] &&
+              (strcmp(st->fieldnames[f], opname) == 0 || strcmp(st->fieldnames[f], bare_op) == 0)) {
+            handler_fn = st->fieldvals[f];
+            found_depth = h;
+            break;
+          }
+        }
+      }
+      if (found_depth >= 0) break;
+    }
+    if (found_depth < 0 || ValKind(handler_fn) != VALFN) {
+      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      snprintf(err_out, err_cap, "Unhandled algebraic effect operation");
+      return 0;
+    }
+    int hfnid = ValToFn(handler_fn);
+    if (hfnid < 0 || hfnid >= vm->fncount || !vm->fns[hfnid]) {
+      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      snprintf(err_out, err_cap, "Invalid effect handler function");
+      return 0;
+    }
+    FnProto *hproto = vm->fns[hfnid];
+    if (task->framecount >= MAXFRAMES) {
+      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      snprintf(err_out, err_cap, "StackOverflowError: too many effect frames");
+      return 0;
+    }
+    AKSValue *canarypos = stacktop - argc;
+    for (AKSValue *p = stacktop; p > canarypos; p--) {
+      *p = *(p - 1);
+    }
+    *canarypos = ValInt(vm->stackcanary);
+    stacktop++;
+
+    frame->ip = ip;
+    if (task->framecount >= task->framecap) {
+      int _fi = (int)(frame - task->frames);
+      VMFrameEnsure(task, task->framecount);
+      frame = task->frames + _fi;
+      frameslots = task->stack + frame->slotsbase;
+    }
+    CallFrame *newframe = &task->frames[task->framecount++];
+    if (task->framecount - 1 >= 0 && task->framecount - 1 < MAXFRAMES) {
+      task->arenatops[task->framecount - 1] = task->stackarenatop;
+    }
+    if (TaskEnsureContCap(task)) {
+      uint32_t mask_range = 0;
+      for (int m = found_depth; m < task->effect_handler_count && m < 32; m++) {
+        mask_range |= (1u << m);
+      }
+      VMContFrame *cf = &task->cont_stack[task->cont_depth++];
+      int snap_st = (int)(canarypos - task->stack);
+      int snap_fr = task->framecount - 1;
+      cf->framecount = task->framecount;
+      cf->stacktop = snap_st;
+      cf->handler_depth = task->effect_handler_count;
+      cf->saved_mask = task->effect_handler_mask;
+      cf->resumed = 0;
+      cf->resume_val = ValNull();
+      cf->saved_stack_len = (snap_st > 0) ? snap_st : 0;
+      cf->saved_stack = (snap_st > 0) ? (AKSValue *)malloc((size_t)snap_st * sizeof(AKSValue)) : NULL;
+      if (cf->saved_stack) {
+        for (int s = 0; s < snap_st; s++) {
+          cf->saved_stack[s] = ValCopy(task->stack[s]);
+        }
+      } else {
+        cf->saved_stack_len = 0;
+      }
+      cf->saved_frame_len = (snap_fr > 0) ? snap_fr : 0;
+      cf->saved_frames = (snap_fr > 0) ? (CallFrame *)malloc((size_t)snap_fr * sizeof(CallFrame)) : NULL;
+      if (cf->saved_frames) {
+        memcpy(cf->saved_frames, task->frames, (size_t)snap_fr * sizeof(CallFrame));
+      } else {
+        cf->saved_frame_len = 0;
+      }
+      task->effect_handler_mask |= mask_range;
+    }
+
+    newframe->fn = hproto;
+    newframe->ip = hproto->chunk.code;
+    newframe->slotsbase = (int)(stacktop - task->stack) - argc;
+    newframe->argc = argc;
+    int maxreg = hproto->maxregisters > argc ? hproto->maxregisters : argc;
+    if (newframe->slotsbase + maxreg + 1 >= task->stackcap) {
+      ptrdiff_t _so = stacktop - task->stack;
+      ptrdiff_t _fo = frameslots - task->stack;
+      VMStackEnsure(task, newframe->slotsbase + maxreg + 2);
+      stacktop = task->stack + _so;
+      frameslots = task->stack + _fo;
+    }
+    for (int i = argc; i < maxreg; i++) {
+      task->stack[newframe->slotsbase + i] = ValNull();
+    }
+    stacktop = task->stack + newframe->slotsbase + maxreg;
+    frame = newframe;
+    ip = frame->ip;
+    frameslots = task->stack + frame->slotsbase;
+  }
+
+  *ipptr = ip;
+  *stacktopptr = stacktop;
+  *frameptr = frame;
+  *frameslotsptr = frameslots;
+  return 1;
+#undef EFF_POP
+#undef EFF_PUSH
+}
+
+void VMPrintReplValue(AKSValue val) {
+  if (ValKind(val) == VALNULL) return;
+  if (ValKind(val) == VALSTR) {
+    printf("\033[32m\"%s\"\033[0m\n", ValToStrPtr(val)->data);
+  } else if (ValKind(val) == VALINT) {
+    printf("\033[36m%lld\033[0m\n", (long long)ValToInt(val));
+  } else if (ValKind(val) == VALFLOAT) {
+    printf("\033[36m%g\033[0m\n", ValToFloat(val));
+  } else if (ValKind(val) == VALBOOL) {
+    printf("\033[33m%s\033[0m\n", ValToBool(val) ? "true" : "false");
+  } else if (ValKind(val) == VALARR) {
+    printf("\033[35m");
+    ValPrint(val);
+    printf("\033[0m\n");
+  } else if (ValKind(val) == VALSTRUCT) {
+    printf("\033[34m");
+    ValPrint(val);
+    printf("\033[0m\n");
+  } else {
+    ValPrintln(val);
+  }
+}
+
+int VMExecRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
+                      AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
+                      RegInst **regipptr) {
+  const char *actual_msg = msg;
+  if (strcmp(actual_msg, "Standard library call error") == 0 &&
+      task->stdlib_error_message[0]) {
+    actual_msg = task->stdlib_error_message;
+  }
+  VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);
+  if (task->stdlib_error_message[0])
+    task->stdlib_error_message[0] = '\0';
+  if (task->state != 3) {
+    CallFrame *frame = *frptr;
+    if (frame->fn->regcode) {
+      int offset = (int)(*ipptr - frame->fn->chunk.code);
+      int mapidx = (offset >= 0 && offset < frame->fn->chunk.count &&
+                    frame->fn->offsettomap)
+                       ? frame->fn->offsettomap[offset]
+                       : -1;
+      if (mapidx < 0 && frame->fn->offsettomap) {
+        for (int scan = offset; scan < frame->fn->chunk.count; scan++) {
+          if (frame->fn->offsettomap[scan] >= 0) {
+            mapidx = frame->fn->offsettomap[scan];
+            break;
+          }
+        }
+      }
+      if (mapidx < 0)
+        mapidx = 0;
+      RegInst *target_inst = (RegInst *)frame->fn->regcode + mapidx;
+      if (target_inst &&
+          (target_inst->op == regopcopy || target_inst->op == regopstore)) {
+        AKSValue exval = *--(*stptr);
+        ValFree(&(*fsptr)[target_inst->dst]);
+        (*fsptr)[target_inst->dst] = exval;
+        *regipptr = target_inst + 1;
+      } else {
+        *regipptr = target_inst;
+      }
+      return 1;
+    }
+    return 2;
+  }
+  return 0;
 }
 
 #ifndef _WIN32

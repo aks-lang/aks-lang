@@ -1109,96 +1109,128 @@ static void Argon2MixBlocks(const uint64_t *X, const uint64_t *Y, uint64_t *R) {
     R[i] = state[i] ^ X[i] ^ Y[i];
 }
 
+static void Argon2HPrime(uint8_t *out, uint32_t outlen, const uint8_t *in,
+                         size_t inlen) {
+  uint8_t len_le[4] = {(uint8_t)(outlen & 0xff), (uint8_t)((outlen >> 8) & 0xff),
+                       (uint8_t)((outlen >> 16) & 0xff),
+                       (uint8_t)((outlen >> 24) & 0xff)};
+  if (outlen <= 64) {
+    blake2b_ctx ctx;
+    Blake2bInit(&ctx, outlen, NULL, 0);
+    Blake2bUpdate(&ctx, len_le, 4);
+    Blake2bUpdate(&ctx, in, inlen);
+    Blake2bFinal(&ctx, out, outlen);
+    return;
+  }
+  uint8_t v_prev[64];
+  blake2b_ctx ctx;
+  Blake2bInit(&ctx, 64, NULL, 0);
+  Blake2bUpdate(&ctx, len_le, 4);
+  Blake2bUpdate(&ctx, in, inlen);
+  Blake2bFinal(&ctx, v_prev, 64);
+  memcpy(out, v_prev, 32);
+  uint32_t written = 32;
+  uint32_t rem = outlen - 32;
+  while (rem > 64) {
+    uint8_t v_next[64];
+    Blake2b(v_prev, 64, v_next, 64);
+    memcpy(out + written, v_next, 32);
+    memcpy(v_prev, v_next, 64);
+    written += 32;
+    rem -= 32;
+  }
+  Blake2b(v_prev, 64, out + written, rem);
+}
+
+static void Argon2GenAddresses(uint64_t out_addr[128], uint32_t pass,
+                               uint32_t lane, uint32_t slice,
+                               uint32_t lane_blocks, uint32_t t_cost,
+                               uint32_t type_id, uint32_t counter) {
+  uint64_t zero[128] = {0};
+  uint64_t inp[128] = {0};
+  uint64_t tmp[128] = {0};
+  inp[0] = pass;
+  inp[1] = lane;
+  inp[2] = slice;
+  inp[3] = lane_blocks;
+  inp[4] = t_cost;
+  inp[5] = type_id;
+  inp[6] = counter;
+  Argon2MixBlocks(zero, inp, tmp);
+  Argon2MixBlocks(zero, tmp, out_addr);
+}
+
 int CryptoArgon2(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
                  size_t salt_len, uint32_t m_cost, uint32_t t_cost,
                  uint32_t parallelism, uint8_t *dk, size_t dk_len,
                  const char *type) {
+  if (parallelism == 0) parallelism = 1;
+  if (t_cost == 0) t_cost = 1;
   if (m_cost < 8 * parallelism)
     m_cost = 8 * parallelism;
-  uint32_t block_count = (m_cost / (4 * parallelism)) * 4 * parallelism;
-  uint32_t lane_blocks = block_count / parallelism;
+  uint32_t segment_length = m_cost / (4 * parallelism);
+  if (segment_length < 2) segment_length = 2;
+  uint32_t lane_blocks = segment_length * 4;
+  uint32_t block_count = lane_blocks * parallelism;
 
   uint64_t *blocks = calloc(block_count, 1024);
   if (!blocks)
     return 0;
 
-  // Initial H_0 hash: Blake2b(p, s, m, t, lan, type...)
+  int type_id =
+      (type && strcmp(type, "argon2d") == 0)
+          ? 0
+          : ((type && strcmp(type, "argon2i") == 0) ? 1 : 2);
+
+  /* RFC 9106 H_0 */
   uint8_t h0[64];
   blake2b_ctx b_ctx;
   Blake2bInit(&b_ctx, 64, NULL, 0);
   uint32_t val;
-  val = parallelism;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  val = (uint32_t)dk_len;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  val = m_cost;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  val = t_cost;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  val = 0x13;
-  Blake2bUpdate(&b_ctx, &val, 4); // version
-  val = strcmp(type, "argon2d") == 0
-            ? 0
-            : (strcmp(type, "argon2i") == 0 ? 1 : 2); // type
-  Blake2bUpdate(&b_ctx, &val, 4);
-  val = (uint32_t)pwd_len;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  Blake2bUpdate(&b_ctx, pwd, pwd_len);
-  val = (uint32_t)salt_len;
-  Blake2bUpdate(&b_ctx, &val, 4);
-  Blake2bUpdate(&b_ctx, salt, salt_len);
+  val = parallelism; Blake2bUpdate(&b_ctx, &val, 4);
+  val = (uint32_t)dk_len; Blake2bUpdate(&b_ctx, &val, 4);
+  val = m_cost; Blake2bUpdate(&b_ctx, &val, 4);
+  val = t_cost; Blake2bUpdate(&b_ctx, &val, 4);
+  val = 0x13; Blake2bUpdate(&b_ctx, &val, 4);
+  val = (uint32_t)type_id; Blake2bUpdate(&b_ctx, &val, 4);
+  val = (uint32_t)pwd_len; Blake2bUpdate(&b_ctx, &val, 4);
+  if (pwd_len > 0 && pwd) Blake2bUpdate(&b_ctx, pwd, pwd_len);
+  val = (uint32_t)salt_len; Blake2bUpdate(&b_ctx, &val, 4);
+  if (salt_len > 0 && salt) Blake2bUpdate(&b_ctx, salt, salt_len);
+  val = 0;
+  Blake2bUpdate(&b_ctx, &val, 4); /* secret length */
+  Blake2bUpdate(&b_ctx, &val, 4); /* associated data length */
   Blake2bFinal(&b_ctx, h0, 64);
 
-  // Initial blocks generation
+  /* Initial blocks B[l][0], B[l][1] via H'(h0 || 0/1 || l) */
   for (uint32_t l = 0; l < parallelism; l++) {
     uint8_t block_in[72];
     memcpy(block_in, h0, 64);
-    memset(block_in + 64, 0, 8);
-
-    block_in[64] = 0;
-    block_in[68] = (uint8_t)l;
-    uint8_t out[1024];
-    for (int b = 0; b < 16; b++) {
-      uint32_t hash_out_len = 64;
-      blake2b_ctx expand_ctx;
-      Blake2bInit(&expand_ctx, 64, NULL, 0);
-      Blake2bUpdate(&expand_ctx, &hash_out_len, 4);
-      if (b == 0) {
-        Blake2bUpdate(&expand_ctx, block_in, 72);
-      } else {
-        Blake2bUpdate(&expand_ctx, out + (b - 1) * 64, 64);
-      }
-      Blake2bFinal(&expand_ctx, out + b * 64, 64);
-    }
-    memcpy(blocks + l * lane_blocks * 128, out, 1024);
-
-    block_in[64] = 1;
-    block_in[68] = (uint8_t)l;
-    for (int b = 0; b < 16; b++) {
-      uint32_t hash_out_len = 64;
-      blake2b_ctx expand_ctx;
-      Blake2bInit(&expand_ctx, 64, NULL, 0);
-      Blake2bUpdate(&expand_ctx, &hash_out_len, 4);
-      if (b == 0) {
-        Blake2bUpdate(&expand_ctx, block_in, 72);
-      } else {
-        Blake2bUpdate(&expand_ctx, out + (b - 1) * 64, 64);
-      }
-      Blake2bFinal(&expand_ctx, out + b * 64, 64);
-    }
-    memcpy(blocks + (l * lane_blocks + 1) * 128, out, 1024);
+    uint32_t z = 0;
+    memcpy(block_in + 64, &z, 4);
+    memcpy(block_in + 68, &l, 4);
+    Argon2HPrime((uint8_t *)(blocks + l * lane_blocks * 128), 1024, block_in, 72);
+    z = 1;
+    memcpy(block_in + 64, &z, 4);
+    Argon2HPrime((uint8_t *)(blocks + (l * lane_blocks + 1) * 128), 1024, block_in, 72);
   }
 
-  // Core loop
-  int type_id =
-      strcmp(type, "argon2d") == 0 ? 0 : (strcmp(type, "argon2i") == 0 ? 1 : 2);
+  /* Core pass/slice/lane loop compliant with RFC 9106 Section 3.3-3.5 */
   for (uint32_t pass = 0; pass < t_cost; pass++) {
     for (uint32_t slice = 0; slice < 4; slice++) {
-      uint32_t slice_start = slice * (lane_blocks / 4);
-      uint32_t slice_end = (slice + 1) * (lane_blocks / 4);
+      uint32_t slice_start = slice * segment_length;
+      uint32_t slice_end = slice_start + segment_length;
 
       for (uint32_t l = 0; l < parallelism; l++) {
+        int data_indep = (type_id == 1) || (type_id == 2 && pass == 0 && slice < 2);
+        uint64_t addr_block[128] = {0};
+        uint32_t addr_cnt = 0;
         uint32_t start_col = (pass == 0 && slice == 0) ? 2 : slice_start;
+        if (data_indep) {
+          addr_cnt = 1;
+          Argon2GenAddresses(addr_block, pass, l, slice, lane_blocks, t_cost,
+                             (uint32_t)type_id, addr_cnt);
+        }
 
         for (uint32_t col = start_col; col < slice_end; col++) {
           uint32_t prev_col = (col == 0) ? (lane_blocks - 1) : (col - 1);
@@ -1206,31 +1238,57 @@ int CryptoArgon2(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
           uint64_t *curr_block = blocks + (l * lane_blocks + col) * 128;
 
           uint64_t rand_val = 0;
-          if (type_id == 0 || (type_id == 2 && pass == 0 && slice < 2)) {
-            rand_val = prev_block[0];
+          if (data_indep) {
+            uint32_t idx_in_seg = col - slice_start;
+            if ((idx_in_seg % 128) == 0 && idx_in_seg > 0) {
+              addr_cnt++;
+              Argon2GenAddresses(addr_block, pass, l, slice, lane_blocks, t_cost,
+                                 (uint32_t)type_id, addr_cnt);
+            }
+            rand_val = addr_block[idx_in_seg % 128];
           } else {
-            uint8_t gen_in[16];
-            memcpy(gen_in, &pass, 4);
-            memcpy(gen_in + 4, &l, 4);
-            memcpy(gen_in + 8, &slice, 4);
-            memcpy(gen_in + 12, &col, 4);
-            uint8_t hash_res[64];
-            Blake2b(gen_in, 16, hash_res, 64);
-            rand_val = ((uint64_t *)hash_res)[0];
+            rand_val = prev_block[0];
           }
 
-          uint32_t ref_lane = (uint32_t)((rand_val >> 32) % parallelism);
-          uint32_t same_lane = (ref_lane == l);
-          uint32_t ref_pool = (slice_end > 1) ? (slice_end - 1) : 1;
-          uint32_t ref_index = (uint32_t)(rand_val % ref_pool);
-          if (ref_index >= col && same_lane && col > 0)
-            ref_index = (ref_index + 1) % col;
-          if (ref_index >= lane_blocks)
-            ref_index = ref_index % lane_blocks;
+          uint32_t j1 = (uint32_t)(rand_val & 0xFFFFFFFFULL);
+          uint32_t j2 = (uint32_t)(rand_val >> 32);
+          uint32_t ref_lane = (pass == 0 && slice == 0) ? l : (j2 % parallelism);
+          int same_lane = (ref_lane == l);
+          uint32_t col_in_seg = col - slice_start;
+          uint32_t ref_area_size = 0;
+          if (pass == 0) {
+            if (slice == 0) {
+              ref_area_size = col - 1;
+            } else if (same_lane) {
+              ref_area_size = slice * segment_length + col_in_seg - 1;
+            } else {
+              ref_area_size = slice * segment_length - (col_in_seg == 0 ? 1 : 0);
+            }
+          } else {
+            if (same_lane) {
+              ref_area_size = lane_blocks - segment_length + col_in_seg - 1;
+            } else {
+              ref_area_size = lane_blocks - segment_length - (col_in_seg == 0 ? 1 : 0);
+            }
+          }
+          if (ref_area_size == 0) ref_area_size = 1;
+
+          uint64_t x = ((uint64_t)j1 * (uint64_t)j1) >> 32;
+          uint64_t y = ((uint64_t)ref_area_size * x) >> 32;
+          uint32_t rel_pos = ref_area_size - 1u - (uint32_t)y;
+          uint32_t start_pos =
+              (pass == 0 || slice == 3) ? 0 : (slice + 1) * segment_length;
+          uint32_t ref_index = (start_pos + rel_pos) % lane_blocks;
 
           uint64_t *ref_block =
               blocks + (ref_lane * lane_blocks + ref_index) * 128;
-          Argon2MixBlocks(prev_block, ref_block, curr_block);
+          uint64_t next_blk[128];
+          Argon2MixBlocks(prev_block, ref_block, next_blk);
+          if (pass == 0) {
+            memcpy(curr_block, next_blk, 1024);
+          } else {
+            for (int k = 0; k < 128; k++) curr_block[k] ^= next_blk[k];
+          }
         }
       }
     }
@@ -1244,7 +1302,9 @@ int CryptoArgon2(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
       final_block[i] ^= lane_end[i];
   }
 
-  Blake2b(final_block, 1024, dk, dk_len);
+  Argon2HPrime(dk, (uint32_t)dk_len, (const uint8_t *)final_block, 1024);
+  AksCryptoSecureZero(final_block, sizeof(final_block));
+  AksCryptoSecureZero(blocks, (size_t)block_count * 1024);
   free(blocks);
   return 1;
 }
@@ -1252,28 +1312,42 @@ int CryptoArgon2(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
 // Secure Random
 
 int CryptoSecureRandom(uint8_t *buf, size_t len) {
+  if (!buf || len == 0)
+    return buf != NULL;
 #ifdef _WIN32
   BCRYPT_ALG_HANDLE hAlg = NULL;
   NTSTATUS status =
       BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_RNG_ALGORITHM, NULL, 0);
-  if (status != 0)
+  if (status != 0) {
+    memset(buf, 0, len);
     return 0;
+  }
   status = BCryptGenRandom(hAlg, buf, (ULONG)len, 0);
   BCryptCloseAlgorithmProvider(hAlg, 0);
-  return (status == 0);
+  if (status != 0) {
+    memset(buf, 0, len);
+    return 0;
+  }
+  return 1;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+  arc4random_buf(buf, len);
+  return 1;
 #else
-  if (!buf || len == 0)
-    return buf != NULL;
   FILE *f = fopen("/dev/urandom", "rb");
   if (f) {
-    size_t n = fread(buf, 1, len, f);
+    size_t got = 0;
+    while (got < len) {
+      size_t n = fread(buf + got, 1, len - got, f);
+      if (n == 0) break;
+      got += n;
+    }
     fclose(f);
-    if (n == len)
+    if (got == len)
       return 1;
   }
-  for (size_t i = 0; i < len; i++)
-    buf[i] = (uint8_t)(rand() & 0xFF);
-  return 1;
+  memset(buf, 0, len);
+  fprintf(stderr, "Fatal security error: OS CSPRNG /dev/urandom unavailable\n");
+  return 0;
 #endif
 }
 
@@ -1472,9 +1546,9 @@ static void Chacha20Xor(const uint8_t key[32], uint32_t counter,
   }
 }
 
-/* Poly1305 MAC over arbitrary data; key32 = 32-byte one-time key */
-static void Poly1305Mac(const uint8_t key32[32], const uint8_t *msg,
-                        size_t msg_len, uint8_t tag_out[16]) {
+/* RFC 8439 limb-26 Poly1305 MAC over arbitrary data; key32 = 32-byte one-time key */
+void AksPoly1305Mac(const uint8_t key32[32], const uint8_t *msg,
+                    size_t msg_len, uint8_t tag_out[16]) {
   uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
   for (int i = 0; i < 4; i++)
     t0 |= ((uint64_t)key32[i]) << (i * 8);
@@ -1667,7 +1741,7 @@ int Chacha20Poly1305EncryptC(const uint8_t *key, size_t key_len,
   uint8_t *pmsg = BuildPolyMsg(aad, aad_len, ct, pt_len, &pmsg_len);
   if (!pmsg)
     return 0;
-  Poly1305Mac(poly_key, pmsg, pmsg_len, tag);
+  AksPoly1305Mac(poly_key, pmsg, pmsg_len, tag);
   free(pmsg);
   return 1;
 }
@@ -1689,7 +1763,7 @@ int Chacha20Poly1305DecryptC(const uint8_t *key, size_t key_len,
   if (!pmsg)
     return 0;
   uint8_t computed_tag[16];
-  Poly1305Mac(poly_key, pmsg, pmsg_len, computed_tag);
+  AksPoly1305Mac(poly_key, pmsg, pmsg_len, computed_tag);
   free(pmsg);
   /* Constant-time comparison */
   uint8_t diff = 0;
@@ -2367,20 +2441,11 @@ int CryptoTimingSafeEqual(const uint8_t *a, const uint8_t *b, size_t len) {
 }
 
 void AksCryptoRandomBytes(uint8_t *x, uint64_t len) {
-#ifdef _WIN32
-  BCryptGenRandom(NULL, x, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-#else
-  FILE *f = fopen("/dev/urandom", "rb");
-  if (f) {
-    size_t n = fread(x, 1, len, f);
-    fclose(f);
-    if (n == len)
-      return;
+  if (!x || len == 0) return;
+  if (!CryptoSecureRandom(x, (size_t)len)) {
+    fprintf(stderr, "Fatal security error: CSPRNG entropy generation failed\n");
+    abort();
   }
-  for (uint64_t i = 0; i < len; i++) {
-    x[i] = (uint8_t)(rand() & 0xFF);
-  }
-#endif
 }
 
 static const gf gf0;
@@ -2889,8 +2954,7 @@ int AksCryptoSignOpen(uint8_t *m, uint64_t *mlen, const uint8_t *sm, uint64_t n,
 #undef FOR
 #undef sv
 
-#ifndef _WIN32
-void AksPosixX25519(uint8_t *q, const uint8_t *n, const uint8_t *p) {
+void AksX25519(uint8_t *q, const uint8_t *n, const uint8_t *p) {
   u8 z[32];
   i64 x[80], r, i;
   gf a, b, c, d, e, f;
@@ -2939,4 +3003,3 @@ void AksPosixX25519(uint8_t *q, const uint8_t *n, const uint8_t *p) {
   M(x + 16, x + 16, x + 32);
   Pack25519(q, x + 16);
 }
-#endif

@@ -123,7 +123,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
         }
         case NBOOL:
             ChunkWrite(ch,OPPUSHBOOL,n->line);
-            ChunkWrite(ch,strcmp(n->sval,"true")==0?1:0,n->line);
+            ChunkWrite(ch,n->ival?1:0,n->line);
             break;
         case NNULL:
             ChunkWrite(ch,OPPUSHNULL,n->line);

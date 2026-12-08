@@ -238,6 +238,8 @@ void  VMFormatUnhandledBuiltin(AKSValue **stacktopptr, int argc, FnProto *callee
                                char *msg, size_t msgcap);
 int   VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr,
                      CallFrame **frameptr, AKSValue **frameslotsptr);
+int   VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr, AKSValue **stacktopptr,
+                     CallFrame **frameptr, AKSValue **frameslotsptr, char *err_out, size_t err_cap);
 
 /* Cross-module VM JIT subsystem (src/vm_jit.c) */
 void  VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset);
@@ -259,6 +261,7 @@ static inline void VMRestoreEffectContOnFramePop(VMTask *task) {
     for (int s = 0; s < cf->saved_stack_len; s++) {
       ValFree(&cf->saved_stack[s]);
     }
+    ValFree(&cf->resume_val);
     free(cf->saved_stack);
     free(cf->saved_frames);
     cf->saved_stack = NULL;
@@ -273,6 +276,38 @@ static inline void VMRestoreEffectContOnFramePop(VMTask *task) {
     if (idx < 32) task->effect_handler_mask &= ~(1u << idx);
     ValFree(&task->effect_handlers[idx]);
   }
+}
+
+void VMPrintReplValue(AKSValue val);
+int VMExecRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
+                      AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
+                      RegInst **regipptr);
+int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
+                     AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
+                     RegInst **regipptr, int *io_instructionsrun,
+                     int instructionsrun);
+void VMRegBlockOnStdlib(VMTask *task, int was_blocked, const char *callee_name,
+                        int argc, RegInst **regip_ptr, AKSValue *stacktop,
+                        int *io_instructionsrun, int instructionsrun);
+int VMRegAwaitTask(VM *vm, VMTask *task, AKSValue *dstslot,
+                   AKSValue *taskval_ptr, const char **err_out);
+AKSValue VMRegSpawnTask(VM *vm, VMTask *parent, FnProto *callee,
+                        const AKSValue *args, int argc);
+
+static inline void VMSetBlockedStdlib(VMTask *task, const char *callee_name,
+                                      int argc) {
+  task->blockedonstdlib = 1;
+  int resumeargc = argc;
+  if (callee_name) {
+    snprintf(task->stdlibname, sizeof(task->stdlibname), "%s", callee_name);
+    if (strcmp(callee_name, "ParallelMapRaw") == 0)
+      resumeargc = 4;
+    else if (strcmp(callee_name, "ParallelReduceRaw") == 0)
+      resumeargc = 6;
+  } else {
+    task->stdlibname[0] = '\0';
+  }
+  task->stdlibargc = resumeargc;
 }
 
 #endif

@@ -158,7 +158,12 @@ LIBDIR = $(PREFIX)/lib
 
 .PHONY: all clean test install
 
-all: $(BUILD_DIR)/aks $(BUILD_DIR)/aksls $(BUILD_DIR)/aksfmt $(BUILD_DIR)/akslint $(BUILD_DIR)/libaks.$(SHLIB_EXT) $(TEST_BIN_DIR)/TestProtocols
+TEST_BINS := $(TEST_BIN_DIR)/TestProtocols $(TEST_BIN_DIR)/BorrowCheckerTests $(TEST_BIN_DIR)/TypeSystemTests $(TEST_BIN_DIR)/StdlibTests $(TEST_BIN_DIR)/EcosystemTests $(TEST_BIN_DIR)/UniqueFeaturesTests $(TEST_BIN_DIR)/StaticModeTests $(TEST_BIN_DIR)/PerformanceTests
+ifneq ($(strip $(SIMD_AVX2_FLAGS)),)
+TEST_BINS += $(TEST_BIN_DIR)/NativeBenchmarkProof $(TEST_BIN_DIR)/NativePiProof $(TEST_BIN_DIR)/IndustryBenchmarksNative
+endif
+
+all: $(BUILD_DIR)/aks $(BUILD_DIR)/aksls $(BUILD_DIR)/aksfmt $(BUILD_DIR)/akslint $(BUILD_DIR)/libaks.$(SHLIB_EXT) $(TEST_BINS)
 
 $(OBJ_DIR)/simd_avx2.o: src/simd_avx2.c
 	@mkdir -p $(OBJ_DIR) $(TEST_BIN_DIR)
@@ -191,6 +196,22 @@ $(BUILD_DIR)/libaks.$(SHLIB_EXT): src/aks.c $(COMMON_OBJS)
 $(TEST_BIN_DIR)/TestProtocols: tests/TestProtocols.c
 	@mkdir -p $(TEST_BIN_DIR)
 	$(CC) $(CFLAGS) $< $(LIBS) -o $@
+
+$(TEST_BIN_DIR)/NativeBenchmarkProof: tests/NativeBenchmarkProof.c
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) $(CFLAGS) $(SIMD_AVX2_FLAGS) $< $(LIBS) -o $@
+
+$(TEST_BIN_DIR)/NativePiProof: tests/NativePiProof.c
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) $(CFLAGS) $(SIMD_AVX2_FLAGS) $< $(LIBS) -o $@
+
+$(TEST_BIN_DIR)/IndustryBenchmarksNative: tests/IndustryBenchmarksNative.c
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) $(CFLAGS) $(SIMD_AVX2_FLAGS) $< $(LIBS) -o $@
+
+$(TEST_BIN_DIR)/%: tests/%.c $(COMMON_OBJS)
+	@mkdir -p $(TEST_BIN_DIR)
+	$(CC) $(CFLAGS) $< $(COMMON_OBJS) $(LIBS) -o $@
 
 test: all
 	bash test.sh

@@ -13,16 +13,12 @@ build\aks.exe run tests\TestNullPtr.aks || exit /b 1
 build\aks.exe run tests\TestBounds.aks || exit /b 1
 build\aks.exe run --no-bounds-check tests\TestBounds.aks || exit /b 1
 build\aks.exe run tests\TestOverflow.aks || exit /b 1
-build\aks.exe run --strict-overflow tests\TestOverflow.aks 2>nul
-ver > nul
+build\aks.exe run --strict-overflow tests\TestOverflow.aks 2>nul && (echo FAIL: expected overflow error & exit /b 1)
 build\aks.exe run tests\TestUaf.aks || exit /b 1
-build\aks.exe run tests\TestTypeError.aks 2>nul
-ver > nul
-build\aks.exe run --immutable-by-default tests\TestConstError.aks 2>nul
-ver > nul
-build\aks.exe run tests\TestBorrowError.aks 2>nul
-ver > nul
-build\aks.exe run tests\TestStaticRecursion.aks 2>nul
+build\aks.exe run tests\TestTypeError.aks 2>nul && (echo FAIL: expected type error & exit /b 1)
+build\aks.exe run --immutable-by-default tests\TestConstError.aks 2>nul && (echo FAIL: expected const error & exit /b 1)
+build\aks.exe run tests\TestBorrowError.aks 2>nul && (echo FAIL: expected borrow error & exit /b 1)
+build\aks.exe run tests\TestStaticRecursion.aks 2>nul && (echo FAIL: expected recursion error & exit /b 1)
 ver > nul
 build\aks.exe run tests\TestOpts.aks || exit /b 1
 build\aks.exe run tests\TestRaii.aks || exit /b 1
@@ -104,16 +100,16 @@ call tests\TestDifferential.bat || exit /b 1
 
 echo Running strict type tests
 build\aks.exe run --strict-types tests\TestStrict.aks || exit /b 1
-build\aks.exe run --strict-types tests\TestStrictFail.aks 2>nul
+build\aks.exe run --strict-types tests\TestStrictFail.aks 2>nul && (echo FAIL: expected strict failure & exit /b 1)
 build\aks.exe run --strict-types tests\TestAdvancedTypes.aks || exit /b 1
 build\aks.exe run --incremental tests\TestIncrementalTyping.aks || exit /b 1
-build\aks.exe run --strict-types tests\TestFailOpaque.aks && exit /b 1
-build\aks.exe run --strict-types tests\TestFailRefine.aks && exit /b 1
-build\aks.exe run --strict-types tests\TestFailArray.aks && exit /b 1
-build\aks.exe run --strict-types tests\TestFailEffect.aks && exit /b 1
+build\aks.exe run --strict-types tests\TestFailOpaque.aks 2>nul && exit /b 1
+build\aks.exe run --strict-types tests\TestFailRefine.aks 2>nul && exit /b 1
+build\aks.exe run --strict-types tests\TestFailArray.aks 2>nul && exit /b 1
+build\aks.exe run --strict-types tests\TestFailEffect.aks 2>nul && exit /b 1
 build\aks.exe run --strict-types tests\TestDynTraits.aks || exit /b 1
 build\aks.exe run --strict-types tests\TestFailDynTrait.aks 2>nul && exit /b 1
-build\aks.exe run --strict-types tests\TestErrorRecovery.aks 2>nul
+build\aks.exe run --strict-types tests\TestErrorRecovery.aks 2>nul && (echo FAIL: expected recovery errors & exit /b 1)
 ver > nul
 
 echo Running package tests
@@ -124,6 +120,10 @@ call tests\TestTools.bat || exit /b 1
 
 echo Running MIR Optimization and Runtime Verification Tests
 build\tests\BorrowCheckerTests.exe || exit /b 1
+build\tests\TypeSystemTests.exe || exit /b 1
+build\tests\StdlibTests.exe || exit /b 1
+build\tests\EcosystemTests.exe || exit /b 1
+build\tests\UniqueFeaturesTests.exe || exit /b 1
 build\tests\StaticModeTests.exe || exit /b 1
 build\aks.exe run tests\TestMirPasses.aks || exit /b 1
 build\aks.exe egraph tests\TestMirPasses.aks || exit /b 1

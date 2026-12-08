@@ -27,11 +27,12 @@ curl http://localhost:8000/health
 # {"status":"ok","service":"aks-playground","version":"1.2.6"}
 ```
 
-Execute code via curl:
+Execute code via curl using the session CSRF token logged by `aks playground`:
 
 ```bash
 curl -X POST http://localhost:8000/run \
   -H "Content-Type: text/plain" \
+  -H "X-AKS-Token: <session-token>" \
   -d 'print("Hello from play.aks-lang.org!");'
 ```
 

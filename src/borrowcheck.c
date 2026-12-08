@@ -11,7 +11,7 @@ static int FindLastUse(Node *n, const char *varname) {
     }
     switch (n->type) {
         case NBINOP: {
-            int l = FindLastUse(n->unop.operand, varname);
+            int l = FindLastUse(n->binop.left, varname);
             int r = FindLastUse(n->binop.right, varname);
             if (l > maxline) maxline = l;
             if (r > maxline) maxline = r;
@@ -353,7 +353,7 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar, int st
 
                         char buf[1024];
                         snprintf(buf, sizeof(buf),
-                            "error[%s]: Cannot borrow `%s` mutably while it's immutably borrowed\n"
+                            "error[%s]: %s\n"
                             "  --> line %d\n"
                             "   |\n"
                             " %d | let %s = %s%s;\n"
@@ -366,7 +366,7 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar, int st
                             " 2. Change to immutable borrow: &%s instead of &mut %s\n"
                             " 3. Restructure code to use borrows in separate scopes\n"
                             "suggestion: Move the print statement inside a scope block",
-                            code_code, borrowedvar, n->line,
+                            code_code, dmsg, n->line,
                             startline, borrowvar, ismutborrow ? "&mut " : "&", borrowedvar,
                             ismutborrow ? "mutable" : "immutable",
                             n->line, n->decl.name, otherismut ? "&mut " : "&", borrowedvar,
@@ -381,7 +381,7 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar, int st
     }
     switch (n->type) {
         case NBINOP:
-            CheckConflicts(c, n->unop.operand, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->binop.left, borrowedvar, startline, endline, ismutborrow, borrowvar);
             CheckConflicts(c, n->binop.right, borrowedvar, startline, endline, ismutborrow, borrowvar);
             break;
         case NUNOP:
@@ -477,6 +477,8 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar, int st
             for (int i = 0; i < n->tuple.count; i++) {
                 CheckConflicts(c, n->tuple.elems[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
             }
+            break;
+        case NUNSAFE:
             break;
         default: break;
     }
@@ -848,9 +850,16 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
     }
     switch (n->type) {
         case NBINOP:
-            CompCheckBorrows(c, n->unop.operand, root);
+            CompCheckBorrows(c, n->binop.left, root);
             CompCheckBorrows(c, n->binop.right, root);
             break;
+        case NUNSAFE: {
+            int saved_sup = c->ownership.suppress_diagnostics;
+            c->ownership.suppress_diagnostics = 1;
+            if (n->single.expr) CompCheckBorrows(c, n->single.expr, root);
+            c->ownership.suppress_diagnostics = saved_sup;
+            break;
+        }
         case NUNOP:
             CompCheckBorrows(c, n->unop.operand, root);
             break;
@@ -956,13 +965,54 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             } else {
                 CompCheckBorrows(c, n->assign.target, root);
             }
-            break;
-        case NCALL:
-            CompCheckBorrows(c, n->call.callee, root);
-            for (int i = 0; i < n->call.argc; i++) {
-                CompCheckBorrows(c, n->call.args[i], root);
+            if (n->assign.value && n->assign.value->type == NIDENT &&
+                !(n->assign.target && n->assign.target->type == NIDENT &&
+                  strcmp(n->assign.target->sval, n->assign.value->sval) == 0)) {
+                const char *srctype = GetDeclaredType(root, n->assign.value->sval);
+                int is_fn = CompResolveGlobal(c, n->assign.value->sval, 0) >= 0;
+                int is_movable = !is_fn && srctype && (
+                    IsStructType(c, srctype) ||
+                    IsPinNedType(c, srctype) ||
+                    !strcmp(srctype, "string")
+                );
+                if (is_movable) {
+                    const char *tname = (n->assign.target && n->assign.target->type == NIDENT)
+                                        ? n->assign.target->sval : "target";
+                    RecordMove(c, n->assign.value->sval, n->line, tname);
+                }
             }
             break;
+        case NCALL: {
+            CompCheckBorrows(c, n->call.callee, root);
+            FnProto *callee_fp = NULL;
+            if (c->is_static_mode && n->call.callee && n->call.callee->type == NIDENT && n->call.callee->sval) {
+                int fid = CompResolveGlobal(c, n->call.callee->sval, 0);
+                if (fid >= 0 && fid < c->fncount) callee_fp = c->fns[fid];
+            }
+            for (int i = 0; i < n->call.argc; i++) {
+                Node *arg = n->call.args[i];
+                CompCheckBorrows(c, arg, root);
+                if (c->is_static_mode && callee_fp && arg && arg->type == NIDENT) {
+                    int is_ref_param = (callee_fp->ast && callee_fp->ast->type == NFNDECL &&
+                                        i < callee_fp->ast->fn.pc && callee_fp->ast->fn.ptypes &&
+                                        callee_fp->ast->fn.ptypes[i] &&
+                                        callee_fp->ast->fn.ptypes[i][0] == '&');
+                    if (!is_ref_param) {
+                        const char *srctype = GetDeclaredType(root, arg->sval);
+                        int is_fn = CompResolveGlobal(c, arg->sval, 0) >= 0;
+                        int is_movable = !is_fn && srctype && (
+                            IsStructType(c, srctype) ||
+                            IsPinNedType(c, srctype) ||
+                            !strcmp(srctype, "string")
+                        );
+                        if (is_movable) {
+                            RecordMove(c, arg->sval, n->line, callee_fp->name);
+                        }
+                    }
+                }
+            }
+            break;
+        }
         case NINDEX:
             CompCheckBorrows(c, n->index.arr, root);
             CompCheckBorrows(c, n->index.idx, root);

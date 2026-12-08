@@ -7,7 +7,8 @@ Node *ParseStmt(Parser *p) {
   if (++p->recursion_depth > PARSER_MAX_RECURSION_DEPTH) {
     if (!p->suppresserrors) {
       fprintf(stderr,
-              "Syntax error on line %d: maximum parser recursion depth exceeded (%d)\n",
+              "Syntax error on line %d: maximum parser recursion depth "
+              "exceeded (%d)\n",
               p->cur.line, PARSER_MAX_RECURSION_DEPTH);
     }
     p->err = 1;
@@ -20,22 +21,25 @@ Node *ParseStmt(Parser *p) {
 }
 
 static Node *ParseStmtInternal(Parser *p) {
-  if (Check(p, TIDENT) && strcmp(p->cur.val, "opaque") == 0 && Check2(p, TTYPE)) {
+  if (Check(p, TIDENT) && strcmp(p->cur.val, "opaque") == 0 &&
+      Check2(p, TTYPE)) {
     Token opq = Consume(p);
     TokFree(&opq);
     return ParseTypeAlias(p, 1);
   }
 
-  if (Check(p, TIDENT) && strcmp(p->cur.val, "choreo") == 0 && Check2(p, TIDENT)) {
+  if (Check(p, TIDENT) && strcmp(p->cur.val, "choreo") == 0 &&
+      Check2(p, TIDENT)) {
     return ParseChoreo(p);
   }
 
   /* lazy import "file.aks"   -  deferred module loading */
-  if (Check(p, TIDENT) && strcmp(p->cur.val, "lazy") == 0 && Check2(p, TIMPORT)) {
-    Token lk = Consume(p);  /* consume 'lazy' */
+  if (Check(p, TIDENT) && strcmp(p->cur.val, "lazy") == 0 &&
+      Check2(p, TIMPORT)) {
+    Token lk = Consume(p); /* consume 'lazy' */
     TokFree(&lk);
     int line = p->cur.line;
-    Token kw = Consume(p);  /* consume 'import' */
+    Token kw = Consume(p); /* consume 'import' */
     TokFree(&kw);
     Token pathtok = (Check(p, TRAWSTRLIT) ? Consume(p) : Expect(p, TSTRLIT));
     char *path = strdup(pathtok.val);
@@ -44,7 +48,7 @@ static Node *ParseStmtInternal(Parser *p) {
     TokFree(&sc);
     Node *n = NodeNew(NIMPORT, line);
     n->single.var = path;
-    n->decl.isconstflag = 1;  /* islazy flag */
+    n->decl.isconstflag = 1; /* islazy flag */
     return n;
   }
 
@@ -52,20 +56,27 @@ static Node *ParseStmtInternal(Parser *p) {
   int visibility = VIS_DEFAULT;
   if (Check(p, TPUB) || Check(p, TPRIVATE) || Check(p, TINTERNAL)) {
     Token vt = Consume(p);
-    if (vt.type == TPUB)      visibility = VIS_PUB;
-    else if (vt.type == TPRIVATE)  visibility = VIS_PRIVATE;
-    else if (vt.type == TINTERNAL) visibility = VIS_INTERNAL;
+    if (vt.type == TPUB)
+      visibility = VIS_PUB;
+    else if (vt.type == TPRIVATE)
+      visibility = VIS_PRIVATE;
+    else if (vt.type == TINTERNAL)
+      visibility = VIS_INTERNAL;
     TokFree(&vt);
 
     /* module keyword after visibility  -  handled below */
-    if (Check(p, TMODULE)) { goto parse_module; }
+    if (Check(p, TMODULE)) {
+      goto parse_module;
+    }
     /* use keyword after visibility */
-    if (Check(p, TUSE))    { goto parse_use; }
+    if (Check(p, TUSE)) {
+      goto parse_use;
+    }
   }
 
   /* module / use without visibility prefix */
   if (Check(p, TMODULE)) {
-parse_module:;
+  parse_module:;
     int mline = p->cur.line;
     Token mk = Consume(p);
     TokFree(&mk);
@@ -80,7 +91,7 @@ parse_module:;
     return mod;
   }
   if (Check(p, TUSE)) {
-parse_use:;
+  parse_use:;
     int uline = p->cur.line;
     Token uk = Consume(p);
     TokFree(&uk);
@@ -108,13 +119,15 @@ parse_use:;
         free(path);
         path = newpath;
         break;
-      } else { break; }
+      } else {
+        break;
+      }
     }
     Token sc = Expect(p, TSEMI);
     TokFree(&sc);
     Node *un = NodeNew(NUSE, uline);
-    un->decl.tname = path;   /* target path */
-    un->decl.name = NULL;    /* alias extracted at compile time */
+    un->decl.tname = path;             /* target path */
+    un->decl.name = NULL;              /* alias extracted at compile time */
     un->decl.isconstflag = visibility; /* reuse as visibility store */
     un->decl.visibility = visibility;
     return un;
@@ -129,12 +142,14 @@ parse_use:;
     return ParseInterface(p);
   case TLET: {
     Node *Vn = ParseVar(p, 0);
-    if (Vn) Vn->decl.visibility = visibility;
+    if (Vn)
+      Vn->decl.visibility = visibility;
     return Vn;
   }
   case TCONST: {
     Node *Vn = ParseVar(p, 1);
-    if (Vn) Vn->decl.visibility = visibility;
+    if (Vn)
+      Vn->decl.visibility = visibility;
     return Vn;
   }
   case TASYNC: {
@@ -150,7 +165,8 @@ parse_use:;
     }
     Token asynctok = Consume(p);
     TokFree(&asynctok);
-    Expect(p, TFN);
+    Token fnkw = Expect(p, TFN);
+    TokFree(&fnkw);
     Token nm = Expect(p, TIDENT);
     char *fname;
     if (Check(p, TDOT)) {
@@ -171,7 +187,8 @@ parse_use:;
   }
   case TFN: {
     Node *fn = ParseFn(p);
-    if (fn) fn->fn.visibility = visibility;
+    if (fn)
+      fn->fn.visibility = visibility;
     return fn;
   }
   case TIF:
@@ -186,12 +203,14 @@ parse_use:;
     return ParseImpl(p);
   case TSTRUCT: {
     Node *sn = ParseStruct(p);
-    if (sn) sn->strct.visibility = visibility;
+    if (sn)
+      sn->strct.visibility = visibility;
     return sn;
   }
   case TACTOR: {
     Node *an = ParseActor(p);
-    if (an) an->actordecl.visibility = visibility;
+    if (an)
+      an->actordecl.visibility = visibility;
     return an;
   }
   case TEFFECT: {
@@ -202,16 +221,23 @@ parse_use:;
   }
   case TPERFORM: {
     Node *n = ParsePerform(p);
-    if (Check(p, TSEMI)) { Token sc = Consume(p); TokFree(&sc); }
+    if (Check(p, TSEMI)) {
+      Token sc = Consume(p);
+      TokFree(&sc);
+    }
     return n;
   }
   case TRESUME: {
     Node *n = ParseResume(p);
-    if (Check(p, TSEMI)) { Token sc = Consume(p); TokFree(&sc); }
+    if (Check(p, TSEMI)) {
+      Token sc = Consume(p);
+      TokFree(&sc);
+    }
     return n;
   }
   case TGPU: {
-    Token g = Consume(p); TokFree(&g);
+    Token g = Consume(p);
+    TokFree(&g);
     if (Check(p, TFN)) {
       return ParseFn(p);
     }
@@ -229,7 +255,8 @@ parse_use:;
     return ParseSwitch(p);
   case TENUM: {
     Node *en = ParseEnum(p);
-    if (en) en->enumdecl.visibility = visibility;
+    if (en)
+      en->enumdecl.visibility = visibility;
     return en;
   }
   case TDEFER: {
@@ -407,7 +434,7 @@ parse_use:;
     n->single.var = path;
     n->single.as_alias = alias;
     n->single.is_c = is_c_import;
-    n->single.expr = alias ? (Node *)(void *)alias : NULL;
+    n->single.expr = NULL;
     return n;
   }
   case TTRY: {
@@ -555,10 +582,10 @@ parse_use:;
       TokFree(&nm);
       Token lb = Expect(p, TLBRACE);
       TokFree(&lb);
-      
+
       int cap = 4, count = 0;
       Node **decls = malloc(cap * sizeof(Node *));
-      
+
       while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
         Token lp = Expect(p, TLPAREN);
         TokFree(&lp);
@@ -572,14 +599,14 @@ parse_use:;
           Token pn = Expect(p, TIDENT);
           pnames[pc++] = strdup(pn.val);
           TokFree(&pn);
-          
+
           if (Check(p, TCOLON)) {
             Token col = Consume(p);
             TokFree(&col);
             Token ptype = Expect(p, TIDENT);
             TokFree(&ptype);
           }
-          
+
           if (!Check(p, TRPAREN)) {
             Token cm = Expect(p, TCOMMA);
             TokFree(&cm);
@@ -587,17 +614,17 @@ parse_use:;
         }
         Token rp = Expect(p, TRPAREN);
         TokFree(&rp);
-        
+
         Token arrow = Expect(p, TFATARROW);
         TokFree(&arrow);
-        
+
         Node *body = ParseBlock(p);
-        
+
         if (Check(p, TSEMI)) {
           Token semi = Consume(p);
           TokFree(&semi);
         }
-        
+
         Node *rule = NodeNew(NMACRODECL, line);
         rule->fn.name = strdup(mname);
         rule->fn.pnames = pnames;
@@ -607,7 +634,7 @@ parse_use:;
         rule->fn.pdefaults = NULL;
         rule->fn.tparams = NULL;
         rule->fn.tpc = 0;
-        
+
         if (count == cap) {
           cap *= 2;
           decls = realloc(decls, cap * sizeof(Node *));
@@ -617,7 +644,7 @@ parse_use:;
       Token rb = Expect(p, TRBRACE);
       TokFree(&rb);
       free(mname);
-      
+
       Node *n = NodeNew(NPROGRAM, line);
       n->block.stmts = decls;
       n->block.count = count;
@@ -696,7 +723,8 @@ Node *ParserExpr(Parser *p) {
   if (++p->recursion_depth > PARSER_MAX_RECURSION_DEPTH) {
     if (!p->suppresserrors) {
       fprintf(stderr,
-              "Syntax error on line %d: maximum parser recursion depth exceeded (%d)\n",
+              "Syntax error on line %d: maximum parser recursion depth "
+              "exceeded (%d)\n",
               p->cur.line, PARSER_MAX_RECURSION_DEPTH);
     }
     p->err = 1;
@@ -854,23 +882,29 @@ static Node *ParseCmp(Parser *p) {
   /* collect a chain: expr op expr op expr ... */
   int cap = 4, count = 0;
   Node **exprs = malloc(cap * sizeof(Node *));
-  char **ops   = malloc(cap * sizeof(char *));
+  char **ops = malloc(cap * sizeof(char *));
   exprs[count++] = left;
   for (;;) {
     tt = p->cur.type;
     const char *op = NULL;
-    if      (tt == TLT)  op = "<";
-    else if (tt == TGT)  op = ">";
-    else if (tt == TLTE) op = "<=";
-    else if (tt == TGTE) op = ">=";
-    else break;
+    if (tt == TLT)
+      op = "<";
+    else if (tt == TGT)
+      op = ">";
+    else if (tt == TLTE)
+      op = "<=";
+    else if (tt == TGTE)
+      op = ">=";
+    else
+      break;
     int line = p->cur.line;
-    Token ot = Consume(p); TokFree(&ot);
+    Token ot = Consume(p);
+    TokFree(&ot);
     Node *right = ParseShift(p);
     if (count + 1 >= cap) {
       cap *= 2;
       exprs = realloc(exprs, cap * sizeof(Node *));
-      ops   = realloc(ops,   cap * sizeof(char *));
+      ops = realloc(ops, cap * sizeof(char *));
     }
     ops[count - 1] = strdup(op);
     exprs[count++] = right;
@@ -879,8 +913,8 @@ static Node *ParseCmp(Parser *p) {
   if (count == 2) {
     /* single comparison - produce ordinary NBINOP to stay compatible */
     Node *n = NodeNew(NBINOP, exprs[0]->line);
-    n->binop.op    = ops[0];
-    n->binop.left  = exprs[0];
+    n->binop.op = ops[0];
+    n->binop.left = exprs[0];
     n->binop.right = exprs[1];
     free(exprs);
     free(ops);
@@ -889,7 +923,7 @@ static Node *ParseCmp(Parser *p) {
   /* chained comparison: a < b < c */
   Node *n = NodeNew(NCHAINEDCMP, exprs[0]->line);
   n->chainedcmp.exprs = exprs;
-  n->chainedcmp.ops   = ops;
+  n->chainedcmp.ops = ops;
   n->chainedcmp.count = count;
   return n;
 }
@@ -914,12 +948,14 @@ static Node *ParseRange(Parser *p) {
 BINLEVEL(ParseAdd, ParseMul, if (tt == TPLUS) op = "+";
          else if (tt == TMINUS) op = "-";)
 BINLEVEL(ParseMul, ParseUnary, if (tt == TSTAR) op = "*";
-         else if (tt == TSLASH) op = "/"; else if (tt == TPERCENT) op = "%"; else if (tt == TAT) op = "@";)
+         else if (tt == TSLASH) op = "/"; else if (tt == TPERCENT) op = "%";
+         else if (tt == TAT) op = "@";)
 
 static int IsTernary(Parser *p) {
   Parser pc = *p;
   int level = 0;
   int count = 0;
+  int found = 0;
   while (1) {
     Token t = Consume(&pc);
     if (t.type == TEOF) {
@@ -942,7 +978,8 @@ static int IsTernary(Parser *p) {
       if (count >= 2) {
         TokFree(&t);
       }
-      return 1;
+      found = 1;
+      break;
     } else if (t.type == TSEMI && level == 0) {
       if (count >= 2) {
         TokFree(&t);
@@ -954,7 +991,11 @@ static int IsTernary(Parser *p) {
     }
     count++;
   }
-  return 0;
+  if (count >= 1) {
+    TokFree(&pc.cur);
+  }
+  TokFree(&pc.peek);
+  return found;
 }
 
 static Node *ParsePostfix(Parser *p);
@@ -995,7 +1036,8 @@ static Node *ParseUnary(Parser *p) {
     n->refnode.is_mutable = is_mut;
     return n;
   }
-  if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE) || Check(p, TSTAR)) {
+  if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE) ||
+      Check(p, TSTAR)) {
     int line = p->cur.line;
     Token op = Consume(p);
     char *ops = strdup(op.val);
@@ -1016,7 +1058,8 @@ static Node *ParseUnary(Parser *p) {
       Token wt = Consume(p);
       TokFree(&wt);
       timeout = ParserExpr(p);
-      if (Check(p, TIDENT) && (!strcmp(p->cur.val, "s") || !strcmp(p->cur.val, "ms"))) {
+      if (Check(p, TIDENT) &&
+          (!strcmp(p->cur.val, "s") || !strcmp(p->cur.val, "ms"))) {
         Token unit = Consume(p);
         if (!strcmp(unit.val, "s")) {
           Node *mul = NodeNew(NBINOP, timeout->line);
@@ -1046,37 +1089,48 @@ static Node *ParseUnary(Parser *p) {
   return ParseAs(p);
 }
 
-
 /* Lookahead: does the '{' starting at p->cur begin a trailing lambda?
    A trailing lambda looks like: { IDENT => ... } or { IDENT, IDENT => ... }
    We speculatively scan: { id (,id)* => */
 static int CheckIsTrailingLambda(Parser *p) {
-  if (!Check(p, TLBRACE)) return 0;
+  if (!Check(p, TLBRACE))
+    return 0;
   /* Use a saved copy of the parser state for speculative scanning */
   Parser saved = *p;
-  if (saved.cur.val) saved.cur.val = strdup(saved.cur.val);
-  if (saved.peek.val) saved.peek.val = strdup(saved.peek.val);
+  if (saved.cur.val)
+    saved.cur.val = strdup(saved.cur.val);
+  if (saved.peek.val)
+    saved.peek.val = strdup(saved.peek.val);
   int savedsuppress = p->suppresserrors;
   p->suppresserrors = 1;
   int savederr = p->err;
-  Token lb = Consume(p); TokFree(&lb);
+  Token lb = Consume(p);
+  TokFree(&lb);
   int ok = 0;
   /* expect at least one identifier */
-  if (Check(p, TIDENT) || Check(p, TVOID) || Check(p, TINT) || Check(p, TSTR) || Check(p, TBOOL)) {
-    Token id = Consume(p); TokFree(&id);
+  if (Check(p, TIDENT) || Check(p, TVOID) || Check(p, TINT) || Check(p, TSTR) ||
+      Check(p, TBOOL)) {
+    Token id = Consume(p);
+    TokFree(&id);
     /* optional further params: , id */
     while (Check(p, TCOMMA)) {
-      Token cm = Consume(p); TokFree(&cm);
-      if (Check(p, TIDENT) || Check(p, TVOID) || Check(p, TINT) || Check(p, TSTR) || Check(p, TBOOL)) {
-        Token id2 = Consume(p); TokFree(&id2);
-      } else break;
+      Token cm = Consume(p);
+      TokFree(&cm);
+      if (Check(p, TIDENT) || Check(p, TVOID) || Check(p, TINT) ||
+          Check(p, TSTR) || Check(p, TBOOL)) {
+        Token id2 = Consume(p);
+        TokFree(&id2);
+      } else
+        break;
     }
-    if (Check(p, TFATARROW)) ok = 1;
+    if (Check(p, TFATARROW))
+      ok = 1;
   }
   /* restore parser */
   p->suppresserrors = savedsuppress;
   p->err = savederr;
-  TokFree(&p->cur); TokFree(&p->peek);
+  TokFree(&p->cur);
+  TokFree(&p->peek);
   *p = saved;
   return ok;
 }
@@ -1088,7 +1142,8 @@ static Node *ParseTrailingLambda(Parser *p) {
   char lname[64];
   snprintf(lname, sizeof(lname), "__lambda_%d", lambdacounter++);
   int line = p->cur.line;
-  Token lb = Expect(p, TLBRACE); TokFree(&lb);
+  Token lb = Expect(p, TLBRACE);
+  TokFree(&lb);
   /* parse parameter list until => */
   int pc = 0, pcap = 4;
   char **pnames = malloc(pcap * sizeof(char *));
@@ -1097,21 +1152,23 @@ static Node *ParseTrailingLambda(Parser *p) {
   while (!Check(p, TFATARROW) && !Check(p, TEOF)) {
     if (pc >= pcap) {
       pcap *= 2;
-      pnames   = realloc(pnames,   pcap * sizeof(char *));
-      ptypes   = realloc(ptypes,   pcap * sizeof(char *));
-      pdefaults= realloc(pdefaults,pcap * sizeof(Node *));
+      pnames = realloc(pnames, pcap * sizeof(char *));
+      ptypes = realloc(ptypes, pcap * sizeof(char *));
+      pdefaults = realloc(pdefaults, pcap * sizeof(Node *));
     }
     Token pn = Expect(p, TIDENT);
-    pnames[pc]    = strdup(pn.val);
-    ptypes[pc]    = NULL;
+    pnames[pc] = strdup(pn.val);
+    ptypes[pc] = NULL;
     pdefaults[pc] = NULL;
     TokFree(&pn);
     pc++;
     if (!Check(p, TFATARROW)) {
-      Token cm = Expect(p, TCOMMA); TokFree(&cm);
+      Token cm = Expect(p, TCOMMA);
+      TokFree(&cm);
     }
   }
-  Token arr = Expect(p, TFATARROW); TokFree(&arr);
+  Token arr = Expect(p, TFATARROW);
+  TokFree(&arr);
   /* body: either a block { ... } or a single expression */
   Node *body = NULL;
   if (Check(p, TLBRACE)) {
@@ -1121,68 +1178,84 @@ static Node *ParseTrailingLambda(Parser *p) {
     Node *retexpr = ParserExpr(p);
     Node *retstmt = NodeNew(NRETURN, line);
     retstmt->single.expr = retexpr;
-    retstmt->single.var  = NULL;
+    retstmt->single.var = NULL;
     body = NodeNew(NBLOCK, line);
     body->block.count = 1;
     body->block.stmts = malloc(sizeof(Node *));
     body->block.stmts[0] = retstmt;
   }
-  Token rb = Expect(p, TRBRACE); TokFree(&rb);
+  Token rb = Expect(p, TRBRACE);
+  TokFree(&rb);
   Node *fn = NodeNew(NFNDECL, line);
-  fn->fn.name      = strdup(lname);
-  fn->fn.ret       = NULL;
-  fn->fn.pnames    = pnames;
-  fn->fn.ptypes    = ptypes;
+  fn->fn.name = strdup(lname);
+  fn->fn.ret = NULL;
+  fn->fn.pnames = pnames;
+  fn->fn.ptypes = ptypes;
   fn->fn.pdefaults = pdefaults;
-  fn->fn.pc        = pc;
-  fn->fn.isvariadic= 0;
-  fn->fn.requires  = NULL; fn->fn.req_count = 0;
-  fn->fn.ensures   = NULL; fn->fn.ens_count = 0;
-  fn->fn.body      = body;
-  fn->fn.effect    = NULL;
+  fn->fn.pc = pc;
+  fn->fn.isvariadic = 0;
+  fn->fn.requires = NULL;
+  fn->fn.req_count = 0;
+  fn->fn.ensures = NULL;
+  fn->fn.ens_count = 0;
+  fn->fn.body = body;
+  fn->fn.effect = NULL;
   return fn;
 }
 
 /* Lookahead: does the '{' starting at p->cur begin a struct initializer?
    Struct init looks like: { ...expr, field: val } or { field: val }
-   We distinguish from a map literal / block by requiring spread or ident:colon. */
+   We distinguish from a map literal / block by requiring spread or ident:colon.
+ */
 static int CheckIsStructInit(Parser *p) {
-  if (!Check(p, TLBRACE)) return 0;
+  if (!Check(p, TLBRACE))
+    return 0;
   /* { ...  => struct update (spread) */
-  if (Check2(p, TDOTDOTDOT)) return 1;
+  if (Check2(p, TDOTDOTDOT))
+    return 1;
   /* { IDENT : => struct field init (but NOT string: that's a map) */
   /* peek one token ahead */
-  if (p->peek.type == TIDENT || p->peek.type == TACTOR || (p->peek.val && p->peek.type >= 0)) {
+  if (p->peek.type == TIDENT || p->peek.type == TACTOR ||
+      (p->peek.val && p->peek.type >= 0)) {
     /* We need 3 tokens: '{', IDENT, ':' - but we only have 2 lookahead.
        We'll use a saved-state scan. */
     Parser saved = *p;
-    if (saved.cur.val) saved.cur.val = strdup(saved.cur.val);
-    if (saved.peek.val) saved.peek.val = strdup(saved.peek.val);
+    if (saved.cur.val)
+      saved.cur.val = strdup(saved.cur.val);
+    if (saved.peek.val)
+      saved.peek.val = strdup(saved.peek.val);
     int savedsuppress = p->suppresserrors;
     p->suppresserrors = 1;
     int savederr = p->err;
-    Token lb = Consume(p); TokFree(&lb);
+    Token lb = Consume(p);
+    TokFree(&lb);
     int ok = 0;
-    if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
-      Token id = Consume(p); TokFree(&id);
-      if (Check(p, TCOLON)) ok = 1;
+    if (Check(p, TIDENT) || Check(p, TACTOR) ||
+        (p->cur.val && p->cur.type >= 0)) {
+      Token id = Consume(p);
+      TokFree(&id);
+      if (Check(p, TCOLON))
+        ok = 1;
     }
     p->suppresserrors = savedsuppress;
     p->err = savederr;
-    TokFree(&p->cur); TokFree(&p->peek);
+    TokFree(&p->cur);
+    TokFree(&p->peek);
     *p = saved;
     return ok;
   }
   return 0;
 }
 static char *ReConstructTypeName(Node *n) {
-  if (!n) return NULL;
+  if (!n)
+    return NULL;
   if (n->type == NIDENT) {
     return strdup(n->sval);
   }
   if (n->type == NMEMBER) {
     char *obj_name = ReConstructTypeName(n->member.obj);
-    if (!obj_name) return NULL;
+    if (!obj_name)
+      return NULL;
     size_t sz = strlen(obj_name) + 1 + strlen(n->member.field) + 1;
     char *buf = malloc(sz);
     snprintf(buf, sz, "%s.%s", obj_name, n->member.field);
@@ -1198,46 +1271,57 @@ static char *ReConstructTypeName(Node *n) {
    or:     { field1: val1, field2: val2 } */
 static Node *ParseStructinit(Parser *p, char *typename_str) {
   int line = p->cur.line;
-  Token lb = Expect(p, TLBRACE); TokFree(&lb);
+  Token lb = Expect(p, TLBRACE);
+  TokFree(&lb);
   Node *spread = NULL;
   int fc = 0, fcap = 4;
   char **fnames = malloc(fcap * sizeof(char *));
-  Node **fvals  = malloc(fcap * sizeof(Node *));
+  Node **fvals = malloc(fcap * sizeof(Node *));
   int first = 1;
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
     if (first && Check(p, TDOTDOTDOT)) {
-      Token dt = Consume(p); TokFree(&dt);
+      Token dt = Consume(p);
+      TokFree(&dt);
       spread = ParserExpr(p);
       first = 0;
-      if (!Check(p, TRBRACE)) { Token cm = Expect(p, TCOMMA); TokFree(&cm); }
+      if (!Check(p, TRBRACE)) {
+        Token cm = Expect(p, TCOMMA);
+        TokFree(&cm);
+      }
       continue;
     }
     first = 0;
     if (fc >= fcap) {
       fcap *= 2;
       fnames = realloc(fnames, fcap * sizeof(char *));
-      fvals  = realloc(fvals,  fcap * sizeof(Node *));
+      fvals = realloc(fvals, fcap * sizeof(Node *));
     }
     Token kn;
-    if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
+    if (Check(p, TIDENT) || Check(p, TACTOR) ||
+        (p->cur.val && p->cur.type >= 0)) {
       kn = Consume(p);
     } else {
       kn = Expect(p, TIDENT);
     }
     fnames[fc] = strdup(kn.val);
     TokFree(&kn);
-    Token co = Expect(p, TCOLON); TokFree(&co);
+    Token co = Expect(p, TCOLON);
+    TokFree(&co);
     fvals[fc] = ParserExpr(p);
     fc++;
-    if (!Check(p, TRBRACE)) { Token cm = Expect(p, TCOMMA); TokFree(&cm); }
+    if (!Check(p, TRBRACE)) {
+      Token cm = Expect(p, TCOMMA);
+      TokFree(&cm);
+    }
   }
-  Token rb = Expect(p, TRBRACE); TokFree(&rb);
+  Token rb = Expect(p, TRBRACE);
+  TokFree(&rb);
   Node *n = NodeNew(NSTRUCTINIT, line);
   n->structinit.typename = typename_str ? strdup(typename_str) : NULL;
-  n->structinit.spread   = spread;
-  n->structinit.fnames   = fnames;
-  n->structinit.fvals    = fvals;
-  n->structinit.fc       = fc;
+  n->structinit.spread = spread;
+  n->structinit.fnames = fnames;
+  n->structinit.fvals = fvals;
+  n->structinit.fc = fc;
   return n;
 }
 
@@ -1286,8 +1370,10 @@ static Node *ParsePostfix(Parser *p) {
         /* append lambda as extra argument */
         Node *call = expr; /* expr is now the NCALL */
         call->call.argc++;
-        call->call.args = realloc(call->call.args, call->call.argc * sizeof(Node *));
-        call->call.isspread = realloc(call->call.isspread, call->call.argc * sizeof(int));
+        call->call.args =
+            realloc(call->call.args, call->call.argc * sizeof(Node *));
+        call->call.isspread =
+            realloc(call->call.isspread, call->call.argc * sizeof(int));
         call->call.args[call->call.argc - 1] = lam;
         call->call.isspread[call->call.argc - 1] = 0;
       }
@@ -1329,7 +1415,8 @@ static Node *ParsePostfix(Parser *p) {
       expr = n;
     } else if ((Check(p, TCOLONCOLON) && Check2(p, TLT)) ||
                (Check(p, TLT) && expr->type == NIDENT)) {
-      // backtracking peek for template call: expr::<types>(args) or expr<types>(args)
+      // backtracking peek for template call: expr::<types>(args) or
+      // expr<types>(args)
       int has_turbofish = Check(p, TCOLONCOLON);
       Parser saved = ParserSaveState(p);
       int savedsuppress = p->suppresserrors;
@@ -1467,7 +1554,8 @@ static Node *ParsePostfix(Parser *p) {
       Token dt = Consume(p);
       TokFree(&dt);
       Token fn;
-      if (Check(p, TIDENT) || Check(p, TTYPE) || (p->cur.val && p->cur.type >= 0)) {
+      if (Check(p, TIDENT) || Check(p, TTYPE) ||
+          (p->cur.val && p->cur.type >= 0)) {
         fn = Consume(p);
       } else {
         fn = Expect(p, TIDENT);
@@ -1506,7 +1594,8 @@ static Node *ParsePostfix(Parser *p) {
         expr = n;
       } else {
         Token fn;
-        if (Check(p, TIDENT) || Check(p, TTYPE) || (p->cur.val && p->cur.type >= 0)) {
+        if (Check(p, TIDENT) || Check(p, TTYPE) ||
+            (p->cur.val && p->cur.type >= 0)) {
           fn = Consume(p);
         } else {
           fn = Expect(p, TIDENT);
@@ -1566,12 +1655,19 @@ static Node *ParsePostfix(Parser *p) {
 
 Node *ParsePrimary(Parser *p) {
   int line = p->cur.line;
-  if (Check(p, TAT) && (Check2(p, TIDENT) && (!strcmp(p->peek.val, "toJson") || !strcmp(p->peek.val, "toBytes") || !strcmp(p->peek.val, "hash") || !strcmp(p->peek.val, "debugStr") || !strcmp(p->peek.val, "typeInfo") || !strcmp(p->peek.val, "fields")))) {
-    Token at = Consume(p); TokFree(&at);
+  if (Check(p, TAT) &&
+      (Check2(p, TIDENT) &&
+       (!strcmp(p->peek.val, "toJson") || !strcmp(p->peek.val, "toBytes") ||
+        !strcmp(p->peek.val, "hash") || !strcmp(p->peek.val, "debugStr") ||
+        !strcmp(p->peek.val, "typeInfo") || !strcmp(p->peek.val, "fields")))) {
+    Token at = Consume(p);
+    TokFree(&at);
     Token id = Consume(p);
-    Token lp = Expect(p, TLPAREN); TokFree(&lp);
+    Token lp = Expect(p, TLPAREN);
+    TokFree(&lp);
     Node *arg = ParserExpr(p);
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
     Node *n = NodeNew(NCALL, line);
     Node *callee = NodeNew(NIDENT, line);
     char buf[64];
@@ -1579,18 +1675,25 @@ Node *ParsePrimary(Parser *p) {
     callee->sval = strdup(buf);
     n->call.callee = callee;
     n->call.argc = 1;
-    n->call.args = malloc(sizeof(Node*));
+    n->call.args = malloc(sizeof(Node *));
     n->call.isspread = calloc(1, sizeof(int));
     n->call.args[0] = arg;
     TokFree(&id);
     return n;
   }
-  if (Check(p, TAT) && (Check2(p, TIDENT) && (!strcmp(p->peek.val, "embedFile") || !strcmp(p->peek.val, "embed_file") || !strcmp(p->peek.val, "embedFileSize") || !strcmp(p->peek.val, "embed_file_size")))) {
-    Token at = Consume(p); TokFree(&at);
+  if (Check(p, TAT) &&
+      (Check2(p, TIDENT) && (!strcmp(p->peek.val, "embedFile") ||
+                             !strcmp(p->peek.val, "embed_file") ||
+                             !strcmp(p->peek.val, "embedFileSize") ||
+                             !strcmp(p->peek.val, "embed_file_size")))) {
+    Token at = Consume(p);
+    TokFree(&at);
     Token id = Consume(p);
-    Token lp = Expect(p, TLPAREN); TokFree(&lp);
+    Token lp = Expect(p, TLPAREN);
+    TokFree(&lp);
     Token str = (Check(p, TRAWSTRLIT) ? Consume(p) : Expect(p, TSTRLIT));
-    Token rp = Expect(p, TRPAREN); TokFree(&rp);
+    Token rp = Expect(p, TRPAREN);
+    TokFree(&rp);
     Node *n = NodeNew(NCALL, line);
     Node *callee = NodeNew(NIDENT, line);
     char buf[64];
@@ -1598,7 +1701,7 @@ Node *ParsePrimary(Parser *p) {
     callee->sval = strdup(buf);
     n->call.callee = callee;
     n->call.argc = 1;
-    n->call.args = malloc(sizeof(Node*));
+    n->call.args = malloc(sizeof(Node *));
     n->call.isspread = calloc(1, sizeof(int));
     Node *arg = NodeNew(NSTR, line);
     arg->sval = strdup(str.val);
@@ -1637,7 +1740,7 @@ Node *ParsePrimary(Parser *p) {
   if (Check(p, TTRUE) || Check(p, TFALSE)) {
     Token t = Consume(p);
     Node *n = NodeNew(NBOOL, line);
-    n->sval = strdup(t.val);
+    n->ival = (strcmp(t.val, "true") == 0) ? 1 : 0;
     TokFree(&t);
     return n;
   }
@@ -1777,7 +1880,8 @@ Node *ParsePrimary(Parser *p) {
     n->asmstmt.code = asm_str ? asm_str : strdup("");
     return n;
   }
-  if (Check(p, TCOMPTIME) || (Check(p, TIDENT) && strcmp(p->cur.val, "comptime") == 0)) {
+  if (Check(p, TCOMPTIME) ||
+      (Check(p, TIDENT) && strcmp(p->cur.val, "comptime") == 0)) {
     int line = p->cur.line;
     Token ct = Consume(p);
     TokFree(&ct);
@@ -1791,8 +1895,9 @@ Node *ParsePrimary(Parser *p) {
     n->single.expr = expr;
     return n;
   }
-  if (Check(p, TIDENT) || Check(p, TACTOR) || Check(p, TINT) || Check(p, TFLOAT) ||
-      Check(p, TSTR) || Check(p, TBOOL) || Check(p, TVOID) || Check(p, TTYPE)) {
+  if (Check(p, TIDENT) || Check(p, TACTOR) || Check(p, TINT) ||
+      Check(p, TFLOAT) || Check(p, TSTR) || Check(p, TBOOL) ||
+      Check(p, TVOID) || Check(p, TTYPE)) {
     Token t = Consume(p);
     char *name = strdup(t.val);
     TokFree(&t);
@@ -1825,7 +1930,9 @@ Node *ParsePrimary(Parser *p) {
     }
 
     if (Check(p, TLBRACE) && CheckIsStructInit(p)) {
-      return ParseStructinit(p, name);
+      Node *si = ParseStructinit(p, name);
+      free(name);
+      return si;
     }
     Node *n = NodeNew(NIDENT, line);
     n->sval = name;
@@ -1883,9 +1990,11 @@ Node *ParsePrimary(Parser *p) {
       }
       Node *expr = ParserExpr(p);
       if (first && Check(p, TSEMI)) {
-        Token sc = Consume(p); TokFree(&sc);
+        Token sc = Consume(p);
+        TokFree(&sc);
         Node *c_expr = ParserExpr(p);
-        Token rb = Expect(p, TRBRACKET); TokFree(&rb);
+        Token rb = Expect(p, TRBRACKET);
+        TokFree(&rb);
         if (c_expr->type == NINT) {
           int rcount = (int)c_expr->ival;
           Node **repeats = malloc(rcount * sizeof(Node *));
@@ -2014,7 +2123,8 @@ Node *ParsePrimary(Parser *p) {
         TokFree(&kt);
       } else {
         Token kt;
-        if (Check(p, TIDENT) || Check(p, TACTOR) || (p->cur.val && p->cur.type >= 0)) {
+        if (Check(p, TIDENT) || Check(p, TACTOR) ||
+            (p->cur.val && p->cur.type >= 0)) {
           kt = Consume(p);
         } else {
           kt = Expect(p, TIDENT);
@@ -2133,7 +2243,9 @@ Node *Parse(const char *source, int *haderror) {
   }
   if (p.delim_depth > 0 && !p.suppresserrors) {
     if (!p.err) {
-      fprintf(stderr, "Syntax error: unexpected EOF with %d unclosed delimiter(s)\n", p.delim_depth);
+      fprintf(stderr,
+              "Syntax error: unexpected EOF with %d unclosed delimiter(s)\n",
+              p.delim_depth);
       EmitUnclosedDelimiterDiagnostic(&p);
     }
     p.err = 1;
@@ -2169,420 +2281,522 @@ Node *ParseExpr(const char *source, int *haderror) {
 
 static volatile int hyg_counter = 0;
 
-static void FindAndRenameLocals(Node *node, char **pnames, int pc, char ***old_names, char ***new_names, int *count, int *cap) {
-    if (!node) return;
-    
-    if (node->type == NVARDECL || node->type == NCONSTDECL) {
-        char *name = node->decl.name;
-        if (name) {
-            int is_param = 0;
-            for (int i = 0; i < pc; i++) {
-                if (strcmp(name, pnames[i]) == 0) { is_param = 1; break; }
-            }
-            if (!is_param) {
-                int idx = -1;
-                for (int i = 0; i < *count; i++) {
-                    if (strcmp((*old_names)[i], name) == 0) { idx = i; break; }
-                }
-                if (idx < 0) {
-                    char newname[256];
-                    int hid = AtomicIncrement(&hyg_counter);
-                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
-                    if (*count >= *cap) {
-                        int ncap = *cap * 2;
-                        char **no = (char **)realloc(*old_names, (size_t)ncap * sizeof(char*));
-                        char **nn = (char **)realloc(*new_names, (size_t)ncap * sizeof(char*));
-                        if (!no || !nn) {
-                            if (no) *old_names = no;
-                            if (nn) *new_names = nn;
-                            return;
-                        }
-                        *old_names = no;
-                        *new_names = nn;
-                        *cap = ncap;
-                    }
-                    (*old_names)[*count] = strdup(name);
-                    (*new_names)[*count] = strdup(newname);
-                    (*count)++;
-                    
-                    free(node->decl.name);
-                    node->decl.name = strdup(newname);
-                } else {
-                    free(node->decl.name);
-                    node->decl.name = strdup((*new_names)[idx]);
-                }
-            }
-        }
-    }
-    
-    if (node->type == NFNDECL) {
-        char *name = node->fn.name;
-        if (name && !strchr(name, '.')) {
-            int is_param = 0;
-            for (int i = 0; i < pc; i++) {
-                if (strcmp(name, pnames[i]) == 0) { is_param = 1; break; }
-            }
-            if (!is_param) {
-                int idx = -1;
-                for (int i = 0; i < *count; i++) {
-                    if (strcmp((*old_names)[i], name) == 0) { idx = i; break; }
-                }
-                if (idx < 0) {
-                    char newname[256];
-                    int hid = AtomicIncrement(&hyg_counter);
-                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
-                    if (*count >= *cap) {
-                        int ncap = *cap * 2;
-                        char **no = (char **)realloc(*old_names, (size_t)ncap * sizeof(char*));
-                        char **nn = (char **)realloc(*new_names, (size_t)ncap * sizeof(char*));
-                        if (!no || !nn) {
-                            if (no) *old_names = no;
-                            if (nn) *new_names = nn;
-                            return;
-                        }
-                        *old_names = no;
-                        *new_names = nn;
-                        *cap = ncap;
-                    }
-                    (*old_names)[*count] = strdup(name);
-                    (*new_names)[*count] = strdup(newname);
-                    (*count)++;
-                    
-                    free(node->fn.name);
-                    node->fn.name = strdup(newname);
-                } else {
-                    free(node->fn.name);
-                    node->fn.name = strdup((*new_names)[idx]);
-                }
-            }
-        }
-    }
+static void FindAndRenameLocals(Node *node, char **pnames, int pc,
+                                char ***old_names, char ***new_names,
+                                int *count, int *cap) {
+  if (!node)
+    return;
 
-    switch (node->type) {
-        case NBINOP:
-            FindAndRenameLocals(node->binop.left, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->binop.right, pnames, pc, old_names, new_names, count, cap);
+  if (node->type == NVARDECL || node->type == NCONSTDECL) {
+    char *name = node->decl.name;
+    if (name) {
+      int is_param = 0;
+      for (int i = 0; i < pc; i++) {
+        if (strcmp(name, pnames[i]) == 0) {
+          is_param = 1;
+          break;
+        }
+      }
+      if (!is_param) {
+        int idx = -1;
+        for (int i = 0; i < *count; i++) {
+          if (strcmp((*old_names)[i], name) == 0) {
+            idx = i;
             break;
-        case NUNOP:
-            FindAndRenameLocals(node->unop.operand, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NVARDECL: case NCONSTDECL:
-            FindAndRenameLocals(node->decl.init, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->decl.isconst, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NFNDECL:
-        case NMACRODECL:
-            if (node->fn.pdefaults) {
-                for (int i = 0; i < node->fn.pc; i++) {
-                    FindAndRenameLocals(node->fn.pdefaults[i], pnames, pc, old_names, new_names, count, cap);
-                }
+          }
+        }
+        if (idx < 0) {
+          char newname[256];
+          int hid = AtomicIncrement(&hyg_counter);
+          snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
+          if (*count >= *cap) {
+            int ncap = *cap * 2;
+            char **no =
+                (char **)realloc(*old_names, (size_t)ncap * sizeof(char *));
+            char **nn =
+                (char **)realloc(*new_names, (size_t)ncap * sizeof(char *));
+            if (!no || !nn) {
+              if (no)
+                *old_names = no;
+              if (nn)
+                *new_names = nn;
+              return;
             }
-            FindAndRenameLocals(node->fn.body, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NBLOCK:
-        case NPROGRAM:
-            for (int i = 0; i < node->block.count; i++) {
-                FindAndRenameLocals(node->block.stmts[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NIF:
-            FindAndRenameLocals(node->ifn.cond, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->ifn.then, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->ifn.els, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NTERNARY:
-            FindAndRenameLocals(node->ternary.cond, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->ternary.tval, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->ternary.fval, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NWHILE:
-            FindAndRenameLocals(node->whilen.cond, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->whilen.body, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NFOR:
-            if (node->forn.init) FindAndRenameLocals(node->forn.init, pnames, pc, old_names, new_names, count, cap);
-            if (node->forn.cond) FindAndRenameLocals(node->forn.cond, pnames, pc, old_names, new_names, count, cap);
-            if (node->forn.post) FindAndRenameLocals(node->forn.post, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->forn.body, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NFORIN:
-            FindAndRenameLocals(node->forin.iter, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->forin.body, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NEXPRSTMT:
-        case NRETURN:
-            FindAndRenameLocals(node->single.expr, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NTRYCATCH:
-            FindAndRenameLocals(node->trycatch.tryblock, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->trycatch.catchblock, pnames, pc, old_names, new_names, count, cap);
-            if (node->trycatch.finallyblock) FindAndRenameLocals(node->trycatch.finallyblock, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NTHROW:
-            FindAndRenameLocals(node->throwstmt.expr, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NCOALESCE:
-            FindAndRenameLocals(node->coalesce.left, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->coalesce.right, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NOPTCHAIN:
-            FindAndRenameLocals(node->optchain.obj, pnames, pc, old_names, new_names, count, cap);
-            if (node->optchain.idx) FindAndRenameLocals(node->optchain.idx, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NSTRUCTINIT:
-            if (node->structinit.spread) FindAndRenameLocals(node->structinit.spread, pnames, pc, old_names, new_names, count, cap);
-            for (int i = 0; i < node->structinit.fc; i++) {
-                FindAndRenameLocals(node->structinit.fvals[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NCHAINEDCMP:
-            for (int i = 0; i < node->chainedcmp.count + 1; i++) {
-                FindAndRenameLocals(node->chainedcmp.exprs[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NRANGE:
-            FindAndRenameLocals(node->range.start, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->range.end, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NASSIGN:
-            FindAndRenameLocals(node->assign.target, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->assign.value, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NCALL:
-        case NMACROCALL:
-        case NTEMPLATECALL:
-            FindAndRenameLocals(node->call.callee, pnames, pc, old_names, new_names, count, cap);
-            for (int i = 0; i < node->call.argc; i++) {
-                FindAndRenameLocals(node->call.args[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NINDEX:
-            FindAndRenameLocals(node->index.arr, pnames, pc, old_names, new_names, count, cap);
-            FindAndRenameLocals(node->index.idx, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NMEMBER:
-            FindAndRenameLocals(node->member.obj, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NARRLIT:
-            for (int i = 0; i < node->arrlit.count; i++) {
-                FindAndRenameLocals(node->arrlit.elems[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NTUPLE:
-            for (int i = 0; i < node->tuple.count; i++) {
-                FindAndRenameLocals(node->tuple.elems[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NMAPLIT:
-            for (int i = 0; i < node->maplit.count; i++) {
-                FindAndRenameLocals(node->maplit.vals[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        case NINC: case NDEC:
-            FindAndRenameLocals(node->incdec.expr, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NAWAIT:
-            FindAndRenameLocals(node->awaitn.expr, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NSPAWN:
-            FindAndRenameLocals(node->spawnn.expr, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NSELECT:
-            for (int i = 0; i < node->selectn.count; i++) {
-                FindAndRenameLocals(node->selectn.bodies[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            if (node->selectn.defaultbody) FindAndRenameLocals(node->selectn.defaultbody, pnames, pc, old_names, new_names, count, cap);
-            break;
-        case NMATCH:
-            FindAndRenameLocals(node->match.expr, pnames, pc, old_names, new_names, count, cap);
-            for (int i = 0; i < node->match.count; i++) {
-                FindAndRenameLocals(node->match.bodies[i], pnames, pc, old_names, new_names, count, cap);
-            }
-            break;
-        default:
-            break;
+            *old_names = no;
+            *new_names = nn;
+            *cap = ncap;
+          }
+          (*old_names)[*count] = strdup(name);
+          (*new_names)[*count] = strdup(newname);
+          (*count)++;
+
+          free(node->decl.name);
+          node->decl.name = strdup(newname);
+        } else {
+          free(node->decl.name);
+          node->decl.name = strdup((*new_names)[idx]);
+        }
+      }
     }
+  }
+
+  if (node->type == NFNDECL) {
+    char *name = node->fn.name;
+    if (name && !strchr(name, '.')) {
+      int is_param = 0;
+      for (int i = 0; i < pc; i++) {
+        if (strcmp(name, pnames[i]) == 0) {
+          is_param = 1;
+          break;
+        }
+      }
+      if (!is_param) {
+        int idx = -1;
+        for (int i = 0; i < *count; i++) {
+          if (strcmp((*old_names)[i], name) == 0) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx < 0) {
+          char newname[256];
+          int hid = AtomicIncrement(&hyg_counter);
+          snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
+          if (*count >= *cap) {
+            int ncap = *cap * 2;
+            char **no =
+                (char **)realloc(*old_names, (size_t)ncap * sizeof(char *));
+            char **nn =
+                (char **)realloc(*new_names, (size_t)ncap * sizeof(char *));
+            if (!no || !nn) {
+              if (no)
+                *old_names = no;
+              if (nn)
+                *new_names = nn;
+              return;
+            }
+            *old_names = no;
+            *new_names = nn;
+            *cap = ncap;
+          }
+          (*old_names)[*count] = strdup(name);
+          (*new_names)[*count] = strdup(newname);
+          (*count)++;
+
+          free(node->fn.name);
+          node->fn.name = strdup(newname);
+        } else {
+          free(node->fn.name);
+          node->fn.name = strdup((*new_names)[idx]);
+        }
+      }
+    }
+  }
+
+  switch (node->type) {
+  case NBINOP:
+    FindAndRenameLocals(node->binop.left, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->binop.right, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NUNOP:
+    FindAndRenameLocals(node->unop.operand, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NVARDECL:
+  case NCONSTDECL:
+    FindAndRenameLocals(node->decl.init, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->decl.isconst, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NFNDECL:
+  case NMACRODECL:
+    if (node->fn.pdefaults) {
+      for (int i = 0; i < node->fn.pc; i++) {
+        FindAndRenameLocals(node->fn.pdefaults[i], pnames, pc, old_names,
+                            new_names, count, cap);
+      }
+    }
+    FindAndRenameLocals(node->fn.body, pnames, pc, old_names, new_names, count,
+                        cap);
+    break;
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < node->block.count; i++) {
+      FindAndRenameLocals(node->block.stmts[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NIF:
+    FindAndRenameLocals(node->ifn.cond, pnames, pc, old_names, new_names, count,
+                        cap);
+    FindAndRenameLocals(node->ifn.then, pnames, pc, old_names, new_names, count,
+                        cap);
+    FindAndRenameLocals(node->ifn.els, pnames, pc, old_names, new_names, count,
+                        cap);
+    break;
+  case NTERNARY:
+    FindAndRenameLocals(node->ternary.cond, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->ternary.tval, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->ternary.fval, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NWHILE:
+    FindAndRenameLocals(node->whilen.cond, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->whilen.body, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NFOR:
+    if (node->forn.init)
+      FindAndRenameLocals(node->forn.init, pnames, pc, old_names, new_names,
+                          count, cap);
+    if (node->forn.cond)
+      FindAndRenameLocals(node->forn.cond, pnames, pc, old_names, new_names,
+                          count, cap);
+    if (node->forn.post)
+      FindAndRenameLocals(node->forn.post, pnames, pc, old_names, new_names,
+                          count, cap);
+    FindAndRenameLocals(node->forn.body, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NFORIN:
+    FindAndRenameLocals(node->forin.iter, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->forin.body, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NEXPRSTMT:
+  case NRETURN:
+    FindAndRenameLocals(node->single.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NTRYCATCH:
+    FindAndRenameLocals(node->trycatch.tryblock, pnames, pc, old_names,
+                        new_names, count, cap);
+    FindAndRenameLocals(node->trycatch.catchblock, pnames, pc, old_names,
+                        new_names, count, cap);
+    if (node->trycatch.finallyblock)
+      FindAndRenameLocals(node->trycatch.finallyblock, pnames, pc, old_names,
+                          new_names, count, cap);
+    break;
+  case NTHROW:
+    FindAndRenameLocals(node->throwstmt.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NCOALESCE:
+    FindAndRenameLocals(node->coalesce.left, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->coalesce.right, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NOPTCHAIN:
+    FindAndRenameLocals(node->optchain.obj, pnames, pc, old_names, new_names,
+                        count, cap);
+    if (node->optchain.idx)
+      FindAndRenameLocals(node->optchain.idx, pnames, pc, old_names, new_names,
+                          count, cap);
+    break;
+  case NSTRUCTINIT:
+    if (node->structinit.spread)
+      FindAndRenameLocals(node->structinit.spread, pnames, pc, old_names,
+                          new_names, count, cap);
+    for (int i = 0; i < node->structinit.fc; i++) {
+      FindAndRenameLocals(node->structinit.fvals[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NCHAINEDCMP:
+    for (int i = 0; i < node->chainedcmp.count + 1; i++) {
+      FindAndRenameLocals(node->chainedcmp.exprs[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NRANGE:
+    FindAndRenameLocals(node->range.start, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->range.end, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NASSIGN:
+    FindAndRenameLocals(node->assign.target, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->assign.value, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NCALL:
+  case NMACROCALL:
+  case NTEMPLATECALL:
+    FindAndRenameLocals(node->call.callee, pnames, pc, old_names, new_names,
+                        count, cap);
+    for (int i = 0; i < node->call.argc; i++) {
+      FindAndRenameLocals(node->call.args[i], pnames, pc, old_names, new_names,
+                          count, cap);
+    }
+    break;
+  case NINDEX:
+    FindAndRenameLocals(node->index.arr, pnames, pc, old_names, new_names,
+                        count, cap);
+    FindAndRenameLocals(node->index.idx, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NMEMBER:
+    FindAndRenameLocals(node->member.obj, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NARRLIT:
+    for (int i = 0; i < node->arrlit.count; i++) {
+      FindAndRenameLocals(node->arrlit.elems[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NTUPLE:
+    for (int i = 0; i < node->tuple.count; i++) {
+      FindAndRenameLocals(node->tuple.elems[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NMAPLIT:
+    for (int i = 0; i < node->maplit.count; i++) {
+      FindAndRenameLocals(node->maplit.vals[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  case NINC:
+  case NDEC:
+    FindAndRenameLocals(node->incdec.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NAWAIT:
+    FindAndRenameLocals(node->awaitn.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NSPAWN:
+    FindAndRenameLocals(node->spawnn.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    break;
+  case NSELECT:
+    for (int i = 0; i < node->selectn.count; i++) {
+      FindAndRenameLocals(node->selectn.bodies[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    if (node->selectn.defaultbody)
+      FindAndRenameLocals(node->selectn.defaultbody, pnames, pc, old_names,
+                          new_names, count, cap);
+    break;
+  case NMATCH:
+    FindAndRenameLocals(node->match.expr, pnames, pc, old_names, new_names,
+                        count, cap);
+    for (int i = 0; i < node->match.count; i++) {
+      FindAndRenameLocals(node->match.bodies[i], pnames, pc, old_names,
+                          new_names, count, cap);
+    }
+    break;
+  default:
+    break;
+  }
 }
 
-static void SubstituteHygIdents(Node *node, char **old_names, char **new_names, int count) {
-    if (!node) return;
-    
-    if (node->type == NIDENT && node->sval) {
-        for (int i = 0; i < count; i++) {
-            if (strcmp(node->sval, old_names[i]) == 0) {
-                free(node->sval);
-                node->sval = strdup(new_names[i]);
-                break;
-            }
-        }
+static void SubstituteHygIdents(Node *node, char **old_names, char **new_names,
+                                int count) {
+  if (!node)
+    return;
+
+  if (node->type == NIDENT && node->sval) {
+    for (int i = 0; i < count; i++) {
+      if (strcmp(node->sval, old_names[i]) == 0) {
+        free(node->sval);
+        node->sval = strdup(new_names[i]);
+        break;
+      }
     }
-    
-    switch (node->type) {
-        case NBINOP:
-            SubstituteHygIdents(node->binop.left, old_names, new_names, count);
-            SubstituteHygIdents(node->binop.right, old_names, new_names, count);
-            break;
-        case NUNOP:
-            SubstituteHygIdents(node->unop.operand, old_names, new_names, count);
-            break;
-        case NREF: case NMUTREF:
-            SubstituteHygIdents(node->refnode.expr, old_names, new_names, count);
-            break;
-        case NVARDECL: case NCONSTDECL:
-            SubstituteHygIdents(node->decl.init, old_names, new_names, count);
-            SubstituteHygIdents(node->decl.isconst, old_names, new_names, count);
-            break;
-        case NFNDECL:
-        case NMACRODECL:
-            if (node->fn.pdefaults) {
-                for (int i = 0; i < node->fn.pc; i++) {
-                    SubstituteHygIdents(node->fn.pdefaults[i], old_names, new_names, count);
-                }
-            }
-            SubstituteHygIdents(node->fn.body, old_names, new_names, count);
-            break;
-        case NBLOCK:
-        case NPROGRAM:
-            for (int i = 0; i < node->block.count; i++) {
-                SubstituteHygIdents(node->block.stmts[i], old_names, new_names, count);
-            }
-            break;
-        case NIF:
-            SubstituteHygIdents(node->ifn.cond, old_names, new_names, count);
-            SubstituteHygIdents(node->ifn.then, old_names, new_names, count);
-            SubstituteHygIdents(node->ifn.els, old_names, new_names, count);
-            break;
-        case NTERNARY:
-            SubstituteHygIdents(node->ternary.cond, old_names, new_names, count);
-            SubstituteHygIdents(node->ternary.tval, old_names, new_names, count);
-            SubstituteHygIdents(node->ternary.fval, old_names, new_names, count);
-            break;
-        case NWHILE:
-            SubstituteHygIdents(node->whilen.cond, old_names, new_names, count);
-            SubstituteHygIdents(node->whilen.body, old_names, new_names, count);
-            break;
-        case NFOR:
-            if (node->forn.init) SubstituteHygIdents(node->forn.init, old_names, new_names, count);
-            if (node->forn.cond) SubstituteHygIdents(node->forn.cond, old_names, new_names, count);
-            if (node->forn.post) SubstituteHygIdents(node->forn.post, old_names, new_names, count);
-            SubstituteHygIdents(node->forn.body, old_names, new_names, count);
-            break;
-        case NFORIN:
-            SubstituteHygIdents(node->forin.iter, old_names, new_names, count);
-            SubstituteHygIdents(node->forin.body, old_names, new_names, count);
-            break;
-        case NEXPRSTMT:
-        case NRETURN:
-            SubstituteHygIdents(node->single.expr, old_names, new_names, count);
-            break;
-        case NTRYCATCH:
-            SubstituteHygIdents(node->trycatch.tryblock, old_names, new_names, count);
-            SubstituteHygIdents(node->trycatch.catchblock, old_names, new_names, count);
-            if (node->trycatch.finallyblock) SubstituteHygIdents(node->trycatch.finallyblock, old_names, new_names, count);
-            break;
-        case NTHROW:
-            SubstituteHygIdents(node->throwstmt.expr, old_names, new_names, count);
-            break;
-        case NCOALESCE:
-            SubstituteHygIdents(node->coalesce.left, old_names, new_names, count);
-            SubstituteHygIdents(node->coalesce.right, old_names, new_names, count);
-            break;
-        case NOPTCHAIN:
-            SubstituteHygIdents(node->optchain.obj, old_names, new_names, count);
-            if (node->optchain.idx) SubstituteHygIdents(node->optchain.idx, old_names, new_names, count);
-            break;
-        case NSTRUCTINIT:
-            if (node->structinit.spread) SubstituteHygIdents(node->structinit.spread, old_names, new_names, count);
-            for (int i = 0; i < node->structinit.fc; i++) {
-                SubstituteHygIdents(node->structinit.fvals[i], old_names, new_names, count);
-            }
-            break;
-        case NCHAINEDCMP:
-            for (int i = 0; i < node->chainedcmp.count + 1; i++) {
-                SubstituteHygIdents(node->chainedcmp.exprs[i], old_names, new_names, count);
-            }
-            break;
-        case NRANGE:
-            SubstituteHygIdents(node->range.start, old_names, new_names, count);
-            SubstituteHygIdents(node->range.end, old_names, new_names, count);
-            break;
-        case NASSIGN:
-            SubstituteHygIdents(node->assign.target, old_names, new_names, count);
-            SubstituteHygIdents(node->assign.value, old_names, new_names, count);
-            break;
-        case NCALL:
-        case NMACROCALL:
-        case NTEMPLATECALL:
-            SubstituteHygIdents(node->call.callee, old_names, new_names, count);
-            for (int i = 0; i < node->call.argc; i++) {
-                SubstituteHygIdents(node->call.args[i], old_names, new_names, count);
-            }
-            break;
-        case NINDEX:
-            SubstituteHygIdents(node->index.arr, old_names, new_names, count);
-            SubstituteHygIdents(node->index.idx, old_names, new_names, count);
-            break;
-        case NMEMBER:
-            SubstituteHygIdents(node->member.obj, old_names, new_names, count);
-            break;
-        case NARRLIT:
-            for (int i = 0; i < node->arrlit.count; i++) {
-                SubstituteHygIdents(node->arrlit.elems[i], old_names, new_names, count);
-            }
-            break;
-        case NTUPLE:
-            for (int i = 0; i < node->tuple.count; i++) {
-                SubstituteHygIdents(node->tuple.elems[i], old_names, new_names, count);
-            }
-            break;
-        case NMAPLIT:
-            for (int i = 0; i < node->maplit.count; i++) {
-                SubstituteHygIdents(node->maplit.vals[i], old_names, new_names, count);
-            }
-            break;
-        case NINC: case NDEC:
-            SubstituteHygIdents(node->incdec.expr, old_names, new_names, count);
-            break;
-        case NAWAIT:
-            SubstituteHygIdents(node->awaitn.expr, old_names, new_names, count);
-            break;
-        case NSPAWN:
-            SubstituteHygIdents(node->spawnn.expr, old_names, new_names, count);
-            break;
-        case NSELECT:
-            for (int i = 0; i < node->selectn.count; i++) {
-                SubstituteHygIdents(node->selectn.bodies[i], old_names, new_names, count);
-            }
-            if (node->selectn.defaultbody) SubstituteHygIdents(node->selectn.defaultbody, old_names, new_names, count);
-            break;
-        case NMATCH:
-            SubstituteHygIdents(node->match.expr, old_names, new_names, count);
-            for (int i = 0; i < node->match.count; i++) {
-                SubstituteHygIdents(node->match.bodies[i], old_names, new_names, count);
-            }
-            break;
-        default:
-            break;
+  }
+
+  switch (node->type) {
+  case NBINOP:
+    SubstituteHygIdents(node->binop.left, old_names, new_names, count);
+    SubstituteHygIdents(node->binop.right, old_names, new_names, count);
+    break;
+  case NUNOP:
+    SubstituteHygIdents(node->unop.operand, old_names, new_names, count);
+    break;
+  case NREF:
+  case NMUTREF:
+    SubstituteHygIdents(node->refnode.expr, old_names, new_names, count);
+    break;
+  case NVARDECL:
+  case NCONSTDECL:
+    SubstituteHygIdents(node->decl.init, old_names, new_names, count);
+    SubstituteHygIdents(node->decl.isconst, old_names, new_names, count);
+    break;
+  case NFNDECL:
+  case NMACRODECL:
+    if (node->fn.pdefaults) {
+      for (int i = 0; i < node->fn.pc; i++) {
+        SubstituteHygIdents(node->fn.pdefaults[i], old_names, new_names, count);
+      }
     }
+    SubstituteHygIdents(node->fn.body, old_names, new_names, count);
+    break;
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < node->block.count; i++) {
+      SubstituteHygIdents(node->block.stmts[i], old_names, new_names, count);
+    }
+    break;
+  case NIF:
+    SubstituteHygIdents(node->ifn.cond, old_names, new_names, count);
+    SubstituteHygIdents(node->ifn.then, old_names, new_names, count);
+    SubstituteHygIdents(node->ifn.els, old_names, new_names, count);
+    break;
+  case NTERNARY:
+    SubstituteHygIdents(node->ternary.cond, old_names, new_names, count);
+    SubstituteHygIdents(node->ternary.tval, old_names, new_names, count);
+    SubstituteHygIdents(node->ternary.fval, old_names, new_names, count);
+    break;
+  case NWHILE:
+    SubstituteHygIdents(node->whilen.cond, old_names, new_names, count);
+    SubstituteHygIdents(node->whilen.body, old_names, new_names, count);
+    break;
+  case NFOR:
+    if (node->forn.init)
+      SubstituteHygIdents(node->forn.init, old_names, new_names, count);
+    if (node->forn.cond)
+      SubstituteHygIdents(node->forn.cond, old_names, new_names, count);
+    if (node->forn.post)
+      SubstituteHygIdents(node->forn.post, old_names, new_names, count);
+    SubstituteHygIdents(node->forn.body, old_names, new_names, count);
+    break;
+  case NFORIN:
+    SubstituteHygIdents(node->forin.iter, old_names, new_names, count);
+    SubstituteHygIdents(node->forin.body, old_names, new_names, count);
+    break;
+  case NEXPRSTMT:
+  case NRETURN:
+    SubstituteHygIdents(node->single.expr, old_names, new_names, count);
+    break;
+  case NTRYCATCH:
+    SubstituteHygIdents(node->trycatch.tryblock, old_names, new_names, count);
+    SubstituteHygIdents(node->trycatch.catchblock, old_names, new_names, count);
+    if (node->trycatch.finallyblock)
+      SubstituteHygIdents(node->trycatch.finallyblock, old_names, new_names,
+                          count);
+    break;
+  case NTHROW:
+    SubstituteHygIdents(node->throwstmt.expr, old_names, new_names, count);
+    break;
+  case NCOALESCE:
+    SubstituteHygIdents(node->coalesce.left, old_names, new_names, count);
+    SubstituteHygIdents(node->coalesce.right, old_names, new_names, count);
+    break;
+  case NOPTCHAIN:
+    SubstituteHygIdents(node->optchain.obj, old_names, new_names, count);
+    if (node->optchain.idx)
+      SubstituteHygIdents(node->optchain.idx, old_names, new_names, count);
+    break;
+  case NSTRUCTINIT:
+    if (node->structinit.spread)
+      SubstituteHygIdents(node->structinit.spread, old_names, new_names, count);
+    for (int i = 0; i < node->structinit.fc; i++) {
+      SubstituteHygIdents(node->structinit.fvals[i], old_names, new_names,
+                          count);
+    }
+    break;
+  case NCHAINEDCMP:
+    for (int i = 0; i < node->chainedcmp.count + 1; i++) {
+      SubstituteHygIdents(node->chainedcmp.exprs[i], old_names, new_names,
+                          count);
+    }
+    break;
+  case NRANGE:
+    SubstituteHygIdents(node->range.start, old_names, new_names, count);
+    SubstituteHygIdents(node->range.end, old_names, new_names, count);
+    break;
+  case NASSIGN:
+    SubstituteHygIdents(node->assign.target, old_names, new_names, count);
+    SubstituteHygIdents(node->assign.value, old_names, new_names, count);
+    break;
+  case NCALL:
+  case NMACROCALL:
+  case NTEMPLATECALL:
+    SubstituteHygIdents(node->call.callee, old_names, new_names, count);
+    for (int i = 0; i < node->call.argc; i++) {
+      SubstituteHygIdents(node->call.args[i], old_names, new_names, count);
+    }
+    break;
+  case NINDEX:
+    SubstituteHygIdents(node->index.arr, old_names, new_names, count);
+    SubstituteHygIdents(node->index.idx, old_names, new_names, count);
+    break;
+  case NMEMBER:
+    SubstituteHygIdents(node->member.obj, old_names, new_names, count);
+    break;
+  case NARRLIT:
+    for (int i = 0; i < node->arrlit.count; i++) {
+      SubstituteHygIdents(node->arrlit.elems[i], old_names, new_names, count);
+    }
+    break;
+  case NTUPLE:
+    for (int i = 0; i < node->tuple.count; i++) {
+      SubstituteHygIdents(node->tuple.elems[i], old_names, new_names, count);
+    }
+    break;
+  case NMAPLIT:
+    for (int i = 0; i < node->maplit.count; i++) {
+      SubstituteHygIdents(node->maplit.vals[i], old_names, new_names, count);
+    }
+    break;
+  case NINC:
+  case NDEC:
+    SubstituteHygIdents(node->incdec.expr, old_names, new_names, count);
+    break;
+  case NAWAIT:
+    SubstituteHygIdents(node->awaitn.expr, old_names, new_names, count);
+    break;
+  case NSPAWN:
+    SubstituteHygIdents(node->spawnn.expr, old_names, new_names, count);
+    break;
+  case NSELECT:
+    for (int i = 0; i < node->selectn.count; i++) {
+      SubstituteHygIdents(node->selectn.bodies[i], old_names, new_names, count);
+    }
+    if (node->selectn.defaultbody)
+      SubstituteHygIdents(node->selectn.defaultbody, old_names, new_names,
+                          count);
+    break;
+  case NMATCH:
+    SubstituteHygIdents(node->match.expr, old_names, new_names, count);
+    for (int i = 0; i < node->match.count; i++) {
+      SubstituteHygIdents(node->match.bodies[i], old_names, new_names, count);
+    }
+    break;
+  default:
+    break;
+  }
 }
 
 Node *ASTMacroExpand(Node *body, char **pnames, Node **args, int pc) {
   Node *expanded = NodeCopy(body);
-  
+
   int hyg_cap = 8, hyg_count = 0;
-  char **old_names = malloc(hyg_cap * sizeof(char*));
-  char **new_names = malloc(hyg_cap * sizeof(char*));
-  FindAndRenameLocals(expanded, pnames, pc, &old_names, &new_names, &hyg_count, &hyg_cap);
+  char **old_names = malloc(hyg_cap * sizeof(char *));
+  char **new_names = malloc(hyg_cap * sizeof(char *));
+  FindAndRenameLocals(expanded, pnames, pc, &old_names, &new_names, &hyg_count,
+                      &hyg_cap);
   if (hyg_count > 0) {
-      SubstituteHygIdents(expanded, old_names, new_names, hyg_count);
-      for (int i = 0; i < hyg_count; i++) {
-          free(old_names[i]);
-          free(new_names[i]);
-      }
+    SubstituteHygIdents(expanded, old_names, new_names, hyg_count);
+    for (int i = 0; i < hyg_count; i++) {
+      free(old_names[i]);
+      free(new_names[i]);
+    }
   }
   free(old_names);
   free(new_names);
-  
+
   ASTSubstitute(&expanded, pnames, args, pc);
   return expanded;
 }

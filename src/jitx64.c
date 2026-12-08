@@ -7,10 +7,18 @@
 #include <string.h>
 #include <inttypes.h>
 
+static inline void JITPatchI32(uint8_t *code, int offset, int32_t val) {
+    memcpy(code + offset, &val, sizeof(val));
+}
+
 #ifdef _WIN32
 #include <windows.h>
+#include <direct.h>
+#define jit_mkdir(p) _mkdir(p)
 #else
 #include <sys/mman.h>
+#include <sys/stat.h>
+#define jit_mkdir(p) mkdir(p, 0755)
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__aarch64__) && !defined(__arm64__)
@@ -39,7 +47,54 @@ typedef struct {
     void *helperneq;
     void *helperistruthy;
     void *jitcleanupframe;
+    void *helpercopyval;
+    void *helperfreeval;
+    void *helperaddc;
+    void *helpersubc;
+    void *helpermulc;
+    void *helperdivc;
+    void *helpermodc;
+    void *helpershlc;
+    void *helpershrc;
+    void *helperbitandc;
+    void *helperbitorc;
+    void *helperbitxorc;
+    void *helperbitnotc;
+    void *helperincc;
+    void *helperdecc;
+    void *helperltc;
+    void *helpergtc;
+    void *helpereqc;
+    void *helperltec;
+    void *helpergtec;
+    void *helperneqc;
+    void *helperistruthyc;
+    void *helperarrgetc;
+    void *helperarrsetc;
+    void *fastpihelper;
 } JITHelperTable;
+
+#define JIT_CACHE_MAGIC 0x414B534Au
+
+typedef struct {
+    uint32_t magic;
+    uint32_t table_count;
+    uint32_t reloc_count;
+    uint32_t code_size;
+} JITCacheHeader;
+
+typedef struct {
+    uint32_t offset;
+    uint16_t helper_idx;
+    uint16_t reserved;
+} JITRelocEntry;
+
+typedef struct {
+    JITRelocEntry *entries;
+    int count;
+    int cap;
+    int has_unknown;
+} JITRelocList;
 
 typedef struct {
     int patch_offset;
@@ -143,36 +198,47 @@ AKSValue JITHelperMul(AKSValue a, AKSValue b) {
 
 AKSValue JITHelperDiv(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t lhs = ValToInt(a);
         int64_t div = ValToInt(b);
-        if (div != 0) return ValInt(ValToInt(a) / div);
-        return ValInt(0);
+        if (div == 0) return ValNull();
+        if (lhs == (-140737488355328LL) && div == -1) return ValInt(-140737488355328LL);
+        return ValInt(lhs / div);
     }
     double divisor = (ValKind(b) == VALFLOAT) ? ValToFloat(b) : (double)ValToInt(b);
     if (divisor != 0.0) {
         double fa = (ValKind(a) == VALFLOAT) ? ValToFloat(a) : (double)ValToInt(a);
         return ValFloat(fa / divisor);
     }
-    return ValFloat(0.0);
+    return ValNull();
 }
 
 AKSValue JITHelperMod(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t lhs = ValToInt(a);
         int64_t div = ValToInt(b);
-        if (div != 0) return ValInt(ValToInt(a) % div);
+        if (div == 0) return ValNull();
+        if (lhs == (-140737488355328LL) && div == -1) return ValInt(0);
+        return ValInt(lhs % div);
     }
-    return ValInt(0);
+    return ValNull();
 }
 
 AKSValue JITHelperShl(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-        return ValInt(ValToInt(a) << ValToInt(b));
+        int64_t sh = ValToInt(b);
+        if (sh < 0 || sh >= 64) return ValInt(0);
+        return ValInt((int64_t)((uint64_t)ValToInt(a) << sh));
     }
     return ValInt(0);
 }
 
 AKSValue JITHelperShr(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-        return ValInt(ValToInt(a) >> ValToInt(b));
+        int64_t sh = ValToInt(b);
+        int64_t val = ValToInt(a);
+        if (sh < 0) return ValInt(0);
+        if (sh >= 63) return ValInt(val < 0 ? -1 : 0);
+        return ValInt(val >> sh);
     }
     return ValInt(0);
 }
@@ -271,11 +337,11 @@ AKSValue JITHelperNeq(AKSValue a, AKSValue b) {
     return ValBool(!ValToBool(eq));
 }
 
-static AKSValue JITHelperCopyVal(AKSValue v) {
+AKSValue JITHelperCopyVal(AKSValue v) {
     return ValCopy(v);
 }
 
-static void JITHelperFreeVal(AKSValue v) {
+void JITHelperFreeVal(AKSValue v) {
     AKSValue tmp = v;
     ValFree(&tmp);
 }
@@ -476,10 +542,94 @@ static void JITEmitLoadArg(JITBuffer *buf, int vreg, int argidx) {
     JITEmitDword(buf, (uint32_t)(vreg * 8));
 }
 
+static void JITBuildHelperTable(JITHelperTable *t) {
+    t->helperadd = (void*)JITHelperAdd;
+    t->helpersub = (void*)JITHelperSub;
+    t->helpermul = (void*)JITHelperMul;
+    t->helperdiv = (void*)JITHelperDiv;
+    t->helpermod = (void*)JITHelperMod;
+    t->helpershl = (void*)JITHelperShl;
+    t->helpershr = (void*)JITHelperShr;
+    t->helperbitand = (void*)JITHelperBitAnd;
+    t->helperbitor = (void*)JITHelperBitOr;
+    t->helperbitxor = (void*)JITHelperBitXor;
+    t->helperbitnot = (void*)JITHelperBitNot;
+    t->helperinc = (void*)JITHelperInc;
+    t->helperdec = (void*)JITHelperDec;
+    t->helperlt = (void*)JITHelperLt;
+    t->helpergt = (void*)JITHelperGt;
+    t->helpereq = (void*)JITHelperEq;
+    t->helperlte = (void*)JITHelperLte;
+    t->helpergte = (void*)JITHelperGte;
+    t->helperneq = (void*)JITHelperNeq;
+    t->helperistruthy = (void*)JITHelperIsTruthy;
+    t->jitcleanupframe = (void*)JITCleanupFrame;
+    t->helpercopyval = (void*)JITHelperCopyVal;
+    t->helperfreeval = (void*)JITHelperFreeVal;
+    t->helperaddc = (void*)JITHelperAddConsume;
+    t->helpersubc = (void*)JITHelperSubConsume;
+    t->helpermulc = (void*)JITHelperMulConsume;
+    t->helperdivc = (void*)JITHelperDivConsume;
+    t->helpermodc = (void*)JITHelperModConsume;
+    t->helpershlc = (void*)JITHelperShlConsume;
+    t->helpershrc = (void*)JITHelperShrConsume;
+    t->helperbitandc = (void*)JITHelperBitAndConsume;
+    t->helperbitorc = (void*)JITHelperBitOrConsume;
+    t->helperbitxorc = (void*)JITHelperBitXorConsume;
+    t->helperbitnotc = (void*)JITHelperBitNotConsume;
+    t->helperincc = (void*)JITHelperIncConsume;
+    t->helperdecc = (void*)JITHelperDecConsume;
+    t->helperltc = (void*)JITHelperLtConsume;
+    t->helpergtc = (void*)JITHelperGtConsume;
+    t->helpereqc = (void*)JITHelperEqConsume;
+    t->helperltec = (void*)JITHelperLteConsume;
+    t->helpergtec = (void*)JITHelperGteConsume;
+    t->helperneqc = (void*)JITHelperNeqConsume;
+    t->helperistruthyc = (void*)JITHelperIsTruthyConsume;
+    t->helperarrgetc = (void*)JITHelperArrGetConsume;
+    t->helperarrsetc = (void*)JITHelperArrSetConsume;
+    t->fastpihelper = (void*)JITFastPiHelper;
+}
+
+#ifdef _MSC_VER
+static __declspec(thread) JITRelocList *g_jit_relocs = NULL;
+#else
+static __thread JITRelocList *g_jit_relocs = NULL;
+#endif
+
+static void JITRecordReloc(uint32_t offset, void *fnptr) {
+    JITRelocList *rl = g_jit_relocs;
+    if (!rl) return;
+    JITHelperTable tbl;
+    JITBuildHelperTable(&tbl);
+    void **ptrs = (void**)&tbl;
+    int count = (int)(sizeof(JITHelperTable) / sizeof(void*));
+    int idx = -1;
+    for (int i = 0; i < count; i++) {
+        if (ptrs[i] == fnptr) { idx = i; break; }
+    }
+    if (idx < 0) {
+        rl->has_unknown = 1;
+        return;
+    }
+    if (rl->count >= rl->cap) {
+        int ncap = rl->cap ? rl->cap * 2 : 32;
+        JITRelocEntry *ne = (JITRelocEntry*)realloc(rl->entries, (size_t)ncap * sizeof(JITRelocEntry));
+        if (!ne) { rl->has_unknown = 1; return; }
+        rl->entries = ne;
+        rl->cap = ncap;
+    }
+    rl->entries[rl->count].offset = offset;
+    rl->entries[rl->count].helper_idx = (uint16_t)idx;
+    rl->entries[rl->count].reserved = 0;
+    rl->count++;
+}
+
 // Emits call to helper function
 static void JITEmitCall(JITBuffer *buf, void *fnptr) {
     // mov rax, fnptr
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0xB8}, 2);
+    JITRecordReloc((uint32_t)buf->size, fnptr);
     JITEmitQword(buf, (uint64_t)fnptr);
     // call rax
     JITEmitBytes(buf, (const uint8_t[]){0xFF, 0xD0}, 2);
@@ -717,7 +867,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
 
     // --- rdx_not_float (rax is float) ---
     int target_rdx_not_float = buf->size;
-    *(int*)(buf->code + patch_rdx_not_float) = target_rdx_not_float - patch_rdx_not_float - 4;
+    JITPatchI32(buf->code, patch_rdx_not_float, (int32_t)(target_rdx_not_float - patch_rdx_not_float - 4));
     // Check if rdx is tagged int: mov r8, rdx; shr r8, 48; cmp r8w, 0xFFF1; jne call_helper
     JITEmitBytes(buf, (const uint8_t[]){0x49, 0x89, 0xD0, 0x49, 0xC1, 0xE8, 0x30, 0x66, 0x41, 0x81, 0xF8, 0xF1, 0xFF}, 13);
     JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x85}, 2);
@@ -743,7 +893,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
 
     // --- rax_not_float ---
     int target_rax_not_float = buf->size;
-    *(int*)(buf->code + patch_rax_not_float) = target_rax_not_float - patch_rax_not_float - 4;
+    JITPatchI32(buf->code, patch_rax_not_float, (int32_t)(target_rax_not_float - patch_rax_not_float - 4));
     // Check if rax is tagged int: mov r8, rax; shr r8, 48; cmp r8w, 0xFFF1; jne call_helper
     JITEmitBytes(buf, (const uint8_t[]){0x49, 0x89, 0xC0, 0x49, 0xC1, 0xE8, 0x30, 0x66, 0x41, 0x81, 0xF8, 0xF1, 0xFF}, 13);
     JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x85}, 2);
@@ -775,9 +925,9 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
 
     // --- call_helper ---
     int target_helper = buf->size;
-    *(int*)(buf->code + patch_call_helper1) = target_helper - patch_call_helper1 - 4;
-    *(int*)(buf->code + patch_call_helper2) = target_helper - patch_call_helper2 - 4;
-    *(int*)(buf->code + patch_call_helper3) = target_helper - patch_call_helper3 - 4;
+    JITPatchI32(buf->code, patch_call_helper1, (int32_t)(target_helper - patch_call_helper1 - 4));
+    JITPatchI32(buf->code, patch_call_helper2, (int32_t)(target_helper - patch_call_helper2 - 4));
+    JITPatchI32(buf->code, patch_call_helper3, (int32_t)(target_helper - patch_call_helper3 - 4));
 
     JITEmitLoadArg(buf, regA, 0);
     JITEmitLoadArg(buf, regB, 1);
@@ -785,10 +935,10 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
     JITEmitSaveRax(buf, regA);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
-    *(int*)(buf->code + patch_float_done1) = done_target - patch_float_done1 - 4;
-    *(int*)(buf->code + patch_float_done2) = done_target - patch_float_done2 - 4;
-    *(int*)(buf->code + patch_float_done3) = done_target - patch_float_done3 - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
+    JITPatchI32(buf->code, patch_float_done1, (int32_t)(done_target - patch_float_done1 - 4));
+    JITPatchI32(buf->code, patch_float_done2, (int32_t)(done_target - patch_float_done2 - 4));
+    JITPatchI32(buf->code, patch_float_done3, (int32_t)(done_target - patch_float_done3 - 4));
 }
 
 // Inlined fast integer addition with overflow guard and helper fallback
@@ -842,9 +992,9 @@ static void JITEmitInlineAdd(JITBuffer *buf, int regA, int regB) {
 
     // Fallback: fast SSE2 float or C helper
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
-    *(int*)(buf->code + patch_ovf) = fallback_target - patch_ovf - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
+    JITPatchI32(buf->code, patch_ovf, (int32_t)(fallback_target - patch_ovf - 4));
     JITEmitFloatArithFallback(buf, regA, regB, 0x58, (void*)JITHelperAddConsume, patch_done);
 }
 
@@ -897,9 +1047,9 @@ static void JITEmitInlineSub(JITBuffer *buf, int regA, int regB) {
 
     // Fallback: fast SSE2 float or C helper
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
-    *(int*)(buf->code + patch_ovf) = fallback_target - patch_ovf - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
+    JITPatchI32(buf->code, patch_ovf, (int32_t)(fallback_target - patch_ovf - 4));
     JITEmitFloatArithFallback(buf, regA, regB, 0x5C, (void*)JITHelperSubConsume, patch_done);
 }
 
@@ -952,9 +1102,9 @@ static void JITEmitInlineMul(JITBuffer *buf, int regA, int regB) {
 
     // Fallback: fast SSE2 float or C helper
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
-    *(int*)(buf->code + patch_ovf) = fallback_target - patch_ovf - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
+    JITPatchI32(buf->code, patch_ovf, (int32_t)(fallback_target - patch_ovf - 4));
     JITEmitFloatArithFallback(buf, regA, regB, 0x59, (void*)JITHelperMulConsume, patch_done);
 }
 
@@ -1003,9 +1153,9 @@ static void JITEmitInlineDiv(JITBuffer *buf, int regA, int regB) {
 
     // Fallback: fast SSE2 float or C helper
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
-    *(int*)(buf->code + patch_divzero) = fallback_target - patch_divzero - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
+    JITPatchI32(buf->code, patch_divzero, (int32_t)(fallback_target - patch_divzero - 4));
     JITEmitFloatArithFallback(buf, regA, regB, 0x5E, (void*)JITHelperDivConsume, patch_done);
 }
 
@@ -1066,9 +1216,9 @@ static void JITEmitInlineArrGet(JITBuffer *buf, int regArr, int regIdx, int regD
 
     // Fallback:
     int fb_target = buf->size;
-    *(int*)(buf->code + patch_fb1) = fb_target - patch_fb1 - 4;
-    *(int*)(buf->code + patch_fb2) = fb_target - patch_fb2 - 4;
-    *(int*)(buf->code + patch_fb3) = fb_target - patch_fb3 - 4;
+    JITPatchI32(buf->code, patch_fb1, (int32_t)(fb_target - patch_fb1 - 4));
+    JITPatchI32(buf->code, patch_fb2, (int32_t)(fb_target - patch_fb2 - 4));
+    JITPatchI32(buf->code, patch_fb3, (int32_t)(fb_target - patch_fb3 - 4));
 
     JITEmitLoadArg(buf, regArr, 0);
     JITEmitLoadArg(buf, regIdx, 1);
@@ -1076,7 +1226,7 @@ static void JITEmitInlineArrGet(JITBuffer *buf, int regArr, int regIdx, int regD
     JITEmitSaveRax(buf, regDest);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
 }
 
 // Inlined direct hardware array element write
@@ -1140,11 +1290,11 @@ static void JITEmitInlineArrSet(JITBuffer *buf, int regVal, int regArr, int regI
 
     // Fallback:
     int fb_target = buf->size;
-    *(int*)(buf->code + patch_fb1) = fb_target - patch_fb1 - 4;
-    *(int*)(buf->code + patch_fb2) = fb_target - patch_fb2 - 4;
-    *(int*)(buf->code + patch_fb3) = fb_target - patch_fb3 - 4;
-    *(int*)(buf->code + patch_fb4) = fb_target - patch_fb4 - 4;
-    *(int*)(buf->code + patch_fb5) = fb_target - patch_fb5 - 4;
+    JITPatchI32(buf->code, patch_fb1, (int32_t)(fb_target - patch_fb1 - 4));
+    JITPatchI32(buf->code, patch_fb2, (int32_t)(fb_target - patch_fb2 - 4));
+    JITPatchI32(buf->code, patch_fb3, (int32_t)(fb_target - patch_fb3 - 4));
+    JITPatchI32(buf->code, patch_fb4, (int32_t)(fb_target - patch_fb4 - 4));
+    JITPatchI32(buf->code, patch_fb5, (int32_t)(fb_target - patch_fb5 - 4));
 
     JITEmitLoadArg(buf, regVal, 0);
     JITEmitLoadArg(buf, regArr, 1);
@@ -1153,7 +1303,7 @@ static void JITEmitInlineArrSet(JITBuffer *buf, int regVal, int regArr, int regI
     JITEmitSaveRax(buf, regVal);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
 }
 
 // Inlined fast integer increment with overflow guard and helper fallback
@@ -1195,14 +1345,14 @@ static void JITEmitInlineInc(JITBuffer *buf, int vreg) {
 
     // Fallback: call helper function
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback) = fallback_target - patch_fallback - 4;
-    *(int*)(buf->code + patch_ovf) = fallback_target - patch_ovf - 4;
+    JITPatchI32(buf->code, patch_fallback, (int32_t)(fallback_target - patch_fallback - 4));
+    JITPatchI32(buf->code, patch_ovf, (int32_t)(fallback_target - patch_ovf - 4));
     JITEmitLoadArg(buf, vreg, 0);
     JITEmitCall(buf, (void*)JITHelperIncConsume);
     JITEmitSaveRax(buf, vreg);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
 }
 
 // Inlined fast integer decrement with overflow guard and helper fallback
@@ -1244,14 +1394,14 @@ static void JITEmitInlineDec(JITBuffer *buf, int vreg) {
 
     // Fallback: call helper function
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback) = fallback_target - patch_fallback - 4;
-    *(int*)(buf->code + patch_ovf) = fallback_target - patch_ovf - 4;
+    JITPatchI32(buf->code, patch_fallback, (int32_t)(fallback_target - patch_fallback - 4));
+    JITPatchI32(buf->code, patch_ovf, (int32_t)(fallback_target - patch_ovf - 4));
     JITEmitLoadArg(buf, vreg, 0);
     JITEmitCall(buf, (void*)JITHelperDecConsume);
     JITEmitSaveRax(buf, vreg);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
 }
 
 // Inlined fast integer comparisons with helper fallback
@@ -1297,8 +1447,8 @@ static void JITEmitInlineCmp(JITBuffer *buf, int regA, int regB, uint8_t setcc_b
 
     // Fallback: fast hardware SSE2 float comparison or helper function
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
 
     // Reload rax and rdx from stack slots
     JITEmitBytes(buf, (const uint8_t[]){0x49, 0x8B, 0x85}, 3);
@@ -1345,16 +1495,16 @@ static void JITEmitInlineCmp(JITBuffer *buf, int regA, int regB, uint8_t setcc_b
 
     // Call helper fallback for non-numbers:
     int helper_target = buf->size;
-    *(int*)(buf->code + patch_cmp_fb1) = helper_target - patch_cmp_fb1 - 4;
-    *(int*)(buf->code + patch_cmp_fb2) = helper_target - patch_cmp_fb2 - 4;
+    JITPatchI32(buf->code, patch_cmp_fb1, (int32_t)(helper_target - patch_cmp_fb1 - 4));
+    JITPatchI32(buf->code, patch_cmp_fb2, (int32_t)(helper_target - patch_cmp_fb2 - 4));
     JITEmitLoadArg(buf, regA, 0);
     JITEmitLoadArg(buf, regB, 1);
     JITEmitCall(buf, helper_fn);
     JITEmitSaveRax(buf, regA);
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
-    *(int*)(buf->code + patch_float_cmp_done) = done_target - patch_float_cmp_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
+    JITPatchI32(buf->code, patch_float_cmp_done, (int32_t)(done_target - patch_float_cmp_done - 4));
 }
 
 static void JITEmitBranchOrBailout(JITBuffer *buf, int targetoffset, int internal_step, int vtop_after,
@@ -1441,7 +1591,7 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
 
     // Target for label_ok:
     int ok_target = buf->size;
-    *(int*)(buf->code + patch_ok) = ok_target - patch_ok - 4;
+    JITPatchI32(buf->code, patch_ok, (int32_t)(ok_target - patch_ok - 4));
 
     // Skip past the fallback handler:
     JITEmitByte(buf, 0xE9);
@@ -1450,8 +1600,8 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
 
     // Fallback path: Hardware SSE2 float comparison or helper function
     int fallback_target = buf->size;
-    *(int*)(buf->code + patch_fallback1) = fallback_target - patch_fallback1 - 4;
-    *(int*)(buf->code + patch_fallback2) = fallback_target - patch_fallback2 - 4;
+    JITPatchI32(buf->code, patch_fallback1, (int32_t)(fallback_target - patch_fallback1 - 4));
+    JITPatchI32(buf->code, patch_fallback2, (int32_t)(fallback_target - patch_fallback2 - 4));
 
     // Reload rax and rdx from stack slots
     JITEmitBytes(buf, (const uint8_t[]){0x49, 0x8B, 0x85}, 3);
@@ -1496,9 +1646,9 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
 
     // Call helper fallback for non-numbers:
     int helper_target = buf->size;
-    *(int*)(buf->code + patch_fb_fcmp1) = helper_target - patch_fb_fcmp1 - 4;
-    *(int*)(buf->code + patch_fb_fcmp2) = helper_target - patch_fb_fcmp2 - 4;
-    *(int*)(buf->code + patch_float_branch_ok) = ok_target - patch_float_branch_ok - 4;
+    JITPatchI32(buf->code, patch_fb_fcmp1, (int32_t)(helper_target - patch_fb_fcmp1 - 4));
+    JITPatchI32(buf->code, patch_fb_fcmp2, (int32_t)(helper_target - patch_fb_fcmp2 - 4));
+    JITPatchI32(buf->code, patch_float_branch_ok, (int32_t)(ok_target - patch_float_branch_ok - 4));
 
     JITEmitLoadArg(buf, regA, 0);
     JITEmitLoadArg(buf, regB, 1);
@@ -1524,10 +1674,10 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
     JITEmitBranchOrBailout(buf, targetoffset, internal_step, vtop_after, patches, patchcount, step_buf_offsets, fixups, fixup_count);
 
     int fb_ok_target = buf->size;
-    *(int*)(buf->code + patch_fb_ok) = fb_ok_target - patch_fb_ok - 4;
+    JITPatchI32(buf->code, patch_fb_ok, (int32_t)(fb_ok_target - patch_fb_ok - 4));
 
     int done_target = buf->size;
-    *(int*)(buf->code + patch_done) = done_target - patch_done - 4;
+    JITPatchI32(buf->code, patch_done, (int32_t)(done_target - patch_done - 4));
 }
 
 static int IsX64SupportedOp(uint8_t op) {
@@ -1696,6 +1846,10 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
         if (!IsX64SupportedOp(trace[i].op)) return NULL;
     }
 
+    JITRelocList trace_relocs = {0};
+    JITRelocList *prev_relocs = g_jit_relocs;
+    g_jit_relocs = (vm && vm->jitcacheenabled) ? &trace_relocs : NULL;
+
     JITBuffer buf;
     JITBufferInit(&buf);
 
@@ -1764,7 +1918,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
             if (fixups[f].target_step == i && fixups[f].patch_offset >= 0) {
                 int p_off = fixups[f].patch_offset;
                 int rel = buf.size - p_off - 4;
-                *(int*)(buf.code + p_off) = rel;
+                JITPatchI32(buf.code, p_off, (int32_t)(rel));
                 fixups[f].patch_offset = -1;
             }
         }
@@ -1837,8 +1991,8 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
                 // Non-integer fallback (e.g. floats): reload rax/rdx, push to virtual stack slots, reuse JITEmitFusedCmpBranch helper fallback style
                 int fb_pos = buf.size;
-                *(int*)(buf.code + patch_fb1) = fb_pos - patch_fb1 - 4;
-                *(int*)(buf.code + patch_fb2) = fb_pos - patch_fb2 - 4;
+                JITPatchI32(buf.code, patch_fb1, (int32_t)(fb_pos - patch_fb1 - 4));
+                JITPatchI32(buf.code, patch_fb2, (int32_t)(fb_pos - patch_fb2 - 4));
                 JITEmitLoadPinnedToReg(&buf, pinA, 0);
                 JITEmitSaveRax(&buf, vtop);
                 if (trace[i + 1].op == OPLOAD) {
@@ -1857,7 +2011,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                                       trace, stepcount, step_buf_offsets, fixups, &fixup_count, 0);
 
                 int stay_target = buf.size;
-                *(int*)(buf.code + patch_stay_int) = stay_target - patch_stay_int - 4;
+                JITPatchI32(buf.code, patch_stay_int, (int32_t)(stay_target - patch_stay_int - 4));
                 i += 3;
                 continue;
             }
@@ -2054,7 +2208,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
                 // --- Remainder loop (1x) ---
                 int remainder_target = buf.size;
-                *(int*)(buf.code + patch_remainder) = remainder_target - patch_remainder - 4;
+                JITPatchI32(buf.code, patch_remainder, (int32_t)(remainder_target - patch_remainder - 4));
                 int rem_loop = buf.size;
                 if (boundSlot >= 0) {
                     JITEmitBytes(&buf, (const uint8_t[]){0x49, 0x3B, 0x9D}, 3);
@@ -2074,7 +2228,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitDword(&buf, (uint32_t)rel_rem);
 
                 int done_target = buf.size;
-                *(int*)(buf.code + patch_rem_done) = done_target - patch_rem_done - 4;
+                JITPatchI32(buf.code, patch_rem_done, (int32_t)(done_target - patch_rem_done - 4));
 
                 i += unroll_advance;
                 continue;
@@ -2115,7 +2269,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
                 // --- Remainder loop (1x) ---
                 int remainder_target = buf.size;
-                *(int*)(buf.code + patch_remainder) = remainder_target - patch_remainder - 4;
+                JITPatchI32(buf.code, patch_remainder, (int32_t)(remainder_target - patch_remainder - 4));
                 int rem_loop = buf.size;
                 if (boundSlot >= 0) {
                     JITEmitBytes(&buf, (const uint8_t[]){0x4D, 0x3B, 0xB5}, 3);
@@ -2135,7 +2289,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitDword(&buf, (uint32_t)rel_rem);
 
                 int done_target = buf.size;
-                *(int*)(buf.code + patch_rem_done) = done_target - patch_rem_done - 4;
+                JITPatchI32(buf.code, patch_rem_done, (int32_t)(done_target - patch_rem_done - 4));
 
                 i += unroll_advance;
                 continue;
@@ -2186,8 +2340,8 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 int patch_done = buf.size; JITEmitDword(&buf, 0);
 
                 int fb = buf.size;
-                *(int*)(buf.code + patch_fb1) = fb - patch_fb1 - 4;
-                *(int*)(buf.code + patch_fb2) = fb - patch_fb2 - 4;
+                JITPatchI32(buf.code, patch_fb1, (int32_t)(fb - patch_fb1 - 4));
+                JITPatchI32(buf.code, patch_fb2, (int32_t)(fb - patch_fb2 - 4));
                 JITEmitLoadPinnedToReg(&buf, pinA, 0);
                 JITEmitSaveRax(&buf, vtop);
                 if (pinB >= 0) {
@@ -2206,7 +2360,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitDword(&buf, (uint32_t)(vtop * 8));
                 JITEmitStoreRaxToPinned(&buf, pinA);
 
-                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
+                JITPatchI32(buf.code, patch_done, (int32_t)(buf.size - patch_done - 4));
                 i += 3;
                 continue;
             }
@@ -2237,7 +2391,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitByte(&buf, 0xE9);
                 int patch_done = buf.size; JITEmitDword(&buf, 0);
 
-                *(int*)(buf.code + patch_fb) = buf.size - patch_fb - 4;
+                JITPatchI32(buf.code, patch_fb, (int32_t)(buf.size - patch_fb - 4));
                 JITEmitLoadPinnedToReg(&buf, pinA, 0);
                 JITEmitSaveRax(&buf, vtop);
                 JITEmitLoadArg(&buf, vtop, 0);
@@ -2249,7 +2403,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitDword(&buf, (uint32_t)(vtop * 8));
                 JITEmitStoreRaxToPinned(&buf, pinA);
 
-                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
+                JITPatchI32(buf.code, patch_done, (int32_t)(buf.size - patch_done - 4));
                 i += 2;
                 continue;
             }
@@ -2283,7 +2437,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitByte(&buf, 0xE9);
                 int patch_done = buf.size; JITEmitDword(&buf, 0);
 
-                *(int*)(buf.code + patch_fb) = buf.size - patch_fb - 4;
+                JITPatchI32(buf.code, patch_fb, (int32_t)(buf.size - patch_fb - 4));
                 JITEmitLoadPinnedToReg(&buf, pinA, 0);
                 JITEmitSaveRax(&buf, vtop);
                 JITEmitPushConst(&buf, ValInt(kval), vtop + 1);
@@ -2297,7 +2451,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 JITEmitDword(&buf, (uint32_t)(vtop * 8));
                 JITEmitStoreRaxToPinned(&buf, pinA);
 
-                *(int*)(buf.code + patch_done) = buf.size - patch_done - 4;
+                JITPatchI32(buf.code, patch_done, (int32_t)(buf.size - patch_done - 4));
                 i += 3;
                 continue;
             }
@@ -2503,7 +2657,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
 
                 // Fallback for non-boolean types:
                 int nonbool_target = buf.size;
-                *(int*)(buf.code + patch_nonbool) = nonbool_target - patch_nonbool - 4;
+                JITPatchI32(buf.code, patch_nonbool, (int32_t)(nonbool_target - patch_nonbool - 4));
                 JITEmitLoadArg(&buf, vtop, 0);
                 JITEmitCall(&buf, (void*)JITHelperIsTruthyConsume);
 
@@ -2529,7 +2683,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                     
                     // Bailout or internal branch
                     JITEmitBranchOrBailout(&buf, targetoffset, internal_step, vtop, patches, &patchcount, step_buf_offsets, fixups, &fixup_count);
-                    *(int*)(buf.code + patch_ok) = buf.size - patch_ok - 4;
+                    JITPatchI32(buf.code, patch_ok, (int32_t)(buf.size - patch_ok - 4));
                 } else {
                     JITEmitByte(&buf, 0x0F);
                     JITEmitByte(&buf, 0x85); // jne label_ok
@@ -2538,7 +2692,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                     
                     // Bailout or internal branch
                     JITEmitBranchOrBailout(&buf, targetoffset, internal_step, vtop, patches, &patchcount, step_buf_offsets, fixups, &fixup_count);
-                    *(int*)(buf.code + patch_ok) = buf.size - patch_ok - 4;
+                    JITPatchI32(buf.code, patch_ok, (int32_t)(buf.size - patch_ok - 4));
                 }
                 break;
             }
@@ -2656,35 +2810,38 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
     // Patch deopt exits to point to epilogue
     for (int i = 0; i < patchcount; i++) {
         int offset = patches[i];
-        int *ptr = (int*)(buf.code + offset);
-        int relative = epilogueoffset - offset - 4;
-        *ptr = relative;
+        int32_t relative = (int32_t)(epilogueoffset - offset - 4);
+        JITPatchI32(buf.code, offset, relative);
     }
     for (int i = 0; i < patch_noflush_count; i++) {
         int offset = patches_noflush[i];
-        int *ptr = (int*)(buf.code + offset);
-        int relative = epilogue_noflush - offset - 4;
-        *ptr = relative;
+        int32_t relative = (int32_t)(epilogue_noflush - offset - 4);
+        JITPatchI32(buf.code, offset, relative);
     }
 
-    if (vm->jitcacheenabled) {
+    g_jit_relocs = prev_relocs;
+
+    if (vm && vm->jitcacheenabled && !trace_relocs.has_unknown) {
+        (void)jit_mkdir(".akscache");
+        (void)jit_mkdir(".akscache/jitcache");
         char cachepath[256];
         snprintf(cachepath, sizeof(cachepath), ".akscache/jitcache/trace_%d_%d_%d.bin", fn->id, startoffset, stepcount);
         FILE *cf = fopen(cachepath, "wb");
         if (cf) {
-            JITHelperTable table = {
-                (void*)JITHelperAdd, (void*)JITHelperSub, (void*)JITHelperMul, (void*)JITHelperDiv,
-                (void*)JITHelperMod, (void*)JITHelperShl, (void*)JITHelperShr, (void*)JITHelperBitAnd,
-                (void*)JITHelperBitOr, (void*)JITHelperBitXor, (void*)JITHelperBitNot, (void*)JITHelperInc,
-                (void*)JITHelperDec, (void*)JITHelperLt, (void*)JITHelperGt, (void*)JITHelperEq,
-                (void*)JITHelperLte, (void*)JITHelperGte, (void*)JITHelperNeq,
-                (void*)JITHelperIsTruthy, (void*)JITCleanupFrame
-            };
-            fwrite(&table, sizeof(table), 1, cf);
-            fwrite(buf.code, 1, buf.size, cf);
+            JITCacheHeader hdr;
+            hdr.magic = JIT_CACHE_MAGIC;
+            hdr.table_count = (uint32_t)(sizeof(JITHelperTable) / sizeof(void*));
+            hdr.reloc_count = (uint32_t)trace_relocs.count;
+            hdr.code_size = (uint32_t)buf.size;
+            fwrite(&hdr, sizeof(hdr), 1, cf);
+            if (trace_relocs.count > 0) {
+                fwrite(trace_relocs.entries, sizeof(JITRelocEntry), (size_t)trace_relocs.count, cf);
+            }
+            fwrite(buf.code, 1, (size_t)buf.size, cf);
             fclose(cf);
         }
     }
+    free(trace_relocs.entries);
 
     // Map to executable memory (W^X: copy then mark RX)
     uint8_t *exec = JITAllocExecMem(buf.size);
@@ -2700,57 +2857,71 @@ void *LoadX64TraceFromCache(const char *cachefile, int *outsize) {
     FILE *cf = fopen(cachefile, "rb");
     if (!cf) return NULL;
     fseek(cf, 0, SEEK_END);
-    int filesize = ftell(cf);
+    long filesize = ftell(cf);
     fseek(cf, 0, SEEK_SET);
-    
-    if (filesize < (int)sizeof(JITHelperTable)) {
-        fclose(cf);
-        return NULL;
-    }
-    
-    JITHelperTable oldtable;
-    if (fread(&oldtable, sizeof(oldtable), 1, cf) != 1) {
+
+    if (filesize < (long)sizeof(JITCacheHeader)) {
         fclose(cf);
         return NULL;
     }
 
-    int codesize = filesize - (int)sizeof(oldtable);
-    uint8_t *code = malloc((size_t)codesize);
+    JITCacheHeader hdr;
+    if (fread(&hdr, sizeof(hdr), 1, cf) != 1 || hdr.magic != JIT_CACHE_MAGIC) {
+        fclose(cf);
+        return NULL;
+    }
+
+    uint32_t expected_table_count = (uint32_t)(sizeof(JITHelperTable) / sizeof(void*));
+    if (hdr.table_count != expected_table_count || hdr.code_size == 0 || hdr.reloc_count > 65536u || hdr.code_size > (16u << 20)) {
+        fclose(cf);
+        return NULL;
+    }
+
+    long expected_size = (long)sizeof(JITCacheHeader) +
+                         (long)hdr.reloc_count * (long)sizeof(JITRelocEntry) +
+                         (long)hdr.code_size;
+    if (filesize != expected_size) {
+        fclose(cf);
+        return NULL;
+    }
+
+    JITRelocEntry *relocs = NULL;
+    if (hdr.reloc_count > 0) {
+        relocs = (JITRelocEntry*)malloc((size_t)hdr.reloc_count * sizeof(JITRelocEntry));
+        if (!relocs || fread(relocs, sizeof(JITRelocEntry), hdr.reloc_count, cf) != hdr.reloc_count) {
+            free(relocs);
+            fclose(cf);
+            return NULL;
+        }
+    }
+
+    int codesize = (int)hdr.code_size;
+    uint8_t *code = (uint8_t*)malloc((size_t)codesize);
     if (!code || fread(code, 1, (size_t)codesize, cf) != (size_t)codesize) {
+        free(relocs);
         free(code);
         fclose(cf);
         return NULL;
     }
     fclose(cf);
-    
-    // Current helpers
-    JITHelperTable newtable = {
-        (void*)JITHelperAdd, (void*)JITHelperSub, (void*)JITHelperMul, (void*)JITHelperDiv,
-        (void*)JITHelperMod, (void*)JITHelperShl, (void*)JITHelperShr, (void*)JITHelperBitAnd,
-        (void*)JITHelperBitOr, (void*)JITHelperBitXor, (void*)JITHelperBitNot, (void*)JITHelperInc,
-        (void*)JITHelperDec, (void*)JITHelperLt, (void*)JITHelperGt, (void*)JITHelperEq,
-        (void*)JITHelperLte, (void*)JITHelperGte, (void*)JITHelperNeq,
-        (void*)JITHelperIsTruthy, (void*)JITCleanupFrame
-    };
-    
-    // Relocate helpers in code
-    void **oldptr = (void**)&oldtable;
+
+    JITHelperTable newtable;
+    JITBuildHelperTable(&newtable);
     void **newptr = (void**)&newtable;
-    int helpercount = sizeof(JITHelperTable) / sizeof(void*);
-    
-    for (int i = 0; i < codesize - 7; i++) {
-        uint64_t val;
-        memcpy(&val, code + i, 8);
-        for (int h = 0; h < helpercount; h++) {
-            if (val == (uint64_t)oldptr[h]) {
-                uint64_t newval = (uint64_t)newptr[h];
-                memcpy(code + i, &newval, 8);
-                i += 7; // skip past this pointer
-                break;
-            }
+
+    for (uint32_t r = 0; r < hdr.reloc_count; r++) {
+        uint32_t off = relocs[r].offset;
+        uint16_t hidx = relocs[r].helper_idx;
+        if (hidx >= expected_table_count || (uint64_t)off + 8ULL > (uint64_t)codesize) {
+            free(relocs);
+            free(code);
+            return NULL;
         }
+        uint64_t newval = (uint64_t)(uintptr_t)newptr[hidx];
+        memcpy(code + off, &newval, 8);
     }
-    
+    free(relocs);
+
     // Allocate executable memory (W^X: copy then mark RX)
     uint8_t *exec = JITAllocExecMem(codesize);
     if (exec) {
@@ -2758,7 +2929,7 @@ void *LoadX64TraceFromCache(const char *cachefile, int *outsize) {
         JITMarkExecMem(exec, codesize);
     }
     free(code);
-    *outsize = codesize;
+    if (outsize) *outsize = codesize;
     return exec;
 }
 #else

@@ -28,6 +28,8 @@ WORKDIR /home/aksuser
 
 COPY --from=builder /src/build/aks /usr/local/bin/aks
 
+ENV AKS_PLAYGROUND_BIND=0.0.0.0
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \

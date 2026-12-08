@@ -25,7 +25,10 @@ struct JNINativeInterface {
     void (__stdcall *ReleaseStringUTFChars)(JNIEnv *env, jstring str, const char *chars);
 };
 
-extern int AKSRunSource(const char *source);
+extern void *AKSNewVM(void);
+extern void AKSFreeVM(void *vm);
+extern int AKSRunSource(void *vm, const char *source);
+extern int AKSRunSourceOneshot(const char *source);
 
 static jint JNIRunAKS(JNIEnv *env, jobject obj, jstring code) {
     (void)obj;
@@ -34,7 +37,7 @@ static jint JNIRunAKS(JNIEnv *env, jobject obj, jstring code) {
     const char *str = (*env)->GetStringUTFChars(env, code, NULL);
     if (!str) return -2;
 
-    int res = AKSRunSource(str);
+    int res = AKSRunSourceOneshot(str);
 
     (*env)->ReleaseStringUTFChars(env, code, str);
 

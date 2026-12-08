@@ -1,93 +1,23 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
-#include "vm_internal.h"
 #include "effect_replay.h"
 #include "mir_autopar.h"
-#include "zkvm_prover.h"
 #include "time_travel.h"
+#include "vm_internal.h"
+#include "zkvm_prover.h"
 
-int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
-                         AKSValue **stacktopptr, CallFrame **frameptr,
-                         AKSValue **frameslotsptr, const char *opname) {
-  AKSValue *stacktop = *stacktopptr;
-  if (stacktop - task->stack < 2)
-    return 0;
-  AKSValue a = stacktop[-2];
-  if (ValKind(a) == VALSTRUCT && ValToObj(a)) {
-    int ovidx = -1;
-    for (int i = 0; i < ValToObj(a)->fieldcount; i++) {
-      if (strcmp(ValToObj(a)->fieldnames[i], opname) == 0) {
-        ovidx = i;
-        break;
-      }
-    }
-    if (ovidx >= 0 &&
-        (ValKind(ValToObj(a)->fieldvals[ovidx]) == VALFN ||
-         ValKind(ValToObj(a)->fieldvals[ovidx]) == VALBOUNDMETHOD)) {
-      AKSValue valb = *--stacktop;
-      AKSValue vala = *--stacktop;
-      *stacktop++ = vala;
-      *stacktop++ = valb;
-      AKSValue callee = ValCopy(ValToObj(a)->fieldvals[ovidx]);
-      if (ValKind(callee) == VALFN) {
-        FnProto *calleefn = vm->fns[ValToFn(callee)];
-        task->stacktop = (int)(stacktop - task->stack);
-        int res = VMDispatchFastOrStdlib(vm, task, calleefn, calleefn->name, 2, &stacktop);
-        if (res == 0) {
-          if (task->framecount >= MAXFRAMES) {
-            ValFree(&callee);
-            VMRaiseEx(vm, task, "stack overflow", ipptr, &stacktop, frameptr,
-                    frameslotsptr);
-            *stacktopptr = stacktop;
-            return 1;
-          }
-          if (stacktop >= task->stack + MAXSTACK) {
-            ValFree(&callee);
-            VMRaiseEx(vm, task, "stack overflow", ipptr, &stacktop, frameptr,
-                    frameslotsptr);
-            *stacktopptr = stacktop;
-            return 1;
-          }
-          AKSValue *canarypos = stacktop - 2;
-          for (AKSValue *p = stacktop; p > canarypos; p--) {
-            *p = *(p - 1);
-          }
-          *canarypos = ValInt(vm->stackcanary);
-          stacktop++;
+int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
+                   AKSValue **stacktopptr, CallFrame **frameptr,
+                   AKSValue **frameslotsptr, char *err_out, size_t err_cap);
 
-          (*frameptr)->ip = *ipptr;
-          /* Inline FrameEnsure: ChkopOverload cannot use the RunTaskSlice macro */
-          if (task->framecount >= task->framecap) {
-            int _fi = (int)(*frameptr - task->frames);
-            VMFrameEnsure(task, task->framecount);
-            *frameptr = task->frames + _fi;
-            *frameslotsptr = task->stack + (*frameptr)->slotsbase;
-          }
-          CallFrame *newframe = &task->frames[task->framecount++];
-          newframe->fn = calleefn;
-          newframe->ip = calleefn->chunk.code;
-          newframe->slotsbase = (int)(stacktop - task->stack) - 2;
-          newframe->argc = 2;
-          *frameptr = newframe;
-          *ipptr = newframe->ip;
-          *frameslotsptr = task->stack + newframe->slotsbase;
-        }
-      }
-      ValFree(&callee);
-      *stacktopptr = stacktop;
-      return 1;
-    }
-  }
-  return 0;
+static inline void VMBlockTaskOnStdlib(VMTask *task, CallFrame *frame,
+                                       const char *callee_name, int argc,
+                                       uint8_t *resume_ip) {
+  VMSetBlockedStdlib(task, callee_name, argc);
+  frame->ip = resume_ip;
 }
 
-#if defined(_MSC_VER)
-#pragma optimize("", off)
-#elif defined(__clang__)
-#pragma clang optimize off
-#elif defined(__GNUC__)
-#pragma GCC optimize("O0")
-#endif
 #ifdef _MSC_VER
+#pragma auto_inline(off)
 #pragma warning(push)
 #pragma warning(disable : 4065)
 #endif
@@ -96,54 +26,60 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
   uint8_t *ip = frame->ip;
   AKSValue *stacktop = task->stack + task->stacktop;
   AKSValue *frameslots = task->stack + frame->slotsbase;
-  AKSValue *stacklimit = task->stack + task->stackcap; /* tracks actual capacity, not MAXSTACK */
+  AKSValue *stacklimit =
+      task->stack + task->stackcap; /* tracks actual capacity, not MAXSTACK */
   int instructionsrun = 0;
   int lastframecount = task->framecount;
 
   /* Growable frame-array: save/restore frame ptr around FrameEnsure. */
-#define FRAME_GROW() do { \
-    if (task->framecount >= task->framecap) { \
-        int _fi = (int)(frame - task->frames); \
-        VMFrameEnsure(task, task->framecount); \
-        frame = task->frames + _fi; \
-        frameslots = task->stack + frame->slotsbase; \
-    } \
-  } while(0)
-#define VM_ENTER_FRAME() do { \
-    if (task->framecount - 1 >= 0 && task->framecount - 1 < MAXFRAMES) { \
-        task->arenatops[task->framecount - 1] = task->stackarenatop; \
-    } \
-    lastframecount = task->framecount; \
-} while(0)
-#define VM_EXIT_FRAME() do { \
-    if (task->framecount >= 0 && task->framecount < MAXFRAMES) { \
-        task->stackarenatop = task->arenatops[task->framecount]; \
-    } \
-    lastframecount = task->framecount; \
-} while(0)
-  /* Growable stack-array: save/restore stacktop+frameslots around StackEnsure. */
-#define STACK_GROW(needed) do { \
-    if ((int)(needed) >= task->stackcap) { \
-        ptrdiff_t _so = stacktop - task->stack; \
-        ptrdiff_t _fo = frameslots - task->stack; \
-        VMStackEnsure(task, (int)(needed) + 1); \
-        stacktop  = task->stack + _so; \
-        frameslots = task->stack + _fo; \
-        stacklimit = task->stack + task->stackcap; \
-    } \
-  } while(0)
+#define FRAME_GROW()                                                           \
+  do {                                                                         \
+    if (task->framecount >= task->framecap) {                                  \
+      int _fi = (int)(frame - task->frames);                                   \
+      VMFrameEnsure(task, task->framecount);                                   \
+      frame = task->frames + _fi;                                              \
+      frameslots = task->stack + frame->slotsbase;                             \
+    }                                                                          \
+  } while (0)
+#define VM_ENTER_FRAME()                                                       \
+  do {                                                                         \
+    if (task->framecount - 1 >= 0 && task->framecount - 1 < MAXFRAMES) {       \
+      task->arenatops[task->framecount - 1] = task->stackarenatop;             \
+    }                                                                          \
+    lastframecount = task->framecount;                                         \
+  } while (0)
+#define VM_EXIT_FRAME()                                                        \
+  do {                                                                         \
+    if (task->framecount >= 0 && task->framecount < MAXFRAMES) {               \
+      task->stackarenatop = task->arenatops[task->framecount];                 \
+    }                                                                          \
+    lastframecount = task->framecount;                                         \
+  } while (0)
+  /* Growable stack-array: save/restore stacktop+frameslots around StackEnsure.
+   */
+#define STACK_GROW(needed)                                                     \
+  do {                                                                         \
+    if ((int)(needed) >= task->stackcap) {                                     \
+      ptrdiff_t _so = stacktop - task->stack;                                  \
+      ptrdiff_t _fo = frameslots - task->stack;                                \
+      VMStackEnsure(task, (int)(needed) + 1);                                  \
+      stacktop = task->stack + _so;                                            \
+      frameslots = task->stack + _fo;                                          \
+      stacklimit = task->stack + task->stackcap;                               \
+    }                                                                          \
+  } while (0)
 
   // shorthands used all over the dispatch loop below
 #define RaiseX(vmptr, msg, ipptr, stptr, frptr, fsptr)                         \
   do {                                                                         \
     const char *actual_msg = msg;                                              \
     if (strcmp(actual_msg, "Standard library call error") == 0 &&              \
-        task->stdlib_error_message[0]) {                                     \
-      actual_msg = task->stdlib_error_message;                               \
+        task->stdlib_error_message[0]) {                                       \
+      actual_msg = task->stdlib_error_message;                                 \
     }                                                                          \
-    VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);              \
-    if (task->stdlib_error_message[0])                                       \
-      task->stdlib_error_message[0] = '\0';                                  \
+    VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);            \
+    if (task->stdlib_error_message[0])                                         \
+      task->stdlib_error_message[0] = '\0';                                    \
     if (task->state != 3) {                                                    \
       if (frame->fn->regcode) {                                                \
         int offset = (int)(ip - frame->fn->chunk.code);                        \
@@ -184,9 +120,9 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
                              sizeof(_ub_msg));                                 \
     RaiseX(vm, _ub_msg, &ip, &stacktop, &frame, &frameslots);                  \
   } while (0)
-#define VMExecuteStdlib(vmptr, name, argc, stptr)                                \
+#define VMExecuteStdlib(vmptr, name, argc, stptr)                              \
   VMDispatchFastOrStdlib(vmptr, task, NULL, name, argc, stptr)
-#define DispatchStdlib(vmptr, callee, name, argc, stptr)                      \
+#define DispatchStdlib(vmptr, callee, name, argc, stptr)                       \
   VMDispatchFastOrStdlib(vmptr, task, callee, name, argc, stptr)
 #define READBYTE() (*ip++)
 #define READU16() (ip += 2, (uint16_t)((ip[-2] << 8) | ip[-1]))
@@ -198,8 +134,8 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
     if (stacktop >= stacklimit) {                                              \
       ptrdiff_t _so = stacktop - task->stack;                                  \
       ptrdiff_t _fo = frameslots - task->stack;                                \
-      VMStackEnsure(task, (int)_so + 1);                                         \
-      stacktop  = task->stack + _so;                                           \
+      VMStackEnsure(task, (int)_so + 1);                                       \
+      stacktop = task->stack + _so;                                            \
       frameslots = task->stack + _fo;                                          \
       stacklimit = task->stack + task->stackcap;                               \
     }                                                                          \
@@ -220,7 +156,8 @@ enter_register_interpreter_loop: {
   frame->ip = ip;
   task->stacktop = (int)(stacktop - task->stack);
   int rr = VMRunRegSlice(vm, task, maxinstructions, &instructionsrun, regip);
-  if (rr != 3) return rr;
+  if (rr != 3)
+    return rr;
   frame = &task->frames[task->framecount - 1];
   ip = frame->ip;
   stacktop = task->stack + task->stacktop;
@@ -231,987 +168,987 @@ enter_register_interpreter_loop: {
   goto enter_stack_interpreter;
 }
 
-
-enter_stack_interpreter: for (;;) {
-  while (task->framecount > lastframecount) {
-    if (lastframecount >= 0 && lastframecount < MAXFRAMES) {
-      task->arenatops[lastframecount] = task->stackarenatop;
+enter_stack_interpreter:
+  for (;;) {
+    while (task->framecount > lastframecount) {
+      if (lastframecount >= 0 && lastframecount < MAXFRAMES) {
+        task->arenatops[lastframecount] = task->stackarenatop;
+      }
+      lastframecount++;
     }
-    lastframecount++;
-  }
-  while (task->framecount < lastframecount) {
-    lastframecount--;
-    if (lastframecount >= 0 && lastframecount < MAXFRAMES) {
-      task->stackarenatop = task->arenatops[lastframecount];
+    while (task->framecount < lastframecount) {
+      lastframecount--;
+      if (lastframecount >= 0 && lastframecount < MAXFRAMES) {
+        task->stackarenatop = task->arenatops[lastframecount];
+      }
     }
-  }
-  if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
-    goto enter_register_interpreter;
-  }
-  if (task->state == 3) {
-    frame->ip = ip;
-    task->stacktop = (int)(stacktop - task->stack);
-    return -1;
-  }
-  if (task->cancelled) {
-    task->cancelled = 0;
-    RaiseX(vm, "CancelledError: task was cancelled", &ip, &stacktop, &frame,
-           &frameslots);
-    continue;
-  }
-  if (instructionsrun >= maxinstructions) {
-    frame->ip = ip;
-    task->stacktop = (int)(stacktop - task->stack);
-    return 0; // gave up the time slice
-  }
-  instructionsrun++;
-  vm->instructioncount++;
-  gVMProfiling.total_instructions++;
-
-  if (vm->sandboxenabled) {
-    task->totalinstructionsrun++;
-    if (task->totalinstructionsrun > 5000000) {
-      RaiseX(vm, "SandboxError: execution instruction limit exceeded", &ip,
-             &stacktop, &frame, &frameslots);
+    if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+      goto enter_register_interpreter;
+    }
+    if (task->state == 3) {
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
       return -1;
     }
-  }
-  if (gCoverageEnabled && frame->fn->chunk.executed) {
-    frame->fn->chunk.executed[(int)(ip - frame->fn->chunk.code)] = 1;
-  }
-  if (GDapActive) {
-    frame->ip = ip;
-    task->stacktop = (int)(stacktop - task->stack);
-    DAPCheckDebugger(vm, task, frame, (int)(ip - frame->fn->chunk.code));
-    ip = frame->ip;
-    stacktop = task->stack + task->stacktop;
-    frameslots = task->stack + frame->slotsbase;
-  }
-
-  int currentoffset = (int)(ip - frame->fn->chunk.code);
-  // record this step if we're mid-trace
-  if (task->tracingmode == 1) {
-    if (currentoffset == task->tracestartoffset && task->tracestepcount > 0) {
-      task->tracingmode = 0;
-      VMTriggerTracingJIT(vm, task, frame->fn, task->tracestartoffset,
-                        task->tracestartoffset,
-                        (TraceStep *)task->recordedtrace, task->tracestepcount);
-    } else {
-      VMRecordTraceStep(task, *ip, ip, stacktop, frame->fn);
+    if (task->cancelled) {
+      task->cancelled = 0;
+      RaiseX(vm, "CancelledError: task was cancelled", &ip, &stacktop, &frame,
+             &frameslots);
+      continue;
     }
-  }
-
-  if (VMHasJITCompiled(frame->fn, currentoffset, vm)) {
-    task->tracingmode = 0;
-    task->tracestepcount = 0;
-    task->stacktop = (int)(stacktop - task->stack);
-    VMExecuteJITCompiled(vm, task, frame->fn, currentoffset, &stacktop, &frame,
-                       &frameslots, &ip);
-    continue;
-  }
-
-  if (vm->zk_trace) {
-    AksZkTraceOnStep(vm, task, frame, ip, stacktop);
-  }
-  if (vm->tt_ctx) {
-    AksTtRecordStep(vm, task, frame, ip, stacktop);
-    if (task->teleport_paused) {
+    if (instructionsrun >= maxinstructions) {
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      return 1;
+      return 0; // gave up the time slice
     }
-  }
+    instructionsrun++;
+    vm->instructioncount++;
+    gVMProfiling.total_instructions++;
 
-  uint8_t op = READBYTE();
-  if (vm->profilingmode)
-    vm->instructioncounters[op]++;
+    if (vm->sandboxenabled) {
+      task->totalinstructionsrun++;
+      if (task->totalinstructionsrun > 5000000) {
+        RaiseX(vm, "SandboxError: execution instruction limit exceeded", &ip,
+               &stacktop, &frame, &frameslots);
+        frame->ip = ip;
+        task->stacktop = (int)(stacktop - task->stack);
+        return -1;
+      }
+    }
+    if (gCoverageEnabled && frame->fn->chunk.executed) {
+      frame->fn->chunk.executed[(int)(ip - frame->fn->chunk.code)] = 1;
+    }
+    if (GDapActive) {
+      frame->ip = ip;
+      task->stacktop = (int)(stacktop - task->stack);
+      DAPCheckDebugger(vm, task, frame, (int)(ip - frame->fn->chunk.code));
+      ip = frame->ip;
+      stacktop = task->stack + task->stacktop;
+      frameslots = task->stack + frame->slotsbase;
+    }
+
+    int currentoffset = (int)(ip - frame->fn->chunk.code);
+    // record this step if we're mid-trace
+    if (task->tracingmode == 1) {
+      if (currentoffset == task->tracestartoffset && task->tracestepcount > 0) {
+        task->tracingmode = 0;
+        VMTriggerTracingJIT(
+            vm, task, frame->fn, task->tracestartoffset, task->tracestartoffset,
+            (TraceStep *)task->recordedtrace, task->tracestepcount);
+      } else {
+        VMRecordTraceStep(task, *ip, ip, stacktop, frame->fn);
+      }
+    }
+
+    if (VMHasJITCompiled(frame->fn, currentoffset, vm)) {
+      task->tracingmode = 0;
+      task->tracestepcount = 0;
+      task->stacktop = (int)(stacktop - task->stack);
+      VMExecuteJITCompiled(vm, task, frame->fn, currentoffset, &stacktop,
+                           &frame, &frameslots, &ip);
+      continue;
+    }
+
+    if (vm->zk_trace) {
+      AksZkTraceOnStep(vm, task, frame, ip, stacktop);
+    }
+    if (vm->tt_ctx) {
+      AksTtRecordStep(vm, task, frame, ip, stacktop);
+      if (task->teleport_paused) {
+        frame->ip = ip;
+        task->stacktop = (int)(stacktop - task->stack);
+        return 1;
+      }
+    }
+
+    uint8_t op = READBYTE();
+    if (vm->profilingmode)
+      vm->instructioncounters[op]++;
 #ifdef _MSC_VER
-  // op is always a byte - __assume lets MSVC drop the range guard on the switch
-  // table
-  __assume(op < 256);
+    // op is always a byte - __assume lets MSVC drop the range guard on the
+    // switch table
+    __assume(op < 256);
 #endif
 
-  switch (op) {
-  case OPHALT:
-    frame->ip = ip;
-    task->stacktop = (int)(stacktop - task->stack);
-    if (task->framecount > 1) {
-      if (frame->slotsbase < 0 ||
-          frame->slotsbase > (int)(stacktop - task->stack)) {
-        fprintf(stderr, "SecurityError: Frame slotsbase corruption detected\n");
-        exit(1);
-      }
-      int canaryidx = frame->slotsbase - 1;
-      if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
-          ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
-        fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
-        exit(1);
-      }
+    switch (op) {
+    case OPHALT:
+      frame->ip = ip;
+      task->stacktop = (int)(stacktop - task->stack);
+      if (task->framecount > 1) {
+        if (frame->slotsbase < 0 ||
+            frame->slotsbase > (int)(stacktop - task->stack)) {
+          fprintf(stderr,
+                  "SecurityError: Frame slotsbase corruption detected\n");
+          exit(1);
+        }
+        int canaryidx = frame->slotsbase - 1;
+        if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
+            ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
+          fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
+          exit(1);
+        }
 
-      int base = frame->slotsbase;
-      int topidx = (int)(stacktop - task->stack);
-      for (int i = base; i < topidx; i++) {
-        ValFree(&task->stack[i]);
-      }
-      VMRestoreEffectContOnFramePop(task);
-      task->framecount--;
-      VM_EXIT_FRAME();
-      frame = &task->frames[task->framecount - 1];
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-      stacktop = task->stack + base - 1; // remove canary!
+        int base = frame->slotsbase;
+        int topidx = (int)(stacktop - task->stack);
+        for (int i = base; i < topidx; i++) {
+          ValFree(&task->stack[i]);
+        }
+        VMRestoreEffectContOnFramePop(task);
+        task->framecount--;
+        VM_EXIT_FRAME();
+        frame = &task->frames[task->framecount - 1];
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+        stacktop = task->stack + base - 1; // remove canary!
 
-      uint8_t *codestart = frame->fn->chunk.code;
-      uint8_t *codeend = codestart + frame->fn->chunk.count;
-      if (ip < codestart || ip > codeend) {
-        fprintf(stderr, "SecurityError: Return IP corruption detected\n");
-        exit(1);
-      }
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (ip < codestart || ip > codeend) {
+          fprintf(stderr, "SecurityError: Return IP corruption detected\n");
+          exit(1);
+        }
 
+        PUSH(ValNull());
+      } else {
+        task->result = ValNull();
+        if (vm->zk_trace)
+          AksZkTraceFinalize(vm, task);
+        return 1;
+      }
+      break;
+
+    case OPPUSHINT: {
+      int64_t val = 0;
+      for (int i = 0; i < 8; i++) {
+        val = (val << 8) | READBYTE();
+      }
+      PUSH(ValInt(val));
+      break;
+    }
+
+    case OPPUSHFLOAT: {
+      uint64_t bits = 0;
+      for (int i = 0; i < 8; i++) {
+        bits = (bits << 8) | READBYTE();
+      }
+      double val;
+      memcpy(&val, &bits, 8);
+      PUSH(ValFloat(val));
+      break;
+    }
+
+    case OPPUSHSTR: {
+      uint16_t sid = READU16();
+      char *unesc = strdup(vm->strpool[sid]);
+      VMUnEscapeStrInplace(unesc);
+      AKSValue sv = ValStr(unesc);
+      free(unesc);
+      PUSH(sv);
+      break;
+    }
+
+    case OPPUSHBOOL: {
+      uint8_t val = READBYTE();
+      PUSH(ValBool(val));
+      break;
+    }
+
+    case OPPUSHNULL:
       PUSH(ValNull());
-    } else {
-      task->result = ValNull();
-      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
-      return 1;
+      break;
+
+    case OPLOAD: {
+      uint16_t slot = READU16();
+      AKSValue *target = frameslots + slot;
+      if (target < stacktop) {
+        PUSH(ValCopy(*target));
+      } else {
+        PUSH(ValNull());
+      }
+      break;
     }
-    break;
 
-  case OPPUSHINT: {
-    int64_t val = 0;
-    for (int i = 0; i < 8; i++) {
-      val = (val << 8) | READBYTE();
-    }
-    PUSH(ValInt(val));
-    break;
-  }
-
-  case OPPUSHFLOAT: {
-    uint64_t bits = 0;
-    for (int i = 0; i < 8; i++) {
-      bits = (bits << 8) | READBYTE();
-    }
-    double val;
-    memcpy(&val, &bits, 8);
-    PUSH(ValFloat(val));
-    break;
-  }
-
-  case OPPUSHSTR: {
-    uint16_t sid = READU16();
-    char *unesc = strdup(vm->strpool[sid]);
-    VMUnEscapeStrInplace(unesc);
-    AKSValue sv = ValStr(unesc);
-    free(unesc);
-    PUSH(sv);
-    break;
-  }
-
-  case OPPUSHBOOL: {
-    uint8_t val = READBYTE();
-    PUSH(ValBool(val));
-    break;
-  }
-
-  case OPPUSHNULL:
-    PUSH(ValNull());
-    break;
-
-  case OPLOAD: {
-    uint16_t slot = READU16();
-    AKSValue *target = frameslots + slot;
-    if (target < stacktop) {
+    case OPPUSHREF: {
+      uint16_t slot = READU16();
+      AKSValue *target = frameslots + slot;
       PUSH(ValCopy(*target));
-    } else {
-      PUSH(ValNull());
-    }
-    break;
-  }
-
-  case OPPUSHREF: {
-    uint16_t slot = READU16();
-    AKSValue *target = frameslots + slot;
-    PUSH(ValCopy(*target));
-    break;
-  }
-
-  case OPDEREF: {
-    AKSValue ref = POP();
-    PUSH(ValCopy(ref));
-    ValFree(&ref);
-    break;
-  }
-
-  case OPINVALIDATE: {
-    uint16_t slot = READU16();
-    AKSValue *target = frameslots + slot;
-    ValFree(target);
-    *target = ValNull();
-    break;
-  }
-
-  case OPLOADGLOBAL: {
-    uint16_t gsid = READU16();
-    const char *name = vm->strpool[gsid];
-    int found = -1;
-
-    int ipoffset = (int)(ip - 3 - frame->fn->chunk.code);
-    if (frame->fn->chunk.globalcache) {
-      int cachedidx = frame->fn->chunk.globalcache[ipoffset];
-      if (cachedidx >= 0 && cachedidx < vm->globalcount &&
-          strcmp(vm->globals[cachedidx].name, name) == 0) {
-        found = cachedidx;
-      }
+      break;
     }
 
-    if (found < 0) {
-      for (int i = 0; i < vm->globalcount; i++) {
-        if (strcmp(vm->globals[i].name, name) == 0) {
-          found = i;
-          break;
-        }
-      }
-      if (found >= 0 && frame->fn->chunk.globalcache) {
-        frame->fn->chunk.globalcache[ipoffset] = found;
-      }
+    case OPDEREF: {
+      AKSValue ref = POP();
+      PUSH(ValCopy(ref));
+      ValFree(&ref);
+      break;
     }
 
-    if (found >= 0) {
-      if (vm->sanitize_thread) {
-        int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-        AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found], vm->globals[found].name, 0, ln);
-      }
-      PUSH(ValCopy(vm->globals[found].val));
-    } else {
-      int fn_found = -1;
-      for (uint16_t k = 0; k < vm->fncount; k++) {
-        if (vm->fns[k] && vm->fns[k]->name[0] && strcmp(vm->fns[k]->name, name) == 0) {
-          PUSH(ValFn(k));
-          fn_found = 1;
-          break;
-        }
-      }
-      if (fn_found < 0) {
-        PUSH(ValStr(name));
-      }
-    }
-    break;
-  }
-
-  case OPSTORE: {
-    uint16_t slot = READU16();
-    AKSValue val = POP();
-    AKSValue *target = frameslots + slot;
-    if (target >= stacktop) {
-      while (stacktop < target) {
-        *stacktop++ = ValNull();
-      }
-      stacktop = target + 1;
-    } else {
+    case OPINVALIDATE: {
+      uint16_t slot = READU16();
+      AKSValue *target = frameslots + slot;
       ValFree(target);
-    }
-    *target = val;
-    break;
-  }
-
-  case OPSTOREGLOBAL: {
-    uint16_t gsid = READU16();
-    const char *name = vm->strpool[gsid];
-    AKSValue val = POP();
-    int found = -1;
-
-    int ipoffset = (int)(ip - 3 - frame->fn->chunk.code);
-    if (frame->fn->chunk.globalcache) {
-      int cachedidx = frame->fn->chunk.globalcache[ipoffset];
-      if (cachedidx >= 0 && cachedidx < vm->globalcount &&
-          strcmp(vm->globals[cachedidx].name, name) == 0) {
-        found = cachedidx;
-      }
+      *target = ValNull();
+      break;
     }
 
-    if (found < 0) {
-      for (int i = 0; i < vm->globalcount; i++) {
-        if (strcmp(vm->globals[i].name, name) == 0) {
-          found = i;
-          break;
-        }
-      }
-      if (found >= 0 && frame->fn->chunk.globalcache) {
-        frame->fn->chunk.globalcache[ipoffset] = found;
-      }
-    }
+    case OPLOADGLOBAL: {
+      uint16_t gsid = READU16();
+      const char *name = vm->strpool[gsid];
+      int found = -1;
 
-    if (found >= 0) {
-      if (vm->sanitize_thread) {
-        int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-        AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found], vm->globals[found].name, 1, ln);
-      }
-      ValFree(&vm->globals[found].val);
-      vm->globals[found].val = val;
-    } else {
-      if (vm->globalcount >= MAXGLOBALS) {
-        fprintf(stderr, "Runtime error: too many global variables\n");
-        ValFree(&val);
-        return 0;
-      }
-      int new_idx = vm->globalcount;
-      vm->globals[new_idx].name = strdup(name);
-      vm->globals[new_idx].val = val;
+      int ipoffset = (int)(ip - 3 - frame->fn->chunk.code);
       if (frame->fn->chunk.globalcache) {
-        frame->fn->chunk.globalcache[ipoffset] = new_idx;
+        int cachedidx = frame->fn->chunk.globalcache[ipoffset];
+        if (cachedidx >= 0 && cachedidx < vm->globalcount &&
+            strcmp(vm->globals[cachedidx].name, name) == 0) {
+          found = cachedidx;
+        }
       }
-      vm->globalcount++;
-      if (vm->sanitize_thread) {
-        int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-        AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[new_idx], vm->globals[new_idx].name, 1, ln);
+
+      if (found < 0) {
+        for (int i = 0; i < vm->globalcount; i++) {
+          if (strcmp(vm->globals[i].name, name) == 0) {
+            found = i;
+            break;
+          }
+        }
+        if (found >= 0 && frame->fn->chunk.globalcache) {
+          frame->fn->chunk.globalcache[ipoffset] = found;
+        }
       }
+
+      if (found >= 0) {
+        if (vm->sanitize_thread) {
+          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                    ipoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[ipoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found],
+                             vm->globals[found].name, 0, ln);
+        }
+        PUSH(ValCopy(vm->globals[found].val));
+      } else {
+        int fn_found = -1;
+        for (uint16_t k = 0; k < vm->fncount; k++) {
+          if (vm->fns[k] && vm->fns[k]->name[0] &&
+              strcmp(vm->fns[k]->name, name) == 0) {
+            PUSH(ValFn(k));
+            fn_found = 1;
+            break;
+          }
+        }
+        if (fn_found < 0) {
+          PUSH(ValStr(name));
+        }
+      }
+      break;
     }
-    break;
-  }
 
-  case OPDUP: {
-    AKSValue top = *(stacktop - 1);
-    PUSH(ValCopy(top));
-    break;
-  }
+    case OPSTORE: {
+      uint16_t slot = READU16();
+      AKSValue val = POP();
+      AKSValue *target = frameslots + slot;
+      if (target >= stacktop) {
+        while (stacktop < target) {
+          *stacktop++ = ValNull();
+        }
+        stacktop = target + 1;
+      } else {
+        ValFree(target);
+      }
+      *target = val;
+      break;
+    }
 
-  case OPPOP: {
-    AKSValue val = POP();
-    ValFree(&val);
-    break;
-  }
+    case OPSTOREGLOBAL: {
+      uint16_t gsid = READU16();
+      const char *name = vm->strpool[gsid];
+      AKSValue val = POP();
+      int found = -1;
 
-  case OPPRINTLN: {
-    AKSValue val = POP();
-    ValPrintln(val);
-    ValFree(&val);
-    break;
-  }
+      int ipoffset = (int)(ip - 3 - frame->fn->chunk.code);
+      if (frame->fn->chunk.globalcache) {
+        int cachedidx = frame->fn->chunk.globalcache[ipoffset];
+        if (cachedidx >= 0 && cachedidx < vm->globalcount &&
+            strcmp(vm->globals[cachedidx].name, name) == 0) {
+          found = cachedidx;
+        }
+      }
 
-  case OPINPUTSTR: {
-    uint16_t flags = READU16();
-    int has_prompt = (flags & 1);
-    if (has_prompt) {
-      if (stacktop > task->stack) {
-        AKSValue promptval = POP();
-        ValPrint(promptval);
+      if (found < 0) {
+        for (int i = 0; i < vm->globalcount; i++) {
+          if (strcmp(vm->globals[i].name, name) == 0) {
+            found = i;
+            break;
+          }
+        }
+        if (found >= 0 && frame->fn->chunk.globalcache) {
+          frame->fn->chunk.globalcache[ipoffset] = found;
+        }
+      }
+
+      if (found >= 0) {
+        if (vm->sanitize_thread) {
+          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                    ipoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[ipoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found],
+                             vm->globals[found].name, 1, ln);
+        }
+        ValFree(&vm->globals[found].val);
+        vm->globals[found].val = val;
+      } else {
+        if (vm->globalcount >= MAXGLOBALS) {
+          fprintf(stderr, "Runtime error: too many global variables\n");
+          ValFree(&val);
+          return 0;
+        }
+        int new_idx = vm->globalcount;
+        vm->globals[new_idx].name = strdup(name);
+        vm->globals[new_idx].val = val;
+        if (frame->fn->chunk.globalcache) {
+          frame->fn->chunk.globalcache[ipoffset] = new_idx;
+        }
+        vm->globalcount++;
+        if (vm->sanitize_thread) {
+          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                    ipoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[ipoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[new_idx],
+                             vm->globals[new_idx].name, 1, ln);
+        }
+      }
+      break;
+    }
+
+    case OPDUP: {
+      AKSValue top = *(stacktop - 1);
+      PUSH(ValCopy(top));
+      break;
+    }
+
+    case OPPOP: {
+      AKSValue val = POP();
+      ValFree(&val);
+      break;
+    }
+
+    case OPPRINTLN: {
+      AKSValue val = POP();
+      ValPrintln(val);
+      ValFree(&val);
+      break;
+    }
+
+    case OPINPUTSTR: {
+      uint16_t flags = READU16();
+      int has_prompt = (flags & 1);
+      if (has_prompt) {
+        if (stacktop > task->stack) {
+          AKSValue promptval = POP();
+          ValPrint(promptval);
+          fflush(stdout);
+          ValFree(&promptval);
+        }
+      } else {
         fflush(stdout);
-        ValFree(&promptval);
       }
-    } else {
-      fflush(stdout);
-    }
-    char buf[1024];
-    VMReadStdinLine(buf, (int)sizeof(buf));
-    PUSH(ValStr(buf));
-    break;
-  }
-
-  case OPSHL: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t sa = ValToIntUnchecked(a);
-      int64_t sb = ValToIntUnchecked(b);
-      if (sb < 0 || sb >= 64) {
-        ValFree(&a);
-        ValFree(&b);
-        RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
-               &ip, &stacktop, &frame, &frameslots);
-        continue;
-      }
-      PUSH(ValInt((int64_t)((uint64_t)sa << sb)));
-    } else {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "TypeError: shift left operands must be integers", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-  case OPSHR: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t sa = ValToIntUnchecked(a);
-      int64_t sb = ValToIntUnchecked(b);
-      if (sb < 0 || sb >= 64) {
-        ValFree(&a);
-        ValFree(&b);
-        RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
-               &ip, &stacktop, &frame, &frameslots);
-        continue;
-      }
-      PUSH(ValInt(sa >> sb));
-    } else {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "TypeError: shift right operands must be integers", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-  case OPBITAND: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValInt(ValToIntUnchecked(a) & ValToIntUnchecked(b)));
-    } else {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "TypeError: bitwise AND operands must be integers", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-  case OPBITOR: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValInt(ValToIntUnchecked(a) | ValToIntUnchecked(b)));
-    } else {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "TypeError: bitwise OR operands must be integers", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-  case OPBITXOR: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValInt(ValToIntUnchecked(a) ^ ValToIntUnchecked(b)));
-    } else {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "TypeError: bitwise XOR operands must be integers", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-  case OPBITNOT: {
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT) {
-      PUSH(ValInt(~ValToIntUnchecked(a)));
-    } else {
-      ValFree(&a);
-      RaiseX(vm, "TypeError: bitwise NOT operand must be an integer", &ip,
-             &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    break;
-  }
-
-  case OPADD: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        int64_t res;
-        if (!ChkAddOvf(ValToIntUnchecked(stacktop[-2]), ValToIntUnchecked(stacktop[-1]), &res)) {
-          stacktop[-2] = ValInt(res);
-          stacktop--;
-          break;
-        }
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValFloat(ValToFloat(stacktop[-2]) + ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opadd"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t res;
-      if (ChkAddOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
-        if (gStrictOvf) {
-          ValFree(&a);
-          ValFree(&b);
-          RaiseX(vm, "IntegerOverflowException: addition overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)ValToIntUnchecked(a) + (double)ValToIntUnchecked(b)));
-        }
-      } else {
-        PUSH(ValInt(res));
-      }
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(a) + ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValFloat(ValToFloat(a) + (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat((double)ValToIntUnchecked(a) + ValToFloat(b)));
-    } else {
-      PUSH(ValAdd(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPSUB: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        int64_t res;
-        if (!ChkSubOvf(ValToIntUnchecked(stacktop[-2]), ValToIntUnchecked(stacktop[-1]), &res)) {
-          stacktop[-2] = ValInt(res);
-          stacktop--;
-          break;
-        }
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValFloat(ValToFloat(stacktop[-2]) - ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opsub"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t res;
-      if (ChkSubOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
-        if (gStrictOvf) {
-          ValFree(&a);
-          ValFree(&b);
-          RaiseX(vm, "IntegerOverflowException: subtraction overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)ValToIntUnchecked(a) - (double)ValToIntUnchecked(b)));
-        }
-      } else {
-        PUSH(ValInt(res));
-      }
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(a) - ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValFloat(ValToFloat(a) - (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat((double)ValToIntUnchecked(a) - ValToFloat(b)));
-    } else {
-      PUSH(ValSub(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPMUL: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        int64_t res;
-        if (!ChkMulOvf(ValToIntUnchecked(stacktop[-2]), ValToIntUnchecked(stacktop[-1]), &res)) {
-          stacktop[-2] = ValInt(res);
-          stacktop--;
-          break;
-        }
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValFloat(ValToFloat(stacktop[-2]) * ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opmul"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t res;
-      if (ChkMulOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
-        if (gStrictOvf) {
-          ValFree(&a);
-          ValFree(&b);
-          RaiseX(vm, "IntegerOverflowException: multiplication overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)ValToIntUnchecked(a) * (double)ValToIntUnchecked(b)));
-        }
-      } else {
-        PUSH(ValInt(res));
-      }
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(a) * ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValFloat(ValToFloat(a) * (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat((double)ValToIntUnchecked(a) * ValToFloat(b)));
-    } else {
-      PUSH(ValMul(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPDIV: {
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opdiv"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if ((ValKind(b) == VALINT && ValToIntUnchecked(b) == 0) ||
-        (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "division by zero", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t va = ValToIntUnchecked(a);
-      int64_t vb = ValToIntUnchecked(b);
-      if (va == -140737488355328LL && vb == -1) {
-        if (gStrictOvf) {
-          ValFree(&a);
-          ValFree(&b);
-          RaiseX(vm, "IntegerOverflowException: division overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)va / -1.0));
-        }
-      } else {
-        PUSH(ValInt(va / vb));
-      }
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(a) / ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValFloat(ValToFloat(a) / (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValFloat((double)ValToIntUnchecked(a) / ValToFloat(b)));
-    } else {
-      PUSH(ValDiv(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPMOD: {
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opmod"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if ((ValKind(b) == VALINT && ValToIntUnchecked(b) == 0) ||
-        (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
-      ValFree(&a);
-      ValFree(&b);
-      RaiseX(vm, "modulo by zero", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      int64_t va = ValToIntUnchecked(a);
-      int64_t vb = ValToIntUnchecked(b);
-      if (va == -140737488355328LL && vb == -1) {
-        if (gStrictOvf) {
-          ValFree(&a);
-          ValFree(&b);
-          RaiseX(vm, "IntegerOverflowException: modulo overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValInt(0));
-        }
-      } else {
-        PUSH(ValInt(va % vb));
-      }
-    } else {
-      PUSH(ValMod(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPEQ: {
-    if (stacktop - task->stack >= 2 && ValIsPrimitive(stacktop[-2]) && ValIsPrimitive(stacktop[-1]) && (ValIsInt(stacktop[-2]) == ValIsInt(stacktop[-1]))) {
-      stacktop[-2] = ValBool(stacktop[-2] == stacktop[-1]);
-      stacktop--;
+      char buf[1024];
+      VMReadStdinLine(buf, (int)sizeof(buf));
+      PUSH(ValStr(buf));
       break;
     }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opeq"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    PUSH(ValEq(a, b));
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
 
-  case OPNEQ: {
-    if (stacktop - task->stack >= 2 && ValIsPrimitive(stacktop[-2]) && ValIsPrimitive(stacktop[-1]) && (ValIsInt(stacktop[-2]) == ValIsInt(stacktop[-1]))) {
-      stacktop[-2] = ValBool(stacktop[-2] != stacktop[-1]);
-      stacktop--;
-      break;
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opneq"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    PUSH(ValNeq(a, b));
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPLT: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) < ValToIntUnchecked(stacktop[-1]));
-        stacktop--;
-        break;
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToFloat(stacktop[-2]) < ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "oplt"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToIntUnchecked(a) < ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool(ValToFloat(a) < ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToFloat(a) < (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool((double)ValToIntUnchecked(a) < ValToFloat(b)));
-    } else {
-      PUSH(ValLt(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPGT: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) > ValToIntUnchecked(stacktop[-1]));
-        stacktop--;
-        break;
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToFloat(stacktop[-2]) > ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opgt"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToIntUnchecked(a) > ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool(ValToFloat(a) > ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToFloat(a) > (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool((double)ValToIntUnchecked(a) > ValToFloat(b)));
-    } else {
-      PUSH(ValGt(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPLTE: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) <= ValToIntUnchecked(stacktop[-1]));
-        stacktop--;
-        break;
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToFloat(stacktop[-2]) <= ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "oplte"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToIntUnchecked(a) <= ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool(ValToFloat(a) <= ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToFloat(a) <= (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool((double)ValToIntUnchecked(a) <= ValToFloat(b)));
-    } else {
-      PUSH(ValLte(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPGTE: {
-    if (stacktop - task->stack >= 2) {
-      if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) >= ValToIntUnchecked(stacktop[-1]));
-        stacktop--;
-        break;
-      } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
-        stacktop[-2] = ValBool(ValToFloat(stacktop[-2]) >= ValToFloat(stacktop[-1]));
-        stacktop--;
-        break;
-      }
-    }
-    if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
-        VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots, "opgte"))
-      continue;
-    AKSValue b = POP();
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToIntUnchecked(a) >= ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool(ValToFloat(a) >= ValToFloat(b)));
-    } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
-      PUSH(ValBool(ValToFloat(a) >= (double)ValToIntUnchecked(b)));
-    } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
-      PUSH(ValBool((double)ValToIntUnchecked(a) >= ValToFloat(b)));
-    } else {
-      PUSH(ValGte(a, b));
-    }
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPAND: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    PUSH(ValAnd(a, b));
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPOR: {
-    AKSValue b = POP();
-    AKSValue a = POP();
-    PUSH(ValOr(a, b));
-    ValFree(&a);
-    ValFree(&b);
-    break;
-  }
-
-  case OPNOT: {
-    AKSValue a = POP();
-    PUSH(ValNot(a));
-    ValFree(&a);
-    break;
-  }
-
-  case OPNEG: {
-    AKSValue a = POP();
-    if (ValKind(a) == VALINT) {
-      int64_t val = ValToInt(a);
-      if (val == -140737488355328LL) {
-        if (gStrictOvf) {
+    case OPSHL: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t sa = ValToIntUnchecked(a);
+        int64_t sb = ValToIntUnchecked(b);
+        if (sb < 0 || sb >= 64) {
           ValFree(&a);
-          RaiseX(vm, "IntegerOverflowException: negation overflow", &ip,
-                 &stacktop, &frame, &frameslots);
+          ValFree(&b);
+          RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+                 &ip, &stacktop, &frame, &frameslots);
           continue;
-        } else {
-          PUSH(ValFloat(-(double)-140737488355328LL));
         }
+        PUSH(ValInt((int64_t)((uint64_t)sa << sb)));
       } else {
-        PUSH(ValInt(-val));
-      }
-    } else if (ValKind(a) == VALFLOAT) {
-      PUSH(ValFloat(-ValToFloat(a)));
-    } else {
-      PUSH(ValNeg(a));
-    }
-    ValFree(&a);
-    break;
-  }
-
-  case OPJUMP: {
-    int32_t offset = READI32();
-    uint8_t *targetip = ip + offset;
-    uint8_t *codestart = frame->fn->chunk.code;
-    uint8_t *codeend = codestart + frame->fn->chunk.count;
-    if (targetip < codestart || targetip >= codeend) {
-      RaiseX(vm, "CFIError: Jump target out of function bounds", &ip, &stacktop,
-             &frame, &frameslots);
-      continue;
-    }
-    if (offset < 0 && frame->fn->chunk.loopcounters) {
-      int targetoffset = (int)(ip + offset - frame->fn->chunk.code);
-      frame->fn->chunk.loopcounters[targetoffset]++;
-
-      int hot_thresh = vm->hot_loop_threshold > 0 ? vm->hot_loop_threshold : 50;
-      if (frame->fn->chunk.loopcounters[targetoffset] >= hot_thresh &&
-          !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-        if (task->tracingmode == 0) {
-          task->tracingmode = 1;
-          task->tracestartoffset = targetoffset;
-          task->tracestepcount = 0;
-        }
-      }
-
-      if (frame->fn->chunk.loopcounters[targetoffset] >= hot_thresh &&
-          !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-        VMTriggerJIT(vm, frame->fn, targetoffset,
-                   (int)(ip - frame->fn->chunk.code));
-      }
-      if (VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-        task->tracingmode = 0;
-        task->tracestepcount = 0;
-        task->stacktop = (int)(stacktop - task->stack);
-        VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop, &frame,
-                           &frameslots, &ip);
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "TypeError: shift left operands must be integers", &ip,
+               &stacktop, &frame, &frameslots);
         continue;
       }
-      AksGcCollectIfReady();
+      ValFree(&a);
+      ValFree(&b);
+      break;
     }
-    ip += offset;
-    break;
-  }
+    case OPSHR: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t sa = ValToIntUnchecked(a);
+        int64_t sb = ValToIntUnchecked(b);
+        if (sb < 0 || sb >= 64) {
+          ValFree(&a);
+          ValFree(&b);
+          RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+                 &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
+        PUSH(ValInt(sa >> sb));
+      } else {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "TypeError: shift right operands must be integers", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+    case OPBITAND: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValInt(ValToIntUnchecked(a) & ValToIntUnchecked(b)));
+      } else {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "TypeError: bitwise AND operands must be integers", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+    case OPBITOR: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValInt(ValToIntUnchecked(a) | ValToIntUnchecked(b)));
+      } else {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "TypeError: bitwise OR operands must be integers", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+    case OPBITXOR: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValInt(ValToIntUnchecked(a) ^ ValToIntUnchecked(b)));
+      } else {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "TypeError: bitwise XOR operands must be integers", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+    case OPBITNOT: {
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT) {
+        PUSH(ValInt(~ValToIntUnchecked(a)));
+      } else {
+        ValFree(&a);
+        RaiseX(vm, "TypeError: bitwise NOT operand must be an integer", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      break;
+    }
 
-  case OPJUMPIFFALSE: {
-    int32_t offset = READI32();
-    AKSValue cond = POP();
-    int truthy = ValIsTruthy(cond);
-    ValFree(&cond);
-    if (!truthy) {
+    case OPADD: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          int64_t res;
+          if (!ChkAddOvf(ValToIntUnchecked(stacktop[-2]),
+                         ValToIntUnchecked(stacktop[-1]), &res)) {
+            stacktop[-2] = ValInt(res);
+            stacktop--;
+            break;
+          }
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValFloat(ValToFloat(stacktop[-2]) + ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opadd"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t res;
+        if (ChkAddOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            ValFree(&b);
+            RaiseX(vm, "IntegerOverflowException: addition overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat((double)ValToIntUnchecked(a) +
+                          (double)ValToIntUnchecked(b)));
+          }
+        } else {
+          PUSH(ValInt(res));
+        }
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat(ValToFloat(a) + ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValFloat(ValToFloat(a) + (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat((double)ValToIntUnchecked(a) + ValToFloat(b)));
+      } else {
+        PUSH(ValAdd(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPSUB: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          int64_t res;
+          if (!ChkSubOvf(ValToIntUnchecked(stacktop[-2]),
+                         ValToIntUnchecked(stacktop[-1]), &res)) {
+            stacktop[-2] = ValInt(res);
+            stacktop--;
+            break;
+          }
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValFloat(ValToFloat(stacktop[-2]) - ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opsub"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t res;
+        if (ChkSubOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            ValFree(&b);
+            RaiseX(vm, "IntegerOverflowException: subtraction overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat((double)ValToIntUnchecked(a) -
+                          (double)ValToIntUnchecked(b)));
+          }
+        } else {
+          PUSH(ValInt(res));
+        }
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat(ValToFloat(a) - ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValFloat(ValToFloat(a) - (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat((double)ValToIntUnchecked(a) - ValToFloat(b)));
+      } else {
+        PUSH(ValSub(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPMUL: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          int64_t res;
+          if (!ChkMulOvf(ValToIntUnchecked(stacktop[-2]),
+                         ValToIntUnchecked(stacktop[-1]), &res)) {
+            stacktop[-2] = ValInt(res);
+            stacktop--;
+            break;
+          }
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValFloat(ValToFloat(stacktop[-2]) * ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opmul"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t res;
+        if (ChkMulOvf(ValToIntUnchecked(a), ValToIntUnchecked(b), &res)) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            ValFree(&b);
+            RaiseX(vm, "IntegerOverflowException: multiplication overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat((double)ValToIntUnchecked(a) *
+                          (double)ValToIntUnchecked(b)));
+          }
+        } else {
+          PUSH(ValInt(res));
+        }
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat(ValToFloat(a) * ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValFloat(ValToFloat(a) * (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat((double)ValToIntUnchecked(a) * ValToFloat(b)));
+      } else {
+        PUSH(ValMul(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPDIV: {
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opdiv"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if ((ValKind(b) == VALINT && ValToIntUnchecked(b) == 0) ||
+          (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "division by zero", &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t va = ValToIntUnchecked(a);
+        int64_t vb = ValToIntUnchecked(b);
+        if (va == -140737488355328LL && vb == -1) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            ValFree(&b);
+            RaiseX(vm, "IntegerOverflowException: division overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat((double)va / -1.0));
+          }
+        } else {
+          PUSH(ValInt(va / vb));
+        }
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat(ValToFloat(a) / ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValFloat(ValToFloat(a) / (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValFloat((double)ValToIntUnchecked(a) / ValToFloat(b)));
+      } else {
+        PUSH(ValDiv(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPMOD: {
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opmod"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if ((ValKind(b) == VALINT && ValToIntUnchecked(b) == 0) ||
+          (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "modulo by zero", &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t va = ValToIntUnchecked(a);
+        int64_t vb = ValToIntUnchecked(b);
+        if (va == -140737488355328LL && vb == -1) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            ValFree(&b);
+            RaiseX(vm, "IntegerOverflowException: modulo overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValInt(0));
+          }
+        } else {
+          PUSH(ValInt(va % vb));
+        }
+      } else {
+        PUSH(ValMod(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPEQ: {
+      if (stacktop - task->stack >= 2 && ValIsPrimitive(stacktop[-2]) &&
+          ValIsPrimitive(stacktop[-1]) &&
+          (ValIsInt(stacktop[-2]) == ValIsInt(stacktop[-1]))) {
+        stacktop[-2] = ValBool(stacktop[-2] == stacktop[-1]);
+        stacktop--;
+        break;
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opeq"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      PUSH(ValEq(a, b));
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPNEQ: {
+      if (stacktop - task->stack >= 2 && ValIsPrimitive(stacktop[-2]) &&
+          ValIsPrimitive(stacktop[-1]) &&
+          (ValIsInt(stacktop[-2]) == ValIsInt(stacktop[-1]))) {
+        stacktop[-2] = ValBool(stacktop[-2] != stacktop[-1]);
+        stacktop--;
+        break;
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opneq"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      PUSH(ValNeq(a, b));
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPLT: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) <
+                                 ValToIntUnchecked(stacktop[-1]));
+          stacktop--;
+          break;
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValBool(ValToFloat(stacktop[-2]) < ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "oplt"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToIntUnchecked(a) < ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool(ValToFloat(a) < ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToFloat(a) < (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool((double)ValToIntUnchecked(a) < ValToFloat(b)));
+      } else {
+        PUSH(ValLt(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPGT: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) >
+                                 ValToIntUnchecked(stacktop[-1]));
+          stacktop--;
+          break;
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValBool(ValToFloat(stacktop[-2]) > ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opgt"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToIntUnchecked(a) > ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool(ValToFloat(a) > ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToFloat(a) > (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool((double)ValToIntUnchecked(a) > ValToFloat(b)));
+      } else {
+        PUSH(ValGt(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPLTE: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) <=
+                                 ValToIntUnchecked(stacktop[-1]));
+          stacktop--;
+          break;
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValBool(ValToFloat(stacktop[-2]) <= ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "oplte"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToIntUnchecked(a) <= ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool(ValToFloat(a) <= ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToFloat(a) <= (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool((double)ValToIntUnchecked(a) <= ValToFloat(b)));
+      } else {
+        PUSH(ValLte(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPGTE: {
+      if (stacktop - task->stack >= 2) {
+        if (ValIsInt(stacktop[-2]) && ValIsInt(stacktop[-1])) {
+          stacktop[-2] = ValBool(ValToIntUnchecked(stacktop[-2]) >=
+                                 ValToIntUnchecked(stacktop[-1]));
+          stacktop--;
+          break;
+        } else if (ValIsFloat(stacktop[-2]) && ValIsFloat(stacktop[-1])) {
+          stacktop[-2] =
+              ValBool(ValToFloat(stacktop[-2]) >= ValToFloat(stacktop[-1]));
+          stacktop--;
+          break;
+        }
+      }
+      if (stacktop - task->stack >= 2 && ValKind(stacktop[-2]) == VALSTRUCT &&
+          VMChkopOverload(vm, task, &ip, &stacktop, &frame, &frameslots,
+                          "opgte"))
+        continue;
+      AKSValue b = POP();
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToIntUnchecked(a) >= ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool(ValToFloat(a) >= ValToFloat(b)));
+      } else if (ValKind(a) == VALFLOAT && ValKind(b) == VALINT) {
+        PUSH(ValBool(ValToFloat(a) >= (double)ValToIntUnchecked(b)));
+      } else if (ValKind(a) == VALINT && ValKind(b) == VALFLOAT) {
+        PUSH(ValBool((double)ValToIntUnchecked(a) >= ValToFloat(b)));
+      } else {
+        PUSH(ValGte(a, b));
+      }
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPAND: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      PUSH(ValAnd(a, b));
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPOR: {
+      AKSValue b = POP();
+      AKSValue a = POP();
+      PUSH(ValOr(a, b));
+      ValFree(&a);
+      ValFree(&b);
+      break;
+    }
+
+    case OPNOT: {
+      AKSValue a = POP();
+      PUSH(ValNot(a));
+      ValFree(&a);
+      break;
+    }
+
+    case OPNEG: {
+      AKSValue a = POP();
+      if (ValKind(a) == VALINT) {
+        int64_t val = ValToInt(a);
+        if (val == -140737488355328LL) {
+          if (gStrictOvf) {
+            ValFree(&a);
+            RaiseX(vm, "IntegerOverflowException: negation overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat(-(double)-140737488355328LL));
+          }
+        } else {
+          PUSH(ValInt(-val));
+        }
+      } else if (ValKind(a) == VALFLOAT) {
+        PUSH(ValFloat(-ValToFloat(a)));
+      } else {
+        PUSH(ValNeg(a));
+      }
+      ValFree(&a);
+      break;
+    }
+
+    case OPJUMP: {
+      int32_t offset = READI32();
       uint8_t *targetip = ip + offset;
       uint8_t *codestart = frame->fn->chunk.code;
       uint8_t *codeend = codestart + frame->fn->chunk.count;
@@ -1220,88 +1157,130 @@ enter_stack_interpreter: for (;;) {
                &stacktop, &frame, &frameslots);
         continue;
       }
-      ip += offset;
-    }
-    break;
-  }
+      if (offset < 0 && frame->fn->chunk.loopcounters) {
+        int targetoffset = (int)(ip + offset - frame->fn->chunk.code);
+        frame->fn->chunk.loopcounters[targetoffset]++;
 
-  case OPCALL: {
-    if (task->blockedonstdlib) {
-      task->blockedonstdlib = 0;
-      int res =
-          VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        int hot_thresh =
+            vm->hot_loop_threshold > 0 ? vm->hot_loop_threshold : 50;
+        if (frame->fn->chunk.loopcounters[targetoffset] >= hot_thresh &&
+            !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
+          if (task->tracingmode == 0) {
+            task->tracingmode = 1;
+            task->tracestartoffset = targetoffset;
+            task->tracestepcount = 0;
+          }
+        }
+
+        if (frame->fn->chunk.loopcounters[targetoffset] >= hot_thresh &&
+            !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
+          VMTriggerJIT(vm, frame->fn, targetoffset,
+                       (int)(ip - frame->fn->chunk.code));
+        }
+        if (VMHasJITCompiled(frame->fn, targetoffset, vm)) {
+          task->tracingmode = 0;
+          task->tracestepcount = 0;
+          task->stacktop = (int)(stacktop - task->stack);
+          VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
+                               &frame, &frameslots, &ip);
+          continue;
+        }
+        AksGcCollectIfReady();
+      }
+      ip += offset;
+      break;
+    }
+
+    case OPJUMPIFFALSE: {
+      int32_t offset = READI32();
+      AKSValue cond = POP();
+      int truthy = ValIsTruthy(cond);
+      ValFree(&cond);
+      if (!truthy) {
+        uint8_t *targetip = ip + offset;
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (targetip < codestart || targetip >= codeend) {
+          RaiseX(vm, "CFIError: Jump target out of function bounds", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
+        ip += offset;
+      }
+      break;
+    }
+
+    case OPCALL: {
+      if (task->blockedonstdlib) {
+        task->blockedonstdlib = 0;
+        int res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        if (res == -2) {
+          task->blockedonstdlib = 1;
+          frame->ip = ip - 1; // Keep ip at opcall
+          task->stacktop = (int)(stacktop - task->stack);
+          return 2; // blocked
+        } else if (res < 0) {
+          RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        } else {
+          ip += 3; // advance IP past operands (fnid (2) + argc (1))
+          break;
+        }
+      }
+      uint16_t fnid = READU16();
+      uint8_t argc = READBYTE();
+      int hasuaf = 0;
+      for (int i = 0; i < argc; i++) {
+        if (ValIsInvalidated(stacktop[-argc + i])) {
+          hasuaf = 1;
+          break;
+        }
+      }
+      if (hasuaf) {
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (fnid >= vm->fncount) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
+        RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      FnProto *callee = vm->fns[fnid];
+
+      if (callee->isasync) {
+        AKSValue args[32];
+        for (int i = argc - 1; i >= 0; i--) {
+          args[i] = POP();
+        }
+        VMTask *spawned = TaskNew(vm, callee, 0);
+        for (int i = 0; i < argc && i < callee->paramcount; i++) {
+          ValFree(&spawned->stack[i]);
+          spawned->stack[i] = args[i];
+        }
+        int targetworker = rand() % vm->workercount;
+        WorkerPushTail(&vm->workers[targetworker], spawned);
+        PUSH(ValTask(spawned));
+        break;
+      }
+
+      task->stacktop = (int)(stacktop - task->stack);
+      int res = (callee && callee->chunk.count == 0)
+                    ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                    : 0;
       if (res == -2) {
-        task->blockedonstdlib = 1;
-        frame->ip = ip - 1; // Keep ip at opcall
+        VMBlockTaskOnStdlib(task, frame, callee->name, argc, ip - 4);
         task->stacktop = (int)(stacktop - task->stack);
         return 2; // blocked
       } else if (res < 0) {
         RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
                &frameslots);
         continue;
-      } else {
-        ip += 3; // advance IP past operands (fnid (2) + argc (1))
-        break;
-      }
-    }
-    uint16_t fnid = READU16();
-    uint8_t argc = READBYTE();
-    int hasuaf = 0;
-    for (int i = 0; i < argc; i++) {
-      if (ValIsInvalidated(stacktop[-argc + i])) {
-        hasuaf = 1;
-        break;
-      }
-    }
-    if (hasuaf) {
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (fnid >= vm->fncount) {
-      char buf[64];
-      snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
-      RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    FnProto *callee = vm->fns[fnid];
-
-    if (callee->isasync) {
-      AKSValue args[32];
-      for (int i = argc - 1; i >= 0; i--) {
-        args[i] = POP();
-      }
-      VMTask *spawned = TaskNew(vm, callee, 0);
-      for (int i = 0; i < argc && i < callee->paramcount; i++) {
-        ValFree(&spawned->stack[i]);
-        spawned->stack[i] = args[i];
-      }
-      int targetworker = rand() % vm->workercount;
-      WorkerPushTail(&vm->workers[targetworker], spawned);
-      PUSH(ValTask(spawned));
-      break;
-    }
-
-    task->stacktop = (int)(stacktop - task->stack);
-    int res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
-    if (res == -2) {
-      task->blockedonstdlib = 1;
-      strncpy(task->stdlibname, callee->name, 63);
-      int resumeargc = argc;
-      if (strcmp(callee->name, "ParallelMapRaw") == 0)
-        resumeargc = 4;
-      else if (strcmp(callee->name, "ParallelReduceRaw") == 0)
-        resumeargc = 6;
-      task->stdlibargc = resumeargc;
-      frame->ip = ip - 4; // Keep ip at opcall
-      task->stacktop = (int)(stacktop - task->stack);
-      return 2; // blocked
-    } else if (res < 0) {
-      RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
       } else if (res == 1) {
         if (task->teleport_paused) {
           frame->ip = ip;
@@ -1309,305 +1288,71 @@ enter_stack_interpreter: for (;;) {
           return 1;
         }
       } else {
-      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
-        RAISE_UNHANDLED_BUILTIN(callee, argc);
-        continue;
-      }
-      if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
-          ValToInt(stacktop[-1]) >= 4096) {
-        int64_t par_res = 0;
-        if (AksAutoParExecutePlanI64(callee->autopar_plan, ValToInt(stacktop[-1]), &par_res)) {
-          stacktop[-1] = ValInt(par_res);
-          gVMProfiling.native_executions++;
-          break;
-        }
-      }
-      VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
-        vm->fncallcounts[fnid]++;
-        if ((DetectHotFunction(vm, callee) || (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&
-            !VMHasJITCompiled(callee, -1, vm)) {
-          VMTriggerMethodJIT(vm, task, callee);
-        }
-      }
-      if (VMHasJITCompiled(callee, -1, vm)) {
-        frame->ip = ip;
-        AKSValue *canarypos = stacktop - argc;
-        for (AKSValue *p = stacktop; p > canarypos; p--) {
-          *p = *(p - 1);
-        }
-        *canarypos = ValInt(vm->stackcanary);
-        stacktop++;
-
-        FRAME_GROW();
-        CallFrame *newframe = &task->frames[task->framecount++];
-        newframe->fn = callee;
-        newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-        newframe->argc = argc;
-
-        int maxreg = callee->maxregisters > argc ? callee->maxregisters : (callee->localcount > argc ? callee->localcount : argc);
-        STACK_GROW(newframe->slotsbase + maxreg + 1);
-        for (int i = argc; i < maxreg; i++) {
-          task->stack[newframe->slotsbase + i] = ValNull();
-        }
-        stacktop = task->stack + newframe->slotsbase + argc;
-
-        VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
-                           &frameslots, &ip);
-        task->framecount--;
-        frame = &task->frames[task->framecount - 1];
-        frameslots = task->stack + frame->slotsbase;
-        break;
-      }
-      if (task->framecount >= MAXFRAMES) {
-        RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
-               &frame, &frameslots);
-        continue;
-      }
-      if (stacktop >= stacklimit) {
-        RaiseX(vm, "StackOverflowError: stack overflow on call", &ip, &stacktop,
-               &frame, &frameslots);
-        continue;
-      }
-      AKSValue *canarypos = stacktop - argc;
-      for (AKSValue *p = stacktop; p > canarypos; p--) {
-        *p = *(p - 1);
-      }
-      *canarypos = ValInt(vm->stackcanary);
-      stacktop++;
-
-      frame->ip = ip;
-
-      FRAME_GROW();
-      CallFrame *newframe = &task->frames[task->framecount++];
-      VM_ENTER_FRAME();
-      newframe->fn = callee;
-      newframe->ip = callee->chunk.code;
-      newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-      newframe->argc = argc;
-
-      int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
-      STACK_GROW(newframe->slotsbase + maxreg + 1);
-      for (int i = argc; i < maxreg; i++) {
-        task->stack[newframe->slotsbase + i] = ValNull();
-      }
-      stacktop = task->stack + newframe->slotsbase + maxreg;
-
-      frame = newframe;
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-    }
-    break;
-  }
-
-  case OPPUSHFN: {
-    uint16_t fnid = READU16();
-    PUSH(ValFn(fnid));
-    break;
-  }
-
-  case OPAPPLY: {
-    if (task->blockedonstdlib) {
-      task->blockedonstdlib = 0;
-      int res =
-          VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
-      if (res == -2) {
-        task->blockedonstdlib = 1;
-        frame->ip = ip - 1;
-        task->stacktop = (int)(stacktop - task->stack);
-        return 2;
-      } else if (res < 0) {
-        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-               &frameslots);
-        continue;
-      } else {
-        break;
-      }
-    }
-    AKSValue calleeval = POP();
-    AKSValue argsval = POP();
-    if (ValKind(argsval) != VALARR) {
-      ValFree(&calleeval);
-      ValFree(&argsval);
-      RaiseX(vm, "TypeError: apply argument must be an array", &ip, &stacktop,
-             &frame, &frameslots);
-      continue;
-    }
-    AKSArray *arr = ValToArr(argsval);
-    int argc = arr->count;
-    if (stacktop + argc >= stacklimit) {
-      ValFree(&calleeval);
-      ValFree(&argsval);
-      RaiseX(vm, "StackOverflowError: stack overflow on apply", &ip, &stacktop,
-             &frame, &frameslots);
-      continue;
-    }
-    for (int i = 0; i < argc; i++) {
-      PUSH(ValCopy(arr->items[i]));
-    }
-    ValFree(&argsval);
-
-    int hasuaf = 0;
-    for (int i = 0; i < argc; i++) {
-      if (ValIsInvalidated(stacktop[-argc + i])) {
-        hasuaf = 1;
-        break;
-      }
-    }
-    if (hasuaf) {
-      ValFree(&calleeval);
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(calleeval) == VALBOUNDMETHOD) {
-      AKSValue receiver = ValCopy(*ValToBoundMethod(calleeval)->receiver);
-      char *methodname = strdup(ValToBoundMethod(calleeval)->name);
-      ValFree(&calleeval);
-      AKSStruct *s = ValToObj(receiver);
-      int found = -1;
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (strcmp(s->fieldnames[i], methodname) == 0) {
-          found = i;
-          break;
-        }
-      }
-      uint16_t global_fnid = 65535;
-      if (found < 0 && s->typename) {
-        global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
-      }
-      if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) || global_fnid != 65535) {
-        if (stacktop >= stacklimit) {
-          ValFree(&receiver);
-          free(methodname);
-          RaiseX(vm, "StackOverflowError: stack overflow on dynamic call", &ip,
-                 &stacktop, &frame, &frameslots);
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
           continue;
         }
-        for (int i = 1; i <= argc; i++) {
-          stacktop[-i + 1] = stacktop[-i];
-        }
-        stacktop[-argc] = ValCopy(receiver);
-        stacktop++;
-        argc++;
-        if (found >= 0) {
-          calleeval = ValCopy(s->fieldvals[found]);
-        } else {
-          calleeval = ValFn(global_fnid);
-        }
-        ValFree(&receiver);
-        free(methodname);
-      } else {
-        AKSValue arrmethod = ValArr(argc);
-        ValToArr(arrmethod)->count = argc;
-        for (int i = 0; i < argc; i++) {
-          ValToArr(arrmethod)->items[i] = stacktop[-argc + i];
-        }
-        stacktop -= argc;
-        int mmfound = -1;
-        for (int i = 0; i < s->fieldcount; i++) {
-          if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
-            mmfound = i;
+        if (callee->autopar_plan && argc == 1 &&
+            ValKind(stacktop[-1]) == VALINT && ValToInt(stacktop[-1]) >= 4096) {
+          int64_t par_res = 0;
+          if (AksAutoParExecutePlanI64(callee->autopar_plan,
+                                       ValToInt(stacktop[-1]), &par_res)) {
+            stacktop[-1] = ValInt(par_res);
+            gVMProfiling.native_executions++;
             break;
           }
         }
-        if (mmfound < 0 || ValKind(s->fieldvals[mmfound]) != VALFN) {
-          ValFree(&receiver);
-          free(methodname);
-          ValFree(&arrmethod);
-          RaiseX(vm, "methodmissing is not a function", &ip, &stacktop, &frame,
-                 &frameslots);
-          continue;
+        VMEnsureFnCountCap(vm, fnid);
+        if (fnid < vm->fncallcounts_cap) {
+          vm->fncallcounts[fnid]++;
+          if ((DetectHotFunction(vm, callee) ||
+               (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&
+              !VMHasJITCompiled(callee, -1, vm)) {
+            VMTriggerMethodJIT(vm, task, callee);
+          }
         }
-        *stacktop++ = receiver;
-        *stacktop++ = ValStr(methodname);
-        free(methodname);
-        *stacktop++ = arrmethod;
-        calleeval = ValCopy(s->fieldvals[mmfound]);
-        argc = 3;
-      }
-    }
-    if (ValKind(calleeval) != VALFN) {
-      ValFree(&calleeval);
-      RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    uint16_t fnid = ValToFn(calleeval);
-    ValFree(&calleeval);
-
-    if (fnid >= vm->fncount) {
-      char buf[64];
-      snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
-      RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    FnProto *callee = vm->fns[fnid];
-
-    if (callee->isasync) {
-      AKSValue args[32];
-      for (int i = argc - 1; i >= 0; i--) {
-        args[i] = POP();
-      }
-      VMTask *spawned = TaskNew(vm, callee, 0);
-      for (int i = 0; i < argc && i < callee->paramcount; i++) {
-        ValFree(&spawned->stack[i]);
-        spawned->stack[i] = args[i];
-      }
-      int targetworker = rand() % vm->workercount;
-      WorkerPushTail(&vm->workers[targetworker], spawned);
-      PUSH(ValTask(spawned));
-      break;
-    }
-
-    task->stacktop = (int)(stacktop - task->stack);
-    int res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
-    if (res == -2) {
-      task->blockedonstdlib = 1;
-      strncpy(task->stdlibname, callee->name, 63);
-      int resumeargc = argc;
-      if (strcmp(callee->name, "ParallelMapRaw") == 0)
-        resumeargc = 4;
-      else if (strcmp(callee->name, "ParallelReduceRaw") == 0)
-        resumeargc = 6;
-      task->stdlibargc = resumeargc;
-      frame->ip = ip - 1;
-      task->stacktop = (int)(stacktop - task->stack);
-      return 2;
-    } else if (res < 0) {
-      RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-      } else if (res == 1) {
-        if (task->teleport_paused) {
+        if (VMHasJITCompiled(callee, -1, vm)) {
           frame->ip = ip;
-          task->stacktop = (int)(stacktop - task->stack);
-          return 1;
-        }
-      } else {
-      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
-        RAISE_UNHANDLED_BUILTIN(callee, argc);
-        continue;
-      }
-      if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
-          ValToInt(stacktop[-1]) >= 4096) {
-        int64_t par_res = 0;
-        if (AksAutoParExecutePlanI64(callee->autopar_plan, ValToInt(stacktop[-1]), &par_res)) {
-          stacktop[-1] = ValInt(par_res);
-          gVMProfiling.native_executions++;
+          AKSValue *canarypos = stacktop - argc;
+          for (AKSValue *p = stacktop; p > canarypos; p--) {
+            *p = *(p - 1);
+          }
+          *canarypos = ValInt(vm->stackcanary);
+          stacktop++;
+
+          FRAME_GROW();
+          CallFrame *newframe = &task->frames[task->framecount++];
+          newframe->fn = callee;
+          newframe->slotsbase = (int)(canarypos + 1 - task->stack);
+          newframe->argc = argc;
+
+          int maxreg =
+              callee->maxregisters > argc
+                  ? callee->maxregisters
+                  : (callee->localcount > argc ? callee->localcount : argc);
+          STACK_GROW(newframe->slotsbase + maxreg + 1);
+          for (int i = argc; i < maxreg; i++) {
+            task->stack[newframe->slotsbase + i] = ValNull();
+          }
+          stacktop = task->stack + newframe->slotsbase + argc;
+
+          VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
+                               &frameslots, &ip);
+          task->framecount--;
+          frame = &task->frames[task->framecount - 1];
+          frameslots = task->stack + frame->slotsbase;
           break;
         }
-      }
-      VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
-        vm->fncallcounts[fnid]++;
-        if ((DetectHotFunction(vm, callee) || (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&
-            !VMHasJITCompiled(callee, -1, vm)) {
-          VMTriggerMethodJIT(vm, task, callee);
+        if (task->framecount >= MAXFRAMES) {
+          RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
+                 &frame, &frameslots);
+          continue;
         }
-      }
-      if (VMHasJITCompiled(callee, -1, vm)) {
-        frame->ip = ip;
+        if (stacktop >= stacklimit) {
+          RaiseX(vm, "StackOverflowError: stack overflow on call", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
         AKSValue *canarypos = stacktop - argc;
         for (AKSValue *p = stacktop; p > canarypos; p--) {
           *p = *(p - 1);
@@ -1615,1059 +1360,1628 @@ enter_stack_interpreter: for (;;) {
         *canarypos = ValInt(vm->stackcanary);
         stacktop++;
 
+        frame->ip = ip;
+
         FRAME_GROW();
         CallFrame *newframe = &task->frames[task->framecount++];
+        VM_ENTER_FRAME();
         newframe->fn = callee;
-        newframe->slotsbase = (int)(canarypos + 1 - task->stack);
+        newframe->ip = callee->chunk.code;
+        newframe->slotsbase = (int)(stacktop - task->stack) - argc;
         newframe->argc = argc;
 
-        int maxreg = callee->maxregisters > argc ? callee->maxregisters : (callee->localcount > argc ? callee->localcount : argc);
+        int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
         STACK_GROW(newframe->slotsbase + maxreg + 1);
         for (int i = argc; i < maxreg; i++) {
           task->stack[newframe->slotsbase + i] = ValNull();
         }
-        stacktop = task->stack + newframe->slotsbase + argc;
+        stacktop = task->stack + newframe->slotsbase + maxreg;
 
-        VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
-                           &frameslots, &ip);
-        task->framecount--;
-        frame = &task->frames[task->framecount - 1];
+        frame = newframe;
+        ip = frame->ip;
         frameslots = task->stack + frame->slotsbase;
-        break;
       }
-      if (task->framecount >= MAXFRAMES) {
-        RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
+      break;
+    }
+
+    case OPPUSHFN: {
+      uint16_t fnid = READU16();
+      PUSH(ValFn(fnid));
+      break;
+    }
+
+    case OPAPPLY: {
+      if (task->blockedonstdlib) {
+        task->blockedonstdlib = 0;
+        int res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        if (res == -2) {
+          task->blockedonstdlib = 1;
+          frame->ip = ip - 1;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 2;
+        } else if (res < 0) {
+          RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        } else {
+          break;
+        }
+      }
+      AKSValue calleeval = POP();
+      AKSValue argsval = POP();
+      if (ValKind(argsval) != VALARR) {
+        ValFree(&calleeval);
+        ValFree(&argsval);
+        RaiseX(vm, "TypeError: apply argument must be an array", &ip, &stacktop,
                &frame, &frameslots);
         continue;
       }
-      if (stacktop >= stacklimit) {
+      AKSArray *arr = ValToArr(argsval);
+      int argc = arr->count;
+      if (stacktop + argc >= stacklimit) {
+        ValFree(&calleeval);
+        ValFree(&argsval);
         RaiseX(vm, "StackOverflowError: stack overflow on apply", &ip,
                &stacktop, &frame, &frameslots);
         continue;
       }
-      AKSValue *canarypos = stacktop - argc;
-      for (AKSValue *p = stacktop; p > canarypos; p--) {
-        *p = *(p - 1);
+      for (int i = 0; i < argc; i++) {
+        PUSH(ValCopy(arr->items[i]));
       }
-      *canarypos = ValInt(vm->stackcanary);
-      stacktop++;
+      ValFree(&argsval);
 
-      frame->ip = ip;
-      FRAME_GROW();
-      CallFrame *newframe = &task->frames[task->framecount++];
-      newframe->fn = callee;
-      newframe->ip = callee->chunk.code;
-      newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-      newframe->argc = argc;
-      frame = newframe;
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-    }
-    break;
-  }
-
-  case OPRESTARGS: {
-    uint8_t paramidx = READBYTE();
-    int currentargc = frame->argc;
-    if (currentargc < paramidx + 1) {
-      for (int i = currentargc; i < paramidx + 1; i++) {
-        frameslots[i] = ValNull();
-      }
-      stacktop = frameslots + paramidx + 1;
-      frame->argc = paramidx + 1;
-    }
-    int count = currentargc - paramidx;
-    if (count < 0)
-      count = 0;
-    AKSValue arrval = ValArr(count);
-    ValToArr(arrval)->count = count;
-    for (int i = 0; i < count; i++) {
-      ValToArr(arrval)->items[i] = frameslots[paramidx + i];
-    }
-    frameslots[paramidx] = arrval;
-    for (int i = paramidx + 1; i < currentargc; i++) {
-      frameslots[i] = ValNull();
-    }
-    break;
-  }
-
-  case OPTYPEOF: {
-    AKSValue a = POP();
-    AKSValue res = ValTypeof(a);
-    PUSH(res);
-    ValFree(&a);
-    break;
-  }
-
-  case OPCASTINT: {
-    AKSValue a = POP();
-    int cast_ok = 1;
-    AKSValue res = ValCastInt(a, &cast_ok);
-    if (!cast_ok) {
-      char cast_errbuf[256];
-      AKSValue vs = ValToStr(a);
-      snprintf(cast_errbuf, sizeof(cast_errbuf),
-               "CastError: cannot cast value '%s' to int  -  expected a valid "
-               "integer string",
-               ValToStrPtr(vs)->data);
-      ValFree(&vs);
-      ValFree(&a);
-      RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    PUSH(res);
-    break;
-  }
-  case OPCASTFLOAT: {
-    AKSValue a = POP();
-    int cast_ok = 1;
-    AKSValue res = ValCastFloat(a, &cast_ok);
-    if (!cast_ok) {
-      char cast_errbuf[256];
-      AKSValue vs = ValToStr(a);
-      snprintf(cast_errbuf, sizeof(cast_errbuf),
-               "CastError: cannot cast value '%s' to float  -  expected a valid "
-               "number string",
-               ValToStrPtr(vs)->data);
-      ValFree(&vs);
-      ValFree(&a);
-      RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    PUSH(res);
-    break;
-  }
-  case OPCASTBOOL: {
-    AKSValue a = POP();
-    int cast_ok = 1;
-    AKSValue res = ValCastBool(a, &cast_ok);
-    if (!cast_ok) {
-      char cast_errbuf[256];
-      AKSValue vs = ValToStr(a);
-      snprintf(cast_errbuf, sizeof(cast_errbuf),
-               "CastError: cannot cast value '%s' to bool  -  expected '1', '0', "
-               "'true', or 'false'",
-               ValToStrPtr(vs)->data);
-      ValFree(&vs);
-      ValFree(&a);
-      RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&a);
-    PUSH(res);
-    break;
-  }
-  case OPCASTSTR: {
-    AKSValue a = POP();
-    PUSH(ValCastStr(a));
-    ValFree(&a);
-    break;
-  }
-
-  case OPCALLDYNAMIC: {
-    if (task->blockedonstdlib) {
-      task->blockedonstdlib = 0;
-      int res =
-          VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
-      if (res == -2) {
-        task->blockedonstdlib = 1;
-        frame->ip = ip - 1; // Keep ip at opcalldynamic
-        task->stacktop = (int)(stacktop - task->stack);
-        return 2; // blocked
-      } else if (res < 0) {
-        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-               &frameslots);
-        continue;
-      } else {
-        ip += 1; // advance IP past operand (argc (1))
-        break;
-      }
-    }
-    uint8_t argc = READBYTE();
-    int hasuaf = 0;
-    for (int i = 0; i < argc; i++) {
-      if (ValIsInvalidated(stacktop[-argc + i])) {
-        hasuaf = 1;
-        break;
-      }
-    }
-    if (hasuaf) {
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    AKSValue calleeval = POP();
-    if (ValKind(calleeval) == VALBOUNDMETHOD) {
-      AKSValue receiver = ValCopy(*ValToBoundMethod(calleeval)->receiver);
-      char *methodname = strdup(ValToBoundMethod(calleeval)->name);
-      ValFree(&calleeval);
-      AKSStruct *s = ValToObj(receiver);
-      int found = -1;
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (strcmp(s->fieldnames[i], methodname) == 0) {
-          found = i;
+      int hasuaf = 0;
+      for (int i = 0; i < argc; i++) {
+        if (ValIsInvalidated(stacktop[-argc + i])) {
+          hasuaf = 1;
           break;
         }
       }
-      uint16_t global_fnid = 65535;
-      if (found < 0 && s->typename) {
-        global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
+      if (hasuaf) {
+        ValFree(&calleeval);
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
       }
-      if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) || global_fnid != 65535) {
-        if (stacktop >= stacklimit) {
-          ValFree(&receiver);
-          free(methodname);
-          RaiseX(vm, "StackOverflowError: stack overflow on dynamic call", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        }
-        for (int i = 1; i <= argc; i++) {
-          stacktop[-i + 1] = stacktop[-i];
-        }
-        stacktop[-argc] = ValCopy(receiver);
-        stacktop++;
-        argc++;
-        if (found >= 0) {
-          calleeval = ValCopy(s->fieldvals[found]);
-        } else {
-          calleeval = ValFn(global_fnid);
-        }
-        ValFree(&receiver);
-        free(methodname);
-      } else {
-        AKSValue arr = ValArr(argc);
-        ValToArr(arr)->count = argc;
-        for (int i = 0; i < argc; i++) {
-          ValToArr(arr)->items[i] = stacktop[-argc + i];
-        }
-        stacktop -= argc;
-        int mmfound = -1;
+      if (ValKind(calleeval) == VALBOUNDMETHOD) {
+        AKSValue receiver = ValCopy(*ValToBoundMethod(calleeval)->receiver);
+        char *methodname = strdup(ValToBoundMethod(calleeval)->name);
+        ValFree(&calleeval);
+        AKSStruct *s = ValToObj(receiver);
+        int found = -1;
         for (int i = 0; i < s->fieldcount; i++) {
-          if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
-            mmfound = i;
+          if (strcmp(s->fieldnames[i], methodname) == 0) {
+            found = i;
             break;
           }
         }
-        if (mmfound < 0 || ValKind(s->fieldvals[mmfound]) != VALFN) {
+        uint16_t global_fnid = 65535;
+        if (found < 0 && s->typename) {
+          global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
+        }
+        if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) ||
+            global_fnid != 65535) {
+          if (stacktop >= stacklimit) {
+            ValFree(&receiver);
+            free(methodname);
+            RaiseX(vm, "StackOverflowError: stack overflow on dynamic call",
+                   &ip, &stacktop, &frame, &frameslots);
+            continue;
+          }
+          for (int i = 1; i <= argc; i++) {
+            stacktop[-i + 1] = stacktop[-i];
+          }
+          stacktop[-argc] = ValCopy(receiver);
+          stacktop++;
+          argc++;
+          if (found >= 0) {
+            calleeval = ValCopy(s->fieldvals[found]);
+          } else {
+            calleeval = ValFn(global_fnid);
+          }
           ValFree(&receiver);
           free(methodname);
-          ValFree(&arr);
-          RaiseX(vm, "methodmissing is not a function", &ip, &stacktop, &frame,
-                 &frameslots);
-          continue;
+        } else {
+          AKSValue arrmethod = ValArr(argc);
+          ValToArr(arrmethod)->count = argc;
+          for (int i = 0; i < argc; i++) {
+            ValToArr(arrmethod)->items[i] = stacktop[-argc + i];
+          }
+          stacktop -= argc;
+          int mmfound = -1;
+          for (int i = 0; i < s->fieldcount; i++) {
+            if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
+              mmfound = i;
+              break;
+            }
+          }
+          if (mmfound < 0 || ValKind(s->fieldvals[mmfound]) != VALFN) {
+            ValFree(&receiver);
+            free(methodname);
+            ValFree(&arrmethod);
+            RaiseX(vm, "methodmissing is not a function", &ip, &stacktop,
+                   &frame, &frameslots);
+            continue;
+          }
+          *stacktop++ = receiver;
+          *stacktop++ = ValStr(methodname);
+          free(methodname);
+          *stacktop++ = arrmethod;
+          calleeval = ValCopy(s->fieldvals[mmfound]);
+          argc = 3;
         }
-        *stacktop++ = receiver;
-        *stacktop++ = ValStr(methodname);
-        free(methodname);
-        *stacktop++ = arr;
-        calleeval = ValCopy(s->fieldvals[mmfound]);
-        argc = 3;
       }
-    }
-    if (ValKind(calleeval) != VALFN) {
-      if (ValKind(calleeval) == VALSTR) {
-        char *stdname = strdup(ValToStrPtr(calleeval)->data);
-        ValFree(&calleeval);
-        int sres = VMExecuteStdlib(vm, stdname, argc, &stacktop);
-        free(stdname);
-        if (sres >= 0) {
-          break;
-        }
-      } else {
-        ValFree(&calleeval);
-      }
-      RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    uint16_t fnid = ValToFn(calleeval);
-    ValFree(&calleeval);
-
-    if (fnid >= vm->fncount) {
-      char buf[64];
-      snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
-      RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    FnProto *callee = vm->fns[fnid];
-
-    if (callee->isasync) {
-      AKSValue args[32];
-      for (int i = argc - 1; i >= 0; i--) {
-        args[i] = POP();
-      }
-      VMTask *spawned = TaskNew(vm, callee, 0);
-      for (int i = 0; i < argc && i < callee->paramcount; i++) {
-        ValFree(&spawned->stack[i]);
-        spawned->stack[i] = args[i];
-      }
-      int targetworker = rand() % vm->workercount;
-      WorkerPushTail(&vm->workers[targetworker], spawned);
-      PUSH(ValTask(spawned));
-      break;
-    }
-
-    task->stacktop = (int)(stacktop - task->stack);
-    int res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
-    if (res == -2) {
-      task->blockedonstdlib = 1;
-      strncpy(task->stdlibname, callee->name, 63);
-      int resumeargc = argc;
-      if (strcmp(callee->name, "ParallelMapRaw") == 0)
-        resumeargc = 4;
-      else if (strcmp(callee->name, "ParallelReduceRaw") == 0)
-        resumeargc = 6;
-      task->stdlibargc = resumeargc;
-      frame->ip = ip - 2; // Keep ip at opcalldynamic
-      task->stacktop = (int)(stacktop - task->stack);
-      return 2; // blocked
-    } else if (res < 0) {
-      RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-      } else if (res == 1) {
-        if (task->teleport_paused) {
-          frame->ip = ip;
-          task->stacktop = (int)(stacktop - task->stack);
-          return 1;
-        }
-      } else {
-      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
-        RAISE_UNHANDLED_BUILTIN(callee, argc);
-        continue;
-      }
-      if (task->framecount >= MAXFRAMES) {
-        RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
-               &frame, &frameslots);
-        continue;
-      }
-      if (stacktop >= stacklimit) {
-        RaiseX(vm, "StackOverflowError: stack overflow on dynamic call", &ip,
-               &stacktop, &frame, &frameslots);
-        continue;
-      }
-      AKSValue *canarypos = stacktop - argc;
-      for (AKSValue *p = stacktop; p > canarypos; p--) {
-        *p = *(p - 1);
-      }
-      *canarypos = ValInt(vm->stackcanary);
-      stacktop++;
-
-      frame->ip = ip;
-
-      FRAME_GROW();
-      CallFrame *newframe = &task->frames[task->framecount++];
-      newframe->fn = callee;
-      newframe->ip = callee->chunk.code;
-      newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-      newframe->argc = argc;
-
-      int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
-      STACK_GROW(newframe->slotsbase + maxreg + 1);
-      for (int i = argc; i < maxreg; i++) {
-        task->stack[newframe->slotsbase + i] = ValNull();
-      }
-      stacktop = task->stack + newframe->slotsbase + maxreg;
-
-      frame = newframe;
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-    }
-    break;
-  }
-
-  case OPTAILCALL: {
-    if (task->blockedonstdlib) {
-      task->blockedonstdlib = 0;
-      int res =
-          VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
-      if (res == -2) {
-        task->blockedonstdlib = 1;
-        frame->ip = ip - 1; // Keep ip at optailcall
-        task->stacktop = (int)(stacktop - task->stack);
-        return 2; // blocked
-      } else if (res < 0) {
-        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-               &frameslots);
-        continue;
-      } else {
-        ip += 3; // advance IP past operands (fnid (2) + argc (1))
-        break;
-      }
-    }
-    uint16_t fnid = READU16();
-    uint8_t argc = READBYTE();
-    FnProto *callee = NULL;
-    if (fnid == 65535) {
-      AKSValue calleeval = POP();
       if (ValKind(calleeval) != VALFN) {
         ValFree(&calleeval);
         RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
                &frameslots);
         continue;
       }
-      uint16_t dynamicfnid = ValToFn(calleeval);
+      uint16_t fnid = ValToFn(calleeval);
       ValFree(&calleeval);
-      if (dynamicfnid >= vm->fncount) {
-        RaiseX(vm, "invalid dynamic function ID", &ip, &stacktop, &frame,
-               &frameslots);
-        continue;
-      }
-      callee = vm->fns[dynamicfnid];
-    } else {
+
       if (fnid >= vm->fncount) {
-        RaiseX(vm, "invalid function ID", &ip, &stacktop, &frame, &frameslots);
-        continue;
-      }
-      callee = vm->fns[fnid];
-    }
-
-    task->stacktop = (int)(stacktop - task->stack);
-    int res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
-    if (res == -2) {
-      task->blockedonstdlib = 1;
-      strncpy(task->stdlibname, callee->name, 63);
-      int resumeargc = argc;
-      if (strcmp(callee->name, "ParallelMapRaw") == 0)
-        resumeargc = 4;
-      else if (strcmp(callee->name, "ParallelReduceRaw") == 0)
-        resumeargc = 6;
-      task->stdlibargc = resumeargc;
-      frame->ip = ip - 4; // Keep ip at optailcall
-      task->stacktop = (int)(stacktop - task->stack);
-      return 2; // blocked
-    } else if (res < 0) {
-      RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    } else if (res == 1) {
-      AKSValue retval = POP();
-      AKSValue *base = task->stack + frame->slotsbase;
-      while (stacktop > base) {
-        AKSValue val = POP();
-        ValFree(&val);
-      }
-      PUSH(retval);
-      VMRestoreEffectContOnFramePop(task);
-      task->framecount--;
-      if (task->framecount == 0) {
-        task->stacktop = (int)(stacktop - task->stack);
-        return 1;
-      }
-      frame = &task->frames[task->framecount - 1];
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-      if (task->teleport_paused) {
-        task->stacktop = (int)(stacktop - task->stack);
-        return 1;
-      }
-    } else {
-      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
-        RAISE_UNHANDLED_BUILTIN(callee, argc);
-        continue;
-      }
-      while (task->tryhandlercount > 0 &&
-             task->tryhandlers[task->tryhandlercount - 1].frameindex ==
-                 task->framecount - 1) {
-        task->tryhandlercount--;
-      }
-
-      AKSValue *dest = task->stack + frame->slotsbase;
-      AKSValue *src = stacktop - argc;
-
-      AKSValue temp_args[32];
-      AKSValue *args_buf = temp_args;
-      if (argc > 32) {
-        args_buf = (AKSValue *)malloc(sizeof(AKSValue) * argc);
-      }
-      for (int i = 0; i < argc; i++) {
-        args_buf[i] = src[i];
-      }
-
-      for (int i = 0; i < frame->fn->localcount; i++) {
-        ValFree(&dest[i]);
-      }
-
-      for (int i = 0; i < argc; i++) {
-        dest[i] = args_buf[i];
-      }
-      if (argc > 32) {
-        free(args_buf);
-      }
-
-      stacktop = dest + argc;
-      frame->fn = callee;
-      frame->ip = callee->chunk.code;
-
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-    }
-    break;
-  }
-
-  case OPRETURN: {
-    if (frame->slotsbase < 0 ||
-        frame->slotsbase > (int)(stacktop - task->stack)) {
-      fprintf(stderr, "SecurityError: Frame slotsbase corruption detected\n");
-      exit(1);
-    }
-    if (task->framecount > 1) {
-      int canaryidx = frame->slotsbase - 1;
-      if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
-          ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
-        fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
-        exit(1);
-      }
-    }
-
-    int base = frame->slotsbase;
-    int topidx = (int)(stacktop - task->stack);
-    for (int i = base; i < topidx; i++) {
-      ValFree(&task->stack[i]);
-    }
-    if (task->framecount > 1) {
-      VMRestoreEffectContOnFramePop(task);
-      task->framecount--;
-      VM_EXIT_FRAME();
-      frame = &task->frames[task->framecount - 1];
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-      stacktop = task->stack + base - 1; // remove canary!
-
-      uint8_t *codestart = frame->fn->chunk.code;
-      uint8_t *codeend = codestart + frame->fn->chunk.count;
-      if (ip < codestart || ip > codeend) {
-        fprintf(stderr, "SecurityError: Return IP corruption detected\n");
-        exit(1);
-      }
-
-      if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
-        uint8_t *call_ip = NULL;
-        uint8_t *ip_val = frame->ip;
-        if (ip_val >= frame->fn->chunk.code &&
-            ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
-          if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-            call_ip = ip_val;
-          }
-        }
-        if (!call_ip) {
-          if (ip_val - 4 >= frame->fn->chunk.code &&
-              *(ip_val - 4) == OPCALL) {
-            call_ip = ip_val - 4;
-          } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                     *(ip_val - 2) == OPCALLDYNAMIC) {
-            call_ip = ip_val - 2;
-          }
-        }
-        if (call_ip) {
-          int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-          int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-          regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-          RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-          ValFree(&frameslots[callinst->dst]);
-          frameslots[callinst->dst] = ValNull();
-          frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
-          ip = frame->ip;
-        } else {
-          int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-          int regoffset = frame->fn->offsettomap[bytecodeoffset];
-          regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-          RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-          ValFree(&frameslots[callinst->dst]);
-          frameslots[callinst->dst] = ValNull();
-        }
-        if (vm->jitmode == 0) {
-          int maxreg = frame->fn->maxregisters;
-          if (maxreg == 0) maxreg = frame->fn->localcount;
-          stacktop = task->stack + frame->slotsbase + maxreg;
-          goto enter_register_interpreter_loop;
-        }
-      } else {
-        PUSH(ValNull());
-      }
-    } else {
-      task->stacktop = base;
-      task->result = ValNull();
-      task->state = 3;
-      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
-      return 1;
-    }
-    break;
-  }
-
-  case OPRETURNVAL: {
-    AKSValue ret = POP();
-    if (frame->slotsbase < 0 ||
-        frame->slotsbase > (int)(stacktop - task->stack)) {
-      fprintf(stderr, "SecurityError: Frame slotsbase corruption detected\n");
-      exit(1);
-    }
-    if (task->framecount > 1) {
-      int canaryidx = frame->slotsbase - 1;
-      if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
-          ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
-        fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
-        exit(1);
-      }
-    }
-
-    int base = frame->slotsbase;
-    int topidx = (int)(stacktop - task->stack);
-    for (int i = base; i < topidx; i++) {
-      ValFree(&task->stack[i]);
-    }
-    if (task->framecount > 1) {
-      VMRestoreEffectContOnFramePop(task);
-      task->framecount--;
-      VM_EXIT_FRAME();
-      frame = &task->frames[task->framecount - 1];
-      ip = frame->ip;
-      frameslots = task->stack + frame->slotsbase;
-      stacktop = task->stack + base - 1; // remove canary!
-
-      uint8_t *codestart = frame->fn->chunk.code;
-      uint8_t *codeend = codestart + frame->fn->chunk.count;
-      if (ip < codestart || ip > codeend) {
-        fprintf(stderr, "SecurityError: Return IP corruption detected\n");
-        exit(1);
-      }
-
-      if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
-        uint8_t *call_ip = NULL;
-        uint8_t *ip_val = frame->ip;
-        if (ip_val >= frame->fn->chunk.code &&
-            ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
-          if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-            call_ip = ip_val;
-          }
-        }
-        if (!call_ip) {
-          if (ip_val - 4 >= frame->fn->chunk.code &&
-              *(ip_val - 4) == OPCALL) {
-            call_ip = ip_val - 4;
-          } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                     *(ip_val - 2) == OPCALLDYNAMIC) {
-            call_ip = ip_val - 2;
-          }
-        }
-        if (call_ip) {
-          int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-          int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-          regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-          RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-          ValFree(&frameslots[callinst->dst]);
-          frameslots[callinst->dst] = ret;
-          frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
-          ip = frame->ip;
-        } else {
-          int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-          int regoffset = frame->fn->offsettomap[bytecodeoffset];
-          regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-          RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-          ValFree(&frameslots[callinst->dst]);
-          frameslots[callinst->dst] = ret;
-        }
-        if (vm->jitmode == 0) {
-          int maxreg = frame->fn->maxregisters;
-          if (maxreg == 0) maxreg = frame->fn->localcount;
-          stacktop = task->stack + frame->slotsbase + maxreg;
-          goto enter_register_interpreter_loop;
-        }
-      } else {
-        PUSH(ret);
-      }
-    } else {
-      task->stacktop = base;
-      task->result = ret;
-      task->state = 3;
-      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
-      return 1;
-    }
-    break;
-  }
-
-  case OPNEWARR: {
-    uint16_t count = READU16();
-    int isstack = (count & 0x8000) != 0;
-    count &= 0x7FFF;
-    AKSValue arrval = isstack ? ValArrStack(task, count) : ValArr(count);
-    ValToArr(arrval)->count = count;
-    for (int i = count - 1; i >= 0; i--) {
-      ValToArr(arrval)->items[i] = POP();
-    }
-    PUSH(arrval);
-    break;
-  }
-
-  case OPNEWTUPLE: {
-    uint16_t count = READU16();
-    int isstack = (count & 0x8000) != 0;
-    count &= 0x7FFF;
-    AKSValue arrval = isstack ? ValTupleStack(task, count) : ValTuple(count);
-    ValToTuple(arrval)->count = count;
-    for (int i = count - 1; i >= 0; i--) {
-      ValToTuple(arrval)->items[i] = POP();
-    }
-    PUSH(arrval);
-    break;
-  }
-
-  case OPCLONESTRUCT: {
-    AKSValue srcval = POP();
-    if (ValKind(srcval) != VALSTRUCT) {
-      PUSH(srcval); /* not a struct - push back unchanged */
-      break;
-    }
-    AKSStruct *src = ValToObj(srcval);
-    AKSValue cloneval = ValStruct(src->typename);
-    AKSStruct *dst = ValToObj(cloneval);
-    dst->fieldcount = src->fieldcount;
-    if (src->fieldcount > 0) {
-      dst->fieldnames = malloc(src->fieldcount * sizeof(char *));
-      dst->fieldvals = malloc(src->fieldcount * sizeof(AKSValue));
-      for (int i = 0; i < src->fieldcount; i++) {
-        dst->fieldnames[i] = strdup(src->fieldnames[i]);
-        dst->fieldvals[i] = ValCopy(src->fieldvals[i]);
-      }
-    } else {
-      dst->fieldnames = NULL;
-      dst->fieldvals = NULL;
-    }
-    ValFree(&srcval);
-    PUSH(cloneval);
-    break;
-  }
-
-  case OPARRGET: {
-    if (!vm->sanitize_address && !vm->sanitize_thread &&
-        stacktop - task->stack >= 2) {
-      AKSValue arrval = stacktop[-2];
-      AKSValue idxval = stacktop[-1];
-      if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) && ValIsInt(idxval) && !ValIsInvalidated(arrval)) {
-        int64_t idx = ValToIntUnchecked(idxval);
-        AKSArray *a = ValToArr(arrval);
-        if (idx >= 0 && idx < a->count) {
-          AKSValue item = ValCopy(a->items[idx]);
-          ValFree(&arrval);
-          stacktop[-2] = item;
-          stacktop--;
-          break;
-        }
-      }
-    }
-    AKSValue idxval = POP();
-    AKSValue arrval = POP();
-    if (ValKind(arrval) == VALNULL) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      RaiseX(vm,
-             "NullPointerException: attempt to access element on null value",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (vm->sanitize_address && !AksSanCheckObjAsan(vm, arrval, "array read",
-        (frame->fn && frame->fn->chunk.lines) ? frame->fn->chunk.lines[(int)(ip - 1 - frame->fn->chunk.code)] : 0)) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      RaiseX(vm,
-             "UseAfterFreeError: [AddressSanitizer] attempt to read freed/quarantined array",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValIsInvalidated(arrval)) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) &&
-        ValKind(idxval) == VALINT) {
-      int64_t idx = ValToInt(idxval);
-      int64_t orig_idx = idx;
-      if (idx < 0) idx += ValToArr(arrval)->count;
-      if (!vm->no_bounds_check || vm->sanitize_address) {
-        if (idx < 0 || idx >= ValToArr(arrval)->count) {
-          char buf[128];
-          snprintf(buf, sizeof(buf),
-                   "Array index out of bounds: index %lld, size %d",
-                   (long long)orig_idx, ValToArr(arrval)->count);
-          if (vm->sanitize_address) {
-            int off = (int)(ip - 1 - frame->fn->chunk.code);
-            int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 && off < frame->fn->chunk.count) ? frame->fn->chunk.lines[off] : 0;
-            AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
-          }
-          ValFree(&idxval);
-          ValFree(&arrval);
-          RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
-          continue;
-        }
-      }
-      if (vm->sanitize_thread) {
-        int off = (int)(ip - 1 - frame->fn->chunk.code);
-        int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 && off < frame->fn->chunk.count) ? frame->fn->chunk.lines[off] : 0;
-        AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 0, ln);
-      }
-      if (idx < 0)
-        idx = 0;
-      if (idx >= ValToArr(arrval)->count)
-        idx = ValToArr(arrval)->count - 1;
-      if (ValToArr(arrval)->count > 0) {
-        PUSH(ValCopy(ValToArr(arrval)->items[idx]));
-      } else {
-        PUSH(ValNull());
-      }
-    } else if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) &&
-               ValKind(idxval) == VALSTRUCT &&
-               strcmp(ValToObj(idxval)->typename, "Range") == 0) {
-      AKSStruct *r = ValToObj(idxval);
-      int64_t start = 0, end = 0;
-      for (int i = 0; i < r->fieldcount; i++) {
-        if (strcmp(r->fieldnames[i], "start") == 0)
-          start = ValToInt(r->fieldvals[i]);
-        else if (strcmp(r->fieldnames[i], "end") == 0)
-          end = ValToInt(r->fieldvals[i]);
-      }
-      int64_t count = ValToArr(arrval)->count;
-      if (start < 0)
-        start = 0;
-      if (end < 0)
-        end = 0;
-      if (start > count)
-        start = count;
-      if (end > count)
-        end = count;
-      if (start > end)
-        start = end;
-      int length = (int)(end - start);
-      AKSArray *slicearr = calloc(1, sizeof(AKSArray));
-      if (!slicearr) {
-        ValFree(&idxval);
-        ValFree(&arrval);
-        break;
-      }
-      slicearr->refcount = 1;
-      slicearr->invalidated = 0;
-      slicearr->isstack = 0;
-      slicearr->isslice = 1;
-      slicearr->has_slices = 0;
-      slicearr->detached = NULL;
-      slicearr->parent = ValCopy(arrval);
-      slicearr->items = ValToArr(arrval)->items + start;
-      slicearr->count = length;
-      slicearr->capacity = length;
-      slicearr->arena = NULL;
-      AksGcRegisterContainer(slicearr, 1);
-      ValToArr(arrval)->has_slices = 1;
-      AtomicIncrement(&gactivearrs);
-      AKSValue sliceval = ((uint64_t)0xFFF5 << 48) |
-                          ((uintptr_t)slicearr & 0x0000FFFFFFFFFFFFULL);
-      PUSH(sliceval);
-    } else if (ValKind(arrval) == VALSTR && ValKind(idxval) == VALSTRUCT &&
-               strcmp(ValToObj(idxval)->typename, "Range") == 0) {
-      AKSStruct *r = ValToObj(idxval);
-      int64_t start = 0, end = 0;
-      for (int i = 0; i < r->fieldcount; i++) {
-        if (strcmp(r->fieldnames[i], "start") == 0)
-          start = ValToInt(r->fieldvals[i]);
-        else if (strcmp(r->fieldnames[i], "end") == 0)
-          end = ValToInt(r->fieldvals[i]);
-      }
-      int64_t count = ValToStrPtr(arrval)->len;
-      if (start < 0)
-        start = 0;
-      if (end < 0)
-        end = 0;
-      if (start > count)
-        start = count;
-      if (end > count)
-        end = count;
-      if (start > end)
-        start = end;
-      int length = (int)(end - start);
-      char *sub = malloc(length + 1);
-      memcpy(sub, ValToStrPtr(arrval)->data + start, length);
-      sub[length] = '\0';
-      AKSValue sliceval = ValStrLen(sub, length);
-      free(sub);
-      PUSH(sliceval);
-    } else if (ValKind(arrval) == VALSTR && ValKind(idxval) == VALINT) {
-      int64_t idx = ValToInt(idxval);
-      int64_t count = ValToStrPtr(arrval)->len;
-      int64_t orig_idx = idx;
-      if (idx < 0) idx += count;
-      if (idx < 0 || idx >= count) {
-        char buf[128];
-        snprintf(buf, sizeof(buf),
-                 "String index out of bounds: index %lld, size %lld",
-                 (long long)orig_idx, (long long)count);
-        ValFree(&idxval);
-        ValFree(&arrval);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
         RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
         continue;
       }
-      char charstr[2] = {ValToStrPtr(arrval)->data[idx], '\0'};
-      PUSH(ValStrLen(charstr, 1));
-    } else if (ValKind(arrval) == VALSTRUCT &&
-               strcmp(ValToObj(arrval)->typename, "Range") == 0 &&
-               ValKind(idxval) == VALINT) {
-      AKSStruct *r = ValToObj(arrval);
-      int64_t start = 0, end = 0;
-      for (int i = 0; i < r->fieldcount; i++) {
-        if (strcmp(r->fieldnames[i], "start") == 0)
-          start = ValToInt(r->fieldvals[i]);
-        else if (strcmp(r->fieldnames[i], "end") == 0)
-          end = ValToInt(r->fieldvals[i]);
+      FnProto *callee = vm->fns[fnid];
+
+      if (callee->isasync) {
+        AKSValue args[32];
+        for (int i = argc - 1; i >= 0; i--) {
+          args[i] = POP();
+        }
+        VMTask *spawned = TaskNew(vm, callee, 0);
+        for (int i = 0; i < argc && i < callee->paramcount; i++) {
+          ValFree(&spawned->stack[i]);
+          spawned->stack[i] = args[i];
+        }
+        int targetworker = rand() % vm->workercount;
+        WorkerPushTail(&vm->workers[targetworker], spawned);
+        PUSH(ValTask(spawned));
+        break;
       }
-      int64_t i = ValToInt(idxval);
-      int64_t count = end - start;
-      if (!vm->no_bounds_check) {
-        if (i < 0 || i >= count) {
+
+      task->stacktop = (int)(stacktop - task->stack);
+      int res = (callee && callee->chunk.count == 0)
+                    ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                    : 0;
+      if (res == -2) {
+        VMBlockTaskOnStdlib(task, frame, callee->name, argc, ip - 1);
+        task->stacktop = (int)(stacktop - task->stack);
+        return 2;
+      } else if (res < 0) {
+        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      } else if (res == 1) {
+        if (task->teleport_paused) {
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
+        if (callee->autopar_plan && argc == 1 &&
+            ValKind(stacktop[-1]) == VALINT && ValToInt(stacktop[-1]) >= 4096) {
+          int64_t par_res = 0;
+          if (AksAutoParExecutePlanI64(callee->autopar_plan,
+                                       ValToInt(stacktop[-1]), &par_res)) {
+            stacktop[-1] = ValInt(par_res);
+            gVMProfiling.native_executions++;
+            break;
+          }
+        }
+        VMEnsureFnCountCap(vm, fnid);
+        if (fnid < vm->fncallcounts_cap) {
+          vm->fncallcounts[fnid]++;
+          if ((DetectHotFunction(vm, callee) ||
+               (callee->is_adaptive && vm->fncallcounts[fnid] >= 2)) &&
+              !VMHasJITCompiled(callee, -1, vm)) {
+            VMTriggerMethodJIT(vm, task, callee);
+          }
+        }
+        if (VMHasJITCompiled(callee, -1, vm)) {
+          frame->ip = ip;
+          AKSValue *canarypos = stacktop - argc;
+          for (AKSValue *p = stacktop; p > canarypos; p--) {
+            *p = *(p - 1);
+          }
+          *canarypos = ValInt(vm->stackcanary);
+          stacktop++;
+
+          FRAME_GROW();
+          CallFrame *newframe = &task->frames[task->framecount++];
+          newframe->fn = callee;
+          newframe->slotsbase = (int)(canarypos + 1 - task->stack);
+          newframe->argc = argc;
+
+          int maxreg =
+              callee->maxregisters > argc
+                  ? callee->maxregisters
+                  : (callee->localcount > argc ? callee->localcount : argc);
+          STACK_GROW(newframe->slotsbase + maxreg + 1);
+          for (int i = argc; i < maxreg; i++) {
+            task->stack[newframe->slotsbase + i] = ValNull();
+          }
+          stacktop = task->stack + newframe->slotsbase + argc;
+
+          VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
+                               &frameslots, &ip);
+          task->framecount--;
+          frame = &task->frames[task->framecount - 1];
+          frameslots = task->stack + frame->slotsbase;
+          break;
+        }
+        if (task->framecount >= MAXFRAMES) {
+          RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
+                 &frame, &frameslots);
+          continue;
+        }
+        if (stacktop >= stacklimit) {
+          RaiseX(vm, "StackOverflowError: stack overflow on apply", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
+        AKSValue *canarypos = stacktop - argc;
+        for (AKSValue *p = stacktop; p > canarypos; p--) {
+          *p = *(p - 1);
+        }
+        *canarypos = ValInt(vm->stackcanary);
+        stacktop++;
+
+        frame->ip = ip;
+        FRAME_GROW();
+        CallFrame *newframe = &task->frames[task->framecount++];
+        newframe->fn = callee;
+        newframe->ip = callee->chunk.code;
+        newframe->slotsbase = (int)(stacktop - task->stack) - argc;
+        newframe->argc = argc;
+        frame = newframe;
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+      }
+      break;
+    }
+
+    case OPRESTARGS: {
+      uint8_t paramidx = READBYTE();
+      int currentargc = frame->argc;
+      if (currentargc < paramidx + 1) {
+        for (int i = currentargc; i < paramidx + 1; i++) {
+          frameslots[i] = ValNull();
+        }
+        stacktop = frameslots + paramidx + 1;
+        frame->argc = paramidx + 1;
+      }
+      int count = currentargc - paramidx;
+      if (count < 0)
+        count = 0;
+      AKSValue arrval = ValArr(count);
+      ValToArr(arrval)->count = count;
+      for (int i = 0; i < count; i++) {
+        ValToArr(arrval)->items[i] = frameslots[paramidx + i];
+      }
+      frameslots[paramidx] = arrval;
+      for (int i = paramidx + 1; i < currentargc; i++) {
+        frameslots[i] = ValNull();
+      }
+      break;
+    }
+
+    case OPTYPEOF: {
+      AKSValue a = POP();
+      AKSValue res = ValTypeof(a);
+      PUSH(res);
+      ValFree(&a);
+      break;
+    }
+
+    case OPCASTINT: {
+      AKSValue a = POP();
+      int cast_ok = 1;
+      AKSValue res = ValCastInt(a, &cast_ok);
+      if (!cast_ok) {
+        char cast_errbuf[256];
+        AKSValue vs = ValToStr(a);
+        snprintf(
+            cast_errbuf, sizeof(cast_errbuf),
+            "CastError: cannot cast value '%s' to int  -  expected a valid "
+            "integer string",
+            ValToStrPtr(vs)->data);
+        ValFree(&vs);
+        ValFree(&a);
+        RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      PUSH(res);
+      break;
+    }
+    case OPCASTFLOAT: {
+      AKSValue a = POP();
+      int cast_ok = 1;
+      AKSValue res = ValCastFloat(a, &cast_ok);
+      if (!cast_ok) {
+        char cast_errbuf[256];
+        AKSValue vs = ValToStr(a);
+        snprintf(
+            cast_errbuf, sizeof(cast_errbuf),
+            "CastError: cannot cast value '%s' to float  -  expected a valid "
+            "number string",
+            ValToStrPtr(vs)->data);
+        ValFree(&vs);
+        ValFree(&a);
+        RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      PUSH(res);
+      break;
+    }
+    case OPCASTBOOL: {
+      AKSValue a = POP();
+      int cast_ok = 1;
+      AKSValue res = ValCastBool(a, &cast_ok);
+      if (!cast_ok) {
+        char cast_errbuf[256];
+        AKSValue vs = ValToStr(a);
+        snprintf(
+            cast_errbuf, sizeof(cast_errbuf),
+            "CastError: cannot cast value '%s' to bool  -  expected '1', '0', "
+            "'true', or 'false'",
+            ValToStrPtr(vs)->data);
+        ValFree(&vs);
+        ValFree(&a);
+        RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&a);
+      PUSH(res);
+      break;
+    }
+    case OPCASTSTR: {
+      AKSValue a = POP();
+      PUSH(ValCastStr(a));
+      ValFree(&a);
+      break;
+    }
+
+    case OPCALLDYNAMIC: {
+      if (task->blockedonstdlib) {
+        task->blockedonstdlib = 0;
+        int res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        if (res == -2) {
+          task->blockedonstdlib = 1;
+          frame->ip = ip - 1; // Keep ip at opcalldynamic
+          task->stacktop = (int)(stacktop - task->stack);
+          return 2; // blocked
+        } else if (res < 0) {
+          RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        } else {
+          ip += 1; // advance IP past operand (argc (1))
+          break;
+        }
+      }
+      uint8_t argc = READBYTE();
+      int hasuaf = 0;
+      for (int i = 0; i < argc; i++) {
+        if (ValIsInvalidated(stacktop[-argc + i])) {
+          hasuaf = 1;
+          break;
+        }
+      }
+      if (hasuaf) {
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      AKSValue calleeval = POP();
+      if (ValKind(calleeval) == VALBOUNDMETHOD) {
+        AKSValue receiver = ValCopy(*ValToBoundMethod(calleeval)->receiver);
+        char *methodname = strdup(ValToBoundMethod(calleeval)->name);
+        ValFree(&calleeval);
+        AKSStruct *s = ValToObj(receiver);
+        int found = -1;
+        for (int i = 0; i < s->fieldcount; i++) {
+          if (strcmp(s->fieldnames[i], methodname) == 0) {
+            found = i;
+            break;
+          }
+        }
+        uint16_t global_fnid = 65535;
+        if (found < 0 && s->typename) {
+          global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
+        }
+        if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) ||
+            global_fnid != 65535) {
+          if (stacktop >= stacklimit) {
+            ValFree(&receiver);
+            free(methodname);
+            RaiseX(vm, "StackOverflowError: stack overflow on dynamic call",
+                   &ip, &stacktop, &frame, &frameslots);
+            continue;
+          }
+          for (int i = 1; i <= argc; i++) {
+            stacktop[-i + 1] = stacktop[-i];
+          }
+          stacktop[-argc] = ValCopy(receiver);
+          stacktop++;
+          argc++;
+          if (found >= 0) {
+            calleeval = ValCopy(s->fieldvals[found]);
+          } else {
+            calleeval = ValFn(global_fnid);
+          }
+          ValFree(&receiver);
+          free(methodname);
+        } else {
+          AKSValue arr = ValArr(argc);
+          ValToArr(arr)->count = argc;
+          for (int i = 0; i < argc; i++) {
+            ValToArr(arr)->items[i] = stacktop[-argc + i];
+          }
+          stacktop -= argc;
+          int mmfound = -1;
+          for (int i = 0; i < s->fieldcount; i++) {
+            if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
+              mmfound = i;
+              break;
+            }
+          }
+          if (mmfound < 0 || ValKind(s->fieldvals[mmfound]) != VALFN) {
+            ValFree(&receiver);
+            free(methodname);
+            ValFree(&arr);
+            RaiseX(vm, "methodmissing is not a function", &ip, &stacktop,
+                   &frame, &frameslots);
+            continue;
+          }
+          *stacktop++ = receiver;
+          *stacktop++ = ValStr(methodname);
+          free(methodname);
+          *stacktop++ = arr;
+          calleeval = ValCopy(s->fieldvals[mmfound]);
+          argc = 3;
+        }
+      }
+      if (ValKind(calleeval) != VALFN) {
+        if (ValKind(calleeval) == VALSTR) {
+          char *stdname = strdup(ValToStrPtr(calleeval)->data);
+          ValFree(&calleeval);
+          int sres = VMExecuteStdlib(vm, stdname, argc, &stacktop);
+          free(stdname);
+          if (sres >= 0) {
+            break;
+          }
+        } else {
+          ValFree(&calleeval);
+        }
+        RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      uint16_t fnid = ValToFn(calleeval);
+      ValFree(&calleeval);
+
+      if (fnid >= vm->fncount) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "function ID %d invalid", fnid);
+        RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      FnProto *callee = vm->fns[fnid];
+
+      if (callee->isasync) {
+        AKSValue args[32];
+        for (int i = argc - 1; i >= 0; i--) {
+          args[i] = POP();
+        }
+        VMTask *spawned = TaskNew(vm, callee, 0);
+        for (int i = 0; i < argc && i < callee->paramcount; i++) {
+          ValFree(&spawned->stack[i]);
+          spawned->stack[i] = args[i];
+        }
+        int targetworker = rand() % vm->workercount;
+        WorkerPushTail(&vm->workers[targetworker], spawned);
+        PUSH(ValTask(spawned));
+        break;
+      }
+
+      task->stacktop = (int)(stacktop - task->stack);
+      int res = (callee && callee->chunk.count == 0)
+                    ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                    : 0;
+      if (res == -2) {
+        VMBlockTaskOnStdlib(task, frame, callee->name, argc, ip - 2);
+        task->stacktop = (int)(stacktop - task->stack);
+        return 2; // blocked
+      } else if (res < 0) {
+        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      } else if (res == 1) {
+        if (task->teleport_paused) {
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
+        if (task->framecount >= MAXFRAMES) {
+          RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
+                 &frame, &frameslots);
+          continue;
+        }
+        if (stacktop >= stacklimit) {
+          RaiseX(vm, "StackOverflowError: stack overflow on dynamic call", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
+        AKSValue *canarypos = stacktop - argc;
+        for (AKSValue *p = stacktop; p > canarypos; p--) {
+          *p = *(p - 1);
+        }
+        *canarypos = ValInt(vm->stackcanary);
+        stacktop++;
+
+        frame->ip = ip;
+
+        FRAME_GROW();
+        CallFrame *newframe = &task->frames[task->framecount++];
+        newframe->fn = callee;
+        newframe->ip = callee->chunk.code;
+        newframe->slotsbase = (int)(stacktop - task->stack) - argc;
+        newframe->argc = argc;
+
+        int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
+        STACK_GROW(newframe->slotsbase + maxreg + 1);
+        for (int i = argc; i < maxreg; i++) {
+          task->stack[newframe->slotsbase + i] = ValNull();
+        }
+        stacktop = task->stack + newframe->slotsbase + maxreg;
+
+        frame = newframe;
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+      }
+      break;
+    }
+
+    case OPTAILCALL: {
+      if (task->blockedonstdlib) {
+        task->blockedonstdlib = 0;
+        int res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        if (res == -2) {
+          task->blockedonstdlib = 1;
+          frame->ip = ip - 1; // Keep ip at optailcall
+          task->stacktop = (int)(stacktop - task->stack);
+          return 2; // blocked
+        } else if (res < 0) {
+          RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        } else {
+          ip += 3; // advance IP past operands (fnid (2) + argc (1))
+          break;
+        }
+      }
+      uint16_t fnid = READU16();
+      uint8_t argc = READBYTE();
+      FnProto *callee = NULL;
+      if (fnid == 65535) {
+        AKSValue calleeval = POP();
+        if (ValKind(calleeval) != VALFN) {
+          ValFree(&calleeval);
+          RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        }
+        uint16_t dynamicfnid = ValToFn(calleeval);
+        ValFree(&calleeval);
+        if (dynamicfnid >= vm->fncount) {
+          RaiseX(vm, "invalid dynamic function ID", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        }
+        callee = vm->fns[dynamicfnid];
+      } else {
+        if (fnid >= vm->fncount) {
+          RaiseX(vm, "invalid function ID", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        }
+        callee = vm->fns[fnid];
+      }
+
+      task->stacktop = (int)(stacktop - task->stack);
+      int res = (callee && callee->chunk.count == 0)
+                    ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                    : 0;
+      if (res == -2) {
+        VMBlockTaskOnStdlib(task, frame, callee->name, argc, ip - 4);
+        task->stacktop = (int)(stacktop - task->stack);
+        return 2; // blocked
+      } else if (res < 0) {
+        RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      } else if (res == 1) {
+        AKSValue retval = POP();
+        AKSValue *base = task->stack + frame->slotsbase;
+        while (stacktop > base) {
+          AKSValue val = POP();
+          ValFree(&val);
+        }
+        PUSH(retval);
+        VMRestoreEffectContOnFramePop(task);
+        task->framecount--;
+        if (task->framecount == 0) {
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+        frame = &task->frames[task->framecount - 1];
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+        if (task->teleport_paused) {
+          task->stacktop = (int)(stacktop - task->stack);
+          return 1;
+        }
+      } else {
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
+        while (task->tryhandlercount > 0 &&
+               task->tryhandlers[task->tryhandlercount - 1].frameindex ==
+                   task->framecount - 1) {
+          task->tryhandlercount--;
+        }
+
+        AKSValue *dest = task->stack + frame->slotsbase;
+        AKSValue *src = stacktop - argc;
+
+        AKSValue temp_args[32];
+        AKSValue *args_buf = temp_args;
+        if (argc > 32) {
+          args_buf = (AKSValue *)malloc(sizeof(AKSValue) * argc);
+        }
+        for (int i = 0; i < argc; i++) {
+          args_buf[i] = src[i];
+        }
+
+        for (int i = 0; i < frame->fn->localcount; i++) {
+          ValFree(&dest[i]);
+        }
+
+        for (int i = 0; i < argc; i++) {
+          dest[i] = args_buf[i];
+        }
+        if (argc > 32) {
+          free(args_buf);
+        }
+
+        stacktop = dest + argc;
+        frame->fn = callee;
+        frame->ip = callee->chunk.code;
+
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+      }
+      break;
+    }
+
+    case OPRETURN: {
+      if (frame->slotsbase < 0 ||
+          frame->slotsbase > (int)(stacktop - task->stack)) {
+        fprintf(stderr, "SecurityError: Frame slotsbase corruption detected\n");
+        exit(1);
+      }
+      if (task->framecount > 1) {
+        int canaryidx = frame->slotsbase - 1;
+        if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
+            ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
+          fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
+          exit(1);
+        }
+      }
+
+      int base = frame->slotsbase;
+      int topidx = (int)(stacktop - task->stack);
+      for (int i = base; i < topidx; i++) {
+        ValFree(&task->stack[i]);
+      }
+      if (task->framecount > 1) {
+        VMRestoreEffectContOnFramePop(task);
+        task->framecount--;
+        VM_EXIT_FRAME();
+        frame = &task->frames[task->framecount - 1];
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+        stacktop = task->stack + base - 1; // remove canary!
+
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (ip < codestart || ip > codeend) {
+          fprintf(stderr, "SecurityError: Return IP corruption detected\n");
+          exit(1);
+        }
+
+        if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+          uint8_t *call_ip = NULL;
+          uint8_t *ip_val = frame->ip;
+          if (ip_val >= frame->fn->chunk.code &&
+              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
+            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
+              call_ip = ip_val;
+            }
+          }
+          if (!call_ip) {
+            if (ip_val - 4 >= frame->fn->chunk.code &&
+                *(ip_val - 4) == OPCALL) {
+              call_ip = ip_val - 4;
+            } else if (ip_val - 2 >= frame->fn->chunk.code &&
+                       *(ip_val - 2) == OPCALLDYNAMIC) {
+              call_ip = ip_val - 2;
+            }
+          }
+          if (call_ip) {
+            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
+            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
+            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
+            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+            ValFree(&frameslots[callinst->dst]);
+            frameslots[callinst->dst] = ValNull();
+            frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
+            ip = frame->ip;
+          } else {
+            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
+            int regoffset = frame->fn->offsettomap[bytecodeoffset];
+            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
+            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+            ValFree(&frameslots[callinst->dst]);
+            frameslots[callinst->dst] = ValNull();
+          }
+          if (vm->jitmode == 0) {
+            int maxreg = frame->fn->maxregisters;
+            if (maxreg == 0)
+              maxreg = frame->fn->localcount;
+            stacktop = task->stack + frame->slotsbase + maxreg;
+            goto enter_register_interpreter_loop;
+          }
+        } else {
+          PUSH(ValNull());
+        }
+      } else {
+        task->stacktop = base;
+        task->result = ValNull();
+        task->state = 3;
+        if (vm->zk_trace)
+          AksZkTraceFinalize(vm, task);
+        return 1;
+      }
+      break;
+    }
+
+    case OPRETURNVAL: {
+      AKSValue ret = POP();
+      if (frame->slotsbase < 0 ||
+          frame->slotsbase > (int)(stacktop - task->stack)) {
+        fprintf(stderr, "SecurityError: Frame slotsbase corruption detected\n");
+        exit(1);
+      }
+      if (task->framecount > 1) {
+        int canaryidx = frame->slotsbase - 1;
+        if (canaryidx < 0 || ValKind(task->stack[canaryidx]) != VALINT ||
+            ValToInt(task->stack[canaryidx]) != (int64_t)vm->stackcanary) {
+          fprintf(stderr, "SecurityError: Stack canary corruption detected\n");
+          exit(1);
+        }
+      }
+
+      int base = frame->slotsbase;
+      int topidx = (int)(stacktop - task->stack);
+      for (int i = base; i < topidx; i++) {
+        ValFree(&task->stack[i]);
+      }
+      if (task->framecount > 1) {
+        VMRestoreEffectContOnFramePop(task);
+        task->framecount--;
+        VM_EXIT_FRAME();
+        frame = &task->frames[task->framecount - 1];
+        ip = frame->ip;
+        frameslots = task->stack + frame->slotsbase;
+        stacktop = task->stack + base - 1; // remove canary!
+
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (ip < codestart || ip > codeend) {
+          fprintf(stderr, "SecurityError: Return IP corruption detected\n");
+          exit(1);
+        }
+
+        if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+          uint8_t *call_ip = NULL;
+          uint8_t *ip_val = frame->ip;
+          if (ip_val >= frame->fn->chunk.code &&
+              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
+            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
+              call_ip = ip_val;
+            }
+          }
+          if (!call_ip) {
+            if (ip_val - 4 >= frame->fn->chunk.code &&
+                *(ip_val - 4) == OPCALL) {
+              call_ip = ip_val - 4;
+            } else if (ip_val - 2 >= frame->fn->chunk.code &&
+                       *(ip_val - 2) == OPCALLDYNAMIC) {
+              call_ip = ip_val - 2;
+            }
+          }
+          if (call_ip) {
+            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
+            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
+            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
+            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+            ValFree(&frameslots[callinst->dst]);
+            frameslots[callinst->dst] = ret;
+            frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
+            ip = frame->ip;
+          } else {
+            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
+            int regoffset = frame->fn->offsettomap[bytecodeoffset];
+            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
+            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+            ValFree(&frameslots[callinst->dst]);
+            frameslots[callinst->dst] = ret;
+          }
+          if (vm->jitmode == 0) {
+            int maxreg = frame->fn->maxregisters;
+            if (maxreg == 0)
+              maxreg = frame->fn->localcount;
+            stacktop = task->stack + frame->slotsbase + maxreg;
+            goto enter_register_interpreter_loop;
+          }
+        } else {
+          PUSH(ret);
+        }
+      } else {
+        task->stacktop = base;
+        task->result = ret;
+        task->state = 3;
+        if (vm->zk_trace)
+          AksZkTraceFinalize(vm, task);
+        return 1;
+      }
+      break;
+    }
+
+    case OPNEWARR: {
+      uint16_t count = READU16();
+      int isstack = (count & 0x8000) != 0;
+      count &= 0x7FFF;
+      AKSValue arrval = isstack ? ValArrStack(task, count) : ValArr(count);
+      ValToArr(arrval)->count = count;
+      for (int i = count - 1; i >= 0; i--) {
+        ValToArr(arrval)->items[i] = POP();
+      }
+      PUSH(arrval);
+      break;
+    }
+
+    case OPNEWTUPLE: {
+      uint16_t count = READU16();
+      int isstack = (count & 0x8000) != 0;
+      count &= 0x7FFF;
+      AKSValue arrval = isstack ? ValTupleStack(task, count) : ValTuple(count);
+      ValToTuple(arrval)->count = count;
+      for (int i = count - 1; i >= 0; i--) {
+        ValToTuple(arrval)->items[i] = POP();
+      }
+      PUSH(arrval);
+      break;
+    }
+
+    case OPCLONESTRUCT: {
+      AKSValue srcval = POP();
+      if (ValKind(srcval) != VALSTRUCT) {
+        PUSH(srcval); /* not a struct - push back unchanged */
+        break;
+      }
+      AKSStruct *src = ValToObj(srcval);
+      AKSValue cloneval = ValStruct(src->typename);
+      AKSStruct *dst = ValToObj(cloneval);
+      dst->fieldcount = src->fieldcount;
+      if (src->fieldcount > 0) {
+        dst->fieldnames = malloc(src->fieldcount * sizeof(char *));
+        dst->fieldvals = malloc(src->fieldcount * sizeof(AKSValue));
+        for (int i = 0; i < src->fieldcount; i++) {
+          dst->fieldnames[i] = strdup(src->fieldnames[i]);
+          dst->fieldvals[i] = ValCopy(src->fieldvals[i]);
+        }
+      } else {
+        dst->fieldnames = NULL;
+        dst->fieldvals = NULL;
+      }
+      ValFree(&srcval);
+      PUSH(cloneval);
+      break;
+    }
+
+    case OPARRGET: {
+      if (!vm->sanitize_address && !vm->sanitize_thread &&
+          stacktop - task->stack >= 2) {
+        AKSValue arrval = stacktop[-2];
+        AKSValue idxval = stacktop[-1];
+        if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) &&
+            ValIsInt(idxval) && !ValIsInvalidated(arrval)) {
+          int64_t idx = ValToIntUnchecked(idxval);
+          AKSArray *a = ValToArr(arrval);
+          if (idx >= 0 && idx < a->count) {
+            AKSValue item = ValCopy(a->items[idx]);
+            ValFree(&arrval);
+            stacktop[-2] = item;
+            stacktop--;
+            break;
+          }
+        }
+      }
+      AKSValue idxval = POP();
+      AKSValue arrval = POP();
+      if (ValKind(arrval) == VALNULL) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        RaiseX(vm,
+               "NullPointerException: attempt to access element on null value",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(vm, arrval, "array read",
+                              (frame->fn && frame->fn->chunk.lines)
+                                  ? frame->fn->chunk.lines[(
+                                        int)(ip - 1 - frame->fn->chunk.code)]
+                                  : 0)) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        RaiseX(vm,
+               "UseAfterFreeError: [AddressSanitizer] attempt to read "
+               "freed/quarantined array",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValIsInvalidated(arrval)) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) &&
+          ValKind(idxval) == VALINT) {
+        int64_t idx = ValToInt(idxval);
+        int64_t orig_idx = idx;
+        if (idx < 0)
+          idx += ValToArr(arrval)->count;
+        if (!vm->no_bounds_check || vm->sanitize_address) {
+          if (idx < 0 || idx >= ValToArr(arrval)->count) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     "Array index out of bounds: index %lld, size %d",
+                     (long long)orig_idx, ValToArr(arrval)->count);
+            if (vm->sanitize_address) {
+              int off = (int)(ip - 1 - frame->fn->chunk.code);
+              int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 &&
+                        off < frame->fn->chunk.count)
+                           ? frame->fn->chunk.lines[off]
+                           : 0;
+              AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
+            }
+            ValFree(&idxval);
+            ValFree(&arrval);
+            RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
+            continue;
+          }
+        }
+        if (vm->sanitize_thread) {
+          int off = (int)(ip - 1 - frame->fn->chunk.code);
+          int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 &&
+                    off < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[off]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 0,
+                             ln);
+        }
+        if (idx < 0)
+          idx = 0;
+        if (idx >= ValToArr(arrval)->count)
+          idx = ValToArr(arrval)->count - 1;
+        if (ValToArr(arrval)->count > 0) {
+          PUSH(ValCopy(ValToArr(arrval)->items[idx]));
+        } else {
+          PUSH(ValNull());
+        }
+      } else if ((ValKind(arrval) == VALARR || ValKind(arrval) == VALTUPLE) &&
+                 ValKind(idxval) == VALSTRUCT &&
+                 strcmp(ValToObj(idxval)->typename, "Range") == 0) {
+        AKSStruct *r = ValToObj(idxval);
+        int64_t start = 0, end = 0;
+        for (int i = 0; i < r->fieldcount; i++) {
+          if (strcmp(r->fieldnames[i], "start") == 0)
+            start = ValToInt(r->fieldvals[i]);
+          else if (strcmp(r->fieldnames[i], "end") == 0)
+            end = ValToInt(r->fieldvals[i]);
+        }
+        int64_t count = ValToArr(arrval)->count;
+        if (start < 0)
+          start = 0;
+        if (end < 0)
+          end = 0;
+        if (start > count)
+          start = count;
+        if (end > count)
+          end = count;
+        if (start > end)
+          start = end;
+        int length = (int)(end - start);
+        AKSArray *slicearr = calloc(1, sizeof(AKSArray));
+        if (!slicearr) {
+          ValFree(&idxval);
+          ValFree(&arrval);
+          break;
+        }
+        slicearr->refcount = 1;
+        slicearr->invalidated = 0;
+        slicearr->isstack = 0;
+        slicearr->isslice = 1;
+        slicearr->has_slices = 0;
+        slicearr->detached = NULL;
+        slicearr->parent = ValCopy(arrval);
+        slicearr->items = ValToArr(arrval)->items + start;
+        slicearr->count = length;
+        slicearr->capacity = length;
+        slicearr->arena = NULL;
+        AksGcRegisterContainer(slicearr, 1);
+        ValToArr(arrval)->has_slices = 1;
+        AtomicIncrement(&gactivearrs);
+        AKSValue sliceval = ((uint64_t)0xFFF5 << 48) |
+                            ((uintptr_t)slicearr & 0x0000FFFFFFFFFFFFULL);
+        PUSH(sliceval);
+      } else if (ValKind(arrval) == VALSTR && ValKind(idxval) == VALSTRUCT &&
+                 strcmp(ValToObj(idxval)->typename, "Range") == 0) {
+        AKSStruct *r = ValToObj(idxval);
+        int64_t start = 0, end = 0;
+        for (int i = 0; i < r->fieldcount; i++) {
+          if (strcmp(r->fieldnames[i], "start") == 0)
+            start = ValToInt(r->fieldvals[i]);
+          else if (strcmp(r->fieldnames[i], "end") == 0)
+            end = ValToInt(r->fieldvals[i]);
+        }
+        int64_t count = ValToStrPtr(arrval)->len;
+        if (start < 0)
+          start = 0;
+        if (end < 0)
+          end = 0;
+        if (start > count)
+          start = count;
+        if (end > count)
+          end = count;
+        if (start > end)
+          start = end;
+        int length = (int)(end - start);
+        char *sub = malloc(length + 1);
+        memcpy(sub, ValToStrPtr(arrval)->data + start, length);
+        sub[length] = '\0';
+        AKSValue sliceval = ValStrLen(sub, length);
+        free(sub);
+        PUSH(sliceval);
+      } else if (ValKind(arrval) == VALSTR && ValKind(idxval) == VALINT) {
+        int64_t idx = ValToInt(idxval);
+        int64_t count = ValToStrPtr(arrval)->len;
+        int64_t orig_idx = idx;
+        if (idx < 0)
+          idx += count;
+        if (idx < 0 || idx >= count) {
           char buf[128];
           snprintf(buf, sizeof(buf),
-                   "Range index out of bounds: index %lld, size %lld",
-                   (long long)i, (long long)count);
+                   "String index out of bounds: index %lld, size %lld",
+                   (long long)orig_idx, (long long)count);
           ValFree(&idxval);
           ValFree(&arrval);
           RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
           continue;
         }
+        char charstr[2] = {ValToStrPtr(arrval)->data[idx], '\0'};
+        PUSH(ValStrLen(charstr, 1));
+      } else if (ValKind(arrval) == VALSTRUCT &&
+                 strcmp(ValToObj(arrval)->typename, "Range") == 0 &&
+                 ValKind(idxval) == VALINT) {
+        AKSStruct *r = ValToObj(arrval);
+        int64_t start = 0, end = 0;
+        for (int i = 0; i < r->fieldcount; i++) {
+          if (strcmp(r->fieldnames[i], "start") == 0)
+            start = ValToInt(r->fieldvals[i]);
+          else if (strcmp(r->fieldnames[i], "end") == 0)
+            end = ValToInt(r->fieldvals[i]);
+        }
+        int64_t i = ValToInt(idxval);
+        int64_t count = end - start;
+        if (!vm->no_bounds_check) {
+          if (i < 0 || i >= count) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     "Range index out of bounds: index %lld, size %lld",
+                     (long long)i, (long long)count);
+            ValFree(&idxval);
+            ValFree(&arrval);
+            RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
+            continue;
+          }
+        }
+        PUSH(ValInt(start + i));
+      } else if (ValKind(arrval) == VALSTRUCT && ValKind(idxval) == VALSTR) {
+        AKSStruct *s = ValToObj(arrval);
+        const char *fieldname = ValToStrPtr(idxval)->data;
+        int found = -1;
+        for (int i = 0; i < s->fieldcount; i++) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
+            found = i;
+            break;
+          }
+        }
+        if (found >= 0) {
+          PUSH(ValCopy(s->fieldvals[found]));
+        } else {
+          PUSH(ValNull());
+        }
+      } else {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        RaiseX(
+            vm,
+            "Index target not array/struct or index not integer/string/range",
+            &ip, &stacktop, &frame, &frameslots);
+        continue;
       }
-      PUSH(ValInt(start + i));
-    } else if (ValKind(arrval) == VALSTRUCT && ValKind(idxval) == VALSTR) {
-      AKSStruct *s = ValToObj(arrval);
-      const char *fieldname = ValToStrPtr(idxval)->data;
+      ValFree(&idxval);
+      ValFree(&arrval);
+      break;
+    }
+
+    case OPARRSET: {
+      if (!vm->sanitize_address && !vm->sanitize_thread &&
+          stacktop - task->stack >= 3) {
+        AKSValue val = stacktop[-3];
+        AKSValue arrval = stacktop[-2];
+        AKSValue idxval = stacktop[-1];
+        if (ValKind(arrval) == VALARR && ValIsInt(idxval) &&
+            !ValIsInvalidated(arrval)) {
+          int64_t idx = ValToIntUnchecked(idxval);
+          AKSArray *a = ValToArr(arrval);
+          if (idx >= 0 && idx < a->count) {
+            ValFree(&a->items[idx]);
+            a->items[idx] = val;
+            stacktop -= 2;
+            stacktop[-1] = ValCopy(val);
+            ValFree(&arrval);
+            break;
+          }
+        }
+      }
+      AKSValue idxval = POP();
+      AKSValue arrval = POP();
+      AKSValue val = POP();
+      if (ValKind(arrval) == VALNULL) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        ValFree(&val);
+        RaiseX(vm,
+               "NullPointerException: attempt to access element on null value",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(vm, arrval, "array write",
+                              (frame->fn && frame->fn->chunk.lines)
+                                  ? frame->fn->chunk.lines[(
+                                        int)(ip - 1 - frame->fn->chunk.code)]
+                                  : 0)) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        ValFree(&val);
+        RaiseX(vm,
+               "UseAfterFreeError: [AddressSanitizer] attempt to write "
+               "freed/quarantined array",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValIsInvalidated(arrval)) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        ValFree(&val);
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(arrval) == VALTUPLE) {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        ValFree(&val);
+        RaiseX(vm, "TypeError: cannot mutate tuple elements", &ip, &stacktop,
+               &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(arrval) == VALARR && ValKind(idxval) == VALINT) {
+        int64_t idx = ValToInt(idxval);
+        if (!vm->no_bounds_check || vm->sanitize_address) {
+          if (idx < 0 || idx >= ValToArr(arrval)->count) {
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                     "Array index out of bounds: index %lld, size %d",
+                     (long long)idx, ValToArr(arrval)->count);
+            if (vm->sanitize_address) {
+              int off = (int)(ip - 1 - frame->fn->chunk.code);
+              int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 &&
+                        off < frame->fn->chunk.count)
+                           ? frame->fn->chunk.lines[off]
+                           : 0;
+              AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
+            }
+            ValFree(&idxval);
+            ValFree(&arrval);
+            ValFree(&val);
+            RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
+            continue;
+          }
+        }
+        if (vm->sanitize_thread) {
+          int off = (int)(ip - 1 - frame->fn->chunk.code);
+          int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 &&
+                    off < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[off]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 1,
+                             ln);
+        }
+        if (idx >= 0 && idx < ValToArr(arrval)->count) {
+          ValFree(&ValToArr(arrval)->items[idx]);
+          ValToArr(arrval)->items[idx] = val;
+          PUSH(ValCopy(val));
+        } else {
+          PUSH(ValCopy(val));
+          ValFree(&val);
+        }
+      } else if (ValKind(arrval) == VALSTRUCT && ValKind(idxval) == VALSTR) {
+        AKSStruct *s = ValToObj(arrval);
+        const char *fieldname = ValToStrPtr(idxval)->data;
+        int found = -1;
+        for (int i = 0; i < s->fieldcount; i++) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
+            found = i;
+            break;
+          }
+        }
+        if (found >= 0) {
+          ValFree(&s->fieldvals[found]);
+          s->fieldvals[found] = val;
+        } else {
+          s->fieldcount++;
+          s->fieldnames =
+              realloc(s->fieldnames, s->fieldcount * sizeof(char *));
+          s->fieldvals =
+              realloc(s->fieldvals, s->fieldcount * sizeof(AKSValue));
+          s->fieldnames[s->fieldcount - 1] = strdup(fieldname);
+          s->fieldvals[s->fieldcount - 1] = val;
+        }
+        PUSH(ValCopy(val));
+      } else {
+        ValFree(&idxval);
+        ValFree(&arrval);
+        ValFree(&val);
+        RaiseX(vm, "Index target not array/struct or index not integer/string",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      ValFree(&idxval);
+      ValFree(&arrval);
+      break;
+    }
+
+    case OPNEWSTRUCT: {
+      uint16_t tid = READU16();
+      int isstack = (tid & 0x8000) != 0;
+      tid &= 0x7FFF;
+      const char *typename = vm->strpool[tid];
+      PUSH(isstack ? ValStructStack(task, typename) : ValStruct(typename));
+      break;
+    }
+
+    case OPGETFIELD: {
+      int ipoffset =
+          (int)(ip - frame->fn->chunk.code) - 2; // points to start of operand
+      uint16_t fid = READU16();
+      const char *fieldname = vm->strpool[fid];
+      AKSValue objval = POP();
+      if (ValKind(objval) == VALNULL) {
+        ValFree(&objval);
+        RaiseX(vm,
+               "NullPointerException: attempt to access member on null value",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(vm, objval, "field read",
+                              (frame->fn && frame->fn->chunk.lines &&
+                               ipoffset >= 0 &&
+                               ipoffset < frame->fn->chunk.count)
+                                  ? frame->fn->chunk.lines[ipoffset]
+                                  : 0)) {
+        ValFree(&objval);
+        RaiseX(vm,
+               "UseAfterFreeError: [AddressSanitizer] attempt to read field on "
+               "freed/quarantined struct",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValIsInvalidated(objval)) {
+        ValFree(&objval);
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(objval) != VALSTRUCT) {
+        ValFree(&objval);
+        RaiseX(vm, "Field target is not a struct", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      AKSStruct *s = ValToObj(objval);
+      if (vm->sanitize_thread) {
+        int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                  ipoffset < frame->fn->chunk.count)
+                     ? frame->fn->chunk.lines[ipoffset]
+                     : 0;
+        AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 0, ln);
+      }
       int found = -1;
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
-          found = i;
-          break;
+      // inline field cache: try cached index first
+      if (frame->fn->chunk.fieldcache && ipoffset >= 0) {
+        int cached = frame->fn->chunk.fieldcache[ipoffset];
+        if (cached >= 0 && cached < s->fieldcount &&
+            (s->fieldnames[cached] == fieldname ||
+             strcmp(s->fieldnames[cached], fieldname) == 0)) {
+          found = cached;
+        }
+      }
+      if (found < 0) {
+        for (int i = 0; i < s->fieldcount; i++) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
+            found = i;
+            break;
+          }
+        }
+        // update cache on hit
+        if (found >= 0 && frame->fn->chunk.fieldcache && ipoffset >= 0) {
+          frame->fn->chunk.fieldcache[ipoffset] = found;
         }
       }
       if (found >= 0) {
-        PUSH(ValCopy(s->fieldvals[found]));
-      } else {
-        PUSH(ValNull());
-      }
-    } else {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      RaiseX(vm,
-             "Index target not array/struct or index not integer/string/range",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    ValFree(&idxval);
-    ValFree(&arrval);
-    break;
-  }
-
-  case OPARRSET: {
-    if (!vm->sanitize_address && !vm->sanitize_thread &&
-        stacktop - task->stack >= 3) {
-      AKSValue val = stacktop[-3];
-      AKSValue arrval = stacktop[-2];
-      AKSValue idxval = stacktop[-1];
-      if (ValKind(arrval) == VALARR && ValIsInt(idxval) && !ValIsInvalidated(arrval)) {
-        int64_t idx = ValToIntUnchecked(idxval);
-        AKSArray *a = ValToArr(arrval);
-        if (idx >= 0 && idx < a->count) {
-          ValFree(&a->items[idx]);
-          a->items[idx] = val;
-          stacktop -= 2;
-          stacktop[-1] = ValCopy(val);
-          ValFree(&arrval);
-          break;
-        }
-      }
-    }
-    AKSValue idxval = POP();
-    AKSValue arrval = POP();
-    AKSValue val = POP();
-    if (ValKind(arrval) == VALNULL) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      ValFree(&val);
-      RaiseX(vm,
-             "NullPointerException: attempt to access element on null value",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (vm->sanitize_address && !AksSanCheckObjAsan(vm, arrval, "array write",
-        (frame->fn && frame->fn->chunk.lines) ? frame->fn->chunk.lines[(int)(ip - 1 - frame->fn->chunk.code)] : 0)) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      ValFree(&val);
-      RaiseX(vm,
-             "UseAfterFreeError: [AddressSanitizer] attempt to write freed/quarantined array",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValIsInvalidated(arrval)) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      ValFree(&val);
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(arrval) == VALTUPLE) {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      ValFree(&val);
-      RaiseX(vm, "TypeError: cannot mutate tuple elements", &ip, &stacktop,
-             &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(arrval) == VALARR && ValKind(idxval) == VALINT) {
-      int64_t idx = ValToInt(idxval);
-      if (!vm->no_bounds_check || vm->sanitize_address) {
-        if (idx < 0 || idx >= ValToArr(arrval)->count) {
-          char buf[128];
-          snprintf(buf, sizeof(buf),
-                   "Array index out of bounds: index %lld, size %d",
-                   (long long)idx, ValToArr(arrval)->count);
-          if (vm->sanitize_address) {
-            int off = (int)(ip - 1 - frame->fn->chunk.code);
-            int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 && off < frame->fn->chunk.count) ? frame->fn->chunk.lines[off] : 0;
-            AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
+        AKSValue fieldval = s->fieldvals[found];
+        if (ValKind(fieldval) == VALFN) {
+          uint16_t fnid = ValToFn(fieldval);
+          if (fnid < vm->fncount) {
+            FnProto *fn = vm->fns[fnid];
+            if (fn->paramcount > 0 && fn->locals &&
+                strcmp(fn->locals[0].name, "self") == 0) {
+              PUSH(ValBoundmethod(objval, fieldname));
+            } else {
+              PUSH(ValCopy(fieldval));
+            }
+          } else {
+            PUSH(ValCopy(fieldval));
           }
-          ValFree(&idxval);
-          ValFree(&arrval);
-          ValFree(&val);
-          RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
-          continue;
+        } else {
+          PUSH(ValCopy(fieldval));
+        }
+      } else {
+        int is_swizzle = 0;
+        int flen = (int)strlen(fieldname);
+        if (flen >= 2 && flen <= 4) {
+          AKSValue extracted[4];
+          int all_ok = 1;
+          for (int i = 0; i < flen; i++) {
+            char ch = fieldname[i];
+            const char *c1 = NULL;
+            const char *c2 = NULL;
+            const char *c3 = NULL;
+            if (ch == 'x' || ch == 'r' || ch == 's') {
+              c1 = "x";
+              c2 = "r";
+              c3 = "s";
+            } else if (ch == 'y' || ch == 'g' || ch == 't') {
+              c1 = "y";
+              c2 = "g";
+              c3 = "t";
+            } else if (ch == 'z' || ch == 'b' || ch == 'p') {
+              c1 = "z";
+              c2 = "b";
+              c3 = "p";
+            } else if (ch == 'w' || ch == 'a' || ch == 'q') {
+              c1 = "w";
+              c2 = "a";
+              c3 = "q";
+            } else {
+              for (int k = 0; k < i; k++)
+                ValFree(&extracted[k]);
+              all_ok = 0;
+              break;
+            }
+            int found_coord = 0;
+            for (int f = 0; f < s->fieldcount; f++) {
+              if ((c1 && strcmp(s->fieldnames[f], c1) == 0) ||
+                  (c2 && strcmp(s->fieldnames[f], c2) == 0) ||
+                  (c3 && strcmp(s->fieldnames[f], c3) == 0)) {
+                extracted[i] = ValCopy(s->fieldvals[f]);
+                found_coord = 1;
+                break;
+              }
+            }
+            if (!found_coord) {
+              for (int k = 0; k < i; k++)
+                ValFree(&extracted[k]);
+              all_ok = 0;
+              break;
+            }
+          }
+          if (all_ok) {
+            const char *tname =
+                (flen == 2) ? "Vec2" : ((flen == 3) ? "Vec3" : "Vec4");
+            AKSValue swiz_val = ValStruct(tname);
+            AKSStruct *swiz_s = ValToObj(swiz_val);
+            const char *out_f[4] = {"x", "y", "z", "w"};
+            swiz_s->fieldcount = flen;
+            swiz_s->fieldnames = malloc(flen * sizeof(char *));
+            swiz_s->fieldvals = malloc(flen * sizeof(AKSValue));
+            for (int i = 0; i < flen; i++) {
+              swiz_s->fieldnames[i] = strdup(out_f[i]);
+              swiz_s->fieldvals[i] = extracted[i];
+            }
+            PUSH(swiz_val);
+            is_swizzle = 1;
+          }
+        }
+        if (!is_swizzle) {
+          AKSValue vt_val;
+          if (VMTryResolveVtableField(vm, objval, s, fieldname, &vt_val)) {
+            PUSH(vt_val);
+          } else {
+            int has_type_method = 0;
+            if (s->typename) {
+              has_type_method =
+                  (VMFindTypeMethod(vm, s->typename, fieldname) != 65535);
+            }
+            if (has_type_method) {
+              PUSH(ValBoundmethod(objval, fieldname));
+            } else {
+              int mmfound = -1;
+              for (int i = 0; i < s->fieldcount; i++) {
+                if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
+                  mmfound = i;
+                  break;
+                }
+              }
+              if (mmfound >= 0) {
+                PUSH(ValBoundmethod(objval, fieldname));
+              } else {
+                PUSH(ValNull());
+              }
+            }
+          }
         }
       }
-      if (vm->sanitize_thread) {
-        int off = (int)(ip - 1 - frame->fn->chunk.code);
-        int ln = (frame->fn && frame->fn->chunk.lines && off >= 0 && off < frame->fn->chunk.count) ? frame->fn->chunk.lines[off] : 0;
-        AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 1, ln);
-      }
-      if (idx >= 0 && idx < ValToArr(arrval)->count) {
-        ValFree(&ValToArr(arrval)->items[idx]);
-        ValToArr(arrval)->items[idx] = val;
-        PUSH(ValCopy(val));
-      } else {
-        PUSH(ValCopy(val));
+      ValFree(&objval);
+      break;
+    }
+
+    case OPSETFIELD: {
+      int sfipoffset = (int)(ip - frame->fn->chunk.code) - 2;
+      uint16_t fid = READU16();
+      const char *fieldname = vm->strpool[fid];
+      AKSValue objval = POP();
+      AKSValue val = POP();
+      if (ValKind(objval) == VALNULL) {
+        ValFree(&objval);
         ValFree(&val);
+        RaiseX(vm,
+               "NullPointerException: attempt to access member on null value",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
       }
-    } else if (ValKind(arrval) == VALSTRUCT && ValKind(idxval) == VALSTR) {
-      AKSStruct *s = ValToObj(arrval);
-      const char *fieldname = ValToStrPtr(idxval)->data;
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(vm, objval, "field write",
+                              (frame->fn && frame->fn->chunk.lines &&
+                               sfipoffset >= 0 &&
+                               sfipoffset < frame->fn->chunk.count)
+                                  ? frame->fn->chunk.lines[sfipoffset]
+                                  : 0)) {
+        ValFree(&objval);
+        ValFree(&val);
+        RaiseX(vm,
+               "UseAfterFreeError: [AddressSanitizer] attempt to write field "
+               "on freed/quarantined struct",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValIsInvalidated(objval)) {
+        ValFree(&objval);
+        ValFree(&val);
+        RaiseX(vm,
+               "UseAfterFreeError: attempt to use an explicitly "
+               "freed/invalidated object",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ValKind(objval) != VALSTRUCT) {
+        ValFree(&objval);
+        ValFree(&val);
+        RaiseX(vm, "Field target is not a struct", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      AKSStruct *s = ValToObj(objval);
+      if (vm->sanitize_thread) {
+        int ln = (frame->fn && frame->fn->chunk.lines && sfipoffset >= 0 &&
+                  sfipoffset < frame->fn->chunk.count)
+                     ? frame->fn->chunk.lines[sfipoffset]
+                     : 0;
+        AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 1, ln);
+      }
       int found = -1;
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
-          found = i;
-          break;
+      // inline field cache: try cached index first
+      if (frame->fn->chunk.fieldcache && sfipoffset >= 0) {
+        int cached = frame->fn->chunk.fieldcache[sfipoffset];
+        if (cached >= 0 && cached < s->fieldcount &&
+            (s->fieldnames[cached] == fieldname ||
+             strcmp(s->fieldnames[cached], fieldname) == 0)) {
+          found = cached;
+        }
+      }
+      if (found < 0) {
+        for (int i = 0; i < s->fieldcount; i++) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
+            found = i;
+            break;
+          }
+        }
+        if (found >= 0 && frame->fn->chunk.fieldcache && sfipoffset >= 0) {
+          frame->fn->chunk.fieldcache[sfipoffset] = found;
         }
       }
       if (found >= 0) {
@@ -2681,868 +2995,460 @@ enter_stack_interpreter: for (;;) {
         s->fieldvals[s->fieldcount - 1] = val;
       }
       PUSH(ValCopy(val));
-    } else {
-      ValFree(&idxval);
-      ValFree(&arrval);
-      ValFree(&val);
-      RaiseX(vm, "Index target not array/struct or index not integer/string",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
+      ValFree(&objval);
+      break;
     }
-    ValFree(&idxval);
-    ValFree(&arrval);
-    break;
-  }
 
-  case OPNEWSTRUCT: {
-    uint16_t tid = READU16();
-    int isstack = (tid & 0x8000) != 0;
-    tid &= 0x7FFF;
-    const char *typename = vm->strpool[tid];
-    PUSH(isstack ? ValStructStack(task, typename) : ValStruct(typename));
-    break;
-  }
-
-  case OPGETFIELD: {
-    int ipoffset =
-        (int)(ip - frame->fn->chunk.code) - 2; // points to start of operand
-    uint16_t fid = READU16();
-    const char *fieldname = vm->strpool[fid];
-    AKSValue objval = POP();
-    if (ValKind(objval) == VALNULL) {
-      ValFree(&objval);
-      RaiseX(vm, "NullPointerException: attempt to access member on null value",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (vm->sanitize_address && !AksSanCheckObjAsan(vm, objval, "field read",
-        (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0)) {
-      ValFree(&objval);
-      RaiseX(vm,
-             "UseAfterFreeError: [AddressSanitizer] attempt to read field on freed/quarantined struct",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValIsInvalidated(objval)) {
-      ValFree(&objval);
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(objval) != VALSTRUCT) {
-      ValFree(&objval);
-      RaiseX(vm, "Field target is not a struct", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    AKSStruct *s = ValToObj(objval);
-    if (vm->sanitize_thread) {
-      int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-      AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 0, ln);
-    }
-    int found = -1;
-    // inline field cache: try cached index first
-    if (frame->fn->chunk.fieldcache && ipoffset >= 0) {
-      int cached = frame->fn->chunk.fieldcache[ipoffset];
-      if (cached >= 0 && cached < s->fieldcount &&
-          (s->fieldnames[cached] == fieldname || strcmp(s->fieldnames[cached], fieldname) == 0)) {
-        found = cached;
-      }
-    }
-    if (found < 0) {
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
-          found = i;
+    case OPINC: {
+      if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
+        int64_t v = ValToIntUnchecked(*(stacktop - 1));
+        if (v < INT64_MAX) {
+          *(stacktop - 1) = ValInt(v + 1);
           break;
         }
       }
-      // update cache on hit
-      if (found >= 0 && frame->fn->chunk.fieldcache && ipoffset >= 0) {
-        frame->fn->chunk.fieldcache[ipoffset] = found;
-      }
-    }
-    if (found >= 0) {
-      AKSValue fieldval = s->fieldvals[found];
-      if (ValKind(fieldval) == VALFN) {
-        uint16_t fnid = ValToFn(fieldval);
-        if (fnid < vm->fncount) {
-          FnProto *fn = vm->fns[fnid];
-          if (fn->paramcount > 0 && fn->locals && strcmp(fn->locals[0].name, "self") == 0) {
-            PUSH(ValBoundmethod(objval, fieldname));
+      AKSValue val = POP();
+      if (ValKind(val) == VALINT) {
+        int64_t res;
+        if (ChkAddOvf(ValToInt(val), 1, &res)) {
+          if (gStrictOvf) {
+            ValFree(&val);
+            RaiseX(vm, "IntegerOverflowException: increment overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
           } else {
-            PUSH(ValCopy(fieldval));
+            PUSH(ValFloat((double)ValToInt(val) + 1.0));
           }
         } else {
-          PUSH(ValCopy(fieldval));
+          PUSH(ValInt(res));
         }
-      } else {
-        PUSH(ValCopy(fieldval));
-      }
-    } else {
-      int is_swizzle = 0;
-      int flen = (int)strlen(fieldname);
-      if (flen >= 2 && flen <= 4) {
-        AKSValue extracted[4];
-        int all_ok = 1;
-        for (int i = 0; i < flen; i++) {
-          char ch = fieldname[i];
-          const char *c1 = NULL;
-          const char *c2 = NULL;
-          const char *c3 = NULL;
-          if (ch == 'x' || ch == 'r' || ch == 's') { c1 = "x"; c2 = "r"; c3 = "s"; }
-          else if (ch == 'y' || ch == 'g' || ch == 't') { c1 = "y"; c2 = "g"; c3 = "t"; }
-          else if (ch == 'z' || ch == 'b' || ch == 'p') { c1 = "z"; c2 = "b"; c3 = "p"; }
-          else if (ch == 'w' || ch == 'a' || ch == 'q') { c1 = "w"; c2 = "a"; c3 = "q"; }
-          else {
-            for (int k = 0; k < i; k++) ValFree(&extracted[k]);
-            all_ok = 0;
-            break;
-          }
-          int found_coord = 0;
-          for (int f = 0; f < s->fieldcount; f++) {
-            if ((c1 && strcmp(s->fieldnames[f], c1) == 0) ||
-                (c2 && strcmp(s->fieldnames[f], c2) == 0) ||
-                (c3 && strcmp(s->fieldnames[f], c3) == 0)) {
-              extracted[i] = ValCopy(s->fieldvals[f]);
-              found_coord = 1;
-              break;
-            }
-          }
-          if (!found_coord) {
-            for (int k = 0; k < i; k++) ValFree(&extracted[k]);
-            all_ok = 0;
-            break;
-          }
-        }
-        if (all_ok) {
-          const char *tname = (flen == 2) ? "Vec2" : ((flen == 3) ? "Vec3" : "Vec4");
-          AKSValue swiz_val = ValStruct(tname);
-          AKSStruct *swiz_s = ValToObj(swiz_val);
-          const char *out_f[4] = {"x", "y", "z", "w"};
-          swiz_s->fieldcount = flen;
-          swiz_s->fieldnames = malloc(flen * sizeof(char *));
-          swiz_s->fieldvals = malloc(flen * sizeof(AKSValue));
-          for (int i = 0; i < flen; i++) {
-            swiz_s->fieldnames[i] = strdup(out_f[i]);
-            swiz_s->fieldvals[i] = extracted[i];
-          }
-          PUSH(swiz_val);
-          is_swizzle = 1;
-        }
-      }
-      if (!is_swizzle) {
-        AKSValue vt_val;
-        if (VMTryResolveVtableField(vm, objval, s, fieldname, &vt_val)) {
-          PUSH(vt_val);
-        } else {
-          int has_type_method = 0;
-          if (s->typename) {
-            has_type_method = (VMFindTypeMethod(vm, s->typename, fieldname) != 65535);
-          }
-          if (has_type_method) {
-            PUSH(ValBoundmethod(objval, fieldname));
-          } else {
-            int mmfound = -1;
-            for (int i = 0; i < s->fieldcount; i++) {
-              if (strcmp(s->fieldnames[i], "methodmissing") == 0) {
-                mmfound = i;
-                break;
-              }
-            }
-            if (mmfound >= 0) {
-              PUSH(ValBoundmethod(objval, fieldname));
-            } else {
-              PUSH(ValNull());
-            }
-          }
-        }
-      }
-    }
-    ValFree(&objval);
-    break;
-  }
-
-  case OPSETFIELD: {
-    int sfipoffset = (int)(ip - frame->fn->chunk.code) - 2;
-    uint16_t fid = READU16();
-    const char *fieldname = vm->strpool[fid];
-    AKSValue objval = POP();
-    AKSValue val = POP();
-    if (ValKind(objval) == VALNULL) {
-      ValFree(&objval);
-      ValFree(&val);
-      RaiseX(vm, "NullPointerException: attempt to access member on null value",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (vm->sanitize_address && !AksSanCheckObjAsan(vm, objval, "field write",
-        (frame->fn && frame->fn->chunk.lines && sfipoffset >= 0 && sfipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[sfipoffset] : 0)) {
-      ValFree(&objval);
-      ValFree(&val);
-      RaiseX(vm,
-             "UseAfterFreeError: [AddressSanitizer] attempt to write field on freed/quarantined struct",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValIsInvalidated(objval)) {
-      ValFree(&objval);
-      ValFree(&val);
-      RaiseX(vm,
-             "UseAfterFreeError: attempt to use an explicitly "
-             "freed/invalidated object",
-             &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (ValKind(objval) != VALSTRUCT) {
-      ValFree(&objval);
-      ValFree(&val);
-      RaiseX(vm, "Field target is not a struct", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    AKSStruct *s = ValToObj(objval);
-    if (vm->sanitize_thread) {
-      int ln = (frame->fn && frame->fn->chunk.lines && sfipoffset >= 0 && sfipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[sfipoffset] : 0;
-      AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 1, ln);
-    }
-    int found = -1;
-    // inline field cache: try cached index first
-    if (frame->fn->chunk.fieldcache && sfipoffset >= 0) {
-      int cached = frame->fn->chunk.fieldcache[sfipoffset];
-      if (cached >= 0 && cached < s->fieldcount &&
-          (s->fieldnames[cached] == fieldname || strcmp(s->fieldnames[cached], fieldname) == 0)) {
-        found = cached;
-      }
-    }
-    if (found < 0) {
-      for (int i = 0; i < s->fieldcount; i++) {
-        if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
-          found = i;
-          break;
-        }
-      }
-      if (found >= 0 && frame->fn->chunk.fieldcache && sfipoffset >= 0) {
-        frame->fn->chunk.fieldcache[sfipoffset] = found;
-      }
-    }
-    if (found >= 0) {
-      ValFree(&s->fieldvals[found]);
-      s->fieldvals[found] = val;
-    } else {
-      s->fieldcount++;
-      s->fieldnames = realloc(s->fieldnames, s->fieldcount * sizeof(char *));
-      s->fieldvals = realloc(s->fieldvals, s->fieldcount * sizeof(AKSValue));
-      s->fieldnames[s->fieldcount - 1] = strdup(fieldname);
-      s->fieldvals[s->fieldcount - 1] = val;
-    }
-    PUSH(ValCopy(val));
-    ValFree(&objval);
-    break;
-  }
-
-  case OPINC: {
-    if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
-      int64_t v = ValToIntUnchecked(*(stacktop - 1));
-      if (v < INT64_MAX) {
-        *(stacktop - 1) = ValInt(v + 1);
-        break;
-      }
-    }
-    AKSValue val = POP();
-    if (ValKind(val) == VALINT) {
-      int64_t res;
-      if (ChkAddOvf(ValToInt(val), 1, &res)) {
-        if (gStrictOvf) {
-          ValFree(&val);
-          RaiseX(vm, "IntegerOverflowException: increment overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)ValToInt(val) + 1.0));
-        }
-      } else {
-        PUSH(ValInt(res));
-      }
-    } else if (ValKind(val) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(val) + 1.0));
-    } else {
-      ValFree(&val);
-      RaiseX(vm, "cannot increment non-numeric value", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    ValFree(&val);
-    break;
-  }
-
-  case OPDEC: {
-    if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
-      int64_t v = ValToIntUnchecked(*(stacktop - 1));
-      if (v > INT64_MIN) {
-        *(stacktop - 1) = ValInt(v - 1);
-        break;
-      }
-    }
-    AKSValue val = POP();
-    if (ValKind(val) == VALINT) {
-      int64_t res;
-      if (ChkSubOvf(ValToInt(val), 1, &res)) {
-        if (gStrictOvf) {
-          ValFree(&val);
-          RaiseX(vm, "IntegerOverflowException: decrement overflow", &ip,
-                 &stacktop, &frame, &frameslots);
-          continue;
-        } else {
-          PUSH(ValFloat((double)ValToInt(val) - 1.0));
-        }
-      } else {
-        PUSH(ValInt(res));
-      }
-    } else if (ValKind(val) == VALFLOAT) {
-      PUSH(ValFloat(ValToFloat(val) - 1.0));
-    } else {
-      ValFree(&val);
-      RaiseX(vm, "cannot decrement non-numeric value", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    ValFree(&val);
-    break;
-  }
-
-  case OPTRYPUSH: {
-    int32_t offset = READI32();
-    if (!TaskEnsureTryHandlerCap(task)) {
-      fprintf(stderr, "Runtime error: out of memory for try-catch handler\n");
-      return 0;
-    }
-    task->tryhandlers[task->tryhandlercount].frameindex = task->framecount;
-    task->tryhandlers[task->tryhandlercount].stacktopbase =
-        (int)(stacktop - task->stack);
-    task->tryhandlers[task->tryhandlercount].catchip = ip + offset;
-    task->tryhandlercount++;
-    break;
-  }
-
-  case OPTRYPOP: {
-    if (task->tryhandlercount > 0) {
-      task->tryhandlercount--;
-    }
-    break;
-  }
-
-  case OPTHROW: {
-    AKSValue err = POP();
-    VMRaiseExceptionValue(vm, task, err, &ip, &stacktop, &frame, &frameslots);
-    ValFree(&err);
-    continue;
-  }
-
-  case OPCOALESCE: {
-    int32_t offset = READI32();
-    AKSValue val = PEEK();
-    if (ValKind(val) != VALNULL) {
-      uint8_t *targetip = ip + offset;
-      uint8_t *codestart = frame->fn->chunk.code;
-      uint8_t *codeend = codestart + frame->fn->chunk.count;
-      if (targetip < codestart || targetip >= codeend) {
-        RaiseX(vm, "CFIError: Jump target out of function bounds", &ip,
-               &stacktop, &frame, &frameslots);
-        continue;
-      }
-      ip += offset;
-    } else {
-      --stacktop;
-    }
-    break;
-  }
-
-  case OPJUMPIFNULL: {
-    int32_t offset = READI32();
-    AKSValue val = PEEK();
-    if (ValKind(val) == VALNULL) {
-      uint8_t *targetip = ip + offset;
-      uint8_t *codestart = frame->fn->chunk.code;
-      uint8_t *codeend = codestart + frame->fn->chunk.count;
-      if (targetip < codestart || targetip >= codeend) {
-        RaiseX(vm, "CFIError: Jump target out of function bounds", &ip,
-               &stacktop, &frame, &frameslots);
-        continue;
-      }
-      ip += offset;
-    }
-    break;
-  }
-
-  case OPRANGE: {
-    AKSValue endval = POP();
-    AKSValue startval = POP();
-    if (ValKind(startval) != VALINT || ValKind(endval) != VALINT) {
-      ValFree(&startval);
-      ValFree(&endval);
-      RaiseX(vm, "Range bounds must be integers", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    int64_t start = ValToInt(startval);
-    int64_t end = ValToInt(endval);
-
-    AKSValue rangeval = ValStruct("Range");
-    AKSStruct *s = ValToObj(rangeval);
-    s->fieldcount = 2;
-    s->fieldnames = malloc(2 * sizeof(char *));
-    s->fieldvals = malloc(2 * sizeof(AKSValue));
-    s->fieldnames[0] = strdup("start");
-    s->fieldvals[0] = ValInt(start);
-    s->fieldnames[1] = strdup("end");
-    s->fieldvals[1] = ValInt(end);
-
-    ValFree(&startval);
-    ValFree(&endval);
-    PUSH(rangeval);
-    break;
-  }
-
-  case OPPRINTREPL: {
-    AKSValue val = PEEK();
-    if (ValKind(val) != VALNULL) {
-      if (ValKind(val) == VALSTR) {
-        printf("\033[32m\"%s\"\033[0m\n", ValToStrPtr(val)->data);
-      } else if (ValKind(val) == VALINT) {
-        printf("\033[36m%lld\033[0m\n", (long long)ValToInt(val));
       } else if (ValKind(val) == VALFLOAT) {
-        printf("\033[36m%g\033[0m\n", ValToFloat(val));
-      } else if (ValKind(val) == VALBOOL) {
-        printf("\033[33m%s\033[0m\n", ValToBool(val) ? "true" : "false");
-      } else if (ValKind(val) == VALARR) {
-        printf("\033[35m");
-        ValPrint(val);
-        printf("\033[0m\n");
-      } else if (ValKind(val) == VALSTRUCT) {
-        printf("\033[34m");
-        ValPrint(val);
-        printf("\033[0m\n");
+        PUSH(ValFloat(ValToFloat(val) + 1.0));
       } else {
-        ValPrintln(val);
-      }
-    }
-    AKSValue popped = POP();
-    ValFree(&popped);
-    break;
-  }
-
-  case OPSPAWN: {
-    uint16_t fnid = READU16();
-    uint8_t argc = READBYTE();
-    FnProto *callee = NULL;
-    if (fnid == 65535) {
-      AKSValue calleeval = POP();
-      if (ValKind(calleeval) != VALFN) {
-        ValFree(&calleeval);
-        RaiseX(vm, "Callee is not a function", &ip, &stacktop, &frame,
+        ValFree(&val);
+        RaiseX(vm, "cannot increment non-numeric value", &ip, &stacktop, &frame,
                &frameslots);
         continue;
       }
-      callee = vm->fns[ValToFn(calleeval)];
-    } else {
-      callee = vm->fns[fnid];
+      ValFree(&val);
+      break;
     }
-    AKSValue args[32];
-    for (int i = argc - 1; i >= 0; i--) {
-      args[i] = POP();
-    }
-    VMTask *spawned = TaskNew(vm, callee, 0);
-    for (int i = 0; i < argc && i < callee->paramcount; i++) {
-      ValFree(&spawned->stack[i]);
-      spawned->stack[i] = args[i];
-    }
-    if (vm->sanitize_thread) AksSanOnSpawn(vm, task, spawned);
-    int targetworker = rand() % vm->workercount;
-    WorkerPushTail(&vm->workers[targetworker], spawned);
-    PUSH(ValTask(spawned));
-    break;
-  }
-  case OPSELECT: {
-    int select_rc = VMExecSelectOp(vm, task, &ip, &stacktop, &frame, &frameslots);
-    stacklimit = task->stack + task->stackcap;
-    if (select_rc == -2) {
-      RaiseX(vm, "send on closed channel", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    if (select_rc == 2) return 2;
-    if (select_rc < 0) return 0;
-    break;
-  }
-  case OPAWAIT: {
-    AKSValue timeoutval = POP();
-    AKSValue taskval = POP();
-    if (ValKind(taskval) != VALTASK) {
-      ValFree(&timeoutval);
-      ValFree(&taskval);
-      RaiseX(vm, "await operand is not a task", &ip, &stacktop, &frame,
-             &frameslots);
-      continue;
-    }
-    VMTask *target = ValToTask(taskval);
 
-    if (task->timedout) {
-      task->timedout = 0;
-      MutexLockNative(vm->globallock);
-      for (int i = 0; i < target->awaitercount; i++) {
-        if (target->awaiters[i] == task) {
-          for (int j = i; j < target->awaitercount - 1; j++) {
-            target->awaiters[j] = target->awaiters[j + 1];
-          }
-          target->awaitercount--;
+    case OPDEC: {
+      if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
+        int64_t v = ValToIntUnchecked(*(stacktop - 1));
+        if (v > INT64_MIN) {
+          *(stacktop - 1) = ValInt(v - 1);
           break;
         }
       }
-      MutexUnlockNative(vm->globallock);
-      VMRemoveTimer(vm, task);
-      ValFree(&taskval);
-      ValFree(&timeoutval);
-      RaiseX(vm, "TimeoutError: await timed out", &ip, &stacktop, &frame,
-             &frameslots);
+      AKSValue val = POP();
+      if (ValKind(val) == VALINT) {
+        int64_t res;
+        if (ChkSubOvf(ValToInt(val), 1, &res)) {
+          if (gStrictOvf) {
+            ValFree(&val);
+            RaiseX(vm, "IntegerOverflowException: decrement overflow", &ip,
+                   &stacktop, &frame, &frameslots);
+            continue;
+          } else {
+            PUSH(ValFloat((double)ValToInt(val) - 1.0));
+          }
+        } else {
+          PUSH(ValInt(res));
+        }
+      } else if (ValKind(val) == VALFLOAT) {
+        PUSH(ValFloat(ValToFloat(val) - 1.0));
+      } else {
+        ValFree(&val);
+        RaiseX(vm, "cannot decrement non-numeric value", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      ValFree(&val);
+      break;
+    }
+
+    case OPTRYPUSH: {
+      int32_t offset = READI32();
+      if (!TaskEnsureTryHandlerCap(task)) {
+        fprintf(stderr, "Runtime error: out of memory for try-catch handler\n");
+        return 0;
+      }
+      task->tryhandlers[task->tryhandlercount].frameindex = task->framecount;
+      task->tryhandlers[task->tryhandlercount].stacktopbase =
+          (int)(stacktop - task->stack);
+      task->tryhandlers[task->tryhandlercount].catchip = ip + offset;
+      task->tryhandlercount++;
+      break;
+    }
+
+    case OPTRYPOP: {
+      if (task->tryhandlercount > 0) {
+        task->tryhandlercount--;
+      }
+      break;
+    }
+
+    case OPTHROW: {
+      AKSValue err = POP();
+      VMRaiseExceptionValue(vm, task, err, &ip, &stacktop, &frame, &frameslots);
+      ValFree(&err);
       continue;
     }
 
-    MutexLockNative(vm->globallock);
-    if (target->state == 3) {
-      if (target->haserror) {
-        const char *errmsg = "Unknown task error";
-        if (ValKind(target->result) == VALSTR) {
-          errmsg = ValToStrPtr(target->result)->data;
+    case OPCOALESCE: {
+      int32_t offset = READI32();
+      AKSValue val = PEEK();
+      if (ValKind(val) != VALNULL) {
+        uint8_t *targetip = ip + offset;
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (targetip < codestart || targetip >= codeend) {
+          RaiseX(vm, "CFIError: Jump target out of function bounds", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
+        ip += offset;
+      } else {
+        --stacktop;
+      }
+      break;
+    }
+
+    case OPJUMPIFNULL: {
+      int32_t offset = READI32();
+      AKSValue val = PEEK();
+      if (ValKind(val) == VALNULL) {
+        uint8_t *targetip = ip + offset;
+        uint8_t *codestart = frame->fn->chunk.code;
+        uint8_t *codeend = codestart + frame->fn->chunk.count;
+        if (targetip < codestart || targetip >= codeend) {
+          RaiseX(vm, "CFIError: Jump target out of function bounds", &ip,
+                 &stacktop, &frame, &frameslots);
+          continue;
+        }
+        ip += offset;
+      }
+      break;
+    }
+
+    case OPRANGE: {
+      AKSValue endval = POP();
+      AKSValue startval = POP();
+      if (ValKind(startval) != VALINT || ValKind(endval) != VALINT) {
+        ValFree(&startval);
+        ValFree(&endval);
+        RaiseX(vm, "Range bounds must be integers", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      int64_t start = ValToInt(startval);
+      int64_t end = ValToInt(endval);
+
+      AKSValue rangeval = ValStruct("Range");
+      AKSStruct *s = ValToObj(rangeval);
+      s->fieldcount = 2;
+      s->fieldnames = malloc(2 * sizeof(char *));
+      s->fieldvals = malloc(2 * sizeof(AKSValue));
+      s->fieldnames[0] = strdup("start");
+      s->fieldvals[0] = ValInt(start);
+      s->fieldnames[1] = strdup("end");
+      s->fieldvals[1] = ValInt(end);
+
+      ValFree(&startval);
+      ValFree(&endval);
+      PUSH(rangeval);
+      break;
+    }
+
+    case OPPRINTREPL: {
+      AKSValue val = PEEK();
+      VMPrintReplValue(val);
+      AKSValue popped = POP();
+      ValFree(&popped);
+      break;
+    }
+
+    case OPSPAWN: {
+      uint16_t fnid = READU16();
+      uint8_t argc = READBYTE();
+      FnProto *callee = NULL;
+      if (fnid == 65535) {
+        AKSValue calleeval = POP();
+        if (ValKind(calleeval) != VALFN) {
+          ValFree(&calleeval);
+          RaiseX(vm, "Callee is not a function", &ip, &stacktop, &frame,
+                 &frameslots);
+          continue;
+        }
+        callee = vm->fns[ValToFn(calleeval)];
+      } else {
+        callee = vm->fns[fnid];
+      }
+      AKSValue args[32];
+      for (int i = argc - 1; i >= 0; i--) {
+        args[i] = POP();
+      }
+      VMTask *spawned = TaskNew(vm, callee, 0);
+      for (int i = 0; i < argc && i < callee->paramcount; i++) {
+        ValFree(&spawned->stack[i]);
+        spawned->stack[i] = args[i];
+      }
+      if (vm->sanitize_thread)
+        AksSanOnSpawn(vm, task, spawned);
+      int targetworker = rand() % vm->workercount;
+      WorkerPushTail(&vm->workers[targetworker], spawned);
+      PUSH(ValTask(spawned));
+      break;
+    }
+    case OPSELECT: {
+      int select_rc =
+          VMExecSelectOp(vm, task, &ip, &stacktop, &frame, &frameslots);
+      stacklimit = task->stack + task->stackcap;
+      if (select_rc == -2) {
+        RaiseX(vm, "send on closed channel", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      if (select_rc == 2)
+        return 2;
+      if (select_rc < 0)
+        return 0;
+      break;
+    }
+    case OPAWAIT: {
+      AKSValue timeoutval = POP();
+      AKSValue taskval = POP();
+      if (ValKind(taskval) != VALTASK) {
+        ValFree(&timeoutval);
+        ValFree(&taskval);
+        RaiseX(vm, "await operand is not a task", &ip, &stacktop, &frame,
+               &frameslots);
+        continue;
+      }
+      VMTask *target = ValToTask(taskval);
+
+      if (task->timedout) {
+        task->timedout = 0;
+        MutexLockNative(vm->globallock);
+        for (int i = 0; i < target->awaitercount; i++) {
+          if (target->awaiters[i] == task) {
+            for (int j = i; j < target->awaitercount - 1; j++) {
+              target->awaiters[j] = target->awaiters[j + 1];
+            }
+            target->awaitercount--;
+            break;
+          }
         }
         MutexUnlockNative(vm->globallock);
         VMRemoveTimer(vm, task);
         ValFree(&taskval);
         ValFree(&timeoutval);
-        RaiseX(vm, errmsg, &ip, &stacktop, &frame, &frameslots);
+        RaiseX(vm, "TimeoutError: await timed out", &ip, &stacktop, &frame,
+               &frameslots);
         continue;
       }
-      PUSH(ValCopy(target->result));
-      if (vm->sanitize_thread) AksSanOnAwait(vm, task, target);
-      MutexUnlockNative(vm->globallock);
-      VMRemoveTimer(vm, task);
-      ValFree(&taskval);
-      ValFree(&timeoutval);
+
+      MutexLockNative(vm->globallock);
+      if (target->state == 3) {
+        if (target->haserror) {
+          const char *errmsg = "Unknown task error";
+          if (ValKind(target->result) == VALSTR) {
+            errmsg = ValToStrPtr(target->result)->data;
+          }
+          MutexUnlockNative(vm->globallock);
+          VMRemoveTimer(vm, task);
+          ValFree(&taskval);
+          ValFree(&timeoutval);
+          RaiseX(vm, errmsg, &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
+        PUSH(ValCopy(target->result));
+        if (vm->sanitize_thread)
+          AksSanOnAwait(vm, task, target);
+        MutexUnlockNative(vm->globallock);
+        VMRemoveTimer(vm, task);
+        ValFree(&taskval);
+        ValFree(&timeoutval);
+        break;
+      } else {
+        if (target->awaitercount >= target->awaitercap) {
+          target->awaitercap =
+              target->awaitercap == 0 ? 4 : target->awaitercap * 2;
+          target->awaiters =
+              realloc(target->awaiters, target->awaitercap * sizeof(VMTask *));
+        }
+        int found = 0;
+        for (int i = 0; i < target->awaitercount; i++) {
+          if (target->awaiters[i] == task) {
+            found = 1;
+            break;
+          }
+        }
+        if (!found) {
+          target->awaiters[target->awaitercount++] = task;
+        }
+        MutexUnlockNative(vm->globallock);
+
+        uint64_t t_ms = 0;
+        int has_timeout = 0;
+        if (ValKind(timeoutval) == VALINT) {
+          t_ms = (uint64_t)ValToInt(timeoutval);
+          has_timeout = 1;
+        } else if (ValKind(timeoutval) == VALFLOAT) {
+          t_ms = (uint64_t)ValToFloat(timeoutval);
+          has_timeout = 1;
+        }
+        if (has_timeout) {
+          VMAddTimer(vm, task, t_ms);
+        }
+
+        PUSH(taskval);
+        PUSH(timeoutval);
+        frame->ip = ip - 1; // Keep ip at opawait
+        task->stacktop = (int)(stacktop - task->stack);
+        task->state = 2; // Blocked
+        task->blockedon = target;
+        task->blockedontype = 4;
+        return 2; // blocked
+      }
+    }
+    case OPASM: {
+      uint16_t strid = READU16();
+      const char *asm_code =
+          (strid < (uint16_t)vm->strcount && vm->strpool[strid])
+              ? vm->strpool[strid]
+              : "";
+      if (vm->sandboxenabled ||
+          (task->cap_enforced && (task->cap_mask & 1u) == 0)) {
+        RaiseX(vm, "Capability denied: inline assembly forbidden in sandbox",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      /* Verify whether the block uses only benign
+       * synchronization/hint/register-nop sequences */
+      int allowed = 1;
+      const char *p = asm_code;
+      while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ';')
+          p++;
+        if (!*p)
+          break;
+        if (strncmp(p, "nop", 3) == 0 || strncmp(p, "pause", 5) == 0 ||
+            strncmp(p, "mfence", 6) == 0 || strncmp(p, "lfence", 6) == 0 ||
+            strncmp(p, "sfence", 6) == 0 || strncmp(p, "mov ", 4) == 0) {
+          while (*p && *p != '\n' && *p != ';')
+            p++;
+        } else {
+          allowed = 0;
+          break;
+        }
+      }
+      if (!allowed) {
+        RaiseX(vm,
+               "RuntimeError: privileged or target-specific inline assembly "
+               "requires --aot or --llvm",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      PUSH(ValInt(0));
       break;
-    } else {
-      if (target->awaitercount >= target->awaitercap) {
-        target->awaitercap =
-            target->awaitercap == 0 ? 4 : target->awaitercap * 2;
-        target->awaiters =
-            realloc(target->awaiters, target->awaitercap * sizeof(VMTask *));
-      }
-      int found = 0;
-      for (int i = 0; i < target->awaitercount; i++) {
-        if (target->awaiters[i] == task) {
-          found = 1;
-          break;
+    }
+    case OP_STATIC_RELEASE: {
+      if (stacktop > frameslots) {
+        stacktop--;
+        if (ValKind(*stacktop) >= VALSTR) {
+          ValFree(stacktop);
         }
       }
-      if (!found) {
-        target->awaiters[target->awaitercount++] = task;
-      }
-      MutexUnlockNative(vm->globallock);
-
-      uint64_t t_ms = 0;
-      int has_timeout = 0;
-      if (ValKind(timeoutval) == VALINT) {
-        t_ms = (uint64_t)ValToInt(timeoutval);
-        has_timeout = 1;
-      } else if (ValKind(timeoutval) == VALFLOAT) {
-        t_ms = (uint64_t)ValToFloat(timeoutval);
-        has_timeout = 1;
-      }
-      if (has_timeout) {
-        VMAddTimer(vm, task, t_ms);
-      }
-
-      PUSH(taskval);
-      PUSH(timeoutval);
-      frame->ip = ip - 1; // Keep ip at opawait
-      task->stacktop = (int)(stacktop - task->stack);
-      task->state = 2; // Blocked
-      task->blockedon = target;
-      task->blockedontype = 4;
-      return 2; // blocked
+      vm->static_rc_eliminated++;
+      break;
     }
-  }
-  case OPASM: {
-    uint16_t strid = READU16();
-    const char *asm_code = (strid < (uint16_t)vm->strcount && vm->strpool[strid]) ? vm->strpool[strid] : "";
-    (void)asm_code;
-    PUSH(ValInt(0));
-    break;
-  }
-  case OP_STATIC_RELEASE: {
-    if (stacktop > frameslots) {
-      stacktop--;
-      if (ValKind(*stacktop) >= VALSTR) {
-        ValFree(stacktop);
-      }
-    }
-    vm->static_rc_eliminated++;
-    break;
-  }
-  case OPISERR: {
-    AKSValue v = POP();
-    int is_err = 0;
-    if (ValKind(v) == VALNULL) {
-      is_err = 1;
-    } else if (ValKind(v) == VALSTRUCT) {
-      AKSStruct *st = ValToObj(v);
-      for (int i = 0; i < st->fieldcount; i++) {
-        if (strcmp(st->fieldnames[i], "$tag") == 0) {
-          if (ValKind(st->fieldvals[i]) == VALSTR) {
-            AKSString *str = ValToStrPtr(st->fieldvals[i]);
-            if (str && str->data &&
-                (strcmp(str->data, "Result.Err") == 0 ||
-                 strcmp(str->data, "Option.None") == 0)) {
-              is_err = 1;
-            }
-          }
-          break;
-        }
-      }
-    }
-    ValFree(&v);
-    PUSH(ValBool(is_err));
-    break;
-  }
-  case OPUNWRAP: {
-    AKSValue v = POP();
-    if (ValKind(v) == VALSTRUCT) {
-      AKSStruct *st = ValToObj(v);
-      int is_wrapped = 0;
-      for (int i = 0; i < st->fieldcount; i++) {
-        if (strcmp(st->fieldnames[i], "$tag") == 0) {
-          if (ValKind(st->fieldvals[i]) == VALSTR) {
-            AKSString *str = ValToStrPtr(st->fieldvals[i]);
-            if (str && str->data &&
-                (strcmp(str->data, "Result.Ok") == 0 ||
-                 strcmp(str->data, "Option.Some") == 0)) {
-              is_wrapped = 1;
-            }
-          }
-          break;
-        }
-      }
-      if (is_wrapped) {
+    case OPISERR: {
+      AKSValue v = POP();
+      int is_err = 0;
+      if (ValKind(v) == VALNULL) {
+        is_err = 1;
+      } else if (ValKind(v) == VALSTRUCT) {
+        AKSStruct *st = ValToObj(v);
         for (int i = 0; i < st->fieldcount; i++) {
-          if (strcmp(st->fieldnames[i], "field0") == 0) {
-            AKSValue inner = ValCopy(st->fieldvals[i]);
-            ValFree(&v);
-            PUSH(inner);
-            is_wrapped = 2;
+          if (strcmp(st->fieldnames[i], "$tag") == 0) {
+            if (ValKind(st->fieldvals[i]) == VALSTR) {
+              AKSString *str = ValToStrPtr(st->fieldvals[i]);
+              if (str && str->data &&
+                  (strcmp(str->data, "Result.Err") == 0 ||
+                   strcmp(str->data, "Option.None") == 0)) {
+                is_err = 1;
+              }
+            }
             break;
           }
         }
       }
-      if (is_wrapped != 2) {
+      ValFree(&v);
+      PUSH(ValBool(is_err));
+      break;
+    }
+    case OPUNWRAP: {
+      AKSValue v = POP();
+      if (ValKind(v) == VALSTRUCT) {
+        AKSStruct *st = ValToObj(v);
+        int is_wrapped = 0;
+        for (int i = 0; i < st->fieldcount; i++) {
+          if (strcmp(st->fieldnames[i], "$tag") == 0) {
+            if (ValKind(st->fieldvals[i]) == VALSTR) {
+              AKSString *str = ValToStrPtr(st->fieldvals[i]);
+              if (str && str->data &&
+                  (strcmp(str->data, "Result.Ok") == 0 ||
+                   strcmp(str->data, "Option.Some") == 0)) {
+                is_wrapped = 1;
+              }
+            }
+            break;
+          }
+        }
+        if (is_wrapped) {
+          for (int i = 0; i < st->fieldcount; i++) {
+            if (strcmp(st->fieldnames[i], "field0") == 0) {
+              AKSValue inner = ValCopy(st->fieldvals[i]);
+              ValFree(&v);
+              PUSH(inner);
+              is_wrapped = 2;
+              break;
+            }
+          }
+        }
+        if (is_wrapped != 2) {
+          PUSH(v);
+        }
+      } else {
         PUSH(v);
       }
-    } else {
-      PUSH(v);
+      break;
     }
-    break;
-  }
-  case OP_EFFECT_PUSH: {
-    AKSValue hmap = POP();
-    if (TaskEnsureEffectHandlerCap(task)) {
-      int idx = task->effect_handler_count++;
-      task->effect_handlers[idx] = hmap;
-      task->effect_handler_frames[idx] = task->framecount;
-      if (idx < 32) task->effect_handler_mask &= ~(1u << idx);
-    } else {
-      ValFree(&hmap);
-    }
-    break;
-  }
-  case OP_EFFECT_POP: {
-    if (task->effect_handler_count > 0) {
-      int idx = --task->effect_handler_count;
-      task->effect_handler_mask &= ~(1u << idx);
-      ValFree(&task->effect_handlers[idx]);
-    }
-    break;
-  }
-  case OP_EFFECT_RESUME: {
-    if (task->cont_depth > 0) {
-      VMContFrame *cf = &task->cont_stack[task->cont_depth - 1];
-      if (cf->resumed && cf->saved_stack && cf->saved_frames &&
-          cf->saved_stack_len > 0 && cf->saved_frame_len > 0) {
-        AKSValue rval = (stacktop > task->stack) ? POP() : ValNull();
-        STACK_GROW(cf->saved_stack_len + 8);
-        for (int s = 0; s < cf->saved_stack_len; s++) {
-          ValFree(&task->stack[s]);
-          task->stack[s] = ValCopy(cf->saved_stack[s]);
-        }
-        task->stacktop = cf->saved_stack_len;
-        stacktop = task->stack + task->stacktop;
-        memcpy(task->frames, cf->saved_frames, (size_t)cf->saved_frame_len * sizeof(CallFrame));
-        task->framecount = cf->saved_frame_len;
-        frame = &task->frames[task->framecount - 1];
-        ip = frame->ip;
-        frameslots = task->stack + frame->slotsbase;
-        if (task->active_capsule && task->capsule_mode == 2) {
-          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
-          if (cap->cursor < cap->count && cap->events[cap->cursor].kind == AKS_EVT_EFFECT_RESUME) {
-            AksCapsuleValKind vk = cap->events[cap->cursor].val_kind;
-            if (vk == AKS_CAP_FLOAT) {
-              double fv = 0.0;
-              if (AksCapsuleReplayNextFloat(cap, &fv)) { ValFree(&rval); rval = ValFloat(fv); }
-            } else if (vk == AKS_CAP_STR) {
-              const char *sv = NULL;
-              if (AksCapsuleReplayNextStr(cap, &sv) && sv) { ValFree(&rval); rval = ValStr(sv); }
-            } else if (vk == AKS_CAP_INT) {
-              int64_t iv = 0;
-              if (AksCapsuleReplayNextInt(cap, &iv)) { ValFree(&rval); rval = ValInt(iv); }
-            }
-          }
-        } else if (task->active_capsule && task->capsule_mode == 1) {
-          AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
-          if (ValKind(rval) == VALFLOAT) {
-            AksCapsuleRecordFloat(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToFloat(rval));
-          } else if (ValKind(rval) == VALSTR && ValToStrPtr(rval)) {
-            AksCapsuleRecordStr(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToStrPtr(rval)->data);
-          } else {
-            int64_t iv = (ValKind(rval) == VALINT || ValKind(rval) == VALBOOL) ? ValToInt(rval) : 0;
-            AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, iv);
-          }
-        }
-        cf->resume_val = ValCopy(rval);
-        PUSH(rval);
+    case OP_EFFECT_PUSH:
+    case OP_EFFECT_POP:
+    case OP_EFFECT_RESUME:
+    case OP_EFFECT_PERFORM: {
+      char eff_err[128] = {0};
+      if (!VMExecEffectOp(vm, task, op, &ip, &stacktop, &frame, &frameslots,
+                          eff_err, sizeof(eff_err))) {
+        RaiseX(vm, eff_err[0] ? eff_err : "Effect handler runtime error", &ip,
+               &stacktop, &frame, &frameslots);
+        continue;
       }
-      cf->resumed = 1;
+      lastframecount = task->framecount;
+      stacklimit = task->stack + task->stackcap;
+      break;
     }
-    break;
+    }
   }
-  case OP_EFFECT_PERFORM: {
-    uint16_t strid = READU16();
-    uint8_t argc = READBYTE();
-    const char *opname = (strid < (uint16_t)vm->strcount && vm->strpool[strid]) ? vm->strpool[strid] : "";
-    const char *bare_op = strrchr(opname, '.');
-    bare_op = bare_op ? (bare_op + 1) : opname;
-
-    AKSValue handler_fn = ValNull();
-    int found_depth = -1;
-    for (int h = task->effect_handler_count - 1; h >= 0; h--) {
-      if (task->effect_handler_mask & (1u << h)) continue;
-      AKSValue hm = task->effect_handlers[h];
-      if (ValKind(hm) == VALSTRUCT && ValToObj(hm)) {
-        AKSStruct *st = ValToObj(hm);
-        for (int f = 0; f < st->fieldcount; f++) {
-          if (st->fieldnames[f] &&
-              (strcmp(st->fieldnames[f], opname) == 0 || strcmp(st->fieldnames[f], bare_op) == 0)) {
-            handler_fn = st->fieldvals[f];
-            found_depth = h;
-            break;
-          }
-        }
-      }
-      if (found_depth >= 0) break;
-    }
-    if (found_depth < 0 || ValKind(handler_fn) != VALFN) {
-      RaiseX(vm, "Unhandled algebraic effect operation", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    int hfnid = ValToFn(handler_fn);
-    if (hfnid < 0 || hfnid >= vm->fncount || !vm->fns[hfnid]) {
-      RaiseX(vm, "Invalid effect handler function", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    FnProto *hproto = vm->fns[hfnid];
-    if (task->framecount >= MAXFRAMES) {
-      RaiseX(vm, "StackOverflowError: too many effect frames", &ip, &stacktop, &frame, &frameslots);
-      continue;
-    }
-    AKSValue *canarypos = stacktop - argc;
-    for (AKSValue *p = stacktop; p > canarypos; p--) {
-      *p = *(p - 1);
-    }
-    *canarypos = ValInt(vm->stackcanary);
-    stacktop++;
-
-    frame->ip = ip;
-    FRAME_GROW();
-    CallFrame *newframe = &task->frames[task->framecount++];
-    VM_ENTER_FRAME();
-    if (TaskEnsureContCap(task)) {
-      uint32_t mask_range = 0;
-      for (int m = found_depth; m < task->effect_handler_count && m < 32; m++) {
-        mask_range |= (1u << m);
-      }
-      VMContFrame *cf = &task->cont_stack[task->cont_depth++];
-      int snap_st = (int)(canarypos - task->stack);
-      int snap_fr = task->framecount - 1;
-      cf->framecount = task->framecount;
-      cf->stacktop = snap_st;
-      cf->handler_depth = task->effect_handler_count;
-      cf->saved_mask = task->effect_handler_mask;
-      cf->resumed = 0;
-      cf->resume_val = ValNull();
-      cf->saved_stack_len = (snap_st > 0) ? snap_st : 0;
-      cf->saved_stack = (snap_st > 0) ? (AKSValue *)malloc((size_t)snap_st * sizeof(AKSValue)) : NULL;
-      if (cf->saved_stack) {
-        for (int s = 0; s < snap_st; s++) {
-          cf->saved_stack[s] = ValCopy(task->stack[s]);
-        }
-      } else {
-        cf->saved_stack_len = 0;
-      }
-      cf->saved_frame_len = (snap_fr > 0) ? snap_fr : 0;
-      cf->saved_frames = (snap_fr > 0) ? (CallFrame *)malloc((size_t)snap_fr * sizeof(CallFrame)) : NULL;
-      if (cf->saved_frames) {
-        memcpy(cf->saved_frames, task->frames, (size_t)snap_fr * sizeof(CallFrame));
-      } else {
-        cf->saved_frame_len = 0;
-      }
-      task->effect_handler_mask |= mask_range;
-    }
-
-    newframe->fn = hproto;
-    newframe->ip = hproto->chunk.code;
-    newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-    newframe->argc = argc;
-    int maxreg = hproto->maxregisters > argc ? hproto->maxregisters : argc;
-    STACK_GROW(newframe->slotsbase + maxreg + 1);
-    for (int i = argc; i < maxreg; i++) {
-      task->stack[newframe->slotsbase + i] = ValNull();
-    }
-    stacktop = task->stack + newframe->slotsbase + maxreg;
-    frame = newframe;
-    ip = frame->ip;
-    frameslots = task->stack + frame->slotsbase;
-    break;
-  }
-  default:
-    fprintf(stderr,
-            "Runtime error: unknown opcode: %d at PC: %d inside function: %s\n",
-            op, (int)(ip - 1 - frame->fn->chunk.code), frame->fn->name);
-    task->haserror = 1;
-    task->state = 3; // terminated/Completed (with error)
-    VMAtomicStoreInt(&vm->shouldterminate, 1);
-    task->result = ValNull();
-    task->stacktop = (int)(stacktop - task->stack);
-    frame->ip = ip;
-    return 1;
-  }
-}
-return 0;
+  return 0;
 }
 #ifdef _MSC_VER
 #pragma warning(pop)
-#endif
-#if defined(_MSC_VER)
-#pragma optimize("", on)
-#elif defined(__clang__)
-#pragma clang optimize on
-#elif defined(__GNUC__)
-#pragma GCC optimize("O2")
+#pragma auto_inline(on)
 #endif
 #undef RAISE_UNHANDLED_BUILTIN
 #undef RaiseX

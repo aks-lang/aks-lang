@@ -2,18 +2,13 @@
 #include "vm_internal.h"
 
 #if defined(_MSC_VER)
-#pragma optimize("", off)
-#elif defined(__clang__)
-#pragma clang optimize off
-#elif defined(__GNUC__)
-#pragma GCC optimize("O0")
-#endif
-#ifdef _MSC_VER
+#pragma auto_inline(off)
 #pragma warning(push)
 #pragma warning(disable : 4065)
 #endif
 
-int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instructionsrun, RegInst *init_regip) {
+int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions,
+                  int *io_instructionsrun, RegInst *init_regip) {
   CallFrame *frame = &task->frames[task->framecount - 1];
   uint8_t *ip = frame->ip;
   AKSValue *stacktop = task->stack + task->stacktop;
@@ -25,92 +20,77 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
   RegInst *regip = init_regip;
   RegInst *curr_inst = NULL;
 
-#define FRAME_GROW() do { \
-    if (task->framecount >= task->framecap) { \
-        int _fi = (int)(frame - task->frames); \
-        VMFrameEnsure(task, task->framecount); \
-        frame = task->frames + _fi; \
-        frameslots = task->stack + frame->slotsbase; \
-    } \
-  } while(0)
-#define VM_ENTER_FRAME() do { \
-    if (task->framecount - 1 >= 0 && task->framecount - 1 < MAXFRAMES) { \
-        task->arenatops[task->framecount - 1] = task->stackarenatop; \
-    } \
-    lastframecount = task->framecount; \
-} while(0)
-#define VM_EXIT_FRAME() do { \
-    if (task->framecount >= 0 && task->framecount < MAXFRAMES) { \
-        task->stackarenatop = task->arenatops[task->framecount]; \
-    } \
-    lastframecount = task->framecount; \
-} while(0)
-#define STACK_GROW(needed) do { \
-    if ((int)(needed) >= task->stackcap) { \
-        ptrdiff_t _so = stacktop - task->stack; \
-        ptrdiff_t _fo = frameslots - task->stack; \
-        VMStackEnsure(task, (int)(needed) + 1); \
-        stacktop  = task->stack + _so; \
-        frameslots = task->stack + _fo; \
-        stacklimit = task->stack + task->stackcap; \
-    } \
-  } while(0)
-#define RaiseX(vmptr, msg, ipptr, stptr, frptr, fsptr) \
-  do { \
-    const char *actual_msg = msg; \
-    if (strcmp(actual_msg, "Standard library call error") == 0 && task->stdlib_error_message[0]) { \
-      actual_msg = task->stdlib_error_message; \
-    } \
-    VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr); \
-    if (task->stdlib_error_message[0]) task->stdlib_error_message[0] = '\0'; \
-    if (task->state != 3) { \
-      if (frame->fn->regcode) { \
-        int offset = (int)(ip - frame->fn->chunk.code); \
-        int mapidx = (offset >= 0 && offset < frame->fn->chunk.count && frame->fn->offsettomap) ? frame->fn->offsettomap[offset] : -1; \
-        if (mapidx < 0 && frame->fn->offsettomap) { \
-          for (int scan = offset; scan < frame->fn->chunk.count; scan++) { \
-            if (frame->fn->offsettomap[scan] >= 0) { mapidx = frame->fn->offsettomap[scan]; break; } \
-          } \
-        } \
-        if (mapidx < 0) mapidx = 0; \
-        RegInst *target_inst = (RegInst *)frame->fn->regcode + mapidx; \
-        if (target_inst && (target_inst->op == regopcopy || target_inst->op == regopstore)) { \
-          AKSValue exval = *--stacktop; \
-          ValFree(&frameslots[target_inst->dst]); \
-          frameslots[target_inst->dst] = exval; \
-          regip = target_inst + 1; \
-        } else { \
-          regip = target_inst; \
-        } \
-        goto enter_register_interpreter_loop; \
-      } else { \
-        frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); \
-        *io_instructionsrun = instructionsrun; return 3; \
-      } \
-    } \
+#define FRAME_GROW()                                                           \
+  do {                                                                         \
+    if (task->framecount >= task->framecap) {                                  \
+      int _fi = (int)(frame - task->frames);                                   \
+      VMFrameEnsure(task, task->framecount);                                   \
+      frame = task->frames + _fi;                                              \
+      frameslots = task->stack + frame->slotsbase;                             \
+    }                                                                          \
   } while (0)
-#define RAISE_UNHANDLED_BUILTIN(callee_fn, call_argc) \
-  do { \
-    char _ub_msg[192]; \
-    VMFormatUnhandledBuiltin(&stacktop, (call_argc), (callee_fn), _ub_msg, sizeof(_ub_msg)); \
-    RaiseX(vm, _ub_msg, &ip, &stacktop, &frame, &frameslots); \
+#define VM_ENTER_FRAME()                                                       \
+  do {                                                                         \
+    if (task->framecount - 1 >= 0 && task->framecount - 1 < MAXFRAMES) {       \
+      task->arenatops[task->framecount - 1] = task->stackarenatop;             \
+    }                                                                          \
+    lastframecount = task->framecount;                                         \
   } while (0)
-#define VMExecuteStdlib(vmptr, name, argc, stptr) VMDispatchFastOrStdlib(vmptr, task, NULL, name, argc, stptr)
-#define DispatchStdlib(vmptr, callee, name, argc, stptr) VMDispatchFastOrStdlib(vmptr, task, callee, name, argc, stptr)
-#define PUSH(val) do { \
-    if (stacktop >= stacklimit) { \
-      ptrdiff_t _so = stacktop - task->stack; \
-      ptrdiff_t _fo = frameslots - task->stack; \
-      VMStackEnsure(task, (int)_so + 1); \
-      stacktop = task->stack + _so; \
-      frameslots = task->stack + _fo; \
-      stacklimit = task->stack + task->stackcap; \
-    } \
-    *stacktop++ = (val); \
+#define VM_EXIT_FRAME()                                                        \
+  do {                                                                         \
+    if (task->framecount >= 0 && task->framecount < MAXFRAMES) {               \
+      task->stackarenatop = task->arenatops[task->framecount];                 \
+    }                                                                          \
+    lastframecount = task->framecount;                                         \
+  } while (0)
+#define STACK_GROW(needed)                                                     \
+  do {                                                                         \
+    if ((int)(needed) >= task->stackcap) {                                     \
+      ptrdiff_t _so = stacktop - task->stack;                                  \
+      ptrdiff_t _fo = frameslots - task->stack;                                \
+      VMStackEnsure(task, (int)(needed) + 1);                                  \
+      stacktop = task->stack + _so;                                            \
+      frameslots = task->stack + _fo;                                          \
+      stacklimit = task->stack + task->stackcap;                               \
+    }                                                                          \
+  } while (0)
+#define RaiseX(vmptr, msg, ipptr, stptr, frptr, fsptr)                         \
+  do {                                                                         \
+    int _rrc = VMRegRaiseHelper((vmptr), task, (msg), (ipptr), (stptr),        \
+                                (frptr), (fsptr), &regip, io_instructionsrun,  \
+                                instructionsrun);                              \
+    if (_rrc == 1)                                                             \
+      goto enter_register_interpreter_loop;                                    \
+    if (_rrc == 3)                                                             \
+      return 3;                                                                \
+  } while (0)
+#define RAISE_UNHANDLED_BUILTIN(callee_fn, call_argc)                          \
+  do {                                                                         \
+    char _ub_msg[192];                                                         \
+    VMFormatUnhandledBuiltin(&stacktop, (call_argc), (callee_fn), _ub_msg,     \
+                             sizeof(_ub_msg));                                 \
+    RaiseX(vm, _ub_msg, &ip, &stacktop, &frame, &frameslots);                  \
+  } while (0)
+#define VMExecuteStdlib(vmptr, name, argc, stptr)                              \
+  VMDispatchFastOrStdlib(vmptr, task, NULL, name, argc, stptr)
+#define DispatchStdlib(vmptr, callee, name, argc, stptr)                       \
+  VMDispatchFastOrStdlib(vmptr, task, callee, name, argc, stptr)
+#define PUSH(val)                                                              \
+  do {                                                                         \
+    if (stacktop >= stacklimit) {                                              \
+      ptrdiff_t _so = stacktop - task->stack;                                  \
+      ptrdiff_t _fo = frameslots - task->stack;                                \
+      VMStackEnsure(task, (int)_so + 1);                                       \
+      stacktop = task->stack + _so;                                            \
+      frameslots = task->stack + _fo;                                          \
+      stacklimit = task->stack + task->stackcap;                               \
+    }                                                                          \
+    *stacktop++ = (val);                                                       \
   } while (0)
 #define POP() (*--stacktop)
 
-  if (regip) goto enter_register_interpreter_loop;
+  if (regip)
+    goto enter_register_interpreter_loop;
 
   if (task->blockedonstdlib) {
     stacktop = task->stack + task->stacktop;
@@ -145,10 +125,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       &&do_regopwriteln,   &&do_regopinputstr,    &&do_regopprintrepl,
       &&do_regoptypeof,    &&do_regopclonestruct, &&do_regopcastint,
       &&do_regopcastfloat, &&do_regopcastbool,    &&do_regopcaststr};
-#define REG_DISPATCH() do { \
-    curr_inst = regip++; \
-    goto *reg_dispatch_table[curr_inst->op]; \
-} while (0)
+#define REG_DISPATCH()                                                         \
+  do {                                                                         \
+    curr_inst = regip++;                                                       \
+    goto *reg_dispatch_table[curr_inst->op];                                   \
+  } while (0)
 #else
 #define REG_DISPATCH() goto reg_dispatch_switch;
 #endif
@@ -163,19 +144,18 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
  * that cannot raise exceptions, modify task state, or change frame count.
  * Skips all loop preamble checks for maximum throughput. */
 #if defined(__GNUC__) || defined(__clang__)
-#define REG_DISPATCH_FAST() do { \
-    instructionsrun++; \
-    curr_inst = regip++; \
-    goto *reg_dispatch_table[curr_inst->op]; \
-} while(0)
+#define REG_DISPATCH_FAST()                                                    \
+  do {                                                                         \
+    instructionsrun++;                                                         \
+    curr_inst = regip++;                                                       \
+    goto *reg_dispatch_table[curr_inst->op];                                   \
+  } while (0)
 #else
-#define REG_DISPATCH_FAST() do { \
-    instructionsrun++; \
-    goto reg_dispatch_switch; \
-} while(0)
+#define REG_DISPATCH_FAST() break
 #endif
 
-  enter_register_interpreter_loop: for (;;) {
+enter_register_interpreter_loop:
+  for (;;) {
     while (task->framecount > lastframecount) {
       if (lastframecount >= 0 && lastframecount < MAXFRAMES) {
         task->arenatops[lastframecount] = task->stackarenatop;
@@ -191,16 +171,19 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
     if (task->state == 3) {
       ip = frame->fn->chunk.code +
            VMGetBytecodeOffset(frame->fn,
-                             (int)(regip - (RegInst *)frame->fn->regcode));
+                               (int)(regip - (RegInst *)frame->fn->regcode));
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      { *io_instructionsrun = instructionsrun; return -1; }
+      {
+        *io_instructionsrun = instructionsrun;
+        return -1;
+      }
     }
     if (task->cancelled) {
       task->cancelled = 0;
       ip = frame->fn->chunk.code +
            VMGetBytecodeOffset(frame->fn,
-                             (int)(regip - (RegInst *)frame->fn->regcode));
+                               (int)(regip - (RegInst *)frame->fn->regcode));
       RaiseX(vm, "CancelledError: task was cancelled", &ip, &stacktop, &frame,
              &frameslots);
       continue;
@@ -208,10 +191,13 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
     if (instructionsrun >= maxinstructions) {
       ip = frame->fn->chunk.code +
            VMGetBytecodeOffset(frame->fn,
-                             (int)(regip - (RegInst *)frame->fn->regcode));
+                               (int)(regip - (RegInst *)frame->fn->regcode));
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      { *io_instructionsrun = instructionsrun; return 0; }
+      {
+        *io_instructionsrun = instructionsrun;
+        return 0;
+      }
     }
     instructionsrun++;
     vm->instructioncount++;
@@ -222,12 +208,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (task->totalinstructionsrun > 5000000) {
         ip = frame->fn->chunk.code +
              VMGetBytecodeOffset(frame->fn,
-                               (int)(regip - (RegInst *)frame->fn->regcode));
+                                 (int)(regip - (RegInst *)frame->fn->regcode));
         RaiseX(vm, "SandboxError: execution instruction limit exceeded", &ip,
                &stacktop, &frame, &frameslots);
         frame->ip = ip;
         task->stacktop = (int)(stacktop - task->stack);
-        { *io_instructionsrun = instructionsrun; return -1; }
+        {
+          *io_instructionsrun = instructionsrun;
+          return -1;
+        }
       }
     }
 
@@ -267,7 +256,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 
     if (!frame->fn->regcode) {
       ip = frame->ip;
-      { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+      {
+        frame->ip = ip;
+        task->stacktop = (int)(stacktop - task->stack);
+        *io_instructionsrun = instructionsrun;
+        return 3;
+      }
     }
 
     if (vm->profilingmode) {
@@ -326,7 +320,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         }
         task->stacktop = frame->slotsbase;
         task->result = ValNull();
-        { *io_instructionsrun = instructionsrun; return 1; }
+        {
+          *io_instructionsrun = instructionsrun;
+          return 1;
+        }
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -396,13 +393,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (frame->fn->chunk.globalcache) {
         int cachedidx = frame->fn->chunk.globalcache[ipoffset];
         if (cachedidx >= 0 && cachedidx < vm->globalcount &&
-            (vm->globals[cachedidx].name == name || strcmp(vm->globals[cachedidx].name, name) == 0)) {
+            (vm->globals[cachedidx].name == name ||
+             strcmp(vm->globals[cachedidx].name, name) == 0)) {
           found = cachedidx;
         }
       }
       if (found < 0) {
         for (int i = 0; i < vm->globalcount; i++) {
-          if (vm->globals[i].name == name || strcmp(vm->globals[i].name, name) == 0) {
+          if (vm->globals[i].name == name ||
+              strcmp(vm->globals[i].name, name) == 0) {
             found = i;
             break;
           }
@@ -414,8 +413,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       ValFree(&frameslots[curr_inst->dst]);
       if (found >= 0) {
         if (vm->sanitize_thread) {
-          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found], vm->globals[found].name, 0, ln);
+          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                    ipoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[ipoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found],
+                             vm->globals[found].name, 0, ln);
         }
         frameslots[curr_inst->dst] = ValCopy(vm->globals[found].val);
       } else {
@@ -436,13 +439,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (frame->fn->chunk.globalcache) {
         int cachedidx = frame->fn->chunk.globalcache[ipoffset];
         if (cachedidx >= 0 && cachedidx < vm->globalcount &&
-            (vm->globals[cachedidx].name == name || strcmp(vm->globals[cachedidx].name, name) == 0)) {
+            (vm->globals[cachedidx].name == name ||
+             strcmp(vm->globals[cachedidx].name, name) == 0)) {
           found = cachedidx;
         }
       }
       if (found < 0) {
         for (int i = 0; i < vm->globalcount; i++) {
-          if (vm->globals[i].name == name || strcmp(vm->globals[i].name, name) == 0) {
+          if (vm->globals[i].name == name ||
+              strcmp(vm->globals[i].name, name) == 0) {
             found = i;
             break;
           }
@@ -453,8 +458,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       }
       if (found >= 0) {
         if (vm->sanitize_thread) {
-          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found], vm->globals[found].name, 1, ln);
+          int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                    ipoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[ipoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[found],
+                             vm->globals[found].name, 1, ln);
         }
         ValFree(&vm->globals[found].val);
         vm->globals[found].val = val;
@@ -465,13 +474,22 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           vm->globals[new_idx].val = val;
           vm->globalcount++;
           if (vm->sanitize_thread) {
-            int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 && ipoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[ipoffset] : 0;
-            AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[new_idx], vm->globals[new_idx].name, 1, ln);
+            int ln = (frame->fn && frame->fn->chunk.lines && ipoffset >= 0 &&
+                      ipoffset < frame->fn->chunk.count)
+                         ? frame->fn->chunk.lines[ipoffset]
+                         : 0;
+            AksSanRecordAccess(vm, task, (uintptr_t)&vm->globals[new_idx],
+                               vm->globals[new_idx].name, 1, ln);
           }
         } else {
-          fprintf(stderr, "Runtime error: global variable capacity exceeded (%d)\n", MAXGLOBALS);
+          fprintf(stderr,
+                  "Runtime error: global variable capacity exceeded (%d)\n",
+                  MAXGLOBALS);
           ValFree(&val);
-          { *io_instructionsrun = instructionsrun; return 0; }
+          {
+            *io_instructionsrun = instructionsrun;
+            return 0;
+          }
         }
       }
       REG_DISPATCH_FAST();
@@ -503,8 +521,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opadd", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots)) {
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots)) {
         continue;
       }
       AKSValue res;
@@ -515,7 +533,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                  &stacktop, &frame, &frameslots);
           continue;
         }
-        res = ValFloat((double)ValToIntUnchecked(a) + (double)ValToIntUnchecked(b));
+        res = ValFloat((double)ValToIntUnchecked(a) +
+                       (double)ValToIntUnchecked(b));
       } else if (ValIsFloat(a) && ValIsFloat(b)) {
         res = ValFloat(ValToFloat(a) + ValToFloat(b));
       } else if (ValIsFloat(a) && ValIsInt(b)) {
@@ -560,8 +579,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opsub", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res;
       if (ValIsInt(a) && ValIsInt(b)) {
@@ -570,7 +589,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                  &stacktop, &frame, &frameslots);
           continue;
         }
-        res = ValFloat((double)ValToIntUnchecked(a) - (double)ValToIntUnchecked(b));
+        res = ValFloat((double)ValToIntUnchecked(a) -
+                       (double)ValToIntUnchecked(b));
       } else if (ValIsFloat(a) && ValIsFloat(b)) {
         res = ValFloat(ValToFloat(a) - ValToFloat(b));
       } else if (ValIsFloat(a) && ValIsInt(b)) {
@@ -615,8 +635,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opmul", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res;
       if (ValIsInt(a) && ValIsInt(b)) {
@@ -625,7 +645,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                  &stacktop, &frame, &frameslots);
           continue;
         }
-        res = ValFloat((double)ValToIntUnchecked(a) * (double)ValToIntUnchecked(b));
+        res = ValFloat((double)ValToIntUnchecked(a) *
+                       (double)ValToIntUnchecked(b));
       } else if (ValIsFloat(a) && ValIsFloat(b)) {
         res = ValFloat(ValToFloat(a) * ValToFloat(b));
       } else if (ValIsFloat(a) && ValIsInt(b)) {
@@ -672,8 +693,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(frameslots[curr_inst->src1]) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opdiv", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       if ((ValKind(b) == VALINT && ValToInt(b) == 0) ||
           (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
@@ -741,8 +762,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(frameslots[curr_inst->src1]) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opmod", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       if ((ValKind(b) == VALINT && ValToInt(b) == 0) ||
           (ValKind(b) == VALFLOAT && ValToFloat(b) == 0.0)) {
@@ -818,7 +839,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
-        frameslots[curr_inst->dst] = ValBool(ValToIntUnchecked(a) < ValToIntUnchecked(b));
+        frameslots[curr_inst->dst] =
+            ValBool(ValToIntUnchecked(a) < ValToIntUnchecked(b));
         REG_DISPATCH_FAST();
       }
       if (ValIsFloat(a) & ValIsFloat(b)) {
@@ -833,8 +855,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "oplt", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValLt(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -855,7 +877,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
-        frameslots[curr_inst->dst] = ValBool(ValToIntUnchecked(a) > ValToIntUnchecked(b));
+        frameslots[curr_inst->dst] =
+            ValBool(ValToIntUnchecked(a) > ValToIntUnchecked(b));
         REG_DISPATCH_FAST();
       }
       if (ValIsFloat(a) & ValIsFloat(b)) {
@@ -870,8 +893,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opgt", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValGt(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -892,7 +915,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
-        frameslots[curr_inst->dst] = ValBool(ValToIntUnchecked(a) <= ValToIntUnchecked(b));
+        frameslots[curr_inst->dst] =
+            ValBool(ValToIntUnchecked(a) <= ValToIntUnchecked(b));
         REG_DISPATCH_FAST();
       }
       if (ValIsFloat(a) & ValIsFloat(b)) {
@@ -907,8 +931,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "oplte", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValLte(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -929,7 +953,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
-        frameslots[curr_inst->dst] = ValBool(ValToIntUnchecked(a) >= ValToIntUnchecked(b));
+        frameslots[curr_inst->dst] =
+            ValBool(ValToIntUnchecked(a) >= ValToIntUnchecked(b));
         REG_DISPATCH_FAST();
       }
       if (ValIsFloat(a) & ValIsFloat(b)) {
@@ -944,8 +969,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opgte", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValGte(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -962,7 +987,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #endif
       AKSValue a = frameslots[curr_inst->src1];
       AKSValue b = frameslots[curr_inst->src2];
-      if (ValIsPrimitive(a) && ValIsPrimitive(b) && (ValIsInt(a) == ValIsInt(b))) {
+      if (ValIsPrimitive(a) && ValIsPrimitive(b) &&
+          (ValIsInt(a) == ValIsInt(b))) {
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
@@ -974,8 +1000,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opeq", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValEq(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -992,7 +1018,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #endif
       AKSValue a = frameslots[curr_inst->src1];
       AKSValue b = frameslots[curr_inst->src2];
-      if (ValIsPrimitive(a) && ValIsPrimitive(b) && (ValIsInt(a) == ValIsInt(b))) {
+      if (ValIsPrimitive(a) && ValIsPrimitive(b) &&
+          (ValIsInt(a) == ValIsInt(b))) {
         if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         }
@@ -1004,8 +1031,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
       if (ValKind(a) == VALSTRUCT &&
           VMRegCheckOverload(vm, task, "opneq", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res = ValNeq(a, b);
       if (!ValIsPrimitive(frameslots[curr_inst->dst])) {
@@ -1082,10 +1109,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (!cast_ok) {
         char cast_errbuf[256];
         AKSValue vs = ValToStr(val);
-        snprintf(cast_errbuf, sizeof(cast_errbuf),
-                 "CastError: cannot cast value '%s' to int  -  expected a valid "
-                 "integer string",
-                 ValToStrPtr(vs)->data);
+        snprintf(
+            cast_errbuf, sizeof(cast_errbuf),
+            "CastError: cannot cast value '%s' to int  -  expected a valid "
+            "integer string",
+            ValToStrPtr(vs)->data);
         ValFree(&vs);
         RaiseX(vm, cast_errbuf, &ip, &stacktop, &frame, &frameslots);
         continue;
@@ -1200,7 +1228,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #endif
       int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
       if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-        RegInst *target_inst = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+        RegInst *target_inst =
+            (RegInst *)frame->fn->regcode + curr_inst->targetip;
         int targetoffset = target_inst->bytecodeoffset;
         int endoffset = curr_inst->bytecodeoffset;
         if (targetoffset >= 0 && targetoffset < frame->fn->chunk.count) {
@@ -1214,8 +1243,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
             task->tracingmode = 0;
             task->tracestepcount = 0;
             task->stacktop = (int)(stacktop - task->stack);
-            VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop, &frame,
-                               &frameslots, &ip);
+            VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
+                                 &frame, &frameslots, &ip);
             regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
             REG_DISPATCH_OR_BREAK();
           }
@@ -1233,7 +1262,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (!ValIsTruthy(frameslots[curr_inst->src1])) {
         int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
         if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-          RegInst *target_inst = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+          RegInst *target_inst =
+              (RegInst *)frame->fn->regcode + curr_inst->targetip;
           int targetoffset = target_inst->bytecodeoffset;
           int endoffset = curr_inst->bytecodeoffset;
           if (targetoffset >= 0 && targetoffset < frame->fn->chunk.count) {
@@ -1246,8 +1276,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
               task->tracingmode = 0;
               task->tracestepcount = 0;
               task->stacktop = (int)(stacktop - task->stack);
-              VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop, &frame,
-                                 &frameslots, &ip);
+              VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
+                                   &frame, &frameslots, &ip);
               regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
               REG_DISPATCH_OR_BREAK();
             }
@@ -1280,15 +1310,9 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       FnProto *callee = vm->fns[fnid];
 
       if (callee->isasync) {
-        VMTask *spawned = TaskNew(vm, callee, 0);
-        for (int i = 0; i < argc && i < callee->paramcount; i++) {
-          ValFree(&spawned->stack[i]);
-          spawned->stack[i] = ValCopy(frameslots[dst + i]);
-        }
-        int targetworker = rand() % vm->workercount;
-        WorkerPushTail(&vm->workers[targetworker], spawned);
+        AKSValue async_res = VMRegSpawnTask(vm, task, callee, &frameslots[dst], argc);
         ValFree(&frameslots[dst]);
-        frameslots[dst] = ValTask(spawned);
+        frameslots[dst] = async_res;
         REG_DISPATCH_OR_BREAK();
       }
 
@@ -1297,23 +1321,24 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       task->stacktop = (int)(stacktop - task->stack);
 
       int res;
-      if (task->blockedonstdlib) {
+      int was_blocked = task->blockedonstdlib;
+      if (was_blocked) {
         task->blockedonstdlib = 0;
-        res = VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
       } else {
         for (int i = 0; i < argc; i++) {
           *stacktop++ = ValCopy(frameslots[dst + i]);
         }
-        res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
+        res = (callee && callee->chunk.count == 0)
+                  ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                  : 0;
       }
 
       if (res == -2) {
-        task->blockedonstdlib = 1;
-        strncpy(task->stdlibname, callee->name, 63);
-        task->stdlibargc = argc;
-        regip--;
-        task->stacktop = (int)(stacktop - task->stack);
-        { *io_instructionsrun = instructionsrun; return 2; }
+        VMRegBlockOnStdlib(task, was_blocked, callee ? callee->name : NULL, argc,
+                           &regip, stacktop, io_instructionsrun, instructionsrun);
+        return 2;
       } else if (res < 0) {
         RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
                &frameslots);
@@ -1329,7 +1354,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           RAISE_UNHANDLED_BUILTIN(callee, argc);
           continue;
         }
-        VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
+        VMEnsureFnCountCap(vm, fnid);
+        if (fnid < vm->fncallcounts_cap) {
           vm->fncallcounts[fnid]++;
           if (DetectHotFunction(vm, callee) &&
               !VMHasJITCompiled(callee, -1, vm)) {
@@ -1360,7 +1386,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           stacktop = task->stack + newframe->slotsbase + argc;
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
-                             &frameslots, &ip);
+                               &frameslots, &ip);
           AKSValue ret = POP();
           task->framecount--;
           frame = &task->frames[task->framecount - 1];
@@ -1405,7 +1431,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           regip = (RegInst *)frame->fn->regcode;
         } else {
           ip = frame->ip;
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       }
       REG_DISPATCH_OR_BREAK();
@@ -1426,9 +1457,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 
       int res;
       FnProto *callee = NULL;
-      if (task->blockedonstdlib) {
+      int was_blocked = task->blockedonstdlib;
+      if (was_blocked) {
         task->blockedonstdlib = 0;
-        res = VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
       } else {
         AKSValue calleeval = ValCopy(frameslots[fnreg]);
         int stack_pushed = 0;
@@ -1448,7 +1481,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           if (found < 0 && s->typename) {
             global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
           }
-          if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) || global_fnid != 65535) {
+          if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) ||
+              global_fnid != 65535) {
             *stacktop++ = ValCopy(receiver);
             for (int i = 0; i < argc; i++) {
               *stacktop++ = ValCopy(frameslots[dst + i]);
@@ -1532,17 +1566,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
             *stacktop++ = ValCopy(frameslots[dst + i]);
           }
         }
-        res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
+        res = (callee && callee->chunk.count == 0)
+                  ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                  : 0;
       }
 
       if (res == -2) {
-        task->blockedonstdlib = 1;
-        if (callee)
-          strncpy(task->stdlibname, callee->name, 63);
-        task->stdlibargc = argc;
-        regip--;
-        task->stacktop = (int)(stacktop - task->stack);
-        { *io_instructionsrun = instructionsrun; return 2; }
+        VMRegBlockOnStdlib(task, was_blocked, callee ? callee->name : NULL, argc,
+                           &regip, stacktop, io_instructionsrun, instructionsrun);
+        return 2;
       } else if (res < 0) {
         RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
                &frameslots);
@@ -1560,7 +1592,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         }
         if (callee && callee->id < 4096) {
           vm->fncallcounts[callee->id]++;
-          if (DetectHotFunction(vm, callee) && !VMHasJITCompiled(callee, -1, vm)) {
+          if (DetectHotFunction(vm, callee) &&
+              !VMHasJITCompiled(callee, -1, vm)) {
             VMTriggerMethodJIT(vm, task, callee);
           }
         }
@@ -1588,7 +1621,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           stacktop = task->stack + newframe->slotsbase + argc;
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
-                             &frameslots, &ip);
+                               &frameslots, &ip);
           AKSValue ret = POP();
           task->framecount--;
           frame = &task->frames[task->framecount - 1];
@@ -1633,7 +1666,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           regip = (RegInst *)frame->fn->regcode;
         } else {
           ip = frame->ip;
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       }
       REG_DISPATCH_OR_BREAK();
@@ -1703,7 +1741,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         } else {
           ip = frame->ip;
           PUSH(ValNull());
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       } else {
         int maxreg = frame->fn->maxregisters;
@@ -1715,7 +1758,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         task->stacktop = frame->slotsbase;
         task->result = ValNull();
         task->state = 3;
-        { *io_instructionsrun = instructionsrun; return 1; }
+        {
+          *io_instructionsrun = instructionsrun;
+          return 1;
+        }
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -1785,7 +1831,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         } else {
           ip = frame->ip;
           PUSH(ret);
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       } else {
         int maxreg = frame->fn->maxregisters;
@@ -1797,7 +1848,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         task->stacktop = frame->slotsbase;
         task->result = ret;
         task->state = 3;
-        { *io_instructionsrun = instructionsrun; return 1; }
+        {
+          *io_instructionsrun = instructionsrun;
+          return 1;
+        }
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -1886,10 +1940,17 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
-      if (vm->sanitize_address && !AksSanCheckObjAsan(vm, arrval, "array read",
-          (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0)) {
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(
+              vm, arrval, "array read",
+              (frame->fn && frame->fn->chunk.lines &&
+               curr_inst->bytecodeoffset >= 0 &&
+               curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                  ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                  : 0)) {
         RaiseX(vm,
-               "UseAfterFreeError: [AddressSanitizer] attempt to use freed/quarantined object",
+               "UseAfterFreeError: [AddressSanitizer] attempt to use "
+               "freed/quarantined object",
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
@@ -1905,7 +1966,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           ValKind(idxval) == VALINT) {
         int64_t idx = ValToInt(idxval);
         int64_t orig_idx = idx;
-        if (idx < 0) idx += ValToArr(arrval)->count;
+        if (idx < 0)
+          idx += ValToArr(arrval)->count;
         if (!vm->no_bounds_check || vm->sanitize_address) {
           if (idx < 0 || idx >= ValToArr(arrval)->count) {
             char buf[128];
@@ -1913,7 +1975,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                      "Array index out of bounds: index %lld, size %d",
                      (long long)orig_idx, ValToArr(arrval)->count);
             if (vm->sanitize_address) {
-              int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
+              int ln = (frame->fn && frame->fn->chunk.lines &&
+                        curr_inst->bytecodeoffset >= 0 &&
+                        curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                           ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                           : 0;
               AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
             }
             RaiseX(vm, buf, &ip, &stacktop, &frame, &frameslots);
@@ -1921,8 +1987,13 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           }
         }
         if (vm->sanitize_thread) {
-          int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
-          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 0, ln);
+          int ln = (frame->fn && frame->fn->chunk.lines &&
+                    curr_inst->bytecodeoffset >= 0 &&
+                    curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 0,
+                             ln);
         }
         if (idx < 0)
           idx = 0;
@@ -1938,7 +2009,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         const char *fieldname = ValToStrPtr(idxval)->data;
         int found = -1;
         for (int i = 0; i < s->fieldcount; i++) {
-          if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
             found = i;
             break;
           }
@@ -1952,7 +2024,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         int64_t idx = ValToInt(idxval);
         int64_t count = ValToStrPtr(arrval)->len;
         int64_t orig_idx = idx;
-        if (idx < 0) idx += count;
+        if (idx < 0)
+          idx += count;
         if (idx < 0 || idx >= count) {
           char buf[128];
           snprintf(buf, sizeof(buf),
@@ -2012,11 +2085,18 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
-      if (vm->sanitize_address && !AksSanCheckObjAsan(vm, arrval, "array write",
-          (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0)) {
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(
+              vm, arrval, "array write",
+              (frame->fn && frame->fn->chunk.lines &&
+               curr_inst->bytecodeoffset >= 0 &&
+               curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                  ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                  : 0)) {
         ValFree(&val);
         RaiseX(vm,
-               "UseAfterFreeError: [AddressSanitizer] attempt to write freed/quarantined object",
+               "UseAfterFreeError: [AddressSanitizer] attempt to write "
+               "freed/quarantined object",
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
@@ -2044,7 +2124,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                      "Array index out of bounds: index %lld, size %d",
                      (long long)idx, ValToArr(arrval)->count);
             if (vm->sanitize_address) {
-              int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
+              int ln = (frame->fn && frame->fn->chunk.lines &&
+                        curr_inst->bytecodeoffset >= 0 &&
+                        curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                           ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                           : 0;
               AksSanReportAsanError(vm, "heap-buffer-overflow", buf, ln);
             }
             ValFree(&val);
@@ -2053,8 +2137,13 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           }
         }
         if (vm->sanitize_thread) {
-          int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
-          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 1, ln);
+          int ln = (frame->fn && frame->fn->chunk.lines &&
+                    curr_inst->bytecodeoffset >= 0 &&
+                    curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                       ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                       : 0;
+          AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(arrval), "array", 1,
+                             ln);
         }
         if (idx >= 0 && idx < ValToArr(arrval)->count) {
           if (!ValIsPrimitive(ValToArr(arrval)->items[idx])) {
@@ -2071,7 +2160,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         const char *fieldname = ValToStrPtr(idxval)->data;
         int found = -1;
         for (int i = 0; i < s->fieldcount; i++) {
-          if (s->fieldnames[i] == fieldname || strcmp(s->fieldnames[i], fieldname) == 0) {
+          if (s->fieldnames[i] == fieldname ||
+              strcmp(s->fieldnames[i], fieldname) == 0) {
             found = i;
             break;
           }
@@ -2129,10 +2219,17 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
-      if (vm->sanitize_address && !AksSanCheckObjAsan(vm, objval, "field read",
-          (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0)) {
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(
+              vm, objval, "field read",
+              (frame->fn && frame->fn->chunk.lines &&
+               curr_inst->bytecodeoffset >= 0 &&
+               curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                  ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                  : 0)) {
         RaiseX(vm,
-               "UseAfterFreeError: [AddressSanitizer] attempt to read field on freed/quarantined object",
+               "UseAfterFreeError: [AddressSanitizer] attempt to read field on "
+               "freed/quarantined object",
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
@@ -2147,8 +2244,13 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         const char *mname = curr_inst->fieldname;
         if (strcmp(mname, "len") == 0) {
           if (vm->sanitize_thread) {
-            int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
-            AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(objval), "array", 0, ln);
+            int ln = (frame->fn && frame->fn->chunk.lines &&
+                      curr_inst->bytecodeoffset >= 0 &&
+                      curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                         ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                         : 0;
+            AksSanRecordAccess(vm, task, (uintptr_t)ValToArr(objval), "array",
+                               0, ln);
           }
           ValFree(&frameslots[dst]);
           frameslots[dst] = ValInt(ValToArr(objval)->count);
@@ -2163,7 +2265,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 
       AKSStruct *s = ValToObj(objval);
       if (vm->sanitize_thread) {
-        int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
+        int ln = (frame->fn && frame->fn->chunk.lines &&
+                  curr_inst->bytecodeoffset >= 0 &&
+                  curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                     ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                     : 0;
         AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 0, ln);
       }
       int found = -1;
@@ -2172,12 +2278,14 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (actual_inst->cachedindex >= 0 &&
           actual_inst->cachedindex < s->fieldcount &&
           (s->fieldnames[actual_inst->cachedindex] == curr_inst->fieldname ||
-           strcmp(s->fieldnames[actual_inst->cachedindex], curr_inst->fieldname) == 0)) {
+           strcmp(s->fieldnames[actual_inst->cachedindex],
+                  curr_inst->fieldname) == 0)) {
         found = actual_inst->cachedindex;
       }
       if (found < 0) {
         for (int i = 0; i < s->fieldcount; i++) {
-          if (s->fieldnames[i] == curr_inst->fieldname || strcmp(s->fieldnames[i], curr_inst->fieldname) == 0) {
+          if (s->fieldnames[i] == curr_inst->fieldname ||
+              strcmp(s->fieldnames[i], curr_inst->fieldname) == 0) {
             found = i;
             break;
           }
@@ -2194,7 +2302,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           uint16_t fnid = ValToFn(fieldval);
           if (fnid < vm->fncount) {
             FnProto *fn = vm->fns[fnid];
-            if (fn->paramcount > 0 && fn->locals && strcmp(fn->locals[0].name, "self") == 0) {
+            if (fn->paramcount > 0 && fn->locals &&
+                strcmp(fn->locals[0].name, "self") == 0) {
               res = ValBoundmethod(objval, curr_inst->fieldname);
             } else {
               res = ValCopy(fieldval);
@@ -2207,14 +2316,16 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         }
       } else {
         AKSValue swiz_val;
-        if (VMTryResolveVtableField(vm, objval, s, curr_inst->fieldname, &res)) {
+        if (VMTryResolveVtableField(vm, objval, s, curr_inst->fieldname,
+                                    &res)) {
           /* resolved via $vtable_<Trait> */
         } else if (VMTryExtractSwizzle(s, curr_inst->fieldname, &swiz_val)) {
           res = swiz_val;
         } else {
           int has_type_method = 0;
           if (s->typename) {
-            has_type_method = (VMFindTypeMethod(vm, s->typename, curr_inst->fieldname) != 65535);
+            has_type_method = (VMFindTypeMethod(vm, s->typename,
+                                                curr_inst->fieldname) != 65535);
           }
           if (has_type_method) {
             res = ValBoundmethod(objval, curr_inst->fieldname);
@@ -2257,11 +2368,18 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
-      if (vm->sanitize_address && !AksSanCheckObjAsan(vm, objval, "field write",
-          (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0)) {
+      if (vm->sanitize_address &&
+          !AksSanCheckObjAsan(
+              vm, objval, "field write",
+              (frame->fn && frame->fn->chunk.lines &&
+               curr_inst->bytecodeoffset >= 0 &&
+               curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                  ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                  : 0)) {
         ValFree(&val);
         RaiseX(vm,
-               "UseAfterFreeError: [AddressSanitizer] attempt to write field on freed/quarantined object",
+               "UseAfterFreeError: [AddressSanitizer] attempt to write field "
+               "on freed/quarantined object",
                &ip, &stacktop, &frame, &frameslots);
         continue;
       }
@@ -2282,7 +2400,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 
       AKSStruct *s = ValToObj(objval);
       if (vm->sanitize_thread) {
-        int ln = (frame->fn && frame->fn->chunk.lines && curr_inst->bytecodeoffset >= 0 && curr_inst->bytecodeoffset < frame->fn->chunk.count) ? frame->fn->chunk.lines[curr_inst->bytecodeoffset] : 0;
+        int ln = (frame->fn && frame->fn->chunk.lines &&
+                  curr_inst->bytecodeoffset >= 0 &&
+                  curr_inst->bytecodeoffset < frame->fn->chunk.count)
+                     ? frame->fn->chunk.lines[curr_inst->bytecodeoffset]
+                     : 0;
         AksSanRecordAccess(vm, task, (uintptr_t)s, "struct", 1, ln);
       }
       int found = -1;
@@ -2291,12 +2413,14 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       if (actual_inst->cachedindex >= 0 &&
           actual_inst->cachedindex < s->fieldcount &&
           (s->fieldnames[actual_inst->cachedindex] == curr_inst->fieldname ||
-           strcmp(s->fieldnames[actual_inst->cachedindex], curr_inst->fieldname) == 0)) {
+           strcmp(s->fieldnames[actual_inst->cachedindex],
+                  curr_inst->fieldname) == 0)) {
         found = actual_inst->cachedindex;
       }
       if (found < 0) {
         for (int i = 0; i < s->fieldcount; i++) {
-          if (s->fieldnames[i] == curr_inst->fieldname || strcmp(s->fieldnames[i], curr_inst->fieldname) == 0) {
+          if (s->fieldnames[i] == curr_inst->fieldname ||
+              strcmp(s->fieldnames[i], curr_inst->fieldname) == 0) {
             found = i;
             break;
           }
@@ -2442,7 +2566,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #endif
       if (!TaskEnsureTryHandlerCap(task)) {
         fprintf(stderr, "Runtime error: out of memory for try-catch handler\n");
-        { *io_instructionsrun = instructionsrun; return 0; }
+        {
+          *io_instructionsrun = instructionsrun;
+          return 0;
+        }
       }
       uint8_t *catch_bytecode =
           frame->fn->chunk.code +
@@ -2551,9 +2678,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 
       int res;
       FnProto *callee = NULL;
-      if (task->blockedonstdlib) {
+      int was_blocked = task->blockedonstdlib;
+      if (was_blocked) {
         task->blockedonstdlib = 0;
-        res = VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
       } else {
         if (isdynamic) {
           AKSValue calleeval = ValCopy(frameslots[targetfnid]);
@@ -2573,7 +2702,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
             if (found < 0 && s->typename) {
               global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
             }
-            if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) || global_fnid != 65535) {
+            if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) ||
+                global_fnid != 65535) {
               for (int i = argc - 1; i >= 0; i--) {
                 ValFree(&frameslots[dst + i + 1]);
                 frameslots[dst + i + 1] = ValCopy(frameslots[dst + i]);
@@ -2646,17 +2776,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         for (int i = 0; i < argc; i++) {
           *stacktop++ = ValCopy(frameslots[dst + i]);
         }
-        res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
+        res = (callee && callee->chunk.count == 0)
+                  ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                  : 0;
       }
 
       if (res == -2) {
-        task->blockedonstdlib = 1;
-        if (callee)
-          strncpy(task->stdlibname, callee->name, 63);
-        task->stdlibargc = argc;
-        regip--;
-        task->stacktop = (int)(stacktop - task->stack);
-        { *io_instructionsrun = instructionsrun; return 2; }
+        VMRegBlockOnStdlib(task, was_blocked, callee ? callee->name : NULL, argc,
+                           &regip, stacktop, io_instructionsrun, instructionsrun);
+        return 2;
       } else if (res < 0) {
         RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
                &frameslots);
@@ -2678,7 +2806,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         if (task->framecount == 0) {
           task->stacktop = calling_slotsbase - 1;
           task->result = retval;
-          { *io_instructionsrun = instructionsrun; return 1; }
+          {
+            *io_instructionsrun = instructionsrun;
+            return 1;
+          }
         }
         frame = &task->frames[task->framecount - 1];
         frameslots = task->stack + frame->slotsbase;
@@ -2694,7 +2825,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         } else {
           ip = frame->ip;
           PUSH(retval);
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       } else {
         frame->ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
@@ -2735,7 +2871,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           regip = (RegInst *)frame->fn->regcode;
         } else {
           ip = frame->ip;
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       }
       REG_DISPATCH_OR_BREAK();
@@ -2772,23 +2913,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         argbase = curr_inst->src1;
       }
 
-      AKSValue args[32];
-      for (int i = 0; i < argc && i < 32; i++) {
-        args[i] = ValCopy(frameslots[argbase + i]);
-      }
-
-      VMTask *spawned = TaskNew(vm, callee, 0);
-      for (int i = 0; i < argc && i < callee->paramcount; i++) {
-        ValFree(&spawned->stack[i]);
-        spawned->stack[i] = args[i];
-      }
-
-      if (vm->sanitize_thread) AksSanOnSpawn(vm, task, spawned);
-      int targetworker = rand() % vm->workercount;
-      WorkerPushTail(&vm->workers[targetworker], spawned);
-
+      AKSValue spawn_res = VMRegSpawnTask(vm, task, callee, &frameslots[argbase],
+                                          argc < 32 ? argc : 32);
       ValFree(&frameslots[dst]);
-      frameslots[dst] = ValTask(spawned);
+      frameslots[dst] = spawn_res;
       REG_DISPATCH_OR_BREAK();
     }
 
@@ -2808,40 +2936,17 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                &frameslots);
         continue;
       }
-      VMTask *target = ValToTask(taskval);
-      MutexLockNative(vm->globallock);
-      if (target->state == 3) {
-        if (target->haserror) {
-          const char *errmsg = "Unknown task error";
-          if (ValKind(target->result) == VALSTR) {
-            errmsg = ValToStrPtr(target->result)->data;
-          }
-          MutexUnlockNative(vm->globallock);
-          ValFree(&taskval);
-          RaiseX(vm, errmsg, &ip, &stacktop, &frame, &frameslots);
-          continue;
-        }
-        ValFree(&frameslots[curr_inst->dst]);
-        frameslots[curr_inst->dst] = ValCopy(target->result);
-        if (vm->sanitize_thread) AksSanOnAwait(vm, task, target);
-        MutexUnlockNative(vm->globallock);
-        ValFree(&taskval);
-      } else {
-        if (target->awaitercount >= target->awaitercap) {
-          target->awaitercap =
-              target->awaitercap == 0 ? 4 : target->awaitercap * 2;
-          target->awaiters =
-              realloc(target->awaiters, target->awaitercap * sizeof(VMTask *));
-        }
-        target->awaiters[target->awaitercount++] = task;
-        MutexUnlockNative(vm->globallock);
-
+      const char *await_err = NULL;
+      int ares = VMRegAwaitTask(vm, task, &frameslots[curr_inst->dst], &taskval,
+                                &await_err);
+      if (ares < 0) {
+        RaiseX(vm, await_err, &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      if (ares == 2) {
         regip--;
-        task->state = 2;
-        task->blockedon = target;
-        task->blockedontype = 4;
-        ValFree(&taskval);
-        { *io_instructionsrun = instructionsrun; return 2; }
+        *io_instructionsrun = instructionsrun;
+        return 2;
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -3011,10 +3116,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       int res;
       FnProto *callee = NULL;
       int argc = 0;
+      int was_blocked = task->blockedonstdlib;
 
-      if (task->blockedonstdlib) {
+      if (was_blocked) {
         task->blockedonstdlib = 0;
-        res = VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
+        res =
+            VMExecuteStdlib(vm, task->stdlibname, task->stdlibargc, &stacktop);
         argc = task->stdlibargc;
       } else {
         AKSValue calleeval = ValCopy(frameslots[calleereg]);
@@ -3049,7 +3156,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           if (found < 0 && s->typename) {
             global_fnid = VMFindTypeMethod(vm, s->typename, methodname);
           }
-          if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) || global_fnid != 65535) {
+          if ((found >= 0 && ValKind(s->fieldvals[found]) == VALFN) ||
+              global_fnid != 65535) {
             if (stacktop >= stacklimit) {
               ValFree(&receiver);
               free(methodname);
@@ -3132,17 +3240,15 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           frameslots[dst] = ValTask(spawned);
           REG_DISPATCH_OR_BREAK();
         }
-        res = (callee && callee->chunk.count == 0) ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop) : 0;
+        res = (callee && callee->chunk.count == 0)
+                  ? DispatchStdlib(vm, callee, callee->name, argc, &stacktop)
+                  : 0;
       }
 
       if (res == -2) {
-        task->blockedonstdlib = 1;
-        if (callee)
-          strncpy(task->stdlibname, callee->name, 63);
-        task->stdlibargc = argc;
-        regip--;
-        task->stacktop = (int)(stacktop - task->stack);
-        { *io_instructionsrun = instructionsrun; return 2; }
+        VMRegBlockOnStdlib(task, was_blocked, callee ? callee->name : NULL, argc,
+                           &regip, stacktop, io_instructionsrun, instructionsrun);
+        return 2;
       } else if (res < 0) {
         RaiseX(vm, "Standard library call error", &ip, &stacktop, &frame,
                &frameslots);
@@ -3187,7 +3293,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           regip = (RegInst *)frame->fn->regcode;
         } else {
           ip = frame->ip;
-          { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
+          {
+            frame->ip = ip;
+            task->stacktop = (int)(stacktop - task->stack);
+            *io_instructionsrun = instructionsrun;
+            return 3;
+          }
         }
       }
       REG_DISPATCH_OR_BREAK();
@@ -3226,7 +3337,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #else
   case regopaddreg: {
 #endif
-      /* Fast path: int+int without overflow (no struct overloads possible here) */
+      /* Fast path: int+int without overflow (no struct overloads possible here)
+       */
       AKSValue a = frameslots[curr_inst->src1];
       AKSValue b = frameslots[curr_inst->src2];
       if (ValIsInt(a) & ValIsInt(b)) {
@@ -3246,8 +3358,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
       if (VMRegCheckOverload(vm, task, "opadd", curr_inst->dst, curr_inst->src1,
-                           curr_inst->src2, &regip, &stacktop, &frame,
-                           &frameslots))
+                             curr_inst->src2, &regip, &stacktop, &frame,
+                             &frameslots))
         continue;
       AKSValue res;
       if (ValIsInt(a) && ValIsInt(b)) {
@@ -3320,7 +3432,8 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         REG_DISPATCH_FAST();
       }
       AKSValue srcval = frameslots[curr_inst->src1];
-      if (ValIsPrimitive(srcval) && ValIsPrimitive(frameslots[curr_inst->dst])) {
+      if (ValIsPrimitive(srcval) &&
+          ValIsPrimitive(frameslots[curr_inst->dst])) {
         frameslots[curr_inst->dst] = srcval;
         vm->static_rc_eliminated++;
         REG_DISPATCH_FAST();
@@ -3363,27 +3476,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
   case regopprintrepl: {
 #endif
       AKSValue val = frameslots[curr_inst->src1];
-      if (ValKind(val) != VALNULL) {
-        if (ValKind(val) == VALSTR) {
-          printf("\033[32m\"%s\"\033[0m\n", ValToStrPtr(val)->data);
-        } else if (ValKind(val) == VALINT) {
-          printf("\033[36m%lld\033[0m\n", (long long)ValToInt(val));
-        } else if (ValKind(val) == VALFLOAT) {
-          printf("\033[36m%g\033[0m\n", ValToFloat(val));
-        } else if (ValKind(val) == VALBOOL) {
-          printf("\033[33m%s\033[0m\n", ValToBool(val) ? "true" : "false");
-        } else if (ValKind(val) == VALARR) {
-          printf("\033[35m");
-          ValPrint(val);
-          printf("\033[0m\n");
-        } else if (ValKind(val) == VALSTRUCT) {
-          printf("\033[34m");
-          ValPrint(val);
-          printf("\033[0m\n");
-        } else {
-          ValPrintln(val);
-        }
-      }
+      VMPrintReplValue(val);
       REG_DISPATCH_FAST();
     }
 
@@ -3398,4 +3491,5 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
 #undef RAISE_UNHANDLED_BUILTIN
 #ifdef _MSC_VER
 #pragma warning(pop)
+#pragma auto_inline(on)
 #endif

@@ -168,6 +168,64 @@ static void AssumeCond(VerifyEnv *env, Node *cond, int truth) {
     VerifySet(env, vname, cur);
 }
 
+static void VerifyJoinEnv(VerifyEnv *dst, const VerifyEnv *a, const VerifyEnv *b) {
+    if (!dst || !a || !b) return;
+    VerifyEnv res;
+    res.count = 0;
+    for (int i = 0; i < a->count && res.count < 256; i++) {
+        Interval ia = a->vars[i].iv;
+        Interval ib = VerifyGet(b, a->vars[i].name);
+        Interval joined;
+        joined.lo = (ia.lo < ib.lo) ? ia.lo : ib.lo;
+        joined.hi = (ia.hi > ib.hi) ? ia.hi : ib.hi;
+        joined.non_zero = (ia.non_zero && ib.non_zero) ? 1 : 0;
+        VerifySet(&res, a->vars[i].name, joined);
+    }
+    for (int i = 0; i < b->count && res.count < 256; i++) {
+        int seen = 0;
+        for (int j = 0; j < res.count; j++) {
+            if (strcmp(res.vars[j].name, b->vars[i].name) == 0) { seen = 1; break; }
+        }
+        if (!seen) VerifySet(&res, b->vars[i].name, IvAny());
+    }
+    *dst = res;
+}
+
+static void WidenLoopModifiedVars(VerifyEnv *env, Node *n) {
+    if (!env || !n) return;
+    switch (n->type) {
+    case NASSIGN:
+        if (n->assign.target && n->assign.target->type == NIDENT && n->assign.target->sval) {
+            VerifySet(env, n->assign.target->sval, IvAny());
+        }
+        WidenLoopModifiedVars(env, n->assign.value);
+        break;
+    case NINC:
+    case NDEC:
+        if (n->incdec.expr && n->incdec.expr->type == NIDENT && n->incdec.expr->sval) {
+            VerifySet(env, n->incdec.expr->sval, IvAny());
+        }
+        break;
+    case NBLOCK:
+    case NPROGRAM:
+        for (int i = 0; i < n->block.count; i++) WidenLoopModifiedVars(env, n->block.stmts[i]);
+        break;
+    case NIF:
+        WidenLoopModifiedVars(env, n->ifn.then);
+        WidenLoopModifiedVars(env, n->ifn.els);
+        break;
+    case NWHILE:
+        WidenLoopModifiedVars(env, n->whilen.body);
+        break;
+    case NFOR:
+        WidenLoopModifiedVars(env, n->forn.post);
+        WidenLoopModifiedVars(env, n->forn.body);
+        break;
+    default:
+        break;
+    }
+}
+
 static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     if (!n) return;
     switch (n->type) {
@@ -199,13 +257,17 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
         break;
     case NIF: {
         VerifyNode(c, env, n->ifn.cond, current_fn);
+        VerifyEnv pre_env = *env;
         VerifyEnv then_env = *env;
         AssumeCond(&then_env, n->ifn.cond, 1);
         VerifyNode(c, &then_env, n->ifn.then, current_fn);
         if (n->ifn.els) {
-            VerifyEnv else_env = *env;
+            VerifyEnv else_env = pre_env;
             AssumeCond(&else_env, n->ifn.cond, 0);
             VerifyNode(c, &else_env, n->ifn.els, current_fn);
+            VerifyJoinEnv(env, &then_env, &else_env);
+        } else {
+            VerifyJoinEnv(env, &then_env, &pre_env);
         }
         break;
     }
@@ -216,10 +278,11 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
             VerifySet(&ret_env, "result", EvalIv(env, n->single.expr));
             for (int e = 0; e < current_fn->fn.ens_count; e++) {
                 Interval ev = EvalIv(&ret_env, current_fn->fn.ensures[e]);
-                if (ev.lo == 0 && ev.hi == 0) {
+                /* Reject both definitely-false [0, 0] and unproven/inconclusive [0, 1] contracts */
+                if ((ev.lo == 0 && ev.hi <= 1)) {
                     char msg[256];
                     snprintf(msg, sizeof(msg),
-                             "VerificationError: postcondition violated on return in '%s'",
+                             "VerificationError: postcondition violated or unproven on return in '%s'",
                              current_fn->fn.name);
                     CompError(c, n->line, msg);
                 }
@@ -240,10 +303,10 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
                     }
                     for (int r = 0; r < fdecl->fn.req_count; r++) {
                         Interval rv = EvalIv(&call_env, fdecl->fn.requires[r]);
-                        if (rv.lo == 0 && rv.hi == 0) {
+                        if ((rv.lo == 0 && rv.hi <= 1)) {
                             char msg[256];
                             snprintf(msg, sizeof(msg),
-                                     "VerificationError: precondition violated at call to '%s'",
+                                     "VerificationError: precondition violated or unproven at call to '%s'",
                                      n->call.callee->sval);
                             CompError(c, n->line, msg);
                         }
@@ -265,16 +328,30 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     case NPRINT:
         VerifyNode(c, env, n->single.expr, current_fn);
         break;
-    case NWHILE:
+    case NWHILE: {
+        WidenLoopModifiedVars(env, n->whilen.body);
         VerifyNode(c, env, n->whilen.cond, current_fn);
-        VerifyNode(c, env, n->whilen.body, current_fn);
+        VerifyEnv body_env = *env;
+        AssumeCond(&body_env, n->whilen.cond, 1);
+        VerifyNode(c, &body_env, n->whilen.body, current_fn);
+        WidenLoopModifiedVars(env, n->whilen.body);
+        AssumeCond(env, n->whilen.cond, 0);
         break;
-    case NFOR:
+    }
+    case NFOR: {
         VerifyNode(c, env, n->forn.init, current_fn);
+        WidenLoopModifiedVars(env, n->forn.body);
+        WidenLoopModifiedVars(env, n->forn.post);
         VerifyNode(c, env, n->forn.cond, current_fn);
-        VerifyNode(c, env, n->forn.post, current_fn);
-        VerifyNode(c, env, n->forn.body, current_fn);
+        VerifyEnv body_env = *env;
+        AssumeCond(&body_env, n->forn.cond, 1);
+        VerifyNode(c, &body_env, n->forn.body, current_fn);
+        VerifyNode(c, &body_env, n->forn.post, current_fn);
+        WidenLoopModifiedVars(env, n->forn.body);
+        WidenLoopModifiedVars(env, n->forn.post);
+        AssumeCond(env, n->forn.cond, 0);
         break;
+    }
     default:
         break;
     }

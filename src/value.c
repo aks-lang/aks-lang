@@ -347,6 +347,36 @@ static int *g_gc_root_kinds = NULL;
 static int g_gc_root_count = 0;
 static int g_gc_root_cap = 0;
 static volatile int g_gc_collecting = 0;
+static volatile int g_gc_pause_requested = 0;
+static volatile int g_gc_active_workers = 0;
+#ifdef _WIN32
+static __declspec(thread) int t_is_gc_worker = 0;
+#elif defined(__GNUC__) || defined(__clang__)
+static __thread int t_is_gc_worker = 0;
+#else
+static int t_is_gc_worker = 0;
+#endif
+
+void AksGcWorkerThreadInit(void) { t_is_gc_worker = 1; }
+
+void AksGcWorkerEnterSlice(void) {
+    for (;;) {
+        while (g_gc_pause_requested) {
+#ifdef _WIN32
+            Sleep(0);
+#else
+            sched_yield();
+#endif
+        }
+        AtomicIncrement(&g_gc_active_workers);
+        if (!g_gc_pause_requested) break;
+        AtomicDecrement(&g_gc_active_workers);
+    }
+}
+
+void AksGcWorkerLeaveSlice(void) {
+    AtomicDecrement(&g_gc_active_workers);
+}
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_gc_cs;
@@ -796,16 +826,27 @@ static void GcVisitChildren(void *ptr, int kind, GcWorkList *wl, int target_colo
 }
 
 void AksGcCollectIfReady(void) {
+    if (t_is_gc_worker) return;
     if (g_gc_root_count >= AKS_GC_SUSPECT_THRESHOLD && !g_gc_collecting) {
         AksCollectCycles();
     }
 }
 
 void AksCollectCycles(void) {
+    if (t_is_gc_worker) return;
+    g_gc_pause_requested = 1;
+    while (g_gc_active_workers > 0) {
+#ifdef _WIN32
+        Sleep(0);
+#else
+        sched_yield();
+#endif
+    }
     for (int pass = 0; pass < 8; pass++) {
         GcLock();
         if (g_gc_collecting || g_gc_root_count == 0) {
             GcUnlock();
+            g_gc_pause_requested = 0;
             return;
         }
         g_gc_collecting = 1;
@@ -842,6 +883,7 @@ void AksCollectCycles(void) {
             free(subgraph.kinds);
             g_gc_collecting = 0;
             GcUnlock();
+            g_gc_pause_requested = 0;
             return;
         }
 
@@ -898,6 +940,7 @@ void AksCollectCycles(void) {
             free(garbage.kinds);
             g_gc_collecting = 0;
             GcUnlock();
+            g_gc_pause_requested = 0;
             return;
         }
         for (int i = 0; i < garbage.count; i++) {
@@ -1007,6 +1050,7 @@ void AksCollectCycles(void) {
         }
         GcUnlock();
     }
+    g_gc_pause_requested = 0;
 }
 
 void ValFreeFunc(AKSValue *v) {
@@ -1188,6 +1232,8 @@ void ValFreeFunc(AKSValue *v) {
                                 if (!arr->invalidated) {
                                     for (int j = 0; j < arr->count; j++) ValFree(&arr->items[j]);
                                     free(arr->items);
+                                    arr->items = NULL;
+                                    arr->invalidated = 1;
                                     if (!arr->isstack) free(arr);
                                     AtomicDecrement(&gactivearrs);
                                 }
@@ -1201,6 +1247,10 @@ void ValFreeFunc(AKSValue *v) {
                                     free(obj->fieldnames);
                                     free(obj->fieldvals);
                                     free(obj->typename);
+                                    obj->fieldnames = NULL;
+                                    obj->fieldvals = NULL;
+                                    obj->typename = NULL;
+                                    obj->invalidated = 1;
                                     if (!obj->isstack) free(obj);
                                     AtomicDecrement(&gactivestructs);
                                 }
@@ -1473,53 +1523,84 @@ CMP(ValGt,  >)
 CMP(ValLte, <=)
 CMP(ValGte, >=)
 
-AKSValue ValEq(AKSValue a, AKSValue b) {
-    if (a == b) return ValBool(1);
-    if ((ValIsInt(a) | ValIsBool(a) | ValIsNull(a)) && (ValIsInt(b) | ValIsBool(b) | ValIsNull(b))) {
-        return ValBool(0);
+static int ValEqInternal(AKSValue a, AKSValue b, const void **seen_a, const void **seen_b, int depth) {
+    if (a == b) {
+        if (ValKind(a) == VALFLOAT) return !isnan(ValToFloat(a));
+        return 1;
     }
     ValType ta = ValKind(a);
     ValType tb = ValKind(b);
     if ((ta == VALINT && tb == VALFLOAT) || (ta == VALFLOAT && tb == VALINT)) {
         double fa = (ta == VALFLOAT) ? ValToFloat(a) : (double)ValToInt(a);
         double fb = (tb == VALFLOAT) ? ValToFloat(b) : (double)ValToInt(b);
-        return ValBool(fa == fb);
+        return fa == fb;
     }
-    if (ta != tb) return ValBool(0);
+    if (ta != tb) return 0;
     switch (ta) {
-        case VALINT:
-        case VALBOOL:
-        case VALNULL:   return ValBool(0);
-        case VALFLOAT:  return ValBool(ValToFloat(a) == ValToFloat(b));
+        case VALINT:    return ValToInt(a) == ValToInt(b);
+        case VALBOOL:   return ValToBool(a) == ValToBool(b);
+        case VALNULL:   return 1;
+        case VALFLOAT:  return ValToFloat(a) == ValToFloat(b);
         case VALSTR: {
             AKSString *sa = ValToStrPtr(a);
             AKSString *sb = ValToStrPtr(b);
-            if (sa == sb) return ValBool(1);
-            if (sa->len != sb->len) return ValBool(0);
-            return ValBool(memcmp(sa->data, sb->data, sa->len) == 0);
+            if (sa == sb) return 1;
+            if (!sa || !sb || sa->len != sb->len) return 0;
+            return memcmp(sa->data, sb->data, sa->len) == 0;
+        }
+        case VALARR:
+        case VALTUPLE: {
+            AKSArray *aa = ValToArr(a);
+            AKSArray *ab = ValToArr(b);
+            if (aa == ab) return 1;
+            if (!aa || !ab || aa->invalidated || ab->invalidated) return 0;
+            int len_a = aa->count, len_b = ab->count;
+            if (len_a != len_b) return 0;
+            if (len_a > 0 && (!aa->items || !ab->items)) return 0;
+            for (int k = 0; k < depth; k++) {
+                if ((seen_a[k] == aa && seen_b[k] == ab) || (seen_a[k] == ab && seen_b[k] == aa)) return 1;
+            }
+            if (depth >= 64) return 0;
+            seen_a[depth] = aa; seen_b[depth] = ab;
+            for (int i = 0; i < len_a; i++) {
+                if (!ValEqInternal(aa->items[i], ab->items[i], seen_a, seen_b, depth + 1)) return 0;
+            }
+            return 1;
         }
         case VALSTRUCT: {
             AKSStruct *sa = ValToObj(a);
             AKSStruct *sb = ValToObj(b);
-            if (sa == sb) return ValBool(1);
-            if (strcmp(sa->typename, sb->typename) != 0) return ValBool(0);
-            if (sa->fieldcount != sb->fieldcount) return ValBool(0);
+            if (sa == sb) return 1;
+            if (!sa || !sb || sa->invalidated || sb->invalidated) return 0;
+            if (strcmp(sa->typename ? sa->typename : "", sb->typename ? sb->typename : "") != 0) return 0;
+            if (sa->fieldcount != sb->fieldcount) return 0;
+            for (int k = 0; k < depth; k++) {
+                if ((seen_a[k] == sa && seen_b[k] == sb) || (seen_a[k] == sb && seen_b[k] == sa)) return 1;
+            }
+            if (depth >= 64) return 0;
+            seen_a[depth] = sa; seen_b[depth] = sb;
             for (int i = 0; i < sa->fieldcount; i++) {
                 int found = -1;
                 for (int j = 0; j < sb->fieldcount; j++) {
-                    if (strcmp(sa->fieldnames[i], sb->fieldnames[j]) == 0) {
+                    if (sa->fieldnames && sb->fieldnames &&
+                        strcmp(sa->fieldnames[i], sb->fieldnames[j]) == 0) {
                         found = j;
                         break;
                     }
                 }
-                if (found < 0) return ValBool(0);
-                AKSValue eq = ValEq(sa->fieldvals[i], sb->fieldvals[found]);
-                if (!ValToBool(eq)) return ValBool(0);
+                if (found < 0) return 0;
+                if (!ValEqInternal(sa->fieldvals[i], sb->fieldvals[found], seen_a, seen_b, depth + 1)) return 0;
             }
-            return ValBool(1);
+            return 1;
         }
-        default:        return ValBool(0);
+        default: return 0;
     }
+}
+
+AKSValue ValEq(AKSValue a, AKSValue b) {
+    const void *seen_a[64];
+    const void *seen_b[64];
+    return ValBool(ValEqInternal(a, b, seen_a, seen_b, 0));
 }
 
 AKSValue ValNeq(AKSValue a, AKSValue b) {

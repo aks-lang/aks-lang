@@ -1305,7 +1305,7 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
     S->fieldnames = malloc(8 * sizeof(char *));
     S->fieldvals = malloc(8 * sizeof(AKSValue));
     for (int i = 0; i < 8; i++) {
-      char fname[8];
+      char fname[16];
       snprintf(fname, sizeof(fname), "w%d", i);
       S->fieldnames[i] = strdup(fname);
       S->fieldvals[i] = ValInt(0);
@@ -1412,7 +1412,7 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
     SRes->fieldnames = malloc(8 * sizeof(char *));
     SRes->fieldvals = malloc(8 * sizeof(AKSValue));
     for (int i = 0; i < 8; i++) {
-      char fname[8];
+      char fname[16];
       snprintf(fname, sizeof(fname), "w%d", i);
       SRes->fieldnames[i] = strdup(fname);
     }

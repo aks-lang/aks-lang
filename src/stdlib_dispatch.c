@@ -1088,7 +1088,8 @@ int AksExecuteStdlibHashed(VM *vm, VMTask *task, FnProto *callee, const char *na
                            int argc, AKSValue **stacktopptr) {
   extern int AksCapCheckAndReport(void *task_ptr, const char *name);
   const char *lookup = callee ? callee->name : name;
-  if (task && task->cap_enforced && lookup && !AksCapCheckAndReport(task, lookup)) {
+  if (task && (task->cap_enforced || (vm && vm->sandboxenabled)) && lookup &&
+      !AksCapCheckAndReport(task, lookup)) {
     for (int i = 0; i < argc; i++) {
       AKSValue v = (*stacktopptr)[-1];
       *stacktopptr -= 1;

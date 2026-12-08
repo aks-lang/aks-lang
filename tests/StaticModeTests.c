@@ -433,6 +433,8 @@ static void test_wasm_codegen_wat(void) {
         fclose(f);
     }
     test("WebAssembly WAT emitter: generates valid WebAssembly text module", ok && has_wat);
+    NodeFree(prog);
+    remove("test_out.wat");
 }
 
 // Test 22: Nanosecond High-Resolution Bench Engine

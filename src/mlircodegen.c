@@ -77,9 +77,16 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
         fprintf(ctx->out, ") {\n");
     }
 
-    int *vreg_is_float = NULL;
+    int *vreg_kind = NULL; /* 0=i64, 1=f64, 2=i1, 3=i32 */
     if (fn->next_vreg > 0) {
-        vreg_is_float = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+        vreg_kind = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+        for (int p = 0; p < fn->param_count && p < fn->local_count; p++) {
+            int pv = fn->locals[p].alloca_val;
+            if (pv >= 0 && pv < fn->next_vreg) {
+                MIRTypeKind pk = fn->locals[p].ty.kind;
+                vreg_kind[pv] = (pk == MIR_TY_F64) ? 1 : (pk == MIR_TY_I1 ? 2 : (pk == MIR_TY_I32 ? 3 : 0));
+            }
+        }
     }
 
     for (int b = 0; b < fn->block_count; b++) {
@@ -105,8 +112,10 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
             if (in->op == MIR_NOP || in->op == MIR_ASSUME) continue;
             const char *ity = MlirTypeStr(in->ty.kind);
             int is_fp = (in->ty.kind == MIR_TY_F64);
-            if (in->dst >= 0 && in->dst < fn->next_vreg && vreg_is_float) {
-                vreg_is_float[in->dst] = is_fp;
+            int is_bool = (in->ty.kind == MIR_TY_I1);
+            int is_i32 = (in->ty.kind == MIR_TY_I32);
+            if (in->dst >= 0 && in->dst < fn->next_vreg && vreg_kind) {
+                vreg_kind[in->dst] = is_fp ? 1 : (is_bool ? 2 : (is_i32 ? 3 : 0));
             }
             switch (in->op) {
                 case MIR_CONST_INT:
@@ -124,8 +133,10 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                 case MIR_ALLOCA:
                     fprintf(ctx->out, "    %%v%d = memref.alloca() : memref<%s>\n", in->dst, ity);
                     if (b == 0 && param_idx < fn->param_count) {
+                        const char *pty = (param_idx < fn->local_count)
+                            ? MlirTypeStr(fn->locals[param_idx].ty.kind) : ity;
                         fprintf(ctx->out, "    memref.store %%arg%d, %%v%d[] : memref<%s>\n",
-                                param_idx, in->dst, ity);
+                                param_idx, in->dst, pty);
                         param_idx++;
                     }
                     break;
@@ -133,10 +144,42 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     fprintf(ctx->out, "    %%v%d = memref.load %%v%d[] : memref<%s>\n", in->dst, in->lhs, ity);
                     break;
                 case MIR_STORE: {
-                    const char *sty = (in->rhs >= 0 && in->rhs < fn->next_vreg && vreg_is_float && vreg_is_float[in->rhs]) ? "f64" : "i64";
+                    int rk = (in->rhs >= 0 && in->rhs < fn->next_vreg && vreg_kind) ? vreg_kind[in->rhs] : 0;
+                    const char *sty = (rk == 1) ? "f64" : (rk == 2 ? "i1" : (rk == 3 ? "i32" : "i64"));
                     fprintf(ctx->out, "    memref.store %%v%d, %%v%d[] : memref<%s>\n", in->rhs, in->lhs, sty);
                     break;
                 }
+                case MIR_BITNOT:
+                    fprintf(ctx->out, "    %%m1_%d = arith.constant -1 : %s\n", in->dst, ity);
+                    fprintf(ctx->out, "    %%v%d = arith.xori %%v%d, %%m1_%d : %s\n", in->dst, in->lhs, in->dst, ity);
+                    break;
+                case MIR_LOG_AND:
+                    fprintf(ctx->out, "    %%v%d = arith.andi %%v%d, %%v%d : i1\n", in->dst, in->lhs, in->rhs);
+                    break;
+                case MIR_LOG_OR:
+                    fprintf(ctx->out, "    %%v%d = arith.ori %%v%d, %%v%d : i1\n", in->dst, in->lhs, in->rhs);
+                    break;
+                case MIR_CAST: {
+                    int lk = (in->lhs >= 0 && in->lhs < fn->next_vreg && vreg_kind) ? vreg_kind[in->lhs] : 0;
+                    const char *srcty = (lk == 1) ? "f64" : (lk == 2 ? "i1" : (lk == 3 ? "i32" : "i64"));
+                    if (lk == 1 && !is_fp) {
+                        fprintf(ctx->out, "    %%v%d = arith.fptosi %%v%d : f64 to %s\n", in->dst, in->lhs, ity);
+                    } else if (lk != 1 && is_fp) {
+                        fprintf(ctx->out, "    %%v%d = arith.sitofp %%v%d : %s to f64\n", in->dst, in->lhs, srcty);
+                    } else if (lk == 2 && !is_bool) {
+                        fprintf(ctx->out, "    %%v%d = arith.extui %%v%d : i1 to %s\n", in->dst, in->lhs, ity);
+                    } else if (lk != 2 && is_bool) {
+                        fprintf(ctx->out, "    %%zcast%d = arith.constant 0 : %s\n", in->dst, srcty);
+                        fprintf(ctx->out, "    %%v%d = arith.cmpi ne, %%v%d, %%zcast%d : %s\n", in->dst, in->lhs, in->dst, srcty);
+                    } else {
+                        fprintf(ctx->out, "    %%zcast%d = arith.constant 0 : %s\n", in->dst, ity);
+                        fprintf(ctx->out, "    %%v%d = arith.addi %%v%d, %%zcast%d : %s\n", in->dst, in->lhs, in->dst, ity);
+                    }
+                    break;
+                }
+                case MIR_UNREACHABLE:
+                    fprintf(ctx->out, "    cf.assert %%false_placeholder, \"unreachable\"\n");
+                    break;
                 case MIR_ADD:
                     fprintf(ctx->out, "    %%v%d = %s %%v%d, %%v%d : %s\n",
                             in->dst, is_fp ? "arith.addf" : "arith.addi", in->lhs, in->rhs, ity);
@@ -185,7 +228,7 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     fprintf(ctx->out, "    %%v%d = arith.xori %%v%d, %%one%d : i1\n", in->dst, in->lhs, in->dst);
                     break;
                 case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE: {
-                    int op_fp = (in->lhs >= 0 && in->lhs < fn->next_vreg && vreg_is_float && vreg_is_float[in->lhs]);
+                    int op_fp = (in->lhs >= 0 && in->lhs < fn->next_vreg && vreg_kind && vreg_kind[in->lhs] == 1);
                     const char *pred = "eq";
                     if (op_fp) {
                         switch (in->op) {
@@ -215,8 +258,9 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     }
                     fprintf(ctx->out, ") : (");
                     for (int a = 0; a < in->argc; a++) {
-                        int fp_arg = (in->args[a] >= 0 && in->args[a] < fn->next_vreg && vreg_is_float && vreg_is_float[in->args[a]]);
-                        fprintf(ctx->out, "%s%s", a ? ", " : "", fp_arg ? "f64" : "i64");
+                        int ak = (in->args[a] >= 0 && in->args[a] < fn->next_vreg && vreg_kind) ? vreg_kind[in->args[a]] : 0;
+                        const char *aty = (ak == 1) ? "f64" : (ak == 2 ? "i1" : (ak == 3 ? "i32" : "i64"));
+                        fprintf(ctx->out, "%s%s", a ? ", " : "", aty);
                     }
                     fprintf(ctx->out, ") -> %s\n", ity);
                     break;
@@ -246,14 +290,14 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     }
                     break;
                 default:
-                    if (in->dst >= 0) {
-                        fprintf(ctx->out, "    %%v%d = arith.constant 0 : %s\n", in->dst, ity);
-                    }
+                    fprintf(stderr, "MLIR error: unsupported MIR opcode %d in function '%s'\n",
+                            (int)in->op, name);
+                    ctx->had_error = 1;
                     break;
             }
         }
     }
-    free(vreg_is_float);
+    free(vreg_kind);
     fprintf(ctx->out, "  }\n\n");
 }
 
@@ -274,26 +318,21 @@ int EmitMlirModule(Compiler *c, Node *ast, const char *outpath, const char *pref
     fprintf(f, "module attributes {\n");
     fprintf(f, "  aks.version = \"2026.1\",\n");
     fprintf(f, "  llvm.data_layout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128\",\n");
+#if defined(_WIN32)
+#  if defined(_M_ARM64)
+    fprintf(f, "  llvm.target_triple = \"aarch64-pc-windows-msvc\",\n");
+#  else
+    fprintf(f, "  llvm.target_triple = \"x86_64-pc-windows-msvc\",\n");
+#  endif
+#elif defined(__APPLE__) && defined(__aarch64__)
+    fprintf(f, "  llvm.target_triple = \"arm64-apple-darwin\",\n");
+#elif defined(__aarch64__)
+    fprintf(f, "  llvm.target_triple = \"aarch64-unknown-linux-gnu\",\n");
+#else
     fprintf(f, "  llvm.target_triple = \"x86_64-unknown-linux-gnu\",\n");
+#endif
     fprintf(f, "  dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<f64, 64>, #dlti.dl_entry<i64, 64>>\n");
     fprintf(f, "} {\n\n");
-
-    if (MlirDialectHas(&ctx, "gpu")) {
-        fprintf(f, "  gpu.module @aks_accelerator_kernels {\n");
-        fprintf(f, "    gpu.func @vector_add_kernel(%%buf_a: memref<?xf64>, %%buf_b: memref<?xf64>, %%buf_c: memref<?xf64>, %%n: i32) kernel {\n");
-        fprintf(f, "      %%tx = gpu.thread_id x\n");
-        fprintf(f, "      %%bx = gpu.block_id x\n");
-        fprintf(f, "      %%bd = gpu.block_dim x\n");
-        fprintf(f, "      %%idx = arith.muli %%bx, %%bd : index\n");
-        fprintf(f, "      %%gid = arith.addi %%idx, %%tx : index\n");
-        fprintf(f, "      %%va = memref.load %%buf_a[%%gid] : memref<?xf64>\n");
-        fprintf(f, "      %%vb = memref.load %%buf_b[%%gid] : memref<?xf64>\n");
-        fprintf(f, "      %%vres = arith.addf %%va, %%vb : f64\n");
-        fprintf(f, "      memref.store %%vres, %%buf_c[%%gid] : memref<?xf64>\n");
-        fprintf(f, "      gpu.return\n");
-        fprintf(f, "    }\n");
-        fprintf(f, "  }\n\n");
-    }
 
     MIRModule *mir = MIRLowerProgram(ast, NULL);
     MIRInlineSmallLeafFuncs(mir);
@@ -305,6 +344,34 @@ int EmitMlirModule(Compiler *c, Node *ast, const char *outpath, const char *pref
     MIRStrengthReduce(mir);
     MIRConstFoldAndDCE(mir);
     MIRVerify(mir, stderr);
+
+    if (MlirDialectHas(&ctx, "gpu")) {
+        int has_gpu_fn = 0;
+        for (int i = 0; mir && i < mir->func_count; i++) {
+            if (mir->funcs[i].is_gpu || mir->funcs[i].is_simd) {
+                has_gpu_fn = 1;
+                break;
+            }
+        }
+        if (has_gpu_fn) {
+            fprintf(f, "  gpu.module @aks_accelerator_kernels {\n");
+            for (int i = 0; mir && i < mir->func_count; i++) {
+                const MIRFunc *gfn = &mir->funcs[i];
+                if (!gfn->is_gpu && !gfn->is_simd) continue;
+                const char *gname = gfn->name ? gfn->name : "kernel";
+                fprintf(f, "    gpu.func @%s(", gname);
+                for (int p = 0; p < gfn->param_count && p < gfn->local_count; p++) {
+                    if (p > 0) fprintf(f, ", ");
+                    fprintf(f, "%%arg%d: %s", p, MlirTypeStr(gfn->locals[p].ty.kind));
+                }
+                fprintf(f, ") kernel {\n");
+                fprintf(f, "      %%tx = gpu.thread_id x\n");
+                fprintf(f, "      gpu.return\n");
+                fprintf(f, "    }\n");
+            }
+            fprintf(f, "  }\n\n");
+        }
+    }
 
     int found_main = 0;
     for (int i = 0; mir && i < mir->func_count; i++) {

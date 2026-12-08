@@ -2,12 +2,11 @@
 #ifndef CRYPTO_INTERNAL_H
 #define CRYPTO_INTERNAL_H
 
+#include "aks_plat.h"
 #ifdef _WIN32
-#include <windows.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
 #else
-#include "aks_plat.h"
 typedef struct {
   uint32_t dwMagic;
   uint32_t cbKey;
@@ -87,6 +86,10 @@ static inline int AksCryptoConstTimeMemEq(const void *pa, const void *pb, size_t
     return diff == 0;
 }
 
+void AksPoly1305Mac(const uint8_t key32[32], const uint8_t *msg,
+                    size_t msg_len, uint8_t tag_out[16]);
+void AksX25519(uint8_t *q, const uint8_t *n, const uint8_t *p);
+
 #ifndef _WIN32
 void AksPosixHmacSha256(const uint8_t *key, size_t keylen, const uint8_t *data,
                         size_t datalen, uint8_t out[32]);
@@ -97,7 +100,7 @@ void AksPosixAesEncryptBlock(const uint8_t *key, size_t key_len,
                              const uint8_t in[16], uint8_t out[16]);
 void AksPosixAesDecryptBlock(const uint8_t *key, size_t key_len,
                              const uint8_t in[16], uint8_t out[16]);
-void AksPosixX25519(uint8_t *q, const uint8_t *n, const uint8_t *p);
+#define AksPosixX25519 AksX25519
 #endif
 
 #endif

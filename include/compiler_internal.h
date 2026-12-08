@@ -182,6 +182,8 @@ int AotGetInstrLen(uint8_t op, uint8_t *ip);
 int AotGetStackEffect(uint8_t op, uint8_t *ip);
 const char *AotCTypeFromMIR(MIRTypeKind k);
 void AotEmitStdlibHelpers(FILE *f);
+void AotEmitStdlibArenaAndTasks(FILE *f);
+void AotEmitStdlibTailAndCall(FILE *f);
 void AotEmitStdlibBenchmarks(FILE *f);
 void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels);
 const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name);

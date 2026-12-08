@@ -25,11 +25,14 @@ typedef struct {
 int AksTeleportRunAndMigrate(const char *host, uint16_t port,
                              const char *src, AksTeleportReport *report_out);
 
-/* Called by TCP worker (AKST01): verifies AKSTEL01 Ed25519 signature, recompiles source,
- * restores live CallFrames/PC/stack/globals into a remote VM, resumes remaining bytecode
- * instructions to completion, and writes exact final outputs. */
+/* Called by TCP worker (AKST01): verifies AKSTEL01 trusted key + Ed25519 signature,
+ * recompiles source, bounds-checks CallFrames/PC/stack, restores into sandboxed VM,
+ * resumes remaining bytecode instructions to completion, and writes exact final outputs. */
 int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
                            int *out_ok, int *out_frames, int *out_pc,
                            int64_t *out_final_result, uint8_t out_sig_digest[32]);
+
+int AksTeleportTrustPubkeyHex(const char *hex64);
+int AksTeleportGetLocalPubkeyHex(char out_hex[65]);
 
 #endif

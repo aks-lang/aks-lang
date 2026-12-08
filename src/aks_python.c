@@ -24,10 +24,26 @@ extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 
+#ifdef _WIN32
+static volatile LONG g_py_prelude_lock = 0;
+static void PyLockPrelude(void) {
+    while (InterlockedCompareExchange(&g_py_prelude_lock, 1, 0) != 0) Sleep(0);
+}
+static void PyUnlockPrelude(void) {
+    InterlockedExchange(&g_py_prelude_lock, 0);
+}
+#else
+#include <pthread.h>
+static pthread_mutex_t g_py_prelude_lock = PTHREAD_MUTEX_INITIALIZER;
+static void PyLockPrelude(void) { pthread_mutex_lock(&g_py_prelude_lock); }
+static void PyUnlockPrelude(void) { pthread_mutex_unlock(&g_py_prelude_lock); }
+#endif
+
 static int AKSRunSourceInternal(const char *source) {
     Compiler *aksCompiler = CompNew();
     int parseError = 0;
-    
+
+    PyLockPrelude();
     int savedImmutable = gImmutableByDefault;
     int savedType = gTypeCheckingEnabled;
     int savedBorrow = gBorrowCheckerEnabled;
@@ -42,6 +58,7 @@ static int AKSRunSourceInternal(const char *source) {
         gImmutableByDefault = savedImmutable;
         gTypeCheckingEnabled = savedType;
         gBorrowCheckerEnabled = savedBorrow;
+        PyUnlockPrelude();
         return -1;
     }
     if (!CompCompile(aksCompiler, preludeAst)) {
@@ -50,6 +67,7 @@ static int AKSRunSourceInternal(const char *source) {
         gImmutableByDefault = savedImmutable;
         gTypeCheckingEnabled = savedType;
         gBorrowCheckerEnabled = savedBorrow;
+        PyUnlockPrelude();
         return -1;
     }
     NodeFree(preludeAst);
@@ -61,6 +79,7 @@ static int AKSRunSourceInternal(const char *source) {
     gImmutableByDefault = savedImmutable;
     gTypeCheckingEnabled = savedType;
     gBorrowCheckerEnabled = savedBorrow;
+    PyUnlockPrelude();
 
     Node *programast = Parse(source, &parseError);
     if (parseError || !programast) {
@@ -93,9 +112,10 @@ struct ThreadArgs {
     int result;
 };
 
+#ifdef _WIN32
 static DWORD WINAPI RunThreadFunc(LPVOID lpParam) {
     struct ThreadArgs *args = (struct ThreadArgs *)lpParam;
-#if defined(_WIN32) && defined(_MSC_VER)
+#ifdef _MSC_VER
     __try {
         args->result = AKSRunSourceInternal(args->source);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -107,22 +127,39 @@ static DWORD WINAPI RunThreadFunc(LPVOID lpParam) {
 #endif
     return 0;
 }
+#else
+static void *RunThreadFuncPosix(void *lpParam) {
+    struct ThreadArgs *args = (struct ThreadArgs *)lpParam;
+    args->result = AKSRunSourceInternal(args->source);
+    return NULL;
+}
+#endif
 
 EXPORT int AKSRunSource(const char *source) {
     struct ThreadArgs args;
     args.source = source;
     args.result = -1;
 
+#ifdef _WIN32
     HANDLE hThread = CreateThread(NULL, 16 * 1024 * 1024, RunThreadFunc, &args, 0, NULL);
     if (!hThread) {
-#ifdef _WIN32
         fprintf(stderr, "Error: CreateThread failed with error code %lu\n", GetLastError());
-#else
-        fprintf(stderr, "Error: CreateThread failed\n");
-#endif
         return -5;
     }
     WaitForSingleObject(hThread, INFINITE);
     CloseHandle(hThread);
+#else
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return -5;
+    pthread_attr_setstacksize(&attr, 16u * 1024u * 1024u);
+    int cr = pthread_create(&tid, &attr, RunThreadFuncPosix, &args);
+    pthread_attr_destroy(&attr);
+    if (cr != 0) {
+        fprintf(stderr, "Error: pthread_create failed\n");
+        return -5;
+    }
+    pthread_join(tid, NULL);
+#endif
     return args.result;
 }

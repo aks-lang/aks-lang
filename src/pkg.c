@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #define MkDirNative(path) mkdir(path, 0777)
@@ -65,7 +66,7 @@ typedef struct {
 static void PkgSha256Transform(PKGSHA256CTX *ctx, const uint8_t *data) {
     uint32_t a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
     for (i = 0, j = 0; i < 16; ++i, j += 4) {
-        m[i] = (data[j] << 24) | (data[j + 1] << 16) | (data[j + 2] << 8) | (data[j + 3]);
+        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) | ((uint32_t)data[j + 2] << 8) | ((uint32_t)data[j + 3]);
     }
     for (; i < 64; ++i) {
         m[i] = SIG1(m[i - 2]) + m[i - 7] + SIG0(m[i - 15]) + m[i - 16];
@@ -581,6 +582,109 @@ int PkgVersionSatisfies(const char *version, const char *constraint) {
 }
 
 // file reading helper
+static int PkgHasControlChars(const char *s) {
+    if (!s) return 0;
+    for (const char *p = s; *p; p++) {
+        if ((unsigned char)*p < 0x20 || *p == 0x7f) return 1;
+    }
+    return 0;
+}
+
+static int PkgExecNoShellCapture(const char *const argv[], char *out_buf, size_t out_cap) {
+    if (!argv || !argv[0]) return -1;
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = NULL;
+    HANDLE hR = NULL, hW = NULL;
+    if (out_buf && out_cap > 0) {
+        if (!CreatePipe(&hR, &hW, &sa, 0)) return -1;
+        SetHandleInformation(hR, HANDLE_FLAG_INHERIT, 0);
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    if (hW) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hW;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    ZeroMemory(&pi, sizeof(pi));
+    char cmdline[4096] = {0};
+    size_t pos = 0;
+    for (int i = 0; argv[i] && pos + 4 < sizeof(cmdline); i++) {
+        if (i > 0) cmdline[pos++] = ' ';
+        cmdline[pos++] = '"';
+        for (const char *p = argv[i]; *p && pos + 4 < sizeof(cmdline); p++) {
+            if (*p == '"' || *p == '\\') cmdline[pos++] = '\\';
+            cmdline[pos++] = *p;
+        }
+        cmdline[pos++] = '"';
+    }
+    cmdline[pos] = '\0';
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, hW ? TRUE : FALSE,
+                             CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (hW) CloseHandle(hW);
+    if (!ok) {
+        if (hR) CloseHandle(hR);
+        return -1;
+    }
+    if (out_buf && out_cap > 0 && hR) {
+        size_t got = 0;
+        DWORD nr = 0;
+        while (got + 1 < out_cap &&
+               ReadFile(hR, out_buf + got, (DWORD)(out_cap - 1 - got), &nr, NULL) && nr > 0) {
+            got += (size_t)nr;
+        }
+        out_buf[got] = '\0';
+        CloseHandle(hR);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int)ec;
+#else
+    int pfd[2] = {-1, -1};
+    if (out_buf && out_cap > 0) {
+        if (pipe(pfd) != 0) return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); }
+        return -1;
+    }
+    if (pid == 0) {
+        if (pfd[0] >= 0) {
+            close(pfd[0]);
+            dup2(pfd[1], STDOUT_FILENO);
+            close(pfd[1]);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (out_buf && out_cap > 0 && pfd[0] >= 0) {
+        size_t got = 0;
+        for (;;) {
+            if (got + 1 >= out_cap) break;
+            ssize_t nr = read(pfd[0], out_buf + got, out_cap - 1 - got);
+            if (nr <= 0) break;
+            got += (size_t)nr;
+        }
+        out_buf[got] = '\0';
+    }
+    if (pfd[0] >= 0) close(pfd[0]);
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+#endif
+}
+
 static char *ReadFileContent(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -909,7 +1013,9 @@ static int PkgHttpRequest(const char *method, const char *url, const char *beare
     return 1;
 #else
     if (is_https) {
-        char cmd[2048];
+        if (PkgHasControlChars(url) || PkgHasControlChars(bearer_token) || PkgHasControlChars(method)) {
+            return 0;
+        }
         char tmpin[128], tmpout[128];
         snprintf(tmpin, sizeof(tmpin), "/tmp/aks_http_in_%lu", (unsigned long)getpid());
         snprintf(tmpout, sizeof(tmpout), "/tmp/aks_http_out_%lu", (unsigned long)getpid());
@@ -917,33 +1023,38 @@ static int PkgHttpRequest(const char *method, const char *url, const char *beare
             FILE *bf = fopen(tmpin, "wb");
             if (bf) { fwrite(body, 1, body_len, bf); fclose(bf); }
         }
-        snprintf(cmd, sizeof(cmd),
-                 "curl -sS -w '\\n%%{http_code}' -X %s %s%s %s%s -o %s '%s'",
-                 method,
-                 bearer_token && bearer_token[0] ? "-H 'Authorization: Bearer " : "",
-                 bearer_token && bearer_token[0] ? bearer_token : "",
-                 (body && body_len > 0) ? "--data-binary @" : "",
-                 (body && body_len > 0) ? tmpin : "",
-                 tmpout, url);
-        /* Avoid complex quoting bugs when no token */
+        char auth_hdr[1024] = {0};
         if (bearer_token && bearer_token[0]) {
-            snprintf(cmd, sizeof(cmd),
-                     "curl -sS -w '%%{http_code}' -X %s -H 'Authorization: Bearer %s' %s%s -o '%s' '%s'",
-                     method, bearer_token,
-                     (body && body_len > 0) ? "--data-binary @" : "",
-                     (body && body_len > 0) ? tmpin : "", tmpout, url);
-        } else {
-            snprintf(cmd, sizeof(cmd),
-                     "curl -sS -w '%%{http_code}' -X %s %s%s -o '%s' '%s'",
-                     method,
-                     (body && body_len > 0) ? "--data-binary @" : "",
-                     (body && body_len > 0) ? tmpin : "", tmpout, url);
+            snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", bearer_token);
         }
-        FILE *pp = popen(cmd, "r");
+        const char *argv_curl[16];
+        int ai = 0;
+        argv_curl[ai++] = "curl";
+        argv_curl[ai++] = "-sS";
+        argv_curl[ai++] = "-w";
+        argv_curl[ai++] = "%{http_code}";
+        argv_curl[ai++] = "-X";
+        argv_curl[ai++] = method;
+        if (auth_hdr[0]) {
+            argv_curl[ai++] = "-H";
+            argv_curl[ai++] = auth_hdr;
+        }
+        if (body && body_len > 0) {
+            argv_curl[ai++] = "--data-binary";
+            char data_arg[140];
+            snprintf(data_arg, sizeof(data_arg), "@%s", tmpin);
+            /* tmpin remains safe fixed path inside scope */
+            argv_curl[ai++] = data_arg;
+        }
+        argv_curl[ai++] = "-o";
+        argv_curl[ai++] = tmpout;
+        argv_curl[ai++] = "--";
+        argv_curl[ai++] = url;
+        argv_curl[ai] = NULL;
+        char code_buf[64] = {0};
         int code = 0;
-        if (pp) {
-            if (fscanf(pp, "%d", &code) != 1) code = 0;
-            pclose(pp);
+        if (PkgExecNoShellCapture(argv_curl, code_buf, sizeof(code_buf)) == 0) {
+            code = atoi(code_buf);
         }
         if (body && body_len > 0) remove(tmpin);
         if (out_status) *out_status = code;
@@ -1080,8 +1191,8 @@ int PkgInit(const char *name) {
 
     printf("[init] Scaffolding AKS project '%s'...\n", proj_name);
 
-    char srcdir[512];
-    char testdir[512];
+    char srcdir[600];
+    char testdir[600];
     if (is_current_dir) {
         snprintf(srcdir, sizeof(srcdir), "src");
         snprintf(testdir, sizeof(testdir), "tests");
@@ -1092,7 +1203,7 @@ int PkgInit(const char *name) {
     MkDirp(srcdir);
     MkDirp(testdir);
 
-    char manifestpath[512];
+    char manifestpath[600];
     if (is_current_dir) {
         snprintf(manifestpath, sizeof(manifestpath), "aks.json");
     } else {
@@ -1113,7 +1224,7 @@ int PkgInit(const char *name) {
     fprintf(f, "}\n");
     fclose(f);
 
-    char mainpath[512];
+    char mainpath[600];
     if (is_current_dir) {
         snprintf(mainpath, sizeof(mainpath), "src/main.aks");
     } else {
@@ -1129,7 +1240,7 @@ int PkgInit(const char *name) {
         fclose(mainf);
     }
 
-    char testpath[512];
+    char testpath[600];
     if (is_current_dir) {
         snprintf(testpath, sizeof(testpath), "tests/main_test.aks");
     } else {
@@ -1146,7 +1257,7 @@ int PkgInit(const char *name) {
         fclose(testf);
     }
 
-    char gitignorepath[512];
+    char gitignorepath[600];
     if (is_current_dir) {
         snprintf(gitignorepath, sizeof(gitignorepath), ".gitignore");
     } else {
@@ -1668,22 +1779,18 @@ static int ResolvePackage(const char *name, const char *constraint) {
         FILE *tf = fopen(manifestpath, "r");
         if (tf) {
             fclose(tf);
-        } else {
-            char cmd[1024];
-#ifdef _WIN32
-            const char *devnull = "2>nul";
-#else
-            const char *devnull = "2>/dev/null";
-#endif
+        } else if (giturl[0] != '-' && !PkgHasControlChars(giturl) &&
+                   !PkgHasControlChars(gitref) && gitref[0] != '-' &&
+                   strncmp(giturl, "ext::", 5) != 0) {
             if (strlen(gitref) > 0) {
-                snprintf(cmd, sizeof(cmd), "git clone --depth 1 --branch %s %s %s %s", gitref, giturl, venvpkgdir, devnull);
-                if (system(cmd) != 0) {
-                    snprintf(cmd, sizeof(cmd), "git clone %s %s %s", giturl, venvpkgdir, devnull);
-                    if (system(cmd) != 0) {}
+                const char *argv1[] = {"git", "clone", "--depth", "1", "--branch", gitref, "--", giturl, venvpkgdir, NULL};
+                if (PkgExecNoShellCapture(argv1, NULL, 0) != 0) {
+                    const char *argv2[] = {"git", "clone", "--", giturl, venvpkgdir, NULL};
+                    (void)PkgExecNoShellCapture(argv2, NULL, 0);
                 }
             } else {
-                snprintf(cmd, sizeof(cmd), "git clone --depth 1 %s %s %s", giturl, venvpkgdir, devnull);
-                if (system(cmd) != 0) {}
+                const char *argv1[] = {"git", "clone", "--depth", "1", "--", giturl, venvpkgdir, NULL};
+                (void)PkgExecNoShellCapture(argv1, NULL, 0);
             }
         }
         
@@ -2213,17 +2320,74 @@ char *PkgResolveImport(const char *importpath, const char *currentfilepath) {
 
 // bytecode cache & incremental compilation implementation (.bca archive support)
 
-char *PkgGetBytecodeCache(const char *sourcepath) {
-    if (!sourcepath) return NULL;
-    char *src = ReadFileContent(sourcepath);
-    if (!src) return NULL;
+extern int gStrictOvf;
+extern int gTypeCheckingEnabled;
+extern int gBorrowCheckerEnabled;
+extern int gImmutableByDefault;
+extern int gStrictTypes;
+
+static void PkgHashSourceRecursive(PKGSHA256CTX *sha, const char *path,
+                                   char visited[64][256], int *vcount) {
+    if (!path || *vcount >= 64) return;
+    for (int i = 0; i < *vcount; i++) {
+        if (strcmp(visited[i], path) == 0) return;
+    }
+    strncpy(visited[*vcount], path, 255);
+    visited[*vcount][255] = '\0';
+    (*vcount)++;
+
+    char *src = ReadFileContent(path);
+    if (!src) return;
+    PkgSha256Update(sha, (const uint8_t *)path, strlen(path) + 1);
+    PkgSha256Update(sha, (const uint8_t *)src, strlen(src) + 1);
+
+    const char *p = src;
+    while (*p) {
+        if (strncmp(p, "import", 6) == 0 && (p[6] == ' ' || p[6] == '\t' || p[6] == '"')) {
+            p += 6;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '"') {
+                p++;
+                char importpath[256];
+                int idx = 0;
+                while (*p && *p != '"' && idx < 255) importpath[idx++] = *p++;
+                importpath[idx] = '\0';
+                if (*p == '"') p++;
+                char *resolved = PkgResolveImport(importpath, path);
+                if (resolved) {
+                    PkgHashSourceRecursive(sha, resolved, visited, vcount);
+                    free(resolved);
+                }
+                continue;
+            }
+        }
+        p++;
+    }
+    free(src);
+}
+
+static int PkgComputeCacheDigest(const char *sourcepath, uint8_t digest[32]) {
+    if (!sourcepath) return 0;
+    char *probe = ReadFileContent(sourcepath);
+    if (!probe) return 0;
+    free(probe);
 
     PKGSHA256CTX sha;
     PkgSha256Init(&sha);
-    PkgSha256Update(&sha, (const uint8_t *)src, strlen(src));
-    uint8_t digest[32];
+    PkgSha256Update(&sha, (const uint8_t *)AKS_VERSION_STRING, strlen(AKS_VERSION_STRING) + 1);
+    int flags[5] = { gStrictOvf, gTypeCheckingEnabled, gBorrowCheckerEnabled, gImmutableByDefault, gStrictTypes };
+    PkgSha256Update(&sha, (const uint8_t *)flags, sizeof(flags));
+
+    char visited[64][256];
+    int vcount = 0;
+    PkgHashSourceRecursive(&sha, sourcepath, visited, &vcount);
     PkgSha256Final(&sha, digest);
-    free(src);
+    return 1;
+}
+
+char *PkgGetBytecodeCache(const char *sourcepath) {
+    uint8_t digest[32];
+    if (!PkgComputeCacheDigest(sourcepath, digest)) return NULL;
 
     char hex[65];
     for (int i = 0; i < 32; i++) {
@@ -2254,15 +2418,8 @@ char *PkgGetBytecodeCache(const char *sourcepath) {
 
 void PkgWriteBytecodeCache(const char *sourcepath, const char *bytecodepath) {
     if (!sourcepath || !bytecodepath) return;
-    char *src = ReadFileContent(sourcepath);
-    if (!src) return;
-
-    PKGSHA256CTX sha;
-    PkgSha256Init(&sha);
-    PkgSha256Update(&sha, (const uint8_t *)src, strlen(src));
     uint8_t digest[32];
-    PkgSha256Final(&sha, digest);
-    free(src);
+    if (!PkgComputeCacheDigest(sourcepath, digest)) return;
 
     char hex[65];
     for (int i = 0; i < 32; i++) {

@@ -52,8 +52,15 @@ int MIRAnalyzeLoopParallelism(const MIRModule *m, const char *fn_name, MIRAutoPa
             int pure = 1;
             int has_red = 0;
             int has_idx_store = 0;
+            int has_idx_load = 0;
             int has_load_step = 0;
             int has_store_step = 0;
+            int store_bases[8];
+            int store_idxs[8];
+            int store_rec_count = 0;
+            int load_bases[16];
+            int load_idxs[16];
+            int load_rec_count = 0;
             for (int lb = hdr; lb <= b; lb++) {
                 const MIRBlock *lblk = &fn->blocks[lb];
                 for (int i = 0; i < lblk->inst_count; i++) {
@@ -61,13 +68,55 @@ int MIRAnalyzeLoopParallelism(const MIRModule *m, const char *fn_name, MIRAutoPa
                     if (in->op == MIR_PRINT || in->op == MIR_THROW ||
                         in->op == MIR_PERFORM || in->op == MIR_HANDLE ||
                         in->op == MIR_CALL_INDIRECT || in->op == MIR_SPAWN ||
-                        in->op == MIR_PTR_STORE || in->op == MIR_FIELD_STORE) {
+                        in->op == MIR_AWAIT || in->op == MIR_PTR_STORE ||
+                        in->op == MIR_FIELD_STORE || in->op == MIR_CLOSURE) {
                         pure = 0;
+                    }
+                    if (in->op == MIR_CALL) {
+                        const char *cn = in->sval ? in->sval : "";
+                        if (strcmp(cn, "abs") != 0 && strcmp(cn, "min") != 0 &&
+                            strcmp(cn, "max") != 0 && strcmp(cn, "sqrt") != 0) {
+                            pure = 0;
+                        }
                     }
                     if (in->op == MIR_LOAD) has_load_step = 1;
                     if (in->op == MIR_STORE) has_store_step = 1;
-                    if (in->op == MIR_INDEX_STORE) has_idx_store = 1;
-                    if (in->op == MIR_ADD || in->op == MIR_MUL || in->op == MIR_SUB) has_red = 1;
+                    if (in->op == MIR_INDEX_STORE) {
+                        has_idx_store = 1;
+                        if (store_rec_count < 8) {
+                            store_bases[store_rec_count] = in->lhs;
+                            store_idxs[store_rec_count] = in->rhs;
+                            store_rec_count++;
+                        } else {
+                            pure = 0;
+                        }
+                    }
+                    if (in->op == MIR_GEP_INDEX || in->op == MIR_PTR_LOAD) {
+                        has_idx_load = 1;
+                        if (load_rec_count < 16) {
+                            load_bases[load_rec_count] = in->lhs;
+                            load_idxs[load_rec_count] = in->rhs;
+                            load_rec_count++;
+                        } else {
+                            pure = 0;
+                        }
+                    }
+                    /* Only associative integer/bitwise operations form safe parallel reductions */
+                    if ((in->op == MIR_ADD || in->op == MIR_MUL ||
+                         in->op == MIR_AND || in->op == MIR_OR || in->op == MIR_XOR) &&
+                        in->ty.kind != MIR_TY_F64) {
+                        has_red = 1;
+                    }
+                }
+            }
+            if (has_idx_store && has_idx_load) {
+                for (int si = 0; si < store_rec_count && pure; si++) {
+                    for (int li = 0; li < load_rec_count; li++) {
+                        if (store_bases[si] == load_bases[li] && store_idxs[si] != load_idxs[li]) {
+                            pure = 0;
+                            break;
+                        }
+                    }
                 }
             }
 

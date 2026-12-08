@@ -5,9 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FHE_RING_N   64
-#define FHE_MOD_Q    281474976710597ULL  /* 48-bit prime: 2^48 - 59 */
-#define FHE_PLAIN_T  65537ULL            /* Fermat prime F4 */
+#define FHE_RING_N   1024
+#define FHE_MOD_Q    9007199254614017ULL  /* 53-bit NTT prime: 2^53 - 126975 (q = 1 mod 2048) */
+#define FHE_PLAIN_T  65537ULL             /* Fermat prime F4 */
 
 typedef struct {
     uint64_t coeff[FHE_RING_N];
@@ -20,8 +20,8 @@ typedef struct {
 typedef struct {
     FhePoly pk0;
     FhePoly pk1;
-    FhePoly rlk0[2]; /* 2-limb base-2^24 relinearization key for s^2 */
-    FhePoly rlk1[2];
+    FhePoly rlk0[3]; /* 3-limb base-2^18 relinearization key for s^2 */
+    FhePoly rlk1[3];
 } FheEvalKey;
 
 typedef struct {

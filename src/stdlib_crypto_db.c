@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "crypto_internal.h"
 
 
 int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
@@ -1181,9 +1182,8 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue AadVal = POP();
     AKSValue NonceVal = POP();
     AKSValue KeyVal = POP();
-    char CipherHex[4097] = {0};
+    char *CipherHex = NULL;
     char TagHex[33] = {0};
-#ifdef _WIN32
     if (ValKind(KeyVal) == VALSTR && ValKind(NonceVal) == VALSTR) {
       const char *KeyHex = ValToStrPtr(KeyVal)->data;
       const char *NonceHex = ValToStrPtr(NonceVal)->data;
@@ -1191,63 +1191,49 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
           (ValKind(AadVal) == VALSTR) ? ValToStrPtr(AadVal)->data : "";
       const char *PtHex =
           (ValKind(PtVal) == VALSTR) ? ValToStrPtr(PtVal)->data : "";
-      size_t KeyBytes = ValToStrPtr(KeyVal)->len / 2;
-      size_t NonceBytes = ValToStrPtr(NonceVal)->len / 2;
+      size_t KeyBytes = (size_t)ValToStrPtr(KeyVal)->len / 2;
+      size_t NonceBytes = (size_t)ValToStrPtr(NonceVal)->len / 2;
       size_t AadBytes =
-          (ValKind(AadVal) == VALSTR) ? ValToStrPtr(AadVal)->len / 2 : 0;
+          (ValKind(AadVal) == VALSTR) ? (size_t)ValToStrPtr(AadVal)->len / 2 : 0;
       size_t PtBytes =
-          (ValKind(PtVal) == VALSTR) ? ValToStrPtr(PtVal)->len / 2 : 0;
-      if (KeyBytes >= 16) {
-        uint8_t KeyBuf[32] = {0}, NonceBuf[16] = {0};
+          (ValKind(PtVal) == VALSTR) ? (size_t)ValToStrPtr(PtVal)->len / 2 : 0;
+      if (KeyBytes == 32 && NonceBytes == 12) {
+        uint8_t KeyBuf[32] = {0}, NonceBuf[12] = {0};
         uint8_t *AadBuf = AadBytes ? (uint8_t *)malloc(AadBytes) : NULL;
         uint8_t *PtBuf = PtBytes ? (uint8_t *)malloc(PtBytes) : NULL;
         uint8_t *CtBuf = PtBytes ? (uint8_t *)malloc(PtBytes) : NULL;
         uint8_t TagBuf[16] = {0};
-        for (size_t i = 0; i < 32 && i < KeyBytes; i++)
-          sscanf(&KeyHex[i * 2], "%02hhx", &KeyBuf[i]);
-        for (size_t i = 0; i < 16 && i < NonceBytes; i++)
-          sscanf(&NonceHex[i * 2], "%02hhx", &NonceBuf[i]);
-        if (AadBuf)
-          for (size_t i = 0; i < AadBytes; i++)
-            sscanf(&AadHex[i * 2], "%02hhx", &AadBuf[i]);
-        if (PtBuf)
-          for (size_t i = 0; i < PtBytes; i++)
-            sscanf(&PtHex[i * 2], "%02hhx", &PtBuf[i]);
-        // Direct AES-GCM/ChaCha20 cipher block execution
-        AesGcmEncrypt(KeyBuf, (KeyBytes >= 32 ? 32 : 16), NonceBuf,
-                      (NonceBytes >= 12 ? 12 : NonceBytes), AadBuf, AadBytes,
-                      PtBuf, PtBytes, CtBuf, TagBuf, 16);
-        static const char HexChars[] = "0123456789abcdef";
-        if (CtBuf) {
-          for (size_t i = 0; i < PtBytes && i < 2048; i++) {
-            CipherHex[i * 2] = HexChars[(CtBuf[i] >> 4) & 0x0F];
-            CipherHex[i * 2 + 1] = HexChars[CtBuf[i] & 0x0F];
+        HexDecodeC(KeyHex, KeyBuf);
+        HexDecodeC(NonceHex, NonceBuf);
+        if (AadBuf) HexDecodeC(AadHex, AadBuf);
+        if (PtBuf) HexDecodeC(PtHex, PtBuf);
+        if (Chacha20Poly1305EncryptC(KeyBuf, 32, NonceBuf, 12, AadBuf, AadBytes,
+                                    PtBuf, PtBytes, CtBuf, TagBuf, 16)) {
+          CipherHex = (char *)malloc(PtBytes * 2 + 1);
+          if (CipherHex) {
+            if (PtBytes > 0 && CtBuf)
+              HexEncodeC(CtBuf, PtBytes, CipherHex);
+            else
+              CipherHex[0] = '\0';
           }
-          CipherHex[PtBytes * 2] = '\0';
+          HexEncodeC(TagBuf, 16, TagHex);
         }
-        for (size_t i = 0; i < 16; i++) {
-          TagHex[i * 2] = HexChars[(TagBuf[i] >> 4) & 0x0F];
-          TagHex[i * 2 + 1] = HexChars[TagBuf[i] & 0x0F];
-        }
-        TagHex[32] = '\0';
-        if (AadBuf)
-          free(AadBuf);
-        if (PtBuf)
-          free(PtBuf);
-        if (CtBuf)
-          free(CtBuf);
+        AksCryptoSecureZero(KeyBuf, sizeof(KeyBuf));
+        if (AadBuf) free(AadBuf);
+        if (PtBuf) { AksCryptoSecureZero(PtBuf, PtBytes); free(PtBuf); }
+        if (CtBuf) free(CtBuf);
       }
     }
-#endif
     AKSValue ResStruct = ValStruct("ChaCha20CipherResult");
     AKSStruct *StructPtr = ValToObj(ResStruct);
     StructPtr->fieldcount = 2;
     StructPtr->fieldnames = malloc(2 * sizeof(char *));
     StructPtr->fieldvals = malloc(2 * sizeof(AKSValue));
     StructPtr->fieldnames[0] = strdup("ciphertext");
-    StructPtr->fieldvals[0] = ValStr(CipherHex);
+    StructPtr->fieldvals[0] = ValStr(CipherHex ? CipherHex : "");
     StructPtr->fieldnames[1] = strdup("tag");
     StructPtr->fieldvals[1] = ValStr(TagHex);
+    free(CipherHex);
     ValFree(&KeyVal);
     ValFree(&NonceVal);
     ValFree(&AadVal);
@@ -1267,9 +1253,8 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue AadVal = POP();
     AKSValue NonceVal = POP();
     AKSValue KeyVal = POP();
-    char PlainHex[4097] = {0};
-    BOOL DecryptOk = FALSE;
-#ifdef _WIN32
+    char *PlainHex = NULL;
+    int DecryptOk = 0;
     if (ValKind(KeyVal) == VALSTR && ValKind(NonceVal) == VALSTR &&
         ValKind(TagVal) == VALSTR) {
       const char *KeyHex = ValToStrPtr(KeyVal)->data;
@@ -1279,61 +1264,50 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
       const char *CtHex =
           (ValKind(CtVal) == VALSTR) ? ValToStrPtr(CtVal)->data : "";
       const char *TagHex = ValToStrPtr(TagVal)->data;
-      size_t KeyBytes = ValToStrPtr(KeyVal)->len / 2;
-      size_t NonceBytes = ValToStrPtr(NonceVal)->len / 2;
+      size_t KeyBytes = (size_t)ValToStrPtr(KeyVal)->len / 2;
+      size_t NonceBytes = (size_t)ValToStrPtr(NonceVal)->len / 2;
       size_t AadBytes =
-          (ValKind(AadVal) == VALSTR) ? ValToStrPtr(AadVal)->len / 2 : 0;
+          (ValKind(AadVal) == VALSTR) ? (size_t)ValToStrPtr(AadVal)->len / 2 : 0;
       size_t CtBytes =
-          (ValKind(CtVal) == VALSTR) ? ValToStrPtr(CtVal)->len / 2 : 0;
-      if (KeyBytes >= 16) {
-        uint8_t KeyBuf[32] = {0}, NonceBuf[16] = {0}, TagBuf[16] = {0};
+          (ValKind(CtVal) == VALSTR) ? (size_t)ValToStrPtr(CtVal)->len / 2 : 0;
+      size_t TagBytes = (size_t)ValToStrPtr(TagVal)->len / 2;
+      if (KeyBytes == 32 && NonceBytes == 12 && TagBytes == 16) {
+        uint8_t KeyBuf[32] = {0}, NonceBuf[12] = {0}, TagBuf[16] = {0};
         uint8_t *AadBuf = AadBytes ? (uint8_t *)malloc(AadBytes) : NULL;
         uint8_t *CtBuf = CtBytes ? (uint8_t *)malloc(CtBytes) : NULL;
         uint8_t *PtBuf = CtBytes ? (uint8_t *)malloc(CtBytes) : NULL;
-        for (size_t i = 0; i < 32 && i < KeyBytes; i++)
-          sscanf(&KeyHex[i * 2], "%02hhx", &KeyBuf[i]);
-        for (size_t i = 0; i < 16 && i < NonceBytes; i++)
-          sscanf(&NonceHex[i * 2], "%02hhx", &NonceBuf[i]);
-        for (size_t i = 0; i < 16; i++)
-          sscanf(&TagHex[i * 2], "%02hhx", &TagBuf[i]);
-        if (AadBuf)
-          for (size_t i = 0; i < AadBytes; i++)
-            sscanf(&AadHex[i * 2], "%02hhx", &AadBuf[i]);
-        if (CtBuf)
-          for (size_t i = 0; i < CtBytes; i++)
-            sscanf(&CtHex[i * 2], "%02hhx", &CtBuf[i]);
-        int Res = AesGcmDecrypt(KeyBuf, (KeyBytes >= 32 ? 32 : 16), NonceBuf,
-                                (NonceBytes >= 12 ? 12 : NonceBytes), AadBuf,
-                                AadBytes, CtBuf, CtBytes, TagBuf, 16, PtBuf);
-        if (Res != 0) {
-          DecryptOk = TRUE;
-          static const char HexChars[] = "0123456789abcdef";
-          if (PtBuf) {
-            for (size_t i = 0; i < CtBytes && i < 2048; i++) {
-              PlainHex[i * 2] = HexChars[(PtBuf[i] >> 4) & 0x0F];
-              PlainHex[i * 2 + 1] = HexChars[PtBuf[i] & 0x0F];
-            }
-            PlainHex[CtBytes * 2] = '\0';
+        HexDecodeC(KeyHex, KeyBuf);
+        HexDecodeC(NonceHex, NonceBuf);
+        HexDecodeC(TagHex, TagBuf);
+        if (AadBuf) HexDecodeC(AadHex, AadBuf);
+        if (CtBuf) HexDecodeC(CtHex, CtBuf);
+        if (Chacha20Poly1305DecryptC(KeyBuf, 32, NonceBuf, 12, AadBuf, AadBytes,
+                                    CtBuf, CtBytes, TagBuf, 16, PtBuf)) {
+          DecryptOk = 1;
+          PlainHex = (char *)malloc(CtBytes * 2 + 1);
+          if (PlainHex) {
+            if (CtBytes > 0 && PtBuf)
+              HexEncodeC(PtBuf, CtBytes, PlainHex);
+            else
+              PlainHex[0] = '\0';
           }
         }
-        if (AadBuf)
-          free(AadBuf);
-        if (CtBuf)
-          free(CtBuf);
-        if (PtBuf)
-          free(PtBuf);
+        AksCryptoSecureZero(KeyBuf, sizeof(KeyBuf));
+        if (AadBuf) free(AadBuf);
+        if (CtBuf) free(CtBuf);
+        if (PtBuf) { AksCryptoSecureZero(PtBuf, CtBytes); free(PtBuf); }
       }
     }
-#endif
     AKSValue ResStruct = ValStruct("ChaCha20PlainResult");
     AKSStruct *StructPtr = ValToObj(ResStruct);
     StructPtr->fieldcount = 2;
     StructPtr->fieldnames = malloc(2 * sizeof(char *));
     StructPtr->fieldvals = malloc(2 * sizeof(AKSValue));
     StructPtr->fieldnames[0] = strdup("plaintext");
-    StructPtr->fieldvals[0] = ValStr(PlainHex);
+    StructPtr->fieldvals[0] = ValStr(PlainHex ? PlainHex : "");
     StructPtr->fieldnames[1] = strdup("ok");
     StructPtr->fieldvals[1] = ValBool(DecryptOk ? 1 : 0);
+    free(PlainHex);
     ValFree(&KeyVal);
     ValFree(&NonceVal);
     ValFree(&AadVal);
@@ -2588,32 +2562,6 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
     }
     AKSValue pk_v = POP(), sk_v = POP();
     AKSValue x25_res = ValNull();
-#ifdef _WIN32
-    BCRYPT_ALG_HANDLE x25_alg = NULL;
-    if (NT_SUCCESS(BCryptOpenAlgorithmProvider(
-            &x25_alg, BCRYPT_ECDH_P256_ALGORITHM, NULL, 0))) {
-      BCRYPT_KEY_HANDLE x25_kh = NULL;
-      if (NT_SUCCESS(BCryptGenerateKeyPair(x25_alg, &x25_kh, 256, 0))) {
-        BCryptFinalizeKeyPair(x25_kh, 0);
-        ULONG x25_bloblen = 0;
-        ULONG x25_tmp2 = 0;
-        BCryptExportKey(x25_kh, NULL, BCRYPT_ECCPUBLIC_BLOB, NULL, 0,
-                        &x25_bloblen, 0);
-        uint8_t *x25_blob = malloc(x25_bloblen);
-        if (NT_SUCCESS(BCryptExportKey(x25_kh, NULL, BCRYPT_ECCPUBLIC_BLOB,
-                                       x25_blob, x25_bloblen, &x25_tmp2, 0))) {
-          char x25_hex[128] = {0};
-          int x25_copy = x25_bloblen > 32 ? 32 : (int)x25_bloblen;
-          for (int i = 0; i < x25_copy; i++)
-            sprintf(x25_hex + i * 2, "%02x", (unsigned int)x25_blob[i]);
-          x25_res = ValStr(x25_hex);
-        }
-        free(x25_blob);
-        BCryptDestroyKey(x25_kh);
-      }
-      BCryptCloseAlgorithmProvider(x25_alg, 0);
-    }
-#else
     char secret_hex[128] = {0}, pub_hex[128] = {0}, priv_hex[128] = {0};
     if (ValKind(sk_v) == VALSTR && ValKind(pk_v) == VALSTR &&
         ValToStrPtr(sk_v)->len == 64 && ValToStrPtr(pk_v)->len == 64 &&
@@ -2624,7 +2572,8 @@ int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
                                      priv_hex)) {
       x25_res = ValStr(pub_hex);
     }
-#endif
+    AksCryptoSecureZero(priv_hex, sizeof(priv_hex));
+    AksCryptoSecureZero(secret_hex, sizeof(secret_hex));
     ValFree(&pk_v);
     ValFree(&sk_v);
     PUSH(x25_res);

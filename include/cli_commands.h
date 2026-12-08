@@ -43,4 +43,5 @@ int ExecuteRunFuzz(const char *sourcepath);
 int ExecuteCompile(const char *sourcepath, const char *outputpath);
 int ExecuteRunBenchDir(const char *dirpath, const char *savepath, const char *comparepath);
 void RunBuildScriptIfExists();
+void PrintUsage(const char *programname);
 #endif

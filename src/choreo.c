@@ -29,6 +29,7 @@ struct GlobalNode {
         } comm;
         struct {
             int decider_role;
+            int choice_id;
             char branch_labels[AKS_CHOREO_MAX_BRANCHES][48];
             GlobalNode *branches[AKS_CHOREO_MAX_BRANCHES];
             int branch_count;
@@ -55,6 +56,7 @@ typedef struct {
     int role_count;
     char err[256];
     int has_err;
+    int next_choice_id;
 } ChoreoParser;
 
 static void SkipWs(ChoreoParser *p) {
@@ -129,6 +131,7 @@ static GlobalNode *ParseStmt(ChoreoParser *p) {
         gn->kind = G_CHOICE;
         gn->line = p->line;
         gn->u.choice.decider_role = dr;
+        gn->u.choice.choice_id = ++p->next_choice_id;
 
         SkipWs(p);
         while (p->src[p->pos] && p->src[p->pos] != '}') {
@@ -281,37 +284,60 @@ static int FindFirstRoleSender(const GlobalNode *g, int role, int *out_from) {
     return 0;
 }
 
-static int CheckBranchKnowledgeOfChoice(const GlobalNode *g, int decider, int role_count,
-                                         int line, char *err_out, size_t err_sz) {
-    /* Propagate informed roles in sequence: initially only decider knows the branch choice.
-     * In a branch, any communication A -> B requires A to ALREADY know the branch choice (or B becomes informed!). */
-    int informed[AKS_CHOREO_MAX_ROLES] = {0};
-    informed[decider] = 1;
+static int CheckKnowledgeNode(const GlobalNode *g, int decider, int role_count,
+                              int informed[AKS_CHOREO_MAX_ROLES],
+                              int line, char *err_out, size_t err_sz) {
+    if (!g) return 1;
+    if (g->kind == G_COMM) {
+        if (!informed[g->u.comm.from_role]) {
+            snprintf(err_out, err_sz,
+                     "Line %d: Knowledge-of-Choice violation: role %d sends before learning choice from role %d",
+                     g->line ? g->line : line, g->u.comm.from_role, decider);
+            return 0;
+        }
+        informed[g->u.comm.to_role] = 1;
+        return 1;
+    }
     if (g->kind == G_SEQ) {
         for (int i = 0; i < g->u.seq.count; i++) {
-            const GlobalNode *st = g->u.seq.items[i];
-            if (st->kind == G_COMM) {
-                if (!informed[st->u.comm.from_role]) {
-                    snprintf(err_out, err_sz,
-                             "Line %d: Knowledge-of-Choice violation: role %d sends before learning choice from role %d",
-                             line, st->u.comm.from_role, decider);
-                    return 0;
-                }
-                informed[st->u.comm.to_role] = 1;
-            } else if (st->kind == G_CHOICE) {
-                if (!informed[st->u.choice.decider_role]) {
-                    snprintf(err_out, err_sz,
-                             "Line %d: Nested choice decider %d has not learned outer choice yet",
-                             st->line, st->u.choice.decider_role);
-                    return 0;
-                }
-                int used[AKS_CHOREO_MAX_ROLES] = {0};
-                CollectRolesUsed(st, used);
-                for (int r = 0; r < role_count; r++) if (used[r]) informed[r] = 1;
+            if (!CheckKnowledgeNode(g->u.seq.items[i], decider, role_count, informed, line, err_out, err_sz)) {
+                return 0;
             }
         }
+        return 1;
+    }
+    if (g->kind == G_CHOICE) {
+        if (!informed[g->u.choice.decider_role]) {
+            snprintf(err_out, err_sz,
+                     "Line %d: Nested choice decider %d has not learned outer choice yet",
+                     g->line, g->u.choice.decider_role);
+            return 0;
+        }
+        /* Every branch must maintain knowledge of outer choice AND of nested choice's decider */
+        int merged[AKS_CHOREO_MAX_ROLES];
+        for (int r = 0; r < role_count; r++) merged[r] = 1;
+        for (int b = 0; b < g->u.choice.branch_count; b++) {
+            int br_inf[AKS_CHOREO_MAX_ROLES];
+            memcpy(br_inf, informed, sizeof(br_inf));
+            br_inf[g->u.choice.decider_role] = 1;
+            if (!CheckKnowledgeNode(g->u.choice.branches[b], g->u.choice.decider_role,
+                                    role_count, br_inf, g->line, err_out, err_sz)) {
+                return 0;
+            }
+            for (int r = 0; r < role_count; r++) merged[r] = merged[r] && br_inf[r];
+        }
+        for (int r = 0; r < role_count; r++) informed[r] = informed[r] || merged[r];
+        return 1;
     }
     return 1;
+}
+
+static int CheckBranchKnowledgeOfChoice(const GlobalNode *g, int decider, int role_count,
+                                         int line, char *err_out, size_t err_sz) {
+    /* Propagate informed roles through branch body: initially only decider knows the branch choice. */
+    int informed[AKS_CHOREO_MAX_ROLES] = {0};
+    informed[decider] = 1;
+    return CheckKnowledgeNode(g, decider, role_count, informed, line, err_out, err_sz);
 }
 
 /* Recursive Endpoint Projection (EPP) for a single role into its local FSM table */
@@ -367,15 +393,24 @@ static int ProjectRole(const GlobalNode *g, int role, AksChoreoEndpoint *ep, int
         memset(&br, 0, sizeof(br));
         br.branch_count = g->u.choice.branch_count;
         br.next_ip = next_ip;
+        br.choice_id = g->u.choice.choice_id;
         if (role == dec) {
             br.kind = CH_ACT_SELECT;
             br.peer_role = dec;
         } else {
-            /* Receiver waits for notification message inside first comm of branches */
-            int first_sender = dec;
-            FindFirstRoleSender(g->u.choice.branches[0], role, &first_sender);
+            /* Receiver waits for notification message inside first comm across ALL branches */
+            int first_sender = -1;
+            for (int b = 0; b < g->u.choice.branch_count; b++) {
+                int s_b = dec;
+                int rc = FindFirstRoleSender(g->u.choice.branches[b], role, &s_b);
+                if (rc < 0) return -1;
+                if (rc > 0) {
+                    if (first_sender >= 0 && first_sender != s_b) return -1;
+                    first_sender = s_b;
+                }
+            }
             br.kind = CH_ACT_BRANCH;
-            br.peer_role = first_sender;
+            br.peer_role = (first_sender >= 0) ? first_sender : dec;
         }
         for (int b = 0; b < g->u.choice.branch_count; b++) {
             snprintf(br.branch_labels[b], sizeof(br.branch_labels[b]), "%s", g->u.choice.branch_labels[b]);
@@ -429,11 +464,12 @@ static int ExploreProgress(const AksChoreoReport *rep, const GlobalSymState *st,
             for (int b = 0; b < act->branch_count; b++) {
                 GlobalSymState nxt = *st;
                 nxt.ips[r] = act->branch_targets[b];
-                /* Advance all roles waiting at matching CH_ACT_BRANCH for this choice */
+                /* Advance all roles waiting at matching CH_ACT_BRANCH for this exact choice_id */
                 for (int o = 0; o < rep->role_count; o++) {
                     if (o == r) continue;
                     const AksChoreoAction *oa = &rep->endpoints[o].ops[nxt.ips[o]];
-                    if (oa->kind == CH_ACT_BRANCH && b < oa->branch_count) {
+                    if (oa->kind == CH_ACT_BRANCH && oa->choice_id == act->choice_id &&
+                        b < oa->branch_count) {
                         nxt.ips[o] = oa->branch_targets[b];
                     }
                 }
@@ -612,7 +648,8 @@ int AksChoreoExecute(const AksChoreoReport *compiled, const char *branch_choice,
                 for (int o = 0; o < rep.role_count; o++) {
                     if (o == r) continue;
                     const AksChoreoAction *oa = &rep.endpoints[o].ops[ips[o]];
-                    if (oa->kind == CH_ACT_BRANCH && bsel < oa->branch_count) {
+                    if (oa->kind == CH_ACT_BRANCH && oa->choice_id == act->choice_id &&
+                        bsel < oa->branch_count) {
                         ips[o] = oa->branch_targets[bsel];
                     }
                 }

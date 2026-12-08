@@ -27,6 +27,7 @@ typedef int TelSockT;
 
 #include "aks_plat.h"
 #include "task_teleport.h"
+#include "mir_swarm_net.h"
 #include "crypto_internal.h"
 #include "ast.h"
 #include "parser.h"
@@ -38,6 +39,92 @@ typedef int TelSockT;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+static CRITICAL_SECTION g_tel_cs;
+static volatile long g_tel_init = 0;
+static void TelLock(void) {
+    if (InterlockedCompareExchange(&g_tel_init, 1, 0) == 0) {
+        InitializeCriticalSection(&g_tel_cs);
+        InterlockedExchange(&g_tel_init, 2);
+    }
+    while (g_tel_init != 2) {}
+    EnterCriticalSection(&g_tel_cs);
+}
+static void TelUnlock(void) { LeaveCriticalSection(&g_tel_cs); }
+#else
+#include <pthread.h>
+static pthread_mutex_t g_tel_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void TelLock(void) { pthread_mutex_lock(&g_tel_mtx); }
+static void TelUnlock(void) { pthread_mutex_unlock(&g_tel_mtx); }
+#endif
+
+#define TEL_MAX_TRUSTED_PKS 64
+static int g_tel_id_ready = 0;
+static uint8_t g_tel_id_pk[32] = {0};
+static uint8_t g_tel_id_sk[64] = {0};
+static uint8_t g_tel_trusted_pks[TEL_MAX_TRUSTED_PKS][32];
+static int g_tel_trusted_count = 0;
+
+static int TelCtEq32(const uint8_t a[32], const uint8_t b[32]) {
+    uint8_t d = 0;
+    for (int i = 0; i < 32; i++) d |= (uint8_t)(a[i] ^ b[i]);
+    return d == 0;
+}
+
+static void EnsureTelIdentityLocked(void) {
+    if (g_tel_id_ready) return;
+    AksCryptoSignKeypair(g_tel_id_pk, g_tel_id_sk);
+    memcpy(g_tel_trusted_pks[0], g_tel_id_pk, 32);
+    g_tel_trusted_count = 1;
+    g_tel_id_ready = 1;
+}
+
+int AksTeleportTrustPubkeyHex(const char *hex64) {
+    if (!hex64 || strlen(hex64) != 64) return 0;
+    uint8_t pk[32];
+    for (int i = 0; i < 32; i++) {
+        unsigned int b = 0;
+        if (sscanf(hex64 + i * 2, "%2x", &b) != 1) return 0;
+        pk[i] = (uint8_t)b;
+    }
+    TelLock();
+    EnsureTelIdentityLocked();
+    for (int i = 0; i < g_tel_trusted_count; i++) {
+        if (TelCtEq32(g_tel_trusted_pks[i], pk)) { TelUnlock(); return 1; }
+    }
+    if (g_tel_trusted_count >= TEL_MAX_TRUSTED_PKS) { TelUnlock(); return 0; }
+    memcpy(g_tel_trusted_pks[g_tel_trusted_count++], pk, 32);
+    TelUnlock();
+    return 1;
+}
+
+int AksTeleportGetLocalPubkeyHex(char out_hex[65]) {
+    if (!out_hex) return 0;
+    TelLock();
+    EnsureTelIdentityLocked();
+    uint8_t pk[32];
+    memcpy(pk, g_tel_id_pk, 32);
+    TelUnlock();
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out_hex[i * 2] = hx[(pk[i] >> 4) & 0xF];
+        out_hex[i * 2 + 1] = hx[pk[i] & 0xF];
+    }
+    out_hex[64] = '\0';
+    return 1;
+}
+
+static int IsTelPubkeyTrusted(const uint8_t pk[32]) {
+    int ok = 0;
+    TelLock();
+    EnsureTelIdentityLocked();
+    for (int i = 0; i < g_tel_trusted_count; i++) {
+        if (TelCtEq32(g_tel_trusted_pks[i], pk)) { ok = 1; break; }
+    }
+    TelUnlock();
+    return ok;
+}
 
 extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
@@ -180,6 +267,8 @@ static int CompileTeleportVM(const char *src, VM **out_vm) {
             vm = VMNew();
             if (vm) {
                 vm->is_nested_subvm = 1;
+                vm->sandboxenabled = 1;
+                vm->permissions = PERMREAD;
                 vm->disable_reg_vm = 1;
                 vm->hot_loop_threshold = 0x3FFFFFFF;
                 vm->hot_func_threshold = 0x3FFFFFFF;
@@ -256,9 +345,13 @@ static int SerializeTeleportBundle(const VM *vm, const VMTask *task, const char 
         SerializeValue(&body, vm->globals[g].val, 0);
     }
 
-    /* Package AKSTEL01(8) + pk(32) + sig(64) + body_len(4) + body */
+    /* Package AKSTEL01(8) + pk(32) + sig(64) + body_len(4) + body signed with node identity */
     uint8_t pk[32], sk[64];
-    AksCryptoSignKeypair(pk, sk);
+    TelLock();
+    EnsureTelIdentityLocked();
+    memcpy(pk, g_tel_id_pk, 32);
+    memcpy(sk, g_tel_id_sk, 64);
+    TelUnlock();
     uint8_t *sm = (uint8_t *)malloc(body.len + 64);
     if (!sm) { free(body.buf); AksCryptoSecureZero(sk, sizeof(sk)); return 0; }
     uint64_t smlen = 0;
@@ -298,6 +391,9 @@ int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
     if ((size_t)blen + 108 != blob_len || blen < 16) return 0;
     const uint8_t *body = blob + 108;
 
+    /* Enforce pinned/trusted Ed25519 identity before verifying signature */
+    if (!IsTelPubkeyTrusted(pk)) return 0;
+
     /* Ed25519 verify bundle */
     uint8_t *sm = (uint8_t *)malloc((size_t)blen + 64);
     uint8_t *opened = (uint8_t *)malloc((size_t)blen + 64);
@@ -324,7 +420,7 @@ int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
     uint32_t fc = 0, stop = 0;
     TelRead(&c, &fc, 4);
     TelRead(&c, &stop, 4);
-    if (c.err || fc == 0 || fc > MAXFRAMES || stop > MAXSTACK) { free(src); return 0; }
+    if (c.err || fc == 0 || fc > MAXFRAMES || stop == 0 || stop > MAXSTACK) { free(src); return 0; }
 
     VM *vm = NULL;
     if (!CompileTeleportVM(src, &vm)) { free(src); return 0; }
@@ -333,6 +429,8 @@ int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
     VMTask *t = TaskNew(vm, vm->fns[0], 0);
     if (!t) { VMFree(vm); return 0; }
     vm->maintask = t;
+    t->cap_enforced = 1;
+    t->cap_mask = 0;
 
     VMFrameEnsure(t, (int)fc + 1);
     VMStackEnsure(t, (int)stop + 64);
@@ -340,6 +438,8 @@ int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
     t->stacktop = (int)stop;
 
     int last_pc = 0;
+    int32_t prev_sb = 0;
+    int max_needed_stack = (int)stop;
     for (uint32_t f = 0; f < fc; f++) {
         uint32_t nl = 0;
         int32_t ip_off = 0, sb = 0, ac = 0;
@@ -359,15 +459,23 @@ int AksTeleportExecuteBlob(const uint8_t *blob, size_t blob_len,
                 target_fn = vm->fns[i]; break;
             }
         }
-        if (!target_fn || ip_off < 0 || ip_off > target_fn->chunk.count) {
+        int fn_locals = target_fn ? target_fn->localcount : 0;
+        if (!target_fn || ip_off < 0 || ip_off > target_fn->chunk.count ||
+            sb < 0 || sb > (int32_t)stop ||
+            ac < 0 || ac > fn_locals || (int64_t)sb + ac > (int64_t)stop ||
+            (int64_t)sb + fn_locals + 64 > MAXSTACK ||
+            (f == 0 ? (sb != 0) : (sb < prev_sb))) {
             c.err = 1; break;
         }
+        prev_sb = sb;
+        if (sb + fn_locals + 64 > max_needed_stack) max_needed_stack = sb + fn_locals + 64;
         t->frames[f].fn = target_fn;
         t->frames[f].ip = target_fn->chunk.code + ip_off;
         t->frames[f].slotsbase = sb;
         t->frames[f].argc = ac;
         last_pc = ip_off;
     }
+    if (!c.err) VMStackEnsure(t, max_needed_stack);
 
     for (uint32_t s = 0; s < stop && !c.err; s++) {
         AKSValue v = DeserializeValue(&c, vm->stackcanary, 0);
@@ -515,6 +623,7 @@ int AksTeleportRunAndMigrate(const char *host, uint16_t port,
         char magic[6];     /* "AKST01" */
         uint16_t flags;
         uint32_t blob_len;
+        uint8_t auth_mac[32];
     } TelReqHdr;
 
     typedef struct {
@@ -531,6 +640,8 @@ int AksTeleportRunAndMigrate(const char *host, uint16_t port,
     memcpy(req.magic, "AKST01", 6);
     req.flags = 1;
     req.blob_len = (uint32_t)blen;
+    AksSwarmComputePacketMac("AKST01", &req, offsetof(TelReqHdr, auth_mac),
+                             blob, blen, NULL, 0, req.auth_mac);
 
     TelRespHdr resp;
     memset(&resp, 0, sizeof(resp));

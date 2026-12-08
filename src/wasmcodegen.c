@@ -37,10 +37,11 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
         fprintf(ctx->out, "    i64.const %lld\n", (long long)node->ival);
         break;
     case NFLOAT:
-        fprintf(ctx->out, "    f64.const %g\n", node->fval);
+        /* AST fallback stack operates on uniform i64 slots; store f64 bit-pattern cleanly */
+        fprintf(ctx->out, "    f64.const %g\n    i64.reinterpret_f64\n", node->fval);
         break;
     case NBOOL:
-        fprintf(ctx->out, "    i32.const %d\n", node->ival ? 1 : 0);
+        fprintf(ctx->out, "    i64.const %d\n", node->ival ? 1 : 0);
         break;
     case NIDENT:
         fprintf(ctx->out, "    local.get $%s\n", node->sval ? node->sval : "v");
@@ -74,17 +75,17 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
         } else if (strcmp(node->binop.op, "%") == 0) {
             fprintf(ctx->out, "    i64.rem_s\n");
         } else if (strcmp(node->binop.op, "<") == 0) {
-            fprintf(ctx->out, "    i64.lt_s\n");
+            fprintf(ctx->out, "    i64.lt_s\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, ">") == 0) {
-            fprintf(ctx->out, "    i64.gt_s\n");
+            fprintf(ctx->out, "    i64.gt_s\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, "<=") == 0) {
-            fprintf(ctx->out, "    i64.le_s\n");
+            fprintf(ctx->out, "    i64.le_s\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, ">=") == 0) {
-            fprintf(ctx->out, "    i64.ge_s\n");
+            fprintf(ctx->out, "    i64.ge_s\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, "==") == 0) {
-            fprintf(ctx->out, "    i64.eq\n");
+            fprintf(ctx->out, "    i64.eq\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, "!=") == 0) {
-            fprintf(ctx->out, "    i64.ne\n");
+            fprintf(ctx->out, "    i64.ne\n    i64.extend_i32_u\n");
         } else if (strcmp(node->binop.op, "&") == 0) {
             fprintf(ctx->out, "    i64.and\n");
         } else if (strcmp(node->binop.op, "|") == 0) {
@@ -99,13 +100,11 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
         break;
     case NIF:
         EmitWasmNode(ctx, node->ifn.cond);
-        fprintf(ctx->out, "    if (result i64)\n");
+        fprintf(ctx->out, "    i64.const 0\n    i64.ne\n    if\n");
         if (node->ifn.then) EmitWasmNode(ctx, node->ifn.then);
         if (node->ifn.els) {
             fprintf(ctx->out, "    else\n");
             EmitWasmNode(ctx, node->ifn.els);
-        } else {
-            fprintf(ctx->out, "      i64.const 0\n");
         }
         fprintf(ctx->out, "    end\n");
         break;
@@ -137,7 +136,7 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
             EmitWasmNode(ctx, node->call.args[i]);
         }
         if (node->call.callee && node->call.callee->type == NIDENT) {
-            fprintf(ctx->out, "    call $%s\n", node->call.callee->decl.name);
+            fprintf(ctx->out, "    call $%s\n", node->call.callee->sval ? node->call.callee->sval : "fn");
         }
         break;
     case NRETURN:
@@ -1037,13 +1036,18 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int ta
                     }
                     break;
                 }
-                case MIR_PRINT:
                 case MIR_ASSUME:
+                    break;
+                case MIR_PRINT:
                 case MIR_HANDLE:
                 case MIR_SPAWN:
                 case MIR_AWAIT:
                 case MIR_PERFORM:
                 case MIR_RESUME:
+                    if (in->op != MIR_PRINT) {
+                        fprintf(stderr, "WASM error: unsupported runtime op %d in '%s'\n",
+                                (int)in->op, fn->name ? fn->name : "fn");
+                    }
                     if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
                         if (in->op == MIR_RESUME && in->lhs >= 0) {
                             fprintf(f, "      local.get $v%d\n      local.set $v%d\n", in->lhs, in->dst);

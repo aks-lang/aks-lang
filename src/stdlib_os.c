@@ -5,12 +5,14 @@
 FILE *g_aks_file_handles[AKS_MAX_FILE_HANDLES] = {0};
 
 #ifdef _WIN32
-VOID CALLBACK AksThreadPoolWorkCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_WORK Work) {
+VOID CALLBACK AksThreadPoolWorkCallback(PTP_CALLBACK_INSTANCE Instance,
+                                        PVOID Context, PTP_WORK Work) {
   (void)Instance;
   (void)Context;
   (void)Work;
 }
-VOID CALLBACK AksThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_TIMER Timer) {
+VOID CALLBACK AksThreadPoolTimerCallback(PTP_CALLBACK_INSTANCE Instance,
+                                         PVOID Context, PTP_TIMER Timer) {
   (void)Instance;
   (void)Context;
   (void)Timer;
@@ -251,13 +253,37 @@ int AksFileEof(int handle_id) {
   return is_eof ? 1 : 0;
 }
 
-int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue **stacktopptr) {
+static int CheckRawMemoryAllowed(VM *vm, const char *name) {
+  if (!vm)
+    return 0;
+  if (vm->sandboxenabled) {
+    fprintf(stderr, "Security error: '%s' disabled in sandbox mode\n", name);
+    return 0;
+  }
+  if (vm->inrestrictedeval) {
+    fprintf(stderr, "Security error: '%s' disabled in restricted eval mode\n",
+            name);
+    return 0;
+  }
+  if (!(vm->permissions & PERMFFI)) {
+    fprintf(stderr, "Security error: raw memory/FFI permission denied for '%s'\n",
+            name);
+    return 0;
+  }
+  return 1;
+}
+
+int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc,
+                    AKSValue **stacktopptr) {
   int r = ExecuteStdlibOsSys(vm, task, name, argc, stacktopptr);
-  if (r != 0) return r;
+  if (r != 0)
+    return r;
   r = ExecuteStdlibOsExt(vm, task, name, argc, stacktopptr);
-  if (r != 0) return r;
+  if (r != 0)
+    return r;
   AKSValue *stacktop = *stacktopptr;
-  AKSValue *stacklimit = task->stack + (task->stackcap > 0 ? task->stackcap : MAXSTACK);
+  AKSValue *stacklimit =
+      task->stack + (task->stackcap > 0 ? task->stackcap : MAXSTACK);
 #define PUSH(val) AKS_STDLIB_PUSH(val)
 #define POP() AKS_STDLIB_POP()
 
@@ -1246,6 +1272,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
       return -1;
     uint8_t val = (uint8_t)ValToInt(POP());
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     *(volatile uint8_t *)addr = val;
     PUSH(ValNull());
     *stacktopptr = stacktop;
@@ -1255,6 +1283,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     uint8_t val = *(volatile uint8_t *)addr;
     PUSH(ValInt(val));
     *stacktopptr = stacktop;
@@ -1265,6 +1295,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
       return -1;
     uint16_t val = (uint16_t)ValToInt(POP());
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     *(volatile uint16_t *)addr = val;
     PUSH(ValNull());
     *stacktopptr = stacktop;
@@ -1274,6 +1306,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     uint16_t val = *(volatile uint16_t *)addr;
     PUSH(ValInt(val));
     *stacktopptr = stacktop;
@@ -1284,6 +1318,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
       return -1;
     uint32_t val = (uint32_t)ValToInt(POP());
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     *(volatile uint32_t *)addr = val;
     PUSH(ValNull());
     *stacktopptr = stacktop;
@@ -1293,6 +1329,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     uint32_t val = *(volatile uint32_t *)addr;
     PUSH(ValInt((int64_t)val));
     *stacktopptr = stacktop;
@@ -1303,6 +1341,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
       return -1;
     uint64_t val = (uint64_t)ValToInt(POP());
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     *(volatile uint64_t *)addr = val;
     PUSH(ValNull());
     *stacktopptr = stacktop;
@@ -1312,6 +1352,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0)
+      return -1;
     uint64_t val = *(volatile uint64_t *)addr;
     PUSH(ValInt((int64_t)val));
     *stacktopptr = stacktop;
@@ -1323,6 +1365,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     int count = (int)ValToInt(POP());
     uint8_t byte_val = (uint8_t)ValToInt(POP());
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || addr == 0 || count < 0)
+      return -1;
     volatile uint8_t *p = (volatile uint8_t *)addr;
     for (int i = 0; i < count; i++) {
       p[i] = byte_val;
@@ -1337,6 +1381,9 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     int count = (int)ValToInt(POP());
     uintptr_t src_addr = (uintptr_t)ValToInt(POP());
     uintptr_t dst_addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || src_addr == 0 || dst_addr == 0 ||
+        count < 0)
+      return -1;
     volatile uint8_t *dst = (volatile uint8_t *)dst_addr;
     const volatile uint8_t *src = (const volatile uint8_t *)src_addr;
     for (int i = 0; i < count; i++) {
@@ -1349,7 +1396,10 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
   if (strcmp(name, "FreestandingAlloc") == 0) {
     if (argc < 1)
       return -1;
-    size_t size = (size_t)ValToInt(POP());
+    int64_t raw_sz = ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name) || raw_sz < 0)
+      return -1;
+    size_t size = (size_t)raw_sz;
     void *ptr = calloc(1, size > 0 ? size : 1);
     PUSH(ValInt((int64_t)(uintptr_t)ptr));
     *stacktopptr = stacktop;
@@ -1359,6 +1409,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     uintptr_t addr = (uintptr_t)ValToInt(POP());
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     if (addr)
       free((void *)addr);
     PUSH(ValNull());
@@ -1381,19 +1433,21 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
 #elif defined(_MSC_VER) && (defined(_M_ARM64) || defined(_M_ARM))
     __yield();
 #elif defined(__GNUC__) || defined(__clang__)
-# if defined(__x86_64__) || defined(__i386__)
+#if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause");
-# elif defined(__aarch64__) || defined(__arm64__) || defined(__arm__)
+#elif defined(__aarch64__) || defined(__arm64__) || defined(__arm__)
     __asm__ __volatile__("yield");
-# else
+#else
     /* spin-loop hint fallback */
-# endif
+#endif
 #endif
     PUSH(ValNull());
     *stacktopptr = stacktop;
     return 1;
   }
   if (strcmp(name, "CpuHalt") == 0) {
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
 #if defined(_WIN32)
     Sleep(1);
 #else
@@ -1408,6 +1462,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     (void)POP();
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     PUSH(ValInt(0));
     *stacktopptr = stacktop;
     return 1;
@@ -1418,11 +1474,15 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
       return -1;
     (void)POP();
     (void)POP();
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     PUSH(ValNull());
     *stacktopptr = stacktop;
     return 1;
   }
   if (strcmp(name, "CpuCli") == 0 || strcmp(name, "CpuSti") == 0) {
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     PUSH(ValNull());
     *stacktopptr = stacktop;
     return 1;
@@ -1432,11 +1492,15 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (argc < 1)
       return -1;
     (void)POP();
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     PUSH(ValNull());
     *stacktopptr = stacktop;
     return 1;
   }
   if (strcmp(name, "CpuReadCr3") == 0) {
+    if (!CheckRawMemoryAllowed(vm, name))
+      return -1;
     PUSH(ValInt(0x1000));
     *stacktopptr = stacktop;
     return 1;
@@ -1477,7 +1541,8 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     if (f) {
       fseek(f, 0, SEEK_END);
       long sz = ftell(f);
-      if (sz < 0) sz = 0;
+      if (sz < 0)
+        sz = 0;
       fseek(f, 0, SEEK_SET);
       header_text = (char *)malloc((size_t)sz + 1);
       if (header_text) {
@@ -1646,7 +1711,6 @@ int ExecuteStdlibOs(VM *vm, VMTask *task, const char *name, int argc, AKSValue *
     *stacktopptr = stacktop;
     return 1;
   }
-
 
 #undef PUSH
 #undef POP

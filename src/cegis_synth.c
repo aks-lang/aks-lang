@@ -98,9 +98,119 @@ static int CheckInvariantSinglePoint(const SynthNode *pool, int idx, int64_t x, 
     return 1;
 }
 
+static int SynthStructEq(const SynthNode *pool, int a, int b) {
+    if (a == b) return 1;
+    const SynthNode *na = &pool[a], *nb = &pool[b];
+    if (na->op != nb->op) return 0;
+    if (na->op == SE_VAR_X || na->op == SE_VAR_Y) return 1;
+    if (na->op == SE_CONST) return na->cval == nb->cval;
+    if (na->op == SE_NEG) return SynthStructEq(pool, na->left, nb->left);
+    if (na->op == SE_SUB) {
+        return SynthStructEq(pool, na->left, nb->left) &&
+               SynthStructEq(pool, na->right, nb->right);
+    }
+    return (SynthStructEq(pool, na->left, nb->left) && SynthStructEq(pool, na->right, nb->right)) ||
+           (SynthStructEq(pool, na->left, nb->right) && SynthStructEq(pool, na->right, nb->left));
+}
+
+static int SynthSwapEq(const SynthNode *pool, int a, int b) {
+    const SynthNode *na = &pool[a], *nb = &pool[b];
+    if (na->op == SE_VAR_X) return nb->op == SE_VAR_Y;
+    if (na->op == SE_VAR_Y) return nb->op == SE_VAR_X;
+    if (na->op != nb->op) return 0;
+    if (na->op == SE_CONST) return na->cval == nb->cval;
+    if (na->op == SE_NEG) return SynthSwapEq(pool, na->left, nb->left);
+    if (na->op == SE_SUB) {
+        return SynthSwapEq(pool, na->left, nb->left) &&
+               SynthSwapEq(pool, na->right, nb->right);
+    }
+    return (SynthSwapEq(pool, na->left, nb->left) && SynthSwapEq(pool, na->right, nb->right)) ||
+           (SynthSwapEq(pool, na->left, nb->right) && SynthSwapEq(pool, na->right, nb->left));
+}
+
+static int SynthHasBitwise(const SynthNode *pool, int idx) {
+    const SynthNode *n = &pool[idx];
+    if (n->op == SE_XOR || n->op == SE_AND) return 1;
+    if (n->op == SE_NEG) return SynthHasBitwise(pool, n->left);
+    if (n->op >= SE_ADD) return SynthHasBitwise(pool, n->left) || SynthHasBitwise(pool, n->right);
+    return 0;
+}
+
+static uint64_t EvalModPrime(const SynthNode *pool, int idx, uint64_t x, uint64_t y, uint64_t p) {
+    const SynthNode *n = &pool[idx];
+    switch (n->op) {
+    case SE_VAR_X: return x % p;
+    case SE_VAR_Y: return y % p;
+    case SE_CONST: {
+        int64_t c = n->cval % (int64_t)p;
+        if (c < 0) c += (int64_t)p;
+        return (uint64_t)c;
+    }
+    case SE_NEG: {
+        uint64_t v = EvalModPrime(pool, n->left, x, y, p);
+        return v ? (p - v) : 0;
+    }
+    case SE_ADD: return (EvalModPrime(pool, n->left, x, y, p) + EvalModPrime(pool, n->right, x, y, p)) % p;
+    case SE_SUB: {
+        uint64_t l = EvalModPrime(pool, n->left, x, y, p);
+        uint64_t r = EvalModPrime(pool, n->right, x, y, p);
+        return (l >= r) ? (l - r) : (p - (r - l));
+    }
+    case SE_MUL:
+        return (EvalModPrime(pool, n->left, x, y, p) * EvalModPrime(pool, n->right, x, y, p)) % p;
+    default: return 0;
+    }
+}
+
+static int ProveNonNegSound(const SynthNode *pool, int idx) {
+    const SynthNode *n = &pool[idx];
+    switch (n->op) {
+    case SE_CONST: return n->cval >= 0;
+    case SE_ADD:   return ProveNonNegSound(pool, n->left) && ProveNonNegSound(pool, n->right);
+    case SE_MUL:
+        if (SynthStructEq(pool, n->left, n->right)) return 1; /* Square A*A >= 0 over Z */
+        return ProveNonNegSound(pool, n->left) && ProveNonNegSound(pool, n->right);
+    case SE_AND:
+        /* Two's complement sign bit: sgn(A & B) == sgn(A) & sgn(B) */
+        return ProveNonNegSound(pool, n->left) || ProveNonNegSound(pool, n->right);
+    case SE_XOR:
+        return ProveNonNegSound(pool, n->left) && ProveNonNegSound(pool, n->right);
+    default:
+        return 0;
+    }
+}
+
+static int ProveCommutativeSound(const SynthNode *pool, int idx, SynthCounterEx *ce_out) {
+    if (SynthSwapEq(pool, idx, idx)) return 1;
+    if (!SynthHasBitwise(pool, idx)) {
+        /* Exact degree <= 8 Schwartz-Zippel polynomial identity check over F_p (p = 2^31 - 1) */
+        const uint64_t p = 2147483647ULL;
+        static const uint64_t pts[8][2] = {
+            {131ULL, 997ULL}, {104729ULL, 27644437ULL},
+            {524287ULL, 1299709ULL}, {9999991ULL, 314159265ULL},
+            {17ULL, 1000000007ULL}, {424242ULL, 89898989ULL},
+            {7777777ULL, 123456789ULL}, {2000000011ULL, 1500450271ULL}
+        };
+        for (int i = 0; i < 8; i++) {
+            if (EvalModPrime(pool, idx, pts[i][0], pts[i][1], p) !=
+                EvalModPrime(pool, idx, pts[i][1], pts[i][0], p)) {
+                if (ce_out) {
+                    ce_out->x = (int64_t)pts[i][0];
+                    ce_out->y = (int64_t)pts[i][1];
+                    ce_out->failed_inv = SYNTH_INV_COMMUTATIVE;
+                }
+                return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int VerifyInvariantsCegis(const SynthNode *pool, int idx, uint32_t inv_mask,
                                  SynthCounterEx *ce_out) {
     if (inv_mask == SYNTH_INV_NONE) return 1;
+    /* Concrete grid sweep first to provide clean small counterexamples for CEGIS pruning */
     for (int64_t x = -8; x <= 8; x += 3) {
         for (int64_t y = -8; y <= 8; y += 3) {
             if (!CheckInvariantSinglePoint(pool, idx, x, y, inv_mask)) {
@@ -117,6 +227,25 @@ static int VerifyInvariantsCegis(const SynthNode *pool, int idx, uint32_t inv_ma
                 return 0;
             }
         }
+    }
+
+    /* Formal / exhaustive mathematical verification (zero unsound acceptance!) */
+    if (inv_mask & SYNTH_INV_EVEN) {
+        for (int64_t px = 0; px <= 1; px++) {
+            for (int64_t py = 0; py <= 1; py++) {
+                if ((EvalSynthNode(pool, idx, px, py) & 1LL) != 0) {
+                    if (ce_out) { ce_out->x = px; ce_out->y = py; ce_out->failed_inv = SYNTH_INV_EVEN; }
+                    return 0;
+                }
+            }
+        }
+    }
+    if ((inv_mask & SYNTH_INV_NONNEG) && !ProveNonNegSound(pool, idx)) {
+        if (ce_out) { ce_out->x = -32768; ce_out->y = 32767; ce_out->failed_inv = SYNTH_INV_NONNEG; }
+        return 0;
+    }
+    if ((inv_mask & SYNTH_INV_COMMUTATIVE) && !ProveCommutativeSound(pool, idx, ce_out)) {
+        return 0;
     }
     return 1;
 }

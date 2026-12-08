@@ -1,12 +1,12 @@
-let large = 9223372036854775800;
-// Near int64max
+let large = 140737488355300;
+// Near 48-bit NaN-boxed signed integer max (140737488355327)
 let overflowed = large + 100;
 print("Default promotion result: " + String(overflowed));
 
-// test strict overflow exception (this will be run with --strict-overflow flag)
+// test strict overflow exception (fails at uncaught top-level overflow under --strict-overflow)
 try {
     let x = large + 100;
-    print("Should not print this in strict mode: " + String(x));
-}catch (e) {
+    print("Should not reach in strict mode: " + String(x));
+} catch (e) {
     print("Caught expected overflow exception: " + e);
 }

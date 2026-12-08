@@ -2855,6 +2855,7 @@ void CompFree(Compiler *c) {
         }
         free(c->macros[i].pnames);
     }
+    free(c->macros);
     // free templates
     for (int i = 0; i < c->templatecount; i++) {
         NodeFree(c->templates[i].ast);
@@ -2867,6 +2868,7 @@ void CompFree(Compiler *c) {
             if (c->templates[i].constrainttypes) free(c->templates[i].constrainttypes);
         }
     }
+    free(c->templates);
     
     // free structs
     for (int i = 0; i < c->structcount; i++) {
@@ -2881,6 +2883,7 @@ void CompFree(Compiler *c) {
         }
         if (c->structs[i].ic > 0 && c->structs[i].interfaces) free(c->structs[i].interfaces);
     }
+    free(c->structs);
     
     // free interfaces
     for (int i = 0; i < c->interfacecount; i++) {
@@ -2895,13 +2898,25 @@ void CompFree(Compiler *c) {
                 free(c->interfaces[i].paramtypes[j]);
                 free(c->interfaces[i].paramnames[j]);
             }
+            if (c->interfaces[i].defaultbodies && c->interfaces[i].defaultbodies[j]) {
+                NodeFree(c->interfaces[i].defaultbodies[j]);
+            }
         }
         free(c->interfaces[i].fnames);
         free(c->interfaces[i].rettypes);
         free(c->interfaces[i].paramtypes);
         free(c->interfaces[i].paramnames);
         free(c->interfaces[i].paramcounts);
+        free(c->interfaces[i].hasdefault);
+        free(c->interfaces[i].defaultbodies);
+        if (c->interfaces[i].assoctypes) {
+            for (int a = 0; a < c->interfaces[i].assoccount; a++) {
+                free(c->interfaces[i].assoctypes[a]);
+            }
+            free(c->interfaces[i].assoctypes);
+        }
     }
+    free(c->interfaces);
     
     // free enums
     for (int i = 0; i < c->enumcount; i++) {
@@ -2911,6 +2926,7 @@ void CompFree(Compiler *c) {
         free(c->enums[i].members);
         free(c->enums[i].values);
     }
+    free(c->enums);
     
     // free aliases
     for (int i = 0; i < c->aliascount; i++) {
@@ -2921,6 +2937,7 @@ void CompFree(Compiler *c) {
             free(c->aliases[i].tparams);
         }
     }
+    free(c->aliases);
     
     // IMPORTANT: modules[i].ast pointers are child nodes of the AST trees
     // in imported_asts[]. They will be freed recursively when we free the

@@ -22,7 +22,7 @@ if(NOT MSVC)
   # Baseline minimum CPU build (x86-64 / ARM64); AVX2 kernels are isolated in src/simd_avx2.c
   add_compile_options(-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function)
 else()
-  add_compile_options(/O2 /W3)
+  add_compile_options(/O2 /W3 /WX)
 endif()
 
 set(AKS_COMMON_SRCS
@@ -213,6 +213,6 @@ set_target_properties(TestProtocols PROPERTIES
 enable_testing()
 add_test(NAME TestGenerics COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestGenerics.aks")
 add_test(NAME TestDynTraits COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDynTraits.aks")
-add_test(NAME TestCrypto COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestCrypto.aks")
+add_test(NAME TestCrypto COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/testCrypto.aks")
 add_test(NAME TestProtocols COMMAND TestProtocols WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 

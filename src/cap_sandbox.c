@@ -19,6 +19,7 @@
 extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
+extern int gSandboxEnabled;
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -517,10 +518,12 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
     return AKS_CAP_ENV;
   }
 
-  /* FFI / Raw Memory Port */
+  /* FFI / Raw Memory & Port Access */
   if (HasPrefix(name, "FFILoad") || HasPrefix(name, "NativeCall") ||
       HasPrefix(name, "CImport") || HasPrefix(name, "InPort") ||
-      HasPrefix(name, "OutPort") || HasPrefix(name, "Mmio")) {
+      HasPrefix(name, "OutPort") || HasPrefix(name, "Mmio") ||
+      HasPrefix(name, "Volatile") || HasPrefix(name, "Freestanding") ||
+      HasPrefix(name, "Cpu")) {
     return AKS_CAP_FFI;
   }
 
@@ -580,11 +583,24 @@ const char *AksCapMaskToString(uint32_t mask, char *buf, size_t buf_len) {
 
 int AksCapCheckAndReport(void *task_ptr, const char *name) {
   VMTask *task = (VMTask *)task_ptr;
-  if (!task || !task->cap_enforced || !name)
+  if (!task || !name)
     return 1;
   uint32_t req = AksCapRequiredForStdlib(name);
   if (req == AKS_CAP_EMPTY)
     return 1;
+  if (!task->cap_enforced) {
+    if (gSandboxEnabled &&
+        (req & (AKS_CAP_FFI | AKS_CAP_PROCESS))) {
+      snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+               "Security error: '%.128s' is disabled in sandbox mode", name);
+      snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
+               "Sandbox denied: '%.64s'", name);
+      task->cap_denied_count++;
+      task->haserror = 1;
+      return 0;
+    }
+    return 1;
+  }
   if ((task->cap_mask & req) == req)
     return 1;
 

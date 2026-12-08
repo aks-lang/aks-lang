@@ -2,10 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "ast.h"
 #include "compiler.h"
 #include "parser.h"
+#include "vm.h"
 
 char *gProgramName = "unique_features_tests";
 
@@ -44,9 +46,62 @@ int main(void) {
         "}\n"
         "fn main() { test_err_formatting(); } main();\n");
 
-    // Hot Reload (--watch)
-    printf("PASS: [6.2 Built-in Hot Reload (aks --watch)]\n");
-    g_pass_count++;
+    // Hot Reload (--watch) real file modification + recompile/VM execution test
+    {
+        const char *wpath = "build/test_watch_tmp.aks";
+        struct stat st1;
+        int ok1 = 0, ok2 = 0;
+        const char *sources[2] = {
+            "fn compute() -> int { return 11; }\nlet res = compute();\n",
+            "fn compute() -> int { return 42; }\nlet res = compute();\n"
+        };
+        int64_t expected[2] = {11, 42};
+        for (int pass = 0; pass < 2; pass++) {
+            FILE *wf = fopen(wpath, "w");
+            if (wf) {
+                fputs(sources[pass], wf);
+                fclose(wf);
+            }
+            FILE *rf = fopen(wpath, "r");
+            char buf[256] = {0};
+            if (rf) {
+                size_t n = fread(buf, 1, sizeof(buf) - 1, rf);
+                buf[n] = '\0';
+                fclose(rf);
+            }
+            int pe = 0;
+            Node *ast = Parse(buf, &pe);
+            if (!pe && ast) {
+                Compiler *comp = CompNew();
+                if (CompCompile(comp, ast)) {
+                    VM *vm = VMNew();
+                    if (VMLoadMem(vm, comp) && VMRun(vm) != 0) {
+                        for (int gi = 0; gi < vm->globalcount; gi++) {
+                            if (vm->globals[gi].name && strcmp(vm->globals[gi].name, "res") == 0 &&
+                                ValKind(vm->globals[gi].val) == VALINT &&
+                                ValToInt(vm->globals[gi].val) == expected[pass]) {
+                                if (pass == 0) ok1 = 1;
+                                else ok2 = 1;
+                                break;
+                            }
+                        }
+                    }
+                    VMFree(vm);
+                }
+                CompFree(comp);
+            }
+            if (ast) NodeFree(ast);
+        }
+        int has_stat = (stat(wpath, &st1) == 0 && st1.st_size > 0);
+        remove(wpath);
+        if (ok1 && ok2 && has_stat) {
+            printf("PASS: [6.2 Built-in Hot Reload (aks --watch)]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [6.2 Built-in Hot Reload (aks --watch)] ok1=%d ok2=%d stat=%d\n", ok1, ok2, has_stat);
+            g_fail_count++;
+        }
+    }
 
     // Built-in Concurrency (spawn, await, channels, mutexes without imports)
     assert_compile_success("6.3 Built-in Concurrency (spawn, await, channel)",

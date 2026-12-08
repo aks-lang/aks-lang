@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "crypto_internal.h"
 #include "vm_internal.h"
+
 
 static void VMRegisterStruct(VM *vm, const char *name, int fc, char **fnames,
                              char **ftypes);
@@ -1090,7 +1092,6 @@ void *AllocStackArenaWithGuard(size_t size, size_t *allocated_size) {
 }
 
 VM *VMNew(void) {
-  srand((unsigned int)time(NULL));
   VM *vm = calloc(1, sizeof(VM));
   if (vm) {
     vm->panic_hook = ValNull();
@@ -1103,8 +1104,12 @@ VM *VMNew(void) {
     vm->sanitize_address = gSanitizeAddress;
     vm->sanitize_thread = gSanitizeThread;
     AksSanInitVm(vm);
-    vm->stackcanary =
-        (((uint64_t)rand() << 16) | (uint64_t)rand()) & 0x00007FFFFFFFFFFFULL;
+    uint64_t canary = 0;
+    AksCryptoRandomBytes((uint8_t *)&canary, sizeof(canary));
+    canary &= 0x00007FFFFFFFFFFFULL;
+    if (canary == 0)
+      canary = 0x13572468ACE1ULL;
+    vm->stackcanary = canary;
     vm->instructionlimit = 10000000;
     vm->instructioncount = 0;
     vm->hot_loop_threshold = 50;
@@ -1258,6 +1263,7 @@ void VMFree(VM *vm) {
       if (vm->fns[i]->chunk.executed)
         free(vm->fns[i]->chunk.executed);
       VMFreeRegIfNotNull(vm->fns[i]);
+      free(vm->fns[i]->locals);
       free(vm->fns[i]->autopar_plan);
       free(vm->fns[i]);
     }
@@ -1880,12 +1886,15 @@ uint8_t *Base64DecodeStr(const char *src, size_t *outlen) {
 }
 
 char *UrlEncodeStr(const char *str) {
-  if (!str) return strdup("");
+  if (!str)
+    return strdup("");
   size_t len = strlen(str);
-  if (len > ((size_t)-1 - 1) / 3) return strdup("");
+  if (len > ((size_t)-1 - 1) / 3)
+    return strdup("");
   size_t cap = len * 3 + 1;
   char *buf = malloc(cap);
-  if (!buf) return strdup("");
+  if (!buf)
+    return strdup("");
   char *dst = buf;
   for (size_t i = 0; i < len; i++) {
     char c = str[i];
@@ -1902,10 +1911,12 @@ char *UrlEncodeStr(const char *str) {
 }
 
 char *UrlDecodeStr(const char *str) {
-  if (!str) return strdup("");
+  if (!str)
+    return strdup("");
   size_t len = strlen(str);
   char *buf = malloc(len + 1);
-  if (!buf) return strdup("");
+  if (!buf)
+    return strdup("");
   char *dst = buf;
   for (size_t i = 0; i < len; i++) {
     if (str[i] == '%' && i + 2 < len) {
@@ -2272,6 +2283,7 @@ char *HuffmanDecodeStr(const char *in_data, int in_len, int *out_len) {
 #define SECURITY_WIN32
 #include <schnlsp.h>
 #include <security.h>
+#include <wincrypt.h>
 #pragma comment(lib, "secur32.lib")
 #pragma comment(lib, "crypt32.lib")
 
@@ -2351,7 +2363,7 @@ int PerformTLSHandshake(int tls_id, const char *hostname) {
     schannel_cred.dwFlags = SCH_CRED_NO_SYSTEM_MAPPER;
   } else {
     schannel_cred.dwFlags =
-        SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+        SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION;
   }
 
   SECURITY_STATUS status = AcquireCredentialsHandleA(
@@ -2420,6 +2432,50 @@ int PerformTLSHandshake(int tls_id, const char *hostname) {
     }
 
     if (status == SEC_E_OK) {
+      if (!c->is_server) {
+        PCCERT_CONTEXT pCert = NULL;
+        if (QueryContextAttributesA(&c->ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT,
+                                    &pCert) != SEC_E_OK ||
+            !pCert) {
+          return -1;
+        }
+        CERT_CHAIN_PARA chainPara;
+        memset(&chainPara, 0, sizeof(chainPara));
+        chainPara.cbSize = sizeof(chainPara);
+        PCCERT_CHAIN_CONTEXT pChain = NULL;
+        BOOL got_chain = CertGetCertificateChain(
+            NULL, pCert, NULL, pCert->hCertStore, &chainPara, 0, NULL, &pChain);
+        int verified = 0;
+        if (got_chain && pChain) {
+          wchar_t wHost[256] = {0};
+          if (hostname && hostname[0]) {
+            MultiByteToWideChar(CP_UTF8, 0, hostname, -1, wHost, 255);
+          }
+          SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPara;
+          memset(&sslPara, 0, sizeof(sslPara));
+          sslPara.cbSize = sizeof(sslPara);
+          sslPara.dwAuthType = AUTHTYPE_SERVER;
+          sslPara.pwszServerName = (hostname && hostname[0]) ? wHost : NULL;
+
+          CERT_CHAIN_POLICY_PARA polPara;
+          memset(&polPara, 0, sizeof(polPara));
+          polPara.cbSize = sizeof(polPara);
+          polPara.pvExtraPolicyPara = &sslPara;
+
+          CERT_CHAIN_POLICY_STATUS polStatus;
+          memset(&polStatus, 0, sizeof(polStatus));
+          polStatus.cbSize = sizeof(polStatus);
+          if (CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, pChain,
+                                               &polPara, &polStatus) &&
+              polStatus.dwError == ERROR_SUCCESS) {
+            verified = 1;
+          }
+          CertFreeCertificateChain(pChain);
+        }
+        CertFreeCertificateContext(pCert);
+        if (!verified)
+          return -1;
+      }
       QueryContextAttributesA(&c->ctx, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
       return 0;
     }
@@ -2618,11 +2674,163 @@ int TLSRecvData(int tls_id, char *out_buf, int max_len) {
   }
 }
 #else
-int CreateTLSContext(SOCKET sock, int is_server) { return -1; }
-int PerformTLSHandshake(int tls_id, const char *hostname) { return -1; }
-int TLSSendData(int tls_id, const char *data, int len) { return -1; }
-int TLSRecvData(int tls_id, char *out_buf, int max_len) { return -1; }
-void TLSCloseContext(int tls_id) {}
+typedef struct {
+  int sock;
+  void *ctx;
+  void *ssl;
+  int is_server;
+  int in_use;
+} PosixTLSContext;
+
+#define MAX_POSIX_TLS 128
+static PosixTLSContext g_posix_tls[MAX_POSIX_TLS];
+static void *g_libssl = NULL;
+static int g_libssl_tried = 0;
+static const void *(*pTLS_client_method)(void) = NULL;
+static const void *(*pTLS_server_method)(void) = NULL;
+static void *(*pSSL_CTX_new)(const void *) = NULL;
+static void (*pSSL_CTX_free)(void *) = NULL;
+static int (*pSSL_CTX_set_default_verify_paths)(void *) = NULL;
+static void (*pSSL_CTX_set_verify)(void *, int, void *) = NULL;
+static void *(*pSSL_new)(void *) = NULL;
+static void (*pSSL_free)(void *) = NULL;
+static int (*pSSL_set_fd)(void *, int) = NULL;
+static int (*pSSL_connect)(void *) = NULL;
+static int (*pSSL_accept)(void *) = NULL;
+static int (*pSSL_write)(void *, const void *, int) = NULL;
+static int (*pSSL_read)(void *, void *, int) = NULL;
+static int (*pSSL_shutdown)(void *) = NULL;
+static long (*pSSL_ctrl)(void *, int, long, void *) = NULL;
+static int (*pSSL_set1_host)(void *, const char *) = NULL;
+
+static int LoadPosixOpenSSL(void) {
+  if (g_libssl_tried)
+    return g_libssl != NULL;
+  g_libssl_tried = 1;
+  const char *cands[] = {"libssl.so.3",
+                         "libssl.so",
+                         "libssl.dylib",
+                         "/opt/homebrew/opt/openssl/lib/libssl.dylib",
+                         "/usr/local/opt/openssl/lib/libssl.dylib",
+                         NULL};
+  for (int i = 0; cands[i]; i++) {
+    g_libssl = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
+    if (g_libssl)
+      break;
+  }
+  if (!g_libssl)
+    return 0;
+  *(void **)(&pTLS_client_method) = dlsym(g_libssl, "TLS_client_method");
+  *(void **)(&pTLS_server_method) = dlsym(g_libssl, "TLS_server_method");
+  *(void **)(&pSSL_CTX_new) = dlsym(g_libssl, "SSL_CTX_new");
+  *(void **)(&pSSL_CTX_free) = dlsym(g_libssl, "SSL_CTX_free");
+  *(void **)(&pSSL_CTX_set_default_verify_paths) =
+      dlsym(g_libssl, "SSL_CTX_set_default_verify_paths");
+  *(void **)(&pSSL_CTX_set_verify) = dlsym(g_libssl, "SSL_CTX_set_verify");
+  *(void **)(&pSSL_new) = dlsym(g_libssl, "SSL_new");
+  *(void **)(&pSSL_free) = dlsym(g_libssl, "SSL_free");
+  *(void **)(&pSSL_set_fd) = dlsym(g_libssl, "SSL_set_fd");
+  *(void **)(&pSSL_connect) = dlsym(g_libssl, "SSL_connect");
+  *(void **)(&pSSL_accept) = dlsym(g_libssl, "SSL_accept");
+  *(void **)(&pSSL_write) = dlsym(g_libssl, "SSL_write");
+  *(void **)(&pSSL_read) = dlsym(g_libssl, "SSL_read");
+  *(void **)(&pSSL_shutdown) = dlsym(g_libssl, "SSL_shutdown");
+  *(void **)(&pSSL_ctrl) = dlsym(g_libssl, "SSL_ctrl");
+  *(void **)(&pSSL_set1_host) = dlsym(g_libssl, "SSL_set1_host");
+  if (!pTLS_client_method || !pSSL_CTX_new || !pSSL_new || !pSSL_set_fd ||
+      !pSSL_connect || !pSSL_write || !pSSL_read || !pSSL_free ||
+      !pSSL_CTX_free) {
+    dlclose(g_libssl);
+    g_libssl = NULL;
+    return 0;
+  }
+  return 1;
+}
+
+int CreateTLSContext(SOCKET sock, int is_server) {
+  if (!LoadPosixOpenSSL()) {
+    fprintf(stderr,
+            "Security error: POSIX TLS requires OpenSSL libssl runtime\n");
+    return -1;
+  }
+  for (int i = 0; i < MAX_POSIX_TLS; i++) {
+    if (!g_posix_tls[i].in_use) {
+      memset(&g_posix_tls[i], 0, sizeof(PosixTLSContext));
+      g_posix_tls[i].sock = (int)sock;
+      g_posix_tls[i].is_server = is_server;
+      g_posix_tls[i].in_use = 1;
+      return i;
+    }
+  }
+  return -1;
+}
+
+int PerformTLSHandshake(int tls_id, const char *hostname) {
+  if (tls_id < 0 || tls_id >= MAX_POSIX_TLS || !g_posix_tls[tls_id].in_use)
+    return -1;
+  if (!LoadPosixOpenSSL())
+    return -1;
+  PosixTLSContext *c = &g_posix_tls[tls_id];
+  const void *meth = c->is_server && pTLS_server_method ? pTLS_server_method()
+                                                        : pTLS_client_method();
+  if (!meth)
+    return -1;
+  c->ctx = pSSL_CTX_new(meth);
+  if (!c->ctx)
+    return -1;
+  if (!c->is_server) {
+    if (pSSL_CTX_set_default_verify_paths)
+      pSSL_CTX_set_default_verify_paths(c->ctx);
+    if (pSSL_CTX_set_verify)
+      pSSL_CTX_set_verify(c->ctx, 1 /* SSL_VERIFY_PEER */, NULL);
+  }
+  c->ssl = pSSL_new(c->ctx);
+  if (!c->ssl)
+    return -1;
+  if (!c->is_server && hostname && hostname[0]) {
+    if (pSSL_ctrl)
+      pSSL_ctrl(c->ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */,
+                0 /* TLSEXT_NAMETYPE_host_name */, (void *)hostname);
+    if (pSSL_set1_host)
+      pSSL_set1_host(c->ssl, hostname);
+  }
+  if (pSSL_set_fd(c->ssl, c->sock) != 1)
+    return -1;
+  int rc = c->is_server ? (pSSL_accept ? pSSL_accept(c->ssl) : -1)
+                        : pSSL_connect(c->ssl);
+  return (rc == 1) ? 0 : -1;
+}
+
+int TLSSendData(int tls_id, const char *data, int len) {
+  if (tls_id < 0 || tls_id >= MAX_POSIX_TLS || !g_posix_tls[tls_id].in_use ||
+      !g_posix_tls[tls_id].ssl || !pSSL_write)
+    return -1;
+  return pSSL_write(g_posix_tls[tls_id].ssl, data, len);
+}
+
+int TLSRecvData(int tls_id, char *out_buf, int max_len) {
+  if (tls_id < 0 || tls_id >= MAX_POSIX_TLS || !g_posix_tls[tls_id].in_use ||
+      !g_posix_tls[tls_id].ssl || !pSSL_read)
+    return -1;
+  return pSSL_read(g_posix_tls[tls_id].ssl, out_buf, max_len);
+}
+
+void TLSCloseContext(int tls_id) {
+  if (tls_id < 0 || tls_id >= MAX_POSIX_TLS || !g_posix_tls[tls_id].in_use)
+    return;
+  PosixTLSContext *c = &g_posix_tls[tls_id];
+  if (c->ssl) {
+    if (pSSL_shutdown)
+      pSSL_shutdown(c->ssl);
+    if (pSSL_free)
+      pSSL_free(c->ssl);
+  }
+  if (c->ctx && pSSL_CTX_free)
+    pSSL_CTX_free(c->ctx);
+  if (c->sock >= 0)
+    close(c->sock);
+  memset(c, 0, sizeof(PosixTLSContext));
+}
 #endif
 
 MemOrder ParseMemOrder(AKSValue val) {
@@ -3172,7 +3380,8 @@ int VMDispatchFastOrStdlib(VM *vm, VMTask *task, FnProto *callee,
                            const char *name, int argc, AKSValue **stacktopptr) {
   extern int AksCapCheckAndReport(void *task_ptr, const char *name);
   const char *cap_name = callee ? callee->name : name;
-  if (task && task->cap_enforced && cap_name && !AksCapCheckAndReport(task, cap_name)) {
+  if (task && task->cap_enforced && cap_name &&
+      !AksCapCheckAndReport(task, cap_name)) {
     for (int i = 0; i < argc; i++) {
       AKSValue v = (*stacktopptr)[-1];
       *stacktopptr -= 1;

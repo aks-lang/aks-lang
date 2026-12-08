@@ -579,8 +579,8 @@ static void WalkASTForUri(Node *n, const char *text, const char *uri) {
         case NFNDECL:
             if (n->fn.name) {
                 GetColumnForLine(text, n->line, n->fn.name, &col);
-                char detail[1024];
-                char param_buf[1024] = "";
+                char detail[1536];
+                char param_buf[512] = "";
                 size_t pb_len = 0;
                 char **param_strs = NULL;
                 if (n->fn.pc > 0) {
@@ -606,9 +606,9 @@ static void WalkASTForUri(Node *n, const char *text, const char *uri) {
                     }
                 }
                 if (n->fn.ret && n->fn.ret[0] != '\0') {
-                    snprintf(detail, sizeof(detail), "fn %s(%s) -> %s", n->fn.name, param_buf, n->fn.ret);
+                    snprintf(detail, sizeof(detail), "fn %.256s(%.512s) -> %.256s", n->fn.name, param_buf, n->fn.ret);
                 } else {
-                    snprintf(detail, sizeof(detail), "fn %s(%s)", n->fn.name, param_buf);
+                    snprintf(detail, sizeof(detail), "fn %.256s(%.512s)", n->fn.name, param_buf);
                 }
                 SymAddExUri(uri, n->fn.name, SYM_FN, n->line, col, detail, n->fn.pc, param_strs, n->fn.ret);
                 if (param_strs) {
@@ -1946,7 +1946,9 @@ static void CollectInlayHints(Node *n, InlayContext *ctx) {
                     LspInlayHint *h = &ctx->hints[ctx->count++];
                     h->line = arg->line > 0 ? arg->line - 1 : 0;
                     h->col = col > 0 ? col - 1 : 0;
-                    snprintf(h->label, sizeof(h->label), "%s:", found_fn->pnames[a]);
+                    char pname_tmp[62];
+                    snprintf(pname_tmp, sizeof(pname_tmp), "%s", found_fn->pnames[a]);
+                    snprintf(h->label, sizeof(h->label), "%s:", pname_tmp);
                     h->kind = 2; // Parameter
                 }
             }

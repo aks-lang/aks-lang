@@ -84,6 +84,16 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
             }
             return res;
         }
+        case NUNOP: {
+            DpExprInfo inner = AnalyzeDpExpr(ctx, n->unop.operand);
+            return inner;
+        }
+        case NCAST:
+        case NREF:
+        case NMUTREF: {
+            const Node *sub = (n->type == NCAST) ? n->cast.expr : n->refnode.expr;
+            return AnalyzeDpExpr(ctx, sub);
+        }
         case NBINOP: {
             DpExprInfo l = AnalyzeDpExpr(ctx, n->binop.left);
             DpExprInfo r = AnalyzeDpExpr(ctx, n->binop.right);
@@ -103,10 +113,72 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
                     res.clamped = 0;
                     res.sensitivity = 1e12;
                 }
+            } else if (strcmp(n->binop.op, "/") == 0) {
+                double c = 0.0;
+                if (!r.sensitive && EvalConstNum(n->binop.right, &c) && fabs(c) > 1e-12) {
+                    res.sensitivity = l.sensitivity / fabs(c);
+                } else {
+                    res.clamped = 0;
+                    res.sensitivity = 1e12;
+                }
             } else {
                 res.sensitivity = l.sensitivity + r.sensitivity;
             }
             return res;
+        }
+        case NTERNARY: {
+            DpExprInfo c = AnalyzeDpExpr(ctx, n->ternary.cond);
+            DpExprInfo t = AnalyzeDpExpr(ctx, n->ternary.tval);
+            DpExprInfo f = AnalyzeDpExpr(ctx, n->ternary.fval);
+            if ((c.sensitive && !c.noised) || (t.sensitive && !t.noised) || (f.sensitive && !f.noised)) {
+                res.sensitive = 1;
+                res.clamped = (!t.sensitive || t.clamped) && (!f.sensitive || f.clamped) && !c.sensitive;
+                res.sensitivity = (t.sensitivity > f.sensitivity) ? t.sensitivity : f.sensitivity;
+                if (c.sensitive) res.sensitivity = 1e12;
+            }
+            return res;
+        }
+        case NARRLIT:
+        case NTUPLE: {
+            Node *const *elems = (n->type == NARRLIT) ? n->arrlit.elems : n->tuple.elems;
+            int cnt = (n->type == NARRLIT) ? n->arrlit.count : n->tuple.count;
+            res.clamped = 1;
+            for (int i = 0; i < cnt; i++) {
+                DpExprInfo ei = AnalyzeDpExpr(ctx, elems[i]);
+                if (ei.sensitive && !ei.noised) {
+                    res.sensitive = 1;
+                    res.clamped = res.clamped && ei.clamped;
+                    res.sensitivity += ei.sensitivity;
+                }
+            }
+            if (!res.sensitive) res.clamped = 0;
+            return res;
+        }
+        case NMAPLIT: {
+            res.clamped = 1;
+            for (int i = 0; i < n->maplit.count; i++) {
+                DpExprInfo vi = AnalyzeDpExpr(ctx, n->maplit.vals[i]);
+                if (vi.sensitive && !vi.noised) {
+                    res.sensitive = 1;
+                    res.clamped = res.clamped && vi.clamped;
+                    res.sensitivity += vi.sensitivity;
+                }
+            }
+            if (!res.sensitive) res.clamped = 0;
+            return res;
+        }
+        case NINDEX: {
+            DpExprInfo arr = AnalyzeDpExpr(ctx, n->index.arr);
+            DpExprInfo idx = AnalyzeDpExpr(ctx, n->index.idx);
+            res.sensitive = (arr.sensitive && !arr.noised) || (idx.sensitive && !idx.noised);
+            if (res.sensitive) {
+                res.clamped = (!arr.sensitive || arr.clamped) && (!idx.sensitive || idx.clamped);
+                res.sensitivity = (arr.sensitivity > idx.sensitivity) ? arr.sensitivity : idx.sensitivity;
+            }
+            return res;
+        }
+        case NMEMBER: {
+            return AnalyzeDpExpr(ctx, n->member.obj);
         }
         case NCALL: {
             const char *cname = (n->call.callee && n->call.callee->type == NIDENT)
@@ -120,6 +192,10 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
                     res.clamped = 1;
                     res.sensitivity = fabs(hi - lo);
                     if (res.sensitivity > ctx->max_sensitivity) ctx->max_sensitivity = res.sensitivity;
+                } else {
+                    res.sensitive = inner.sensitive;
+                    res.clamped = 0;
+                    res.sensitivity = 1e12;
                 }
                 return res;
             }
@@ -146,6 +222,7 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
                 }
                 return res;
             }
+            res.clamped = 1;
             for (int i = 0; i < n->call.argc; i++) {
                 DpExprInfo ai = AnalyzeDpExpr(ctx, n->call.args[i]);
                 if (ai.sensitive && !ai.noised) {
@@ -154,6 +231,7 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
                     if (ai.sensitivity > res.sensitivity) res.sensitivity = ai.sensitivity;
                 }
             }
+            if (!res.sensitive) res.clamped = 0;
             return res;
         }
         default:
@@ -170,9 +248,12 @@ static void AnalyzeDpStmt(DpAnalyzeCtx *ctx, const Node *n) {
             break;
         case NFNDECL:
             for (int i = 0; i < n->fn.pc; i++) {
-                if (DpIsPrivName(n->fn.pnames[i])) {
+                if (n->fn.is_dp || DpIsPrivName(n->fn.pnames[i])) {
                     DpVarEntry *e = DpFindOrAdd(ctx, n->fn.pnames[i]);
                     if (e) { e->is_sensitive = 1; e->is_clamped = 0; e->sensitivity = 1e12; }
+                }
+                if (n->fn.pdefaults && n->fn.pdefaults[i]) {
+                    AnalyzeDpExpr(ctx, n->fn.pdefaults[i]);
                 }
             }
             AnalyzeDpStmt(ctx, n->fn.body);
@@ -202,6 +283,22 @@ static void AnalyzeDpStmt(DpAnalyzeCtx *ctx, const Node *n) {
                     e->is_noised = rhs.noised;
                     e->sensitivity = rhs.sensitivity;
                 }
+            } else {
+                AnalyzeDpExpr(ctx, n->assign.target);
+                AnalyzeDpExpr(ctx, n->assign.value);
+            }
+            break;
+        case NPRINT:
+            if (n->single.expr) {
+                DpExprInfo pi = AnalyzeDpExpr(ctx, n->single.expr);
+                if (pi.sensitive && !pi.noised) {
+                    ctx->leak_count++;
+                    if (ctx->first_leak_line == 0) {
+                        ctx->first_leak_line = n->line;
+                        snprintf(ctx->first_leak_reason, sizeof(ctx->first_leak_reason),
+                                 "Raw un-noised private data printed via print statement");
+                    }
+                }
             }
             break;
         case NRETURN:
@@ -225,6 +322,49 @@ static void AnalyzeDpStmt(DpAnalyzeCtx *ctx, const Node *n) {
         case NWHILE:
             AnalyzeDpExpr(ctx, n->whilen.cond);
             AnalyzeDpStmt(ctx, n->whilen.body);
+            break;
+        case NFOR:
+            AnalyzeDpStmt(ctx, n->forn.init);
+            AnalyzeDpExpr(ctx, n->forn.cond);
+            AnalyzeDpExpr(ctx, n->forn.post);
+            AnalyzeDpStmt(ctx, n->forn.body);
+            break;
+        case NFORIN: {
+            DpExprInfo it = AnalyzeDpExpr(ctx, n->forin.iter);
+            if (it.sensitive && !it.noised && n->forin.var) {
+                DpVarEntry *e = DpFindOrAdd(ctx, n->forin.var);
+                if (e) {
+                    e->is_sensitive = 1;
+                    e->is_clamped = it.clamped;
+                    e->sensitivity = it.sensitivity;
+                }
+            }
+            AnalyzeDpStmt(ctx, n->forin.body);
+            break;
+        }
+        case NTRYCATCH:
+            AnalyzeDpStmt(ctx, n->trycatch.tryblock);
+            AnalyzeDpStmt(ctx, n->trycatch.catchblock);
+            AnalyzeDpStmt(ctx, n->trycatch.finallyblock);
+            break;
+        case NTHROW:
+            AnalyzeDpExpr(ctx, n->throwstmt.expr);
+            break;
+        case NMATCH:
+            AnalyzeDpExpr(ctx, n->match.expr);
+            for (int i = 0; i < n->match.count; i++) {
+                AnalyzeDpExpr(ctx, n->match.guards[i]);
+                AnalyzeDpStmt(ctx, n->match.bodies[i]);
+            }
+            break;
+        case NNURSERY:
+            AnalyzeDpStmt(ctx, n->nursery.body);
+            break;
+        case NREGION:
+            AnalyzeDpStmt(ctx, n->region.body);
+            break;
+        case NATOMIC:
+            AnalyzeDpStmt(ctx, n->atomicn.body);
             break;
         case NEXPRSTMT:
             AnalyzeDpExpr(ctx, n->single.expr);
@@ -300,17 +440,38 @@ void AksDpLedgerInit(AksDpLedger *lg, double epsilon_max, double delta_max) {
     Blake2b((const uint8_t *)"AKSDP01", 7, lg->ledger_hash, 32);
 }
 
+/* Mironov (2012) Floating-Point-Safe Snapping / Quantized Laplace Mechanism:
+ * snaps scale and draws exact 52-bit CSPRNG uniform integers without clamping bias
+ * onto dyadic resolution lattice Lambda = 2^(floor(log2(b)) - 20) to eliminate LSB leakage. */
+static double SnapToDyadicGrid(double v, double grid_step) {
+    if (grid_step <= 0.0 || !isfinite(v)) return v;
+    double scaled = v / grid_step;
+    double rounded = floor(scaled + 0.5);
+    return rounded * grid_step;
+}
+
 static double SampleLaplaceNoise(double b_scale) {
     if (b_scale <= 0.0) return 0.0;
+    int b_exp = 0;
+    (void)frexp(b_scale, &b_exp);
+    double grid_step = ldexp(1.0, b_exp - 20);
+    double clamp_b = ldexp(1.0, b_exp + 30);
+
+    /* Unbiased uniform draw k in [1, 2^52 - 1] and independent sign bit */
     uint64_t r64 = 0;
-    AksCryptoRandomBytes((uint8_t *)&r64, sizeof(r64));
-    /* Uniform U in (-0.5, 0.5) strictly away from +-0.5 */
-    double u01 = ((double)(r64 >> 11) + 0.5) / 9007199254740992.0; /* (0, 1) */
-    double u = u01 - 0.5;
-    double abs_2u = 2.0 * fabs(u);
-    if (abs_2u >= 1.0 - 1e-15) abs_2u = 1.0 - 1e-15;
-    double sgn = (u < 0.0) ? -1.0 : 1.0;
-    return -b_scale * sgn * log(1.0 - abs_2u);
+    uint64_t k = 0;
+    const uint64_t denom = (1ULL << 52);
+    do {
+        AksCryptoRandomBytes((uint8_t *)&r64, sizeof(r64));
+        k = (r64 >> 1) & (denom - 1ULL);
+    } while (k == 0ULL);
+
+    double u01 = (double)k / (double)denom; /* strictly inside (0, 1) */
+    double sgn = (r64 & 1ULL) ? -1.0 : 1.0;
+    double raw_noise = -b_scale * sgn * log(u01);
+    if (raw_noise > clamp_b) raw_noise = clamp_b;
+    else if (raw_noise < -clamp_b) raw_noise = -clamp_b;
+    return SnapToDyadicGrid(raw_noise, grid_step);
 }
 
 int AksDpReleaseLaplace(AksDpLedger *lg, double raw_value, double l1_sensitivity,
@@ -350,7 +511,18 @@ int AksDpReleaseLaplace(AksDpLedger *lg, double raw_value, double l1_sensitivity
     rep.allowed = 1;
     rep.budget_exhausted = 0;
     rep.noise_scale_b = b;
-    rep.noisy_value = raw_value + noise;
+    if (b > 0.0) {
+        int b_exp = 0;
+        (void)frexp(b, &b_exp);
+        double grid_step = ldexp(1.0, b_exp - 20);
+        double clamp_b = ldexp(1.0, b_exp + 30);
+        double clamped_raw = raw_value;
+        if (clamped_raw > clamp_b) clamped_raw = clamp_b;
+        else if (clamped_raw < -clamp_b) clamped_raw = -clamp_b;
+        rep.noisy_value = SnapToDyadicGrid(clamped_raw + noise, grid_step);
+    } else {
+        rep.noisy_value = raw_value;
+    }
     rep.remaining_epsilon = lg->epsilon_max - lg->epsilon_spent;
     if (rep.remaining_epsilon < 0.0) rep.remaining_epsilon = 0.0;
     BytesToHexDp(lg->ledger_hash, 32, rep.ledger_hash_hex);

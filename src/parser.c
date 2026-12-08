@@ -1880,7 +1880,7 @@ static Node *ParsePatternPrimary(Parser *p) {
   if (Check(p, TBOOL) || Check(p, TBOOLLIT)) {
     Token t = Consume(p);
     Node *n = NodeNew(NBOOL, line);
-    n->sval = strdup(t.val);
+    n->ival = (strcmp(t.val, "true") == 0) ? 1 : 0;
     TokFree(&t);
     return n;
   }
@@ -2451,7 +2451,8 @@ Node *ParseInterface(Parser *p) {
       defaultbodies = realloc(defaultbodies, cap * sizeof(Node *));
     }
 
-    Expect(p, TFN);
+    Token fnkw = Expect(p, TFN);
+    TokFree(&fnkw);
     Token fn = Expect(p, TIDENT);
     char *fname = fn.val ? strdup(fn.val) : strdup("");
     TokFree(&fn);
@@ -2962,12 +2963,14 @@ Node *ParseSelect(Parser *p) {
     }
     
     if (Match(p, TDEFAULT)) {
-      Expect(p, TFATARROW);
+      Token fa = Expect(p, TFATARROW);
+      TokFree(&fa);
       defaultbody = ParseBlock(p);
       continue;
     }
     
-    Expect(p, TCASE);
+    Token ctok = Expect(p, TCASE);
+    TokFree(&ctok);
     Node *cnode = NULL;
     if (Check(p, TLET)) {
       int cline = p->cur.line;
@@ -2988,7 +2991,8 @@ Node *ParseSelect(Parser *p) {
       cnode = ParserExpr(p);
     }
     
-    Expect(p, TFATARROW);
+    Token fa2 = Expect(p, TFATARROW);
+    TokFree(&fa2);
     Node *bnode = ParseBlock(p);
     
     cases[count] = cnode;

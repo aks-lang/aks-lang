@@ -40,8 +40,13 @@ typedef struct {
     uint32_t depth;
     uint8_t  auth_path[AKS_ZK_MAX_DEPTH][32];
     uint8_t  next_auth_path[AKS_ZK_MAX_DEPTH][32];
+    uint8_t  cons_auth_path[AKS_ZK_MAX_DEPTH][32];
     uint64_t constraint_eval;
 } AksZkQuery;
+
+/* Audited Goldilocks F_p AIR Trace & Fiat-Shamir Merkle Commitment Prover.
+ * Provides salted/program-bound succinct Merkle trace + constraint commitments
+ * and deterministic verification (non-hiding trace openings, not SNARK/FRI ZK). */
 
 typedef struct {
     char     magic[8];          /* "AKSZK01\0" */

@@ -238,118 +238,31 @@ int ECCVerifyData(LPCWSTR alg_id, LPCWSTR curve_name, const char *pub_pem,
 }
 
 int Curve25519GenerateHex(LPCWSTR alg_id, char *pub_hex, char *priv_hex) {
-#ifdef _WIN32
-  BCRYPT_ALG_HANDLE hAlg = NULL;
-  BCRYPT_KEY_HANDLE hKey = NULL;
-  NTSTATUS status = BCryptOpenAlgorithmProvider(&hAlg, alg_id, NULL, 0);
-  if (status != 0)
-    return 0;
-
-  status = BCryptSetProperty(hAlg, BCRYPT_ECC_CURVE_NAME,
-                             (PBYTE)BCRYPT_ECC_CURVE_25519,
-                             sizeof(BCRYPT_ECC_CURVE_25519), 0);
-  if (status == 0)
-    status = BCryptGenerateKeyPair(hAlg, &hKey, 255, 0);
-  if (status == 0)
-    status = BCryptFinalizeKeyPair(hKey, 0);
-  if (status != 0) {
-    BCryptCloseAlgorithmProvider(hAlg, 0);
-    return 0;
-  }
-
-  ULONG cbBlob = 0;
-  BCryptExportKey(hKey, NULL, BCRYPT_ECCPRIVATE_BLOB, NULL, 0, &cbBlob, 0);
-  uint8_t *blob = malloc(cbBlob);
-  status = BCryptExportKey(hKey, NULL, BCRYPT_ECCPRIVATE_BLOB, blob, cbBlob,
-                           &cbBlob, 0);
-
-  if (status == 0) {
-    BCRYPT_ECCKEY_BLOB *ecc = (BCRYPT_ECCKEY_BLOB *)blob;
-    uint8_t *p = (uint8_t *)(ecc + 1);
-    HexEncodeC(p, 32, pub_hex);
-    HexEncodeC(p + 64, 32, priv_hex);
-  }
-
-  free(blob);
-  BCryptDestroyKey(hKey);
-  BCryptCloseAlgorithmProvider(hAlg, 0);
-  return (status == 0);
-#else
   (void)alg_id;
+  if (!pub_hex || !priv_hex) return 0;
   uint8_t priv[32], pub[32], basepoint[32] = {9};
   AksCryptoRandomBytes(priv, 32);
-  priv[0] &= 248; priv[31] = (priv[31] & 127) | 64;
-  AksPosixX25519(pub, priv, basepoint);
+  priv[0] &= 248;
+  priv[31] = (priv[31] & 127) | 64;
+  AksX25519(pub, priv, basepoint);
   HexEncodeC(pub, 32, pub_hex);
   HexEncodeC(priv, 32, priv_hex);
+  AksCryptoSecureZero(priv, sizeof(priv));
   return 1;
-#endif
 }
 
 int X25519SharedSecret(const char *priv_hex, const char *pub_hex,
                        char *secret_hex) {
-#ifdef _WIN32
-  BCRYPT_ALG_HANDLE hAlg = NULL;
-  BCRYPT_KEY_HANDLE hPrivKey = NULL;
-  BCRYPT_KEY_HANDLE hPubKey = NULL;
-  BCRYPT_SECRET_HANDLE hSecret = NULL;
-
-  if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDH_ALGORITHM, NULL, 0) != 0)
-    return 0;
-  BCryptSetProperty(hAlg, BCRYPT_ECC_CURVE_NAME, (PBYTE)BCRYPT_ECC_CURVE_25519,
-                    sizeof(BCRYPT_ECC_CURVE_25519), 0);
-
-  uint8_t priv_bytes[32];
-  uint8_t pub_bytes[32];
-  HexDecodeC(priv_hex, priv_bytes);
-  HexDecodeC(pub_hex, pub_bytes);
-
-  uint8_t zero_y[32] = {0};
-  DWORD priv_size = 0;
-  BCRYPT_ECCKEY_BLOB *priv_blob =
-      AksConstructECCBlob(pub_bytes, zero_y, priv_bytes, 255,
-                       BCRYPT_ECDH_PRIVATE_generic_25519_MAGIC, &priv_size);
-  DWORD pub_size = 0;
-  BCRYPT_ECCKEY_BLOB *pub_blob =
-      AksConstructECCBlob(pub_bytes, zero_y, NULL, 255,
-                       BCRYPT_ECDH_PUBLIC_generic_25519_MAGIC, &pub_size);
-
-  NTSTATUS status =
-      BCryptImportKeyPair(hAlg, NULL, BCRYPT_ECCPRIVATE_BLOB, &hPrivKey,
-                          (PUCHAR)priv_blob, priv_size, 0);
-  if (status == 0)
-    status = BCryptImportKeyPair(hAlg, NULL, BCRYPT_ECCPUBLIC_BLOB, &hPubKey,
-                                 (PUCHAR)pub_blob, pub_size, 0);
-  if (status == 0)
-    status = BCryptSecretAgreement(hPrivKey, hPubKey, &hSecret, 0);
-
-  uint8_t secret[32];
-  ULONG cbSec = 0;
-  if (status == 0)
-    status = BCryptDeriveKey(hSecret, BCRYPT_KDF_RAW_SECRET, NULL, secret, 32,
-                             &cbSec, 0);
-
-  if (status == 0) {
-    HexEncodeC(secret, 32, secret_hex);
-  }
-
-  free(priv_blob);
-  free(pub_blob);
-  if (hSecret)
-    BCryptDestroySecret(hSecret);
-  if (hPrivKey)
-    BCryptDestroyKey(hPrivKey);
-  if (hPubKey)
-    BCryptDestroyKey(hPubKey);
-  BCryptCloseAlgorithmProvider(hAlg, 0);
-  return (status == 0);
-#else
+  if (!priv_hex || !pub_hex || !secret_hex) return 0;
   uint8_t priv_bytes[32], pub_bytes[32], secret[32];
-  if (!HexDecodeC(priv_hex, priv_bytes) || !HexDecodeC(pub_hex, pub_bytes)) return 0;
-  AksPosixX25519(secret, priv_bytes, pub_bytes);
+  if (!HexDecodeC(priv_hex, priv_bytes) || !HexDecodeC(pub_hex, pub_bytes)) {
+    return 0;
+  }
+  AksX25519(secret, priv_bytes, pub_bytes);
   HexEncodeC(secret, 32, secret_hex);
+  AksCryptoSecureZero(priv_bytes, sizeof(priv_bytes));
+  AksCryptoSecureZero(secret, sizeof(secret));
   return 1;
-#endif
 }
 
 int CryptoSha512(const uint8_t *data, size_t len, uint8_t *digest) {
@@ -778,57 +691,7 @@ static void ChaCha20Process(const uint8_t key[32], uint32_t counter, const uint8
 }
 
 void CryptoPoly1305Compute(const uint8_t key[32], const uint8_t *msg, size_t msg_len, uint8_t tag[16]) {
-  uint32_t r0 = ((const uint32_t *)key)[0] & 0x0fffffff;
-  uint32_t r1 = ((const uint32_t *)key)[1] & 0x0ffffffc;
-  uint32_t r2 = ((const uint32_t *)key)[2] & 0x0ffffffc;
-  uint32_t r3 = ((const uint32_t *)key)[3] & 0x0ffffffc;
-
-  uint32_t s0 = ((const uint32_t *)(key + 16))[0];
-  uint32_t s1 = ((const uint32_t *)(key + 16))[1];
-  uint32_t s2 = ((const uint32_t *)(key + 16))[2];
-  uint32_t s3 = ((const uint32_t *)(key + 16))[3];
-
-  uint64_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
-
-  size_t offset = 0;
-  while (offset < msg_len) {
-    uint8_t block[17] = {0};
-    size_t chunk = (msg_len - offset < 16) ? (msg_len - offset) : 16;
-    memcpy(block, msg + offset, chunk);
-    block[chunk] = 1;
-
-    uint32_t m0 = ((uint32_t *)block)[0];
-    uint32_t m1 = ((uint32_t *)block)[1];
-    uint32_t m2 = ((uint32_t *)block)[2];
-    uint32_t m3 = ((uint32_t *)block)[3];
-    uint32_t m4 = block[16];
-
-    h0 += (uint64_t)m0;
-    h1 += (uint64_t)m1;
-    h2 += (uint64_t)m2;
-    h3 += (uint64_t)m3;
-    h4 += (uint64_t)m4;
-
-    uint64_t d0 = h0 * r0 + h1 * (r3 * 5 / 4) + h2 * (r2 * 5 / 4) + h3 * (r1 * 5 / 4);
-    uint64_t d1 = h0 * r1 + h1 * r0 + h2 * (r3 * 5 / 4) + h3 * (r2 * 5 / 4);
-    uint64_t d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * (r3 * 5 / 4);
-    uint64_t d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0;
-    uint64_t d4 = h4 * r0;
-
-    h0 = d0; h1 = d1; h2 = d2; h3 = d3; h4 = d4;
-
-    offset += chunk;
-  }
-
-  uint32_t c0 = (uint32_t)h0 + s0;
-  uint32_t c1 = (uint32_t)h1 + s1 + (c0 < s0 ? 1 : 0);
-  uint32_t c2 = (uint32_t)h2 + s2 + (c1 < s1 ? 1 : 0);
-  uint32_t c3 = (uint32_t)h3 + s3 + (c2 < s2 ? 1 : 0);
-
-  memcpy(tag, &c0, 4);
-  memcpy(tag + 4, &c1, 4);
-  memcpy(tag + 8, &c2, 4);
-  memcpy(tag + 12, &c3, 4);
+  AksPoly1305Mac(key, msg, msg_len, tag);
 }
 
 int CryptoXChaCha20Poly1305Encrypt(const uint8_t key[32], const uint8_t nonce[24],
@@ -844,18 +707,23 @@ int CryptoXChaCha20Poly1305Encrypt(const uint8_t key[32], const uint8_t nonce[24
   uint8_t polykey[64];
   ChaCha20Block(subkey, 0, subnonce, polykey);
 
-  ChaCha20Process(subkey, 1, subnonce, in, in_len, out);
+  if (in_len > 0 && in && out)
+    ChaCha20Process(subkey, 1, subnonce, in, in_len, out);
 
   size_t mac_buf_len = ((aad_len + 15) / 16) * 16 + ((in_len + 15) / 16) * 16 + 16;
   uint8_t *mac_buf = calloc(1, mac_buf_len);
-  if (!mac_buf) return 0;
+  if (!mac_buf) {
+    AksCryptoSecureZero(polykey, sizeof(polykey));
+    AksCryptoSecureZero(subkey, sizeof(subkey));
+    return 0;
+  }
 
   size_t pos = 0;
-  if (aad_len > 0) {
+  if (aad_len > 0 && aad) {
     memcpy(mac_buf + pos, aad, aad_len);
     pos += ((aad_len + 15) / 16) * 16;
   }
-  if (in_len > 0) {
+  if (in_len > 0 && out) {
     memcpy(mac_buf + pos, out, in_len);
     pos += ((in_len + 15) / 16) * 16;
   }
@@ -864,7 +732,10 @@ int CryptoXChaCha20Poly1305Encrypt(const uint8_t key[32], const uint8_t nonce[24
   memcpy(mac_buf + pos, &la, 8);
   memcpy(mac_buf + pos + 8, &lc, 8);
 
-  CryptoPoly1305Compute(polykey, mac_buf, mac_buf_len, tag);
+  AksPoly1305Mac(polykey, mac_buf, mac_buf_len, tag);
+  AksCryptoSecureZero(mac_buf, mac_buf_len);
+  AksCryptoSecureZero(polykey, sizeof(polykey));
+  AksCryptoSecureZero(subkey, sizeof(subkey));
   free(mac_buf);
   return 1;
 }
@@ -884,14 +755,18 @@ int CryptoXChaCha20Poly1305Decrypt(const uint8_t key[32], const uint8_t nonce[24
 
   size_t mac_buf_len = ((aad_len + 15) / 16) * 16 + ((in_len + 15) / 16) * 16 + 16;
   uint8_t *mac_buf = calloc(1, mac_buf_len);
-  if (!mac_buf) return 0;
+  if (!mac_buf) {
+    AksCryptoSecureZero(polykey, sizeof(polykey));
+    AksCryptoSecureZero(subkey, sizeof(subkey));
+    return 0;
+  }
 
   size_t pos = 0;
-  if (aad_len > 0) {
+  if (aad_len > 0 && aad) {
     memcpy(mac_buf + pos, aad, aad_len);
     pos += ((aad_len + 15) / 16) * 16;
   }
-  if (in_len > 0) {
+  if (in_len > 0 && in) {
     memcpy(mac_buf + pos, in, in_len);
     pos += ((in_len + 15) / 16) * 16;
   }
@@ -901,14 +776,21 @@ int CryptoXChaCha20Poly1305Decrypt(const uint8_t key[32], const uint8_t nonce[24
   memcpy(mac_buf + pos + 8, &lc, 8);
 
   uint8_t computed_tag[16];
-  CryptoPoly1305Compute(polykey, mac_buf, mac_buf_len, computed_tag);
+  AksPoly1305Mac(polykey, mac_buf, mac_buf_len, computed_tag);
+  AksCryptoSecureZero(mac_buf, mac_buf_len);
+  AksCryptoSecureZero(polykey, sizeof(polykey));
   free(mac_buf);
 
   uint8_t diff = 0;
-  for (int i = 0; i < 16; i++) diff |= (computed_tag[i] ^ tag[i]);
-  if (diff != 0) return 0;
+  for (int i = 0; i < 16; i++) diff |= (uint8_t)(computed_tag[i] ^ tag[i]);
+  if (diff != 0) {
+    AksCryptoSecureZero(subkey, sizeof(subkey));
+    return 0;
+  }
 
-  ChaCha20Process(subkey, 1, subnonce, in, in_len, out);
+  if (in_len > 0 && in && out)
+    ChaCha20Process(subkey, 1, subnonce, in, in_len, out);
+  AksCryptoSecureZero(subkey, sizeof(subkey));
   return 1;
 }
 

@@ -24,6 +24,7 @@
 #include "ast.h"
 #include "bench.h"
 #include "bind.h"
+#include "choreo.h"
 #include "compiler.h"
 #include "cross.h"
 #include "direct_linker.h"
@@ -40,9 +41,6 @@
 #include "mir_swarm_net.h"
 #include "mir_telescope.h"
 #include "mir_verify_opt.h"
-#include "zkvm_prover.h"
-#include "time_travel.h"
-#include "choreo.h"
 #include "mlircodegen.h"
 #include "nostdcodegen.h"
 #include "opcode.h"
@@ -50,10 +48,14 @@
 #include "pkg.h"
 #include "spirvcodegen.h"
 #include "staticcodegen.h"
+#include "task_teleport.h"
+#include "time_travel.h"
 #include "typer.h"
 #include "version.h"
 #include "vm.h"
 #include "wasmcodegen.h"
+#include "zkvm_prover.h"
+
 
 #include "cli_commands.h"
 #include <time.h>
@@ -650,82 +652,6 @@ static int GenerateBindings(const char *headerpath, const char *outputpath) {
   fclose(in);
   fclose(out);
   return 1;
-}
-
-static void PrintUsage(const char *programname) {
-    printf("AKS Programming Language & Runtime CLI (2026)\n");
-    printf("Usage:\n");
-    printf("  %s                                              Start interactive REPL\n", programname);
-    printf("  %s repl                                         Start interactive REPL\n", programname);
-    printf("  %s -e \"<code>\"                                            Evaluate code expression directly\n", programname);
-    printf("  %s run <file.aks>                               Compile in memory and execute script\n", programname);
-    printf("  %s build [file.aks] [-o <out>] [--static]       Build standalone executable or package\n", programname);
-    printf("  %s watch <file.aks>                             Watch file and live hot-reload on change\n", programname);
-    printf("  %s compile <file.aks> -o <file.aksb>            Compile source to binary bytecode\n", programname);
-    printf("  %s run-bin <file.aksb>                          Execute precompiled binary bytecode\n", programname);
-    printf("  %s compile-exe <file.aks> [-o <out.exe>]        Compile source to standalone executable directly\n", programname);
-    printf("  %s compile-aot <file.aks> <out.exe|out.c>       Compile source to standalone native executable or C\n", programname);
-    printf("  %s static <build|run> <file.aks> [-o <out>]     Compile directly to LLVM IR and native binary\n", programname);
-    printf("  %s wasm <file.aks> [-o <output.wasm|wat>]       Compile source to WebAssembly binary (.wasm) or text (.wat)\n", programname);
-    printf("  %s compile-wasm <file.aks> [-o <out.wasm>]      Compile source directly to standalone WebAssembly binary (.wasm)\n", programname);
-    printf("  %s compile-nostd <file.aks> [-o <out.c>]        Compile source to freestanding bare-metal C\n", programname);
-    printf("  %s profile <file.aks> [-o <out.svg>]            Profile execution and generate SVG flamegraph\n", programname);
-    printf("\nQuality & Testing Tools:\n");
-    printf("  %s test [file.aks] [--coverage[=lcov|html]]    Run tests with optional text/lcov/HTML coverage\n", programname);
-    printf("  %s check [file.aks]                             Perform static type checking and safety validation\n", programname);
-    printf("  %s bench [file.aks | dir]                       Run performance benchmark suites\n", programname);
-    printf("  %s fuzz [file.aks]                              Execute automated fuzz testing loop\n", programname);
-    printf("  %s fmt [file.aks]                               Format source code to standard style\n", programname);
-    printf("  %s lint [file.aks]                              Lint source code and enforce best practices\n", programname);
-    printf("  %s fix [file.aks]                               Automatically fix lint warnings and code style issues\n", programname);
-    printf("  %s dap <file.aks> [port]                        Start Debug Adapter Protocol (DAP) server\n", programname);
-    printf("\nLearning & Documentation:\n");
-    printf("  %s help [topic]                                 Show documentation on syntax, types, and concurrency\n", programname);
-    printf("  %s tutorial [start|verify|reset]                Interactive multi-step coding tutorial\n", programname);
-    printf("  %s examples [list|show|copy]                    Browse and extract built-in example programs\n", programname);
-    printf("  %s doc <input.aks> [output.md]                  Generate Markdown API documentation from comments\n", programname);
-    printf("  %s playground                                   Launch local web playground at http://localhost:8000\n", programname);
-    printf("  %s explain <errormsg>                           Explain errors and suggest fixes\n", programname);
-    printf("  %s highlight <input.aks> [output.html]          Render syntax-highlighted terminal or HTML code\n", programname);
-    printf("  %s tour [step]                                  Interactive tour of language features\n", programname);
-    printf("  %s migrate <input.aks>                          Refactor legacy source code to modern syntax\n", programname);
-    printf("  %s cheatsheet [output.md]                       Display or export language syntax cheatsheet\n", programname);
-    printf("\nPackage & Security Commands:\n");
-    printf("  %s init [name]                                 Scaffold a new AKS project in current or named directory\n", programname);
-    printf("  %s new <name>                                   Create and scaffold a new AKS project directory\n", programname);
-    printf("  %s sbom [output.json]                           Export CycloneDX Software Bill of Materials (SBOM)\n", programname);
-    printf("  %s pkg init [name]                              Initialize a new package project\n", programname);
-    printf("  %s pkg add <pkg>@<version>                      Add a dependency constraint to aks.json\n", programname);
-    printf("  %s pkg install                                  Resolve and install package dependencies\n", programname);
-    printf("  %s pkg run                                      Run the package entrypoint\n", programname);
-    printf("  %s pkg publish [--remote|--registry=<url>]     Publish package to local or remote registry\n", programname);
-    printf("  %s pkg search <query>                           Search packages in registry\n", programname);
-    printf("  %s pkg build [--bundle]                         Build package cache or standalone bundle\n", programname);
-    printf("  %s pkg keygen <prefix>                          Generate cryptographic keypair for package signing\n", programname);
-    printf("  %s pkg sign <bundle.aksb> <privkey.pem>         Sign package bundle for secure distribution\n", programname);
-    printf("  %s pkg verify <bundle.aksb> <pubkey.pem>        Verify cryptographic signature of a package bundle\n", programname);
-    printf("  %s pkg sbom [output.json]                       Export Software Bill of Materials (SBOM)\n", programname);
-    printf("  %s login <token> [--registry=<url>]             Authenticate CLI session with package registry\n", programname);
-    printf("  %s logout                                       Clear stored package registry credentials\n", programname);
-    printf("\nInterop & Bindings:\n");
-    printf("  %s bind <header.h> <output.aks>                 Generate AKS FFI bindings from C/C++ header\n", programname);
-    printf("  %s wasm-bind <component.wit> <out.js> <out.ts>  Generate WebAssembly component glue code\n", programname);
-    printf("\nArchitecture & Multi-Target Codegen:\n");
-    printf("  %s compile-llvm <file.aks> [-o <out.ll>]        Compile source to target-optimized LLVM IR\n", programname);
-    printf("  %s compile-mlir <file.aks> [-o <out.mlir>]      Compile source to multi-dialect MLIR\n", programname);
-    printf("  %s egraph <file.aks>                            Run E-Graph saturation & proof-erased MIR passes\n", programname);
-    printf("  %s inverse <file.aks> --fn <name> --target <y>  Synthesize MIR adjoint & solve inverse parameters\n", programname);
-    printf("  %s offload <file.aks> [--fn <name>] [-o <spv>]  Analyze Roofline CPU/GPU morphing & emit SPIR-V\n", programname);
-    printf("  %s telescope <file.aks> [--dump]                 Collapse closed-form loops to O(1) math in MIR\n", programname);
-    printf("  %s ct-verify <file.aks> [--harden]               Verify constant-time secrets & harden branches\n", programname);
-    printf("  %s pcc-emit <file.aks> [-o <cert.akspcc>]        Emit Ed25519-signed Proof-Carrying Code cert\n", programname);
-    printf("  %s pcc-verify <file.aks> <cert.akspcc>           Verify Proof-Carrying Code certificate\n", programname);
-    printf("  %s prove <file.aks>                              Execute with ZK-VM algebraic STARK proof\n", programname);
-    printf("  %s timetravel <file.aks> [--fork <var=val>]      Record reversible VM trace & inspect history\n", programname);
-    printf("  %s choreo-check <file.choreo>                    Verify & execute deadlock-free session choreography\n", programname);
-    printf("  %s worker [port] [--max <n>]                     Start TCP distributed compute worker\n", programname);
-    printf("  %s cc [args...]                                 Embedded C/C++ cross-compiler driver\n", programname);
-    printf("  %s targets                                      List supported cross-compilation targets\n", programname);
 }
 
 static Node *CliParseSourceFile(const char *srcfile) {
@@ -2752,14 +2678,18 @@ int main(int argc, char **argv) {
       int ok = pf && AksZkProveProgram(rawsource, pf, &zrep);
       free(pf);
       free(rawsource);
-      printf("[zk-prove] verified=%d steps=%u padded=%u queries=%u output=%lld root=%s digest=%s\n",
-             zrep.verified, zrep.trace_steps, zrep.padded_steps, zrep.queries_verified,
-             (long long)zrep.output_i64, zrep.trace_root_hex, zrep.proof_digest_hex);
-      if (!ok && zrep.failure_reason[0]) fprintf(stderr, "  reason: %s\n", zrep.failure_reason);
+      printf("[zk-prove] verified=%d steps=%u padded=%u queries=%u output=%lld "
+             "root=%s digest=%s\n",
+             zrep.verified, zrep.trace_steps, zrep.padded_steps,
+             zrep.queries_verified, (long long)zrep.output_i64,
+             zrep.trace_root_hex, zrep.proof_digest_hex);
+      if (!ok && zrep.failure_reason[0])
+        fprintf(stderr, "  reason: %s\n", zrep.failure_reason);
       return ok ? 0 : 1;
     } else if (strcmp(command, "timetravel") == 0) {
       if (argc < 3) {
-        fprintf(stderr, "Usage: %s timetravel <file.aks> [--fork var=val]\n", argv[0]);
+        fprintf(stderr, "Usage: %s timetravel <file.aks> [--fork var=val]\n",
+                argv[0]);
         return 1;
       }
       char *rawsource = ReadFileToStr(argv[2]);
@@ -2774,9 +2704,10 @@ int main(int argc, char **argv) {
         AksTtFreeSession(sess);
         return 1;
       }
-      printf("[timetravel] completed=%d steps=%u deltas=%u snapshots=%u final=%lld\n",
-             sess->completed, sess->step_count, sess->delta_count, sess->snap_count,
-             (long long)sess->final_result_i64);
+      printf("[timetravel] completed=%d steps=%u deltas=%u snapshots=%u "
+             "final=%lld\n",
+             sess->completed, sess->step_count, sess->delta_count,
+             sess->snap_count, (long long)sess->final_result_i64);
       for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--fork") == 0 && i + 1 < argc) {
           char kv[128];
@@ -2786,10 +2717,13 @@ int main(int argc, char **argv) {
             *eq = '\0';
             uint32_t mid = sess->step_count > 1 ? (sess->step_count / 2) : 0;
             AksTtForkReport frep = {0};
-            AksTtForkCounterfactual(sess, mid, kv, (int64_t)strtoll(eq + 1, NULL, 10), &frep);
-            printf("[timetravel-fork] step=%u %s=%lld orig=%lld counterfactual=%lld\n",
+            AksTtForkCounterfactual(sess, mid, kv,
+                                    (int64_t)strtoll(eq + 1, NULL, 10), &frep);
+            printf("[timetravel-fork] step=%u %s=%lld orig=%lld "
+                   "counterfactual=%lld\n",
                    mid, kv, (long long)frep.override_i64,
-                   (long long)frep.original_result_i64, (long long)frep.counterfactual_result_i64);
+                   (long long)frep.original_result_i64,
+                   (long long)frep.counterfactual_result_i64);
           }
         }
       }
@@ -2813,22 +2747,43 @@ int main(int argc, char **argv) {
              c_ok && e_ok, crep.deadlock_free, crep.role_count,
              crep.states_explored, erep.messages_executed);
       if ((!c_ok || !e_ok) && (crep.error_msg[0] || erep.error_msg[0])) {
-        fprintf(stderr, "  error: %s\n", crep.error_msg[0] ? crep.error_msg : erep.error_msg);
+        fprintf(stderr, "  error: %s\n",
+                crep.error_msg[0] ? crep.error_msg : erep.error_msg);
       }
       return (c_ok && e_ok) ? 0 : 1;
     } else if (strcmp(command, "worker") == 0) {
       uint16_t port =
           (argc >= 3 && argv[2][0] != '-') ? (uint16_t)atoi(argv[2]) : 7799;
       int max_reqs = 0;
+      const char *bind_host = "127.0.0.1";
+      int allow_remote = 0;
       for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--max") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--max") == 0 && i + 1 < argc) {
           max_reqs = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+          bind_host = argv[++i];
+        } else if (strcmp(argv[i], "--allow-remote-exec") == 0) {
+          allow_remote = 1;
+        } else if (strcmp(argv[i], "--worker-key") == 0 && i + 1 < argc) {
+          AksSwarmSetClusterKeyHex(argv[++i]);
+        } else if (strcmp(argv[i], "--trusted-key") == 0 && i + 1 < argc) {
+          if (!AksTeleportTrustPubkeyHex(argv[++i])) {
+            fprintf(stderr, "Error: invalid 64-hex Ed25519 --trusted-key\n");
+            return 1;
+          }
+        } else if (strcmp(argv[i], "--pubkey") == 0) {
+          char pkhex[65] = {0};
+          if (AksTeleportGetLocalPubkeyHex(pkhex))
+            printf("teleport_pubkey=%s\n", pkhex);
+          return 0;
+        }
       }
+      AksSwarmSetAllowRemoteExec(allow_remote);
       uint16_t bound = 0;
-      printf("[worker] listening on 127.0.0.1:%u (max=%d)...\n", (unsigned)port,
-             max_reqs);
+      printf("[worker] listening on %s:%u (max=%d, remote_exec=%d)...\n",
+             bind_host, (unsigned)port, max_reqs, allow_remote);
       fflush(stdout);
-      int ok = AksWorkerServe("127.0.0.1", port, max_reqs, &bound);
+      int ok = AksWorkerServe(bind_host, port, max_reqs, &bound);
       return ok ? 0 : 1;
     } else if (strcmp(command, "cc") == 0) {
       if (argc < 3 || (argc == 3 && (strcmp(argv[2], "--help") == 0 ||
@@ -2895,14 +2850,15 @@ int main(int argc, char **argv) {
           gDebugBuild = 1;
         }
       }
-      char ll_file[512], bin_file[512];
+      char ll_file[1024], bin_file[512];
       if (!outfile) {
         /* Derive output name from source */
-        strncpy(bin_file, srcfile, sizeof(bin_file) - 1);
+        snprintf(bin_file, sizeof(bin_file), "%s", srcfile);
         char *dot = strrchr(bin_file, '.');
         if (dot)
           *dot = '\0';
-        strncat(bin_file, ".exe", sizeof(bin_file) - strlen(bin_file) - 1);
+        snprintf(bin_file + strlen(bin_file),
+                 sizeof(bin_file) - strlen(bin_file), ".exe");
         outfile = bin_file;
       }
       snprintf(ll_file, sizeof(ll_file), "%s.ll", outfile);
@@ -2955,32 +2911,24 @@ int main(int argc, char **argv) {
       NodeFree(ast);
       CompFree(sc);
       printf("[static] LLVM IR written to: %s\n", ll_file);
-      if (strcmp(subcmd, "build") == 0) {
+      if (strcmp(subcmd, "build") == 0 || strcmp(subcmd, "run") == 0) {
         /* Shell out to clang for native compilation
            -O3 in release, -O0 -g in debug */
-        char clang_cmd[1024];
+        char clang_cmd[2048];
         const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
         snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
                  outfile, ll_file);
-        printf("[static] Compiling: %s\n", clang_cmd);
+        if (strcmp(subcmd, "build") == 0)
+          printf("[static] Compiling: %s\n", clang_cmd);
         int r = system(clang_cmd);
         if (r != 0) {
           fprintf(stderr, "[static] clang compilation failed (exit %d)\n", r);
           return 1;
         }
-        printf("[static] Native binary: %s\n", outfile);
-      } else if (strcmp(subcmd, "run") == 0) {
-        /* Build then run */
-        char clang_cmd[1024];
-        const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
-        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
-                 outfile, ll_file);
-        int r = system(clang_cmd);
-        if (r != 0) {
-          fprintf(stderr, "[static] clang compilation failed\n");
-          return 1;
-        }
-        return ExecuteRunBinary(outfile);
+        if (strcmp(subcmd, "build") == 0)
+          printf("[static] Native binary: %s\n", outfile);
+        else
+          return ExecuteRunBinary(outfile);
       }
       return 0;
 

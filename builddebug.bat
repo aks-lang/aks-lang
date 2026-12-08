@@ -21,3 +21,11 @@ set COMMON_SRCS=%COMMON_SRCS% src\ctfe.c src\module_loader.c src\inferexpr.c src
 cl.exe /Zi /W3 /WX /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /c /Fobuild\obj\simd_avx2.obj src\simd_avx2.c
 if errorlevel 1 exit /b 1
 cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /MP /utf-8 /Fe:build\aksdebug.exe src\main.c src\cli_commands.c %COMMON_SRCS% build\obj\simd_avx2.obj %LIBS% /link /DEBUG /PDB:build\aksdebug.pdb /STACK:16777216
+if errorlevel 1 exit /b 1
+cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslsdebug.exe src\lsp.c %COMMON_SRCS% build\obj\simd_avx2.obj %LIBS% /link /DEBUG /PDB:build\akslsdebug.pdb /STACK:16777216
+if errorlevel 1 exit /b 1
+cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\aksfmtdebug.exe src\aksfmt.c
+if errorlevel 1 exit /b 1
+cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslintdebug.exe src\akslint.c
+if errorlevel 1 exit /b 1
+cl.exe /Zi /W3 /WX /DAKS_BUILD_DLL /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /LD /utf-8 /Fe:build\aksdebug.dll src\aks.c %COMMON_SRCS% build\obj\simd_avx2.obj %LIBS% /link /DEBUG /PDB:build\aksdebug_dll.pdb /IMPLIB:build\aksdebug.lib /STACK:16777216

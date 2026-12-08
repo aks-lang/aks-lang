@@ -199,6 +199,16 @@ $CC $CFLAGS $SHLIB_FLAG -DAKS_BUILD_DLL src/aks.c "${COMMON_OBJS[@]}" $LIBS -o "
 
 echo "Building test helpers..."
 $CC $CFLAGS tests/TestProtocols.c $LIBS -o build/tests/TestProtocols
+if [ -n "$AVX2_SRC_FLAGS" ]; then
+    $CC $CFLAGS $AVX2_SRC_FLAGS tests/NativeBenchmarkProof.c $LIBS -o build/tests/NativeBenchmarkProof
+    $CC $CFLAGS $AVX2_SRC_FLAGS tests/NativePiProof.c $LIBS -o build/tests/NativePiProof
+    $CC $CFLAGS $AVX2_SRC_FLAGS tests/IndustryBenchmarksNative.c $LIBS -o build/tests/IndustryBenchmarksNative
+fi
+
+echo "Linking test suites..."
+for suite in BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests PerformanceTests; do
+    $CC $CFLAGS "tests/${suite}.c" "${COMMON_OBJS[@]}" $LIBS -o "build/tests/${suite}"
+done
 
 echo "POSIX build completed successfully."
 

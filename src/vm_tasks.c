@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
-#include "vm_internal.h"
 #include "effect_replay.h"
+#include "vm_internal.h"
 
 void FreeStackArenaWithGuard(void *ptr, size_t size) {
   if (!ptr)
@@ -17,14 +17,18 @@ void FreeStackArenaWithGuard(void *ptr, size_t size) {
 static inline void VMStackEnsure_unused(VMTask *t, int needed) {
   if (needed >= t->stackcap) {
     int newcap = t->stackcap ? t->stackcap * 2 : MINSTACK;
-    while (newcap <= needed) newcap *= 2;
-    if (newcap > MAXSTACK) newcap = MAXSTACK;
+    while (newcap <= needed)
+      newcap *= 2;
+    if (newcap > MAXSTACK)
+      newcap = MAXSTACK;
     AKSValue *newstack = realloc(t->stack, newcap * sizeof(AKSValue));
     if (newstack) {
-      for (int i = t->stackcap; i < newcap; i++) newstack[i] = ValNull();
+      for (int i = t->stackcap; i < newcap; i++)
+        newstack[i] = ValNull();
       t->stack = newstack;
       t->stackcap = newcap;
-      if (newcap > t->stack_peak) t->stack_peak = newcap; /* watermark */
+      if (newcap > t->stack_peak)
+        t->stack_peak = newcap; /* watermark */
     }
   }
 }
@@ -32,11 +36,14 @@ static inline void VMStackEnsure_unused(VMTask *t, int needed) {
 static inline void VMFrameEnsure_unused(VMTask *t, int needed) {
   if (needed >= t->framecap) {
     int newcap = t->framecap ? t->framecap * 2 : MINFRAMES;
-    while (newcap <= needed) newcap *= 2;
-    if (newcap > MAXFRAMES) newcap = MAXFRAMES;
+    while (newcap <= needed)
+      newcap *= 2;
+    if (newcap > MAXFRAMES)
+      newcap = MAXFRAMES;
     CallFrame *newframes = realloc(t->frames, newcap * sizeof(CallFrame));
     if (newframes) {
-      memset(newframes + t->framecap, 0, (newcap - t->framecap) * sizeof(CallFrame));
+      memset(newframes + t->framecap, 0,
+             (newcap - t->framecap) * sizeof(CallFrame));
       t->frames = newframes;
       t->framecap = newcap;
     }
@@ -46,7 +53,8 @@ static inline void VMFrameEnsure_unused(VMTask *t, int needed) {
 // vMTask lifecycle
 VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
   VMTask *t = calloc(1, sizeof(VMTask));
-  if (!t) return NULL;
+  if (!t)
+    return NULL;
   t->refcount = 1;
   t->select_woken_index = -1;
   t->state = 0; // Ready
@@ -77,9 +85,13 @@ VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
   t->framecap = MINFRAMES;
   t->frames = calloc(t->framecap, sizeof(CallFrame));
   if (!t->stack || !t->frames) {
-    if (t->stack) free(t->stack);
-    if (t->frames) free(t->frames);
-    if (t->stackarena) FreeStackArenaWithGuard(t->stackarena, t->stackarena_size ? t->stackarena_size : 65536);
+    if (t->stack)
+      free(t->stack);
+    if (t->frames)
+      free(t->frames);
+    if (t->stackarena)
+      FreeStackArenaWithGuard(t->stackarena,
+                              t->stackarena_size ? t->stackarena_size : 65536);
     free(t);
     return NULL;
   }
@@ -114,6 +126,7 @@ void TaskFree(VMTask *t) {
     for (int s = 0; s < cf->saved_stack_len; s++) {
       ValFree(&cf->saved_stack[s]);
     }
+    ValFree(&cf->resume_val);
     free(cf->saved_stack);
     free(cf->saved_frames);
     int hd = cf->handler_depth;
@@ -139,7 +152,8 @@ void TaskFree(VMTask *t) {
   }
   if (t->recordedtrace)
     free(t->recordedtrace);
-  FreeStackArenaWithGuard(t->stackarena, t->stackarena_size ? t->stackarena_size : 65536);
+  FreeStackArenaWithGuard(t->stackarena,
+                          t->stackarena_size ? t->stackarena_size : 65536);
   if (t->stack)
     free(t->stack);
   if (t->frames)
@@ -258,8 +272,7 @@ static VMTask *WorkerSteal(VMWorker *w) {
 
 // forward decl for runtaskslice
 int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions);
-void TriggerPanic(VM *vm, VMTask *task, const char *msg,
-                  uint8_t **ipptr);
+void TriggerPanic(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr);
 int VMGetBytecodeOffset(FnProto *fn, int regidx) {
   if (!fn->offsettomap)
     return 0;
@@ -275,9 +288,9 @@ int VMGetBytecodeOffset(FnProto *fn, int regidx) {
 }
 
 int VMRegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
-                            int src1, int src2, RegInst **ipptr,
-                            AKSValue **stacktopptr, CallFrame **frameptr,
-                            AKSValue **frameslotsptr) {
+                       int src1, int src2, RegInst **ipptr,
+                       AKSValue **stacktopptr, CallFrame **frameptr,
+                       AKSValue **frameslotsptr) {
   AKSValue a = (*frameslotsptr)[src1];
   if (ValKind(a) != VALSTRUCT || !ValToObj(a))
     return 0;
@@ -320,7 +333,7 @@ int VMRegCheckOverload(VM *vm, VMTask *task, const char *opname, int dst,
 
   int origframes = task->framecount;
   if (VMChkopOverload(vm, task, &bytecodeip, &st, frameptr, frameslotsptr,
-                    opname)) {
+                      opname)) {
     if (task->framecount > origframes) {
       /* Overloaded function frame was pushed */
       CallFrame *newframe = *frameptr;
@@ -618,11 +631,10 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
   (ipoffset += 2,                                                              \
    (uint16_t)((bytecode[ipoffset - 2] << 8) | bytecode[ipoffset - 1]))
 #define RDI32()                                                                \
-  (ipoffset += 4,                                                              \
-   (int32_t)(((uint32_t)bytecode[ipoffset - 4] << 24) |                        \
-             ((uint32_t)bytecode[ipoffset - 3] << 16) |                        \
-             ((uint32_t)bytecode[ipoffset - 2] << 8) |                         \
-             (uint32_t)bytecode[ipoffset - 1]))
+  (ipoffset += 4, (int32_t)(((uint32_t)bytecode[ipoffset - 4] << 24) |         \
+                            ((uint32_t)bytecode[ipoffset - 3] << 16) |         \
+                            ((uint32_t)bytecode[ipoffset - 2] << 8) |          \
+                            (uint32_t)bytecode[ipoffset - 1]))
 #define RDI64()                                                                \
   (ipoffset += 8, (int64_t)(((uint64_t)bytecode[ipoffset - 8] << 56) |         \
                             ((uint64_t)bytecode[ipoffset - 7] << 48) |         \
@@ -1409,6 +1421,7 @@ void *WorkerThreadFunc(void *lpParam) {
   int id = ctx->workerid;
   VMWorker *myworker = &vm->workers[id];
   free(ctx);
+  AksGcWorkerThreadInit();
   srand((unsigned int)time(NULL) ^ id);
   while (!VMAtomicLoadInt(&vm->shouldterminate)) {
     VMTask *task = WorkerPopTail(myworker);
@@ -1426,10 +1439,12 @@ void *WorkerThreadFunc(void *lpParam) {
     }
     if (task) {
       int res = 0;
+      AksGcWorkerEnterSlice();
 #if defined(_WIN32) && defined(_MSC_VER)
       __try {
         res = RunTaskSlice(vm, task, 100);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
+        AksGcWorkerLeaveSlice();
         fprintf(stderr,
                 "CRASH: Structured Exception in worker thread (0x%08X)\n",
                 GetExceptionCode());
@@ -1453,6 +1468,7 @@ void *WorkerThreadFunc(void *lpParam) {
 #else
       res = RunTaskSlice(vm, task, 100);
 #endif
+      AksGcWorkerLeaveSlice();
       if (res == 1 || res == -1) {
         MutexLockNative(vm->globallock);
         task->state = 3; // Completed
@@ -1478,4 +1494,121 @@ void *WorkerThreadFunc(void *lpParam) {
 #else
   return NULL;
 #endif
+}
+
+int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg,
+                     uint8_t **ipptr, AKSValue **stptr,
+                     CallFrame **frptr, AKSValue **fsptr,
+                     RegInst **regipptr, int *io_instructionsrun,
+                     int instructionsrun) {
+  const char *actual_msg = msg;
+  if (strcmp(actual_msg, "Standard library call error") == 0 &&
+      task->stdlib_error_message[0]) {
+    actual_msg = task->stdlib_error_message;
+  }
+  VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);
+  if (task->stdlib_error_message[0])
+    task->stdlib_error_message[0] = '\0';
+  if (task->state != 3) {
+    CallFrame *frame = *frptr;
+    if (frame->fn->regcode) {
+      int offset = (int)(*ipptr - frame->fn->chunk.code);
+      int mapidx = (offset >= 0 && offset < frame->fn->chunk.count &&
+                    frame->fn->offsettomap)
+                       ? frame->fn->offsettomap[offset]
+                       : -1;
+      if (mapidx < 0 && frame->fn->offsettomap) {
+        for (int scan = offset; scan < frame->fn->chunk.count; scan++) {
+          if (frame->fn->offsettomap[scan] >= 0) {
+            mapidx = frame->fn->offsettomap[scan];
+            break;
+          }
+        }
+      }
+      if (mapidx < 0)
+        mapidx = 0;
+      RegInst *target_inst = (RegInst *)frame->fn->regcode + mapidx;
+      if (target_inst &&
+          (target_inst->op == regopcopy || target_inst->op == regopstore)) {
+        AKSValue exval = *--(*stptr);
+        ValFree(&(*fsptr)[target_inst->dst]);
+        (*fsptr)[target_inst->dst] = exval;
+        *regipptr = target_inst + 1;
+      } else {
+        *regipptr = target_inst;
+      }
+      return 1;
+    } else {
+      (*frptr)->ip = *ipptr;
+      task->stacktop = (int)(*stptr - task->stack);
+      *io_instructionsrun = instructionsrun;
+      return 3;
+    }
+  }
+  return 0;
+}
+
+void VMRegBlockOnStdlib(VMTask *task, int was_blocked, const char *callee_name,
+                        int argc, RegInst **regip_ptr, AKSValue *stacktop,
+                        int *io_instructionsrun, int instructionsrun) {
+  if (was_blocked) {
+    task->blockedonstdlib = 1;
+  } else {
+    VMSetBlockedStdlib(task, callee_name, argc);
+  }
+  (*regip_ptr)--;
+  task->stacktop = (int)(stacktop - task->stack);
+  *io_instructionsrun = instructionsrun;
+}
+
+int VMRegAwaitTask(VM *vm, VMTask *task, AKSValue *dstslot,
+                   AKSValue *taskval_ptr, const char **err_out) {
+  VMTask *target = ValToTask(*taskval_ptr);
+  MutexLockNative(vm->globallock);
+  if (target->state == 3) {
+    if (target->haserror) {
+      const char *errmsg = "Unknown task error";
+      if (ValKind(target->result) == VALSTR) {
+        errmsg = ValToStrPtr(target->result)->data;
+      }
+      MutexUnlockNative(vm->globallock);
+      ValFree(taskval_ptr);
+      *err_out = errmsg;
+      return -1;
+    }
+    ValFree(dstslot);
+    *dstslot = ValCopy(target->result);
+    if (vm->sanitize_thread)
+      AksSanOnAwait(vm, task, target);
+    MutexUnlockNative(vm->globallock);
+    ValFree(taskval_ptr);
+    return 0;
+  }
+  if (target->awaitercount >= target->awaitercap) {
+    target->awaitercap =
+        target->awaitercap == 0 ? 4 : target->awaitercap * 2;
+    target->awaiters =
+        realloc(target->awaiters, target->awaitercap * sizeof(VMTask *));
+  }
+  target->awaiters[target->awaitercount++] = task;
+  MutexUnlockNative(vm->globallock);
+  task->state = 2;
+  task->blockedon = target;
+  task->blockedontype = 4;
+  ValFree(taskval_ptr);
+  return 2;
+}
+
+AKSValue VMRegSpawnTask(VM *vm, VMTask *parent, FnProto *callee,
+                        const AKSValue *args, int argc) {
+  VMTask *spawned = TaskNew(vm, callee, 0);
+  for (int i = 0; i < argc && i < callee->paramcount; i++) {
+    ValFree(&spawned->stack[i]);
+    spawned->stack[i] = ValCopy(args[i]);
+  }
+  if (vm->sanitize_thread)
+    AksSanOnSpawn(vm, parent, spawned);
+  int targetworker = rand() % vm->workercount;
+  WorkerPushTail(&vm->workers[targetworker], spawned);
+  return ValTask(spawned);
 }

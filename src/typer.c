@@ -911,52 +911,52 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
     }
 
     int is_dyn_kw = (strncmp(tp, "dyn", 3) == 0 && (tp[3] == ' ' || tp[3] == '\t'));
-    char clean[256];
-    int cidx = 0;
-    for (int i = 0; tp[i] && cidx < 255; i++) {
+    size_t tp_len = strlen(tp);
+    char *clean = (char *)malloc(tp_len + 1);
+    if (!clean) return StypeInternGet(c, STYPE_UNKNOWN, "");
+    size_t cidx = 0;
+    for (size_t i = 0; tp[i]; i++) {
         if (tp[i] != ' ' && tp[i] != '\t' && tp[i] != '\r' && tp[i] != '\n') {
             clean[cidx++] = tp[i];
         }
     }
     clean[cidx] = '\0';
-    if (clean[0] == '\0') return StypeInternGet(c, STYPE_UNKNOWN, "");
+    if (clean[0] == '\0') { free(clean); return StypeInternGet(c, STYPE_UNKNOWN, ""); }
 
     if (is_dyn_kw && clean[3] != '\0') {
-        return StypeInternGet(c, STYPE_TRAIT, clean + 3);
+        SType *r = StypeInternGet(c, STYPE_TRAIT, clean + 3); free(clean); return r;
     }
     if (strncmp(clean, "dyn", 3) == 0 && clean[3] >= 'A' && clean[3] <= 'Z') {
-        return StypeInternGet(c, STYPE_TRAIT, clean + 3);
+        SType *r = StypeInternGet(c, STYPE_TRAIT, clean + 3); free(clean); return r;
     }
-    if (strcmp(clean, "any") == 0 || strcmp(clean, "unknown") == 0 || strcmp(clean, "?") == 0)
-        return StypeInternGet(c, STYPE_UNKNOWN, "any");
-    if (strcmp(clean, "null") == 0)
-        return StypeInternGet(c, STYPE_UNKNOWN, "null");
+    if (strcmp(clean, "any") == 0 || strcmp(clean, "unknown") == 0 || strcmp(clean, "?") == 0) {
+        free(clean); return StypeInternGet(c, STYPE_UNKNOWN, "any");
+    }
+    if (strcmp(clean, "null") == 0) {
+        free(clean); return StypeInternGet(c, STYPE_UNKNOWN, "null");
+    }
     if (strcmp(clean, "int") == 0 || strcmp(clean, "i64") == 0 || strcmp(clean, "i32") == 0 ||
         strcmp(clean, "i16") == 0 || strcmp(clean, "i8") == 0 || strcmp(clean, "isize") == 0 ||
         strcmp(clean, "u64") == 0 || strcmp(clean, "u32") == 0 || strcmp(clean, "u16") == 0 ||
         strcmp(clean, "u8") == 0 || strcmp(clean, "usize") == 0 ||
-        strcmp(clean, "long") == 0 || strcmp(clean, "uint") == 0 || strcmp(clean, "ulong") == 0)
-        return StypeInternGet(c, STYPE_INT, clean);
-    if (strcmp(clean, "float") == 0 || strcmp(clean, "double") == 0 || strcmp(clean, "f64") == 0 || strcmp(clean, "f32") == 0)
-        return StypeInternGet(c, STYPE_FLOAT, clean);
-    if (strcmp(clean, "bool") == 0)
-        return StypeInternGet(c, STYPE_BOOL, "bool");
-    if (strcmp(clean, "str") == 0 || strcmp(clean, "string") == 0)
-        return StypeInternGet(c, STYPE_STR, "str");
-    if (strcmp(clean, "void") == 0)
-        return StypeInternGet(c, STYPE_VOID, "void");
-    if (strcmp(clean, "array") == 0)
-        return StypeMakeArray(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), -1);
-    if (strcmp(clean, "Option") == 0)
-        return StypeMakeOption(c, StypeInternGet(c, STYPE_UNKNOWN, "any"));
-    if (strcmp(clean, "Result") == 0)
-        return StypeMakeResult(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), StypeInternGet(c, STYPE_UNKNOWN, "any"));
-    if (strcmp(clean, "fn") == 0)
-        return StypeMakeFn(c, NULL, 0, StypeInternGet(c, STYPE_UNKNOWN, "any"));
-    if (clean[0] == '!' && clean[1] == '\0') return StypeInternGet(c, STYPE_NEVER, "!");
+        strcmp(clean, "long") == 0 || strcmp(clean, "uint") == 0 || strcmp(clean, "ulong") == 0) {
+        SType *r = StypeInternGet(c, STYPE_INT, clean); free(clean); return r;
+    }
+    if (strcmp(clean, "float") == 0 || strcmp(clean, "double") == 0 || strcmp(clean, "f64") == 0 || strcmp(clean, "f32") == 0) {
+        SType *r = StypeInternGet(c, STYPE_FLOAT, clean); free(clean); return r;
+    }
+    if (strcmp(clean, "bool") == 0) { free(clean); return StypeInternGet(c, STYPE_BOOL, "bool"); }
+    if (strcmp(clean, "str") == 0 || strcmp(clean, "string") == 0) { free(clean); return StypeInternGet(c, STYPE_STR, "str"); }
+    if (strcmp(clean, "void") == 0) { free(clean); return StypeInternGet(c, STYPE_VOID, "void"); }
+    if (strcmp(clean, "array") == 0) { free(clean); return StypeMakeArray(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), -1); }
+    if (strcmp(clean, "Option") == 0) { free(clean); return StypeMakeOption(c, StypeInternGet(c, STYPE_UNKNOWN, "any")); }
+    if (strcmp(clean, "Result") == 0) { free(clean); return StypeMakeResult(c, StypeInternGet(c, STYPE_UNKNOWN, "any"), StypeInternGet(c, STYPE_UNKNOWN, "any")); }
+    if (strcmp(clean, "fn") == 0) { free(clean); return StypeMakeFn(c, NULL, 0, StypeInternGet(c, STYPE_UNKNOWN, "any")); }
+    if (clean[0] == '!' && clean[1] == '\0') { free(clean); return StypeInternGet(c, STYPE_NEVER, "!"); }
 
     /* Pointer types *T, *mut T, *const T and reference types &T, &mut T (use tp to preserve spaces before type name) */
     if (tp[0] == '*') {
+        free(clean);
         const char *rest = tp + 1;
         while (*rest == ' ' || *rest == '\t') rest++;
         int is_mut = 0;
@@ -965,6 +965,7 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
         return StypeMakePtr(c, TyperResolveName(c, rest), is_mut);
     }
     if (tp[0] == '&') {
+        free(clean);
         const char *rest = tp + 1;
         while (*rest == ' ' || *rest == '\t') rest++;
         int is_mut = 0;
@@ -974,109 +975,178 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
 
     /* Function type fn(T1, T2) -> R */
     if (strncmp(clean, "fn(", 3) == 0) {
-        char *close_p = strrchr(clean + 3, ')');
+        /* Find matching ')' for fn( */
+        int pdepth = 0, adepth = 0;
+        char *close_p = NULL;
+        for (char *q = clean + 2; *q; q++) {
+            if (*q == '(') pdepth++;
+            else if (*q == ')') { pdepth--; if (pdepth == 0) { close_p = q; break; } }
+            else if (*q == '<') adepth++;
+            else if (*q == '>' && adepth > 0) adepth--;
+        }
         if (close_p) {
-            char pbuf[256];
             size_t plen = (size_t)(close_p - (clean + 3));
-            if (plen >= sizeof(pbuf)) plen = sizeof(pbuf) - 1;
+            char *pbuf = (char *)malloc(plen + 1);
+            if (!pbuf) { free(clean); return StypeInternGet(c, STYPE_UNKNOWN, "any"); }
             memcpy(pbuf, clean + 3, plen);
             pbuf[plen] = '\0';
             SType *ptypes[32];
             int pc = 0;
             if (pbuf[0] != '\0') {
-                char *tok = strtok(pbuf, ",");
-                while (tok && pc < 32) {
-                    ptypes[pc++] = TyperResolveName(c, tok);
-                    tok = strtok(NULL, ",");
+                int pd = 0, ad = 0, bd = 0;
+                char *seg = pbuf;
+                for (char *q = pbuf; ; q++) {
+                    if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
+                        char ch = *q;
+                        *q = '\0';
+                        if (*seg && pc < 32) ptypes[pc++] = TyperResolveName(c, seg);
+                        if (ch == '\0') break;
+                        seg = q + 1;
+                    } else if (*q == '(') pd++;
+                    else if (*q == ')' && pd > 0) pd--;
+                    else if (*q == '<') ad++;
+                    else if (*q == '>' && ad > 0) ad--;
+                    else if (*q == '[') bd++;
+                    else if (*q == ']' && bd > 0) bd--;
                 }
             }
+            free(pbuf);
             const char *rstr = close_p + 1;
             if (strncmp(rstr, "->", 2) == 0) rstr += 2;
             SType *rt = (*rstr) ? TyperResolveName(c, rstr) : StypeInternGet(c, STYPE_VOID, "void");
+            free(clean);
             return StypeMakeFn(c, ptypes, pc, rt);
         }
     }
 
     /* Check for Option<T> */
     if (strncmp(clean, "Option<", 7) == 0) {
-        char inner_name[64];
-        strncpy(inner_name, clean + 7, sizeof(inner_name)-1);
-        inner_name[sizeof(inner_name)-1] = '\0';
-        int len = (int)strlen(inner_name);
-        if (len > 0 && inner_name[len-1] == '>') inner_name[len-1] = '\0';
+        size_t nlen = strlen(clean + 7);
+        char *inner_name = (char *)malloc(nlen + 1);
+        if (!inner_name) { free(clean); return StypeMakeOption(c, StypeInternGet(c, STYPE_UNKNOWN, "any")); }
+        memcpy(inner_name, clean + 7, nlen + 1);
+        if (nlen > 0 && inner_name[nlen - 1] == '>') inner_name[nlen - 1] = '\0';
         SType *inner = TyperResolveName(c, inner_name);
+        free(inner_name);
+        free(clean);
         return StypeMakeOption(c, inner);
     }
     /* Check for Result<T,E> */
     if (strncmp(clean, "Result<", 7) == 0) {
-        char rest[128];
-        strncpy(rest, clean + 7, sizeof(rest)-1);
-        rest[sizeof(rest)-1] = '\0';
-        char *comma = strchr(rest, ',');
-        if (comma) {
-            *comma = '\0';
-            char *errpart = comma + 1;
-            int elen = (int)strlen(errpart);
-            if (elen > 0 && errpart[elen-1] == '>') errpart[elen-1] = '\0';
-            return StypeMakeResult(c, TyperResolveName(c, rest), TyperResolveName(c, errpart));
+        size_t rlen = strlen(clean + 7);
+        char *rest = (char *)malloc(rlen + 1);
+        if (rest) {
+            memcpy(rest, clean + 7, rlen + 1);
+            if (rlen > 0 && rest[rlen - 1] == '>') rest[rlen - 1] = '\0';
+            int pd = 0, ad = 0;
+            char *comma = NULL;
+            for (char *q = rest; *q; q++) {
+                if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
+                else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
+                else if (*q == ',' && pd == 0 && ad == 0) { comma = q; break; }
+            }
+            if (comma) {
+                *comma = '\0';
+                SType *res_t = StypeMakeResult(c, TyperResolveName(c, rest), TyperResolveName(c, comma + 1));
+                free(rest); free(clean);
+                return res_t;
+            }
+            free(rest);
         }
     }
     /* Check for Array<T, N> */
     if (strncmp(clean, "Array<", 6) == 0) {
-        char rest[128];
-        strncpy(rest, clean + 6, sizeof(rest)-1);
-        rest[sizeof(rest)-1] = '\0';
-        char *comma = strchr(rest, ',');
-        if (comma) {
-            *comma = '\0';
-            char *npart = comma + 1;
-            int nlen = (int)strlen(npart);
-            if (nlen > 0 && npart[nlen-1] == '>') npart[nlen-1] = '\0';
-            int n = atoi(npart);
-            return StypeMakeArray(c, TyperResolveName(c, rest), n);
+        size_t rlen = strlen(clean + 6);
+        char *rest = (char *)malloc(rlen + 1);
+        if (rest) {
+            memcpy(rest, clean + 6, rlen + 1);
+            if (rlen > 0 && rest[rlen - 1] == '>') rest[rlen - 1] = '\0';
+            int pd = 0, ad = 0;
+            char *comma = NULL;
+            for (char *q = rest; *q; q++) {
+                if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
+                else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
+                else if (*q == ',' && pd == 0 && ad == 0) { comma = q; break; }
+            }
+            if (comma) {
+                *comma = '\0';
+                int n = atoi(comma + 1);
+                SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), n);
+                free(rest); free(clean);
+                return arr_t;
+            }
+            free(rest);
         }
     }
     /* Check for array [T; N] */
     if (clean[0] == '[') {
-        char rest[64]; strncpy(rest, clean+1, sizeof(rest)-1);
-        rest[sizeof(rest)-1] = '\0';
-        char *semi = strchr(rest, ';');
-        if (semi) {
-            *semi = '\0'; char *nstr = semi + 1;
-            int len2 = (int)strlen(nstr);
-            if (len2 > 0 && nstr[len2-1] == ']') nstr[len2-1] = '\0';
-            int n = atoi(nstr);
-            return StypeMakeArray(c, TyperResolveName(c, rest), n);
+        size_t rlen = strlen(clean + 1);
+        char *rest = (char *)malloc(rlen + 1);
+        if (rest) {
+            memcpy(rest, clean + 1, rlen + 1);
+            if (rlen > 0 && rest[rlen - 1] == ']') rest[rlen - 1] = '\0';
+            char *semi = NULL;
+            int bd = 0, pd = 0, ad = 0;
+            for (char *q = rest; *q; q++) {
+                if (*q == '[') bd++; else if (*q == ']' && bd > 0) bd--;
+                else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
+                else if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
+                else if (*q == ';' && bd == 0 && pd == 0 && ad == 0) { semi = q; break; }
+            }
+            if (semi) {
+                *semi = '\0';
+                int n = atoi(semi + 1);
+                SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), n);
+                free(rest); free(clean);
+                return arr_t;
+            }
+            SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), -1);
+            free(rest); free(clean);
+            return arr_t;
         }
-        /* Dynamic array []T */
-        int len2 = (int)strlen(rest);
-        if (len2 > 0 && rest[len2-1] == ']') rest[len2-1] = '\0';
-        return StypeMakeArray(c, TyperResolveName(c, rest), -1);
     }
     /* Check for tuple (T1, T2, ...) */
     if (clean[0] == '(') {
-        char rest[256]; strncpy(rest, clean+1, sizeof(rest)-1);
-        rest[sizeof(rest)-1] = '\0';
-        int len2 = (int)strlen(rest);
-        if (len2 > 0 && rest[len2-1] == ')') rest[len2-1] = '\0';
-        SType *elems[32];
-        int elem_count = 0;
-        char *token = strtok(rest, ",");
-        while (token && elem_count < 32) {
-            elems[elem_count++] = TyperResolveName(c, token);
-            token = strtok(NULL, ",");
+        size_t rlen = strlen(clean + 1);
+        char *rest = (char *)malloc(rlen + 1);
+        if (rest) {
+            memcpy(rest, clean + 1, rlen + 1);
+            if (rlen > 0 && rest[rlen - 1] == ')') rest[rlen - 1] = '\0';
+            SType *elems[32];
+            int elem_count = 0;
+            int pd = 0, ad = 0, bd = 0;
+            char *seg = rest;
+            for (char *q = rest; ; q++) {
+                if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
+                    char ch = *q;
+                    *q = '\0';
+                    if (*seg && elem_count < 32) elems[elem_count++] = TyperResolveName(c, seg);
+                    if (ch == '\0') break;
+                    seg = q + 1;
+                } else if (*q == '(') pd++;
+                else if (*q == ')' && pd > 0) pd--;
+                else if (*q == '<') ad++;
+                else if (*q == '>' && ad > 0) ad--;
+                else if (*q == '[') bd++;
+                else if (*q == ']' && bd > 0) bd--;
+            }
+            free(rest); free(clean);
+            return StypeMakeTuple(c, elems, elem_count);
         }
-        return StypeMakeTuple(c, elems, elem_count);
     }
     /* Look up type aliases */
     if (c) {
         for (int i = 0; i < c->aliascount; i++) {
             if (strcmp(c->aliases[i].name, clean) == 0) {
-                if (c->aliases[i].isopaque)
-                    return StypeInternGet(c, STYPE_STRUCT, clean);
-                char target_buf[512];
-                strncpy(target_buf, c->aliases[i].target, sizeof(target_buf)-1);
-                target_buf[sizeof(target_buf)-1] = '\0';
+                if (c->aliases[i].isopaque) {
+                    SType *st = StypeInternGet(c, STYPE_STRUCT, clean);
+                    free(clean);
+                    return st;
+                }
+                size_t tlen = strlen(c->aliases[i].target);
+                char *target_buf = (char *)malloc(tlen + 1);
+                if (!target_buf) { free(clean); return StypeInternGet(c, STYPE_UNKNOWN, ""); }
+                memcpy(target_buf, c->aliases[i].target, tlen + 1);
                 char *where_kw = strstr(target_buf, "where");
                 if (where_kw) {
                     *where_kw = '\0';
@@ -1091,57 +1161,97 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
                         memcpy(vname, vp, (size_t)vl);
                         vname[vl] = '\0';
                     }
-                    char resolved_ref[1280];
-                    snprintf(resolved_ref, sizeof(resolved_ref), "%s{%s: %s %s}",
-                             target_buf, vname, vname, clause);
-                    return TyperResolveName(c, resolved_ref);
+                    size_t rcap = strlen(target_buf) + strlen(vname) * 2 + strlen(clause) + 16;
+                    char *resolved_ref = (char *)malloc(rcap);
+                    if (resolved_ref) {
+                        snprintf(resolved_ref, rcap, "%s{%s: %s %s}", target_buf, vname, vname, clause);
+                        SType *st = TyperResolveName(c, resolved_ref);
+                        free(resolved_ref); free(target_buf); free(clean);
+                        return st;
+                    }
                 }
-                return TyperResolveName(c, target_buf);
+                SType *st = TyperResolveName(c, target_buf);
+                free(target_buf); free(clean);
+                return st;
             }
             int aname_len = (int)strlen(c->aliases[i].name);
             if (strncmp(clean, c->aliases[i].name, aname_len) == 0 && clean[aname_len] == '<') {
-                char targ[64] = {0};
-                strncpy(targ, clean + aname_len + 1, sizeof(targ)-1);
-                int tlen = (int)strlen(targ);
-                if (tlen > 0 && targ[tlen-1] == '>') targ[tlen-1] = '\0';
-                char target_buf[256];
-                strncpy(target_buf, c->aliases[i].target, sizeof(target_buf)-1);
-                target_buf[sizeof(target_buf)-1] = '\0';
-                if (c->aliases[i].tpc > 0 && c->aliases[i].tparams) {
-                    const char *pname = c->aliases[i].tparams[0];
-                    char replaced[256] = {0};
-                    char *pos = target_buf;
-                    char *match;
-                    int rlen = 0;
-                    while ((match = strstr(pos, pname)) != NULL && rlen < 240) {
-                        int prefix = (int)(match - pos);
-                        strncat(replaced, pos, prefix);
-                        strcat(replaced, targ);
-                        pos = match + strlen(pname);
+                size_t targ_len = strlen(clean + aname_len + 1);
+                char *targ = (char *)malloc(targ_len + 1);
+                if (targ) {
+                    memcpy(targ, clean + aname_len + 1, targ_len + 1);
+                    if (targ_len > 0 && targ[targ_len - 1] == '>') targ[targ_len - 1] = '\0';
+                    if (c->aliases[i].tpc > 0 && c->aliases[i].tparams) {
+                        const char *pname = c->aliases[i].tparams[0];
+                        size_t pnamelen = strlen(pname);
+                        size_t rcap = strlen(c->aliases[i].target) + targ_len * 4 + 64;
+                        char *replaced = (char *)malloc(rcap);
+                        if (replaced) {
+                            replaced[0] = '\0';
+                            const char *pos = c->aliases[i].target;
+                            const char *match;
+                            size_t used = 0;
+                            while ((match = strstr(pos, pname)) != NULL) {
+                                size_t pref = (size_t)(match - pos);
+                                if (used + pref + strlen(targ) + 1 >= rcap) {
+                                    rcap = (rcap + pref + strlen(targ)) * 2;
+                                    char *nb = (char *)realloc(replaced, rcap);
+                                    if (!nb) break;
+                                    replaced = nb;
+                                }
+                                memcpy(replaced + used, pos, pref); used += pref;
+                                memcpy(replaced + used, targ, strlen(targ)); used += strlen(targ);
+                                replaced[used] = '\0';
+                                pos = match + pnamelen;
+                            }
+                            size_t rem = strlen(pos);
+                            if (used + rem + 1 >= rcap) {
+                                char *nb = (char *)realloc(replaced, used + rem + 1);
+                                if (nb) replaced = nb;
+                            }
+                            if (used + rem < rcap) memcpy(replaced + used, pos, rem + 1);
+                            SType *st = TyperResolveName(c, replaced);
+                            free(replaced); free(targ); free(clean);
+                            return st;
+                        }
                     }
-                    strcat(replaced, pos);
-                    return TyperResolveName(c, replaced);
+                    free(targ);
                 }
             }
         }
         for (int i = 0; i < c->structcount; i++) {
-            if (strcmp(c->structs[i].name, clean) == 0)
-                return StypeInternGet(c, STYPE_STRUCT, clean);
+            if (strcmp(c->structs[i].name, clean) == 0) {
+                SType *st = StypeInternGet(c, STYPE_STRUCT, clean);
+                free(clean);
+                return st;
+            }
         }
         for (int i = 0; i < c->enumcount; i++) {
-            if (strcmp(c->enums[i].name, clean) == 0)
-                return StypeInternGet(c, STYPE_ENUM, clean);
+            if (strcmp(c->enums[i].name, clean) == 0) {
+                SType *st = StypeInternGet(c, STYPE_ENUM, clean);
+                free(clean);
+                return st;
+            }
         }
         for (int i = 0; i < c->interfacecount; i++) {
-            if (strcmp(c->interfaces[i].name, clean) == 0)
-                return StypeInternGet(c, STYPE_TRAIT, clean);
+            if (strcmp(c->interfaces[i].name, clean) == 0) {
+                SType *st = StypeInternGet(c, STYPE_TRAIT, clean);
+                free(clean);
+                return st;
+            }
         }
     }
     /* SIMD types */
     if (strncmp(clean, "f32x", 4) == 0 || strncmp(clean, "i32x", 4) == 0 ||
         strncmp(clean, "f64x", 4) == 0 || strncmp(clean, "i64x", 4) == 0) {
-        return StypeInternGet(c, STYPE_SIMD, clean);
+        SType *st = StypeInternGet(c, STYPE_SIMD, clean);
+        free(clean);
+        return st;
     }
+    /* Generic parameter / union / unresolved symbol */
+    SType *gen = StypeInternGet(c, STYPE_GENERIC, clean);
+    free(clean);
+    return gen;
     /* Generic parameter / union / unresolved symbol */
     if (clean[0] == '$') return StypeInternGet(c, STYPE_GENERIC, clean);
     if (strchr(clean, '|') || strchr(clean, '&')) {

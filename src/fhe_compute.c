@@ -99,10 +99,25 @@ static I128 I128Add(I128 a, I128 b) {
     }
 }
 
+static uint64_t ModMulCrandall(uint64_t a, uint64_t b, uint64_t mod, int bits, uint64_t k_c);
+
+static uint64_t ModReduceQ128(U128 p) {
+    /* Exact 53-bit Crandall reduction for FHE_MOD_Q = 2^53 - 126975ULL */
+    const uint64_t mask = (1ULL << 53) - 1ULL;
+    for (int step = 0; step < 3 && (p.hi != 0 || p.lo >= FHE_MOD_Q); step++) {
+        uint64_t lo = p.lo & mask;
+        uint64_t hi = (p.lo >> 53) | (p.hi << 11);
+        p = U128Add(U128FromU64(lo), U128Mul64(hi, 126975ULL));
+    }
+    uint64_t r = p.lo;
+    while (r >= FHE_MOD_Q) r -= FHE_MOD_Q;
+    return r;
+}
+
 static uint64_t ModMulQ(uint64_t a, uint64_t b) {
-    uint64_t rem = 0;
-    U128DivMod64(U128Mul64(a % FHE_MOD_Q, b % FHE_MOD_Q), FHE_MOD_Q, NULL, &rem);
-    return rem;
+    if (a >= FHE_MOD_Q) a %= FHE_MOD_Q;
+    if (b >= FHE_MOD_Q) b %= FHE_MOD_Q;
+    return ModReduceQ128(U128Mul64(a, b));
 }
 
 static uint64_t ModAddQ(uint64_t a, uint64_t b) {
@@ -127,12 +142,35 @@ static uint64_t SignedToModQ(int64_t v) {
 }
 
 static void PolyRandomUniformQ(FhePoly *p) {
-    uint64_t raw[FHE_RING_N];
-    AksCryptoRandomBytes((uint8_t *)raw, sizeof(raw));
-    for (int i = 0; i < FHE_RING_N; i++) {
-        p->coeff[i] = raw[i] % FHE_MOD_Q;
+    /* Unbiased rejection sampling over [0, FHE_MOD_Q) */
+    uint64_t batch[64];
+    int idx = 0;
+    while (idx < FHE_RING_N) {
+        AksCryptoRandomBytes((uint8_t *)batch, sizeof(batch));
+        for (int b = 0; b < 64 && idx < FHE_RING_N; b++) {
+            uint64_t cand = batch[b] & 0x001FFFFFFFFFFFFFULL;
+            if (cand < FHE_MOD_Q) {
+                p->coeff[idx++] = cand;
+            }
+        }
     }
-    AksCryptoSecureZero(raw, sizeof(raw));
+    AksCryptoSecureZero(batch, sizeof(batch));
+}
+
+static void PolyRandomTernary(FhePoly *p) {
+    /* Unbiased ternary sampling over {-1, 0, 1} by rejecting byte == 255 */
+    uint8_t batch[256];
+    int idx = 0;
+    while (idx < FHE_RING_N) {
+        AksCryptoRandomBytes(batch, sizeof(batch));
+        for (int b = 0; b < 256 && idx < FHE_RING_N; b++) {
+            if (batch[b] < 255) {
+                int8_t tr = (int8_t)((batch[b] % 3) - 1);
+                p->coeff[idx++] = SignedToModQ((int64_t)tr);
+            }
+        }
+    }
+    AksCryptoSecureZero(batch, sizeof(batch));
 }
 
 static void PolyRandomError(FhePoly *p) {
@@ -159,69 +197,191 @@ static void PolyNegQ(const FhePoly *a, FhePoly *out) {
     for (int i = 0; i < FHE_RING_N; i++) out->coeff[i] = a->coeff[i] == 0 ? 0 : (FHE_MOD_Q - a->coeff[i]);
 }
 
-/* Negacyclic convolution in Z_q[X]/(X^N + 1) */
-static void PolyMulNegacyclicQ(const FhePoly *a, const FhePoly *b, FhePoly *out) {
-    FhePoly res;
-    memset(&res, 0, sizeof(res));
-    for (int i = 0; i < FHE_RING_N; i++) {
-        if (a->coeff[i] == 0) continue;
-        for (int j = 0; j < FHE_RING_N; j++) {
-            if (b->coeff[j] == 0) continue;
-            uint64_t prod = ModMulQ(a->coeff[i], b->coeff[j]);
-            int idx = i + j;
-            if (idx < FHE_RING_N) {
-                res.coeff[idx] = ModAddQ(res.coeff[idx], prod);
-            } else {
-                res.coeff[idx - FHE_RING_N] = ModSubQ(res.coeff[idx - FHE_RING_N], prod);
-            }
-        }
+/* General O(N log N) negacyclic NTT for modulus mod = 2^bits - k_crandall */
+static uint64_t ModMulCrandall(uint64_t a, uint64_t b, uint64_t mod, int bits, uint64_t k_c) {
+    U128 p = U128Mul64(a, b);
+    uint64_t mask = (1ULL << bits) - 1ULL;
+    for (int step = 0; step < 3 && (p.hi != 0 || p.lo >= mod); step++) {
+        uint64_t lo = p.lo & mask;
+        uint64_t hi = (p.lo >> bits) | (p.hi << (64 - bits));
+        p = U128Add(U128FromU64(lo), U128Mul64(hi, k_c));
     }
-    *out = res;
+    uint64_t r = p.lo;
+    while (r >= mod) r -= mod;
+    return r;
 }
 
-/* Exact centered integer negacyclic poly convolution scaled by round(t * coeff / q) mod q */
-static void PolyMulCenteredScaleTQ(const FhePoly *a, const FhePoly *b, FhePoly *out) {
-    I128 acc[FHE_RING_N];
-    for (int i = 0; i < FHE_RING_N; i++) acc[i] = I128FromI64(0);
-
-    for (int i = 0; i < FHE_RING_N; i++) {
-        int64_t ai = CenterLiftQ(a->coeff[i]);
-        if (ai == 0) continue;
-        int an = ai < 0;
-        uint64_t am = (uint64_t)(an ? -ai : ai);
-        for (int j = 0; j < FHE_RING_N; j++) {
-            int64_t bj = CenterLiftQ(b->coeff[j]);
-            if (bj == 0) continue;
-            int bn = bj < 0;
-            uint64_t bm = (uint64_t)(bn ? -bj : bj);
-            U128 pm = U128Mul64(am, bm);
-            int pneg = an ^ bn;
-            int idx = i + j;
-            if (idx >= FHE_RING_N) {
-                idx -= FHE_RING_N;
-                pneg ^= 1;
-            }
-            I128 term = { (pm.hi == 0 && pm.lo == 0) ? 0 : pneg, pm };
-            acc[idx] = I128Add(acc[idx], term);
+static void NttNegacyclicGeneric(uint64_t *a, uint64_t mod, int bits, uint64_t k_c,
+                                 uint64_t psi, uint64_t inv_psi, uint64_t inv_n, int inverse) {
+    if (!inverse) {
+        uint64_t w = 1;
+        for (int i = 0; i < FHE_RING_N; i++) {
+            a[i] = ModMulCrandall(a[i], w, mod, bits, k_c);
+            w = ModMulCrandall(w, psi, mod, bits, k_c);
         }
     }
+    for (int i = 1, j = 0; i < FHE_RING_N; i++) {
+        int bit = FHE_RING_N >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { uint64_t t = a[i]; a[i] = a[j]; a[j] = t; }
+    }
+    uint64_t base_root = inverse
+        ? ModMulCrandall(inv_psi, inv_psi, mod, bits, k_c)
+        : ModMulCrandall(psi, psi, mod, bits, k_c);
+    for (int len = 2; len <= FHE_RING_N; len <<= 1) {
+        uint64_t wlen = base_root;
+        for (int step = FHE_RING_N; step > len; step >>= 1) {
+            wlen = ModMulCrandall(wlen, wlen, mod, bits, k_c);
+        }
+        for (int i = 0; i < FHE_RING_N; i += len) {
+            uint64_t w = 1;
+            int half = len >> 1;
+            for (int j = 0; j < half; j++) {
+                uint64_t u = a[i + j];
+                uint64_t v = ModMulCrandall(a[i + j + half], w, mod, bits, k_c);
+                uint64_t s = u + v;
+                if (s >= mod) s -= mod;
+                uint64_t d = (u >= v) ? (u - v) : (mod - (v - u));
+                a[i + j] = s;
+                a[i + j + half] = d;
+                w = ModMulCrandall(w, wlen, mod, bits, k_c);
+            }
+        }
+    }
+    if (inverse) {
+        uint64_t w = inv_n;
+        for (int i = 0; i < FHE_RING_N; i++) {
+            a[i] = ModMulCrandall(a[i], w, mod, bits, k_c);
+            w = ModMulCrandall(w, inv_psi, mod, bits, k_c);
+        }
+    }
+}
+
+/* Negacyclic convolution in Z_q[X]/(X^N + 1) via O(N log N) NTT */
+static void PolyMulNegacyclicQ(const FhePoly *a, const FhePoly *b, FhePoly *out) {
+    static const uint64_t Q_PSI = 4156503839710694ULL;
+    static const uint64_t Q_IPSI = 5951614007848886ULL;
+    static const uint64_t Q_INVN = 8998403161591933ULL;
+    uint64_t *ta = (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N);
+    uint64_t *tb = (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N);
+    if (!ta || !tb) { free(ta); free(tb); memset(out, 0, sizeof(*out)); return; }
+    for (int i = 0; i < FHE_RING_N; i++) {
+        ta[i] = a->coeff[i] % FHE_MOD_Q;
+        tb[i] = b->coeff[i] % FHE_MOD_Q;
+    }
+    NttNegacyclicGeneric(ta, FHE_MOD_Q, 53, 126975ULL, Q_PSI, Q_IPSI, Q_INVN, 0);
+    NttNegacyclicGeneric(tb, FHE_MOD_Q, 53, 126975ULL, Q_PSI, Q_IPSI, Q_INVN, 0);
+    for (int i = 0; i < FHE_RING_N; i++) {
+        ta[i] = ModMulQ(ta[i], tb[i]);
+    }
+    NttNegacyclicGeneric(ta, FHE_MOD_Q, 53, 126975ULL, Q_PSI, Q_IPSI, Q_INVN, 1);
+    memcpy(out->coeff, ta, sizeof(uint64_t) * FHE_RING_N);
+    free(ta);
+    free(tb);
+}
+
+/* Exact centered integer negacyclic poly convolution via 3-prime 39-bit CRT NTT */
+static void PolyMulCenteredScaleTQ(const FhePoly *a, const FhePoly *b, FhePoly *out) {
+    static const uint64_t primes[3] = { 549755809793ULL, 549755779073ULL, 549755754497ULL };
+    static const uint64_t kc[3]     = { 4095ULL, 34815ULL, 59391ULL };
+    static const uint64_t psis[3]   = { 101013714802ULL, 64221569879ULL, 67453096040ULL };
+    static const uint64_t ipsis[3]  = { 468150752229ULL, 26444953535ULL, 196670830736ULL };
+    static const uint64_t invns[3]  = { 549218938885ULL, 549218908195ULL, 549218883643ULL };
+    static const uint64_t INV_P0_P1 = 476437112834ULL;
+    static const uint64_t INV_P01_P2 = 493738085803ULL;
+    static const U128 P01_CONST = { 0xffb40100087f6801ULL, 0x0000000000003fffULL };
+    static const U128 HALF_P_CONST = { 0x8f3ffce6491f4000ULL, 0x000fffffd0006024ULL };
+    static const U128 FULL_P_CONST = { 0x1e7ff9cc923e8001ULL, 0x001fffffa000c049ULL };
+
+    uint64_t *res_crt[3] = {
+        (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N),
+        (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N),
+        (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N)
+    };
+    uint64_t *tb = (uint64_t *)malloc(sizeof(uint64_t) * FHE_RING_N);
+    if (!res_crt[0] || !res_crt[1] || !res_crt[2] || !tb) {
+        free(res_crt[0]); free(res_crt[1]); free(res_crt[2]); free(tb);
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+
+    for (int m = 0; m < 3; m++) {
+        uint64_t p = primes[m];
+        for (int i = 0; i < FHE_RING_N; i++) {
+            int64_t ai = CenterLiftQ(a->coeff[i]);
+            int64_t bi = CenterLiftQ(b->coeff[i]);
+            int64_t am = ai % (int64_t)p; if (am < 0) am += (int64_t)p;
+            int64_t bm = bi % (int64_t)p; if (bm < 0) bm += (int64_t)p;
+            res_crt[m][i] = (uint64_t)am;
+            tb[i] = (uint64_t)bm;
+        }
+        NttNegacyclicGeneric(res_crt[m], p, 39, kc[m], psis[m], ipsis[m], invns[m], 0);
+        NttNegacyclicGeneric(tb, p, 39, kc[m], psis[m], ipsis[m], invns[m], 0);
+        for (int i = 0; i < FHE_RING_N; i++) {
+            res_crt[m][i] = ModMulCrandall(res_crt[m][i], tb[i], p, 39, kc[m]);
+        }
+        NttNegacyclicGeneric(res_crt[m], p, 39, kc[m], psis[m], ipsis[m], invns[m], 1);
+    }
+    free(tb);
 
     uint64_t half_q = FHE_MOD_Q / 2ULL;
     for (int i = 0; i < FHE_RING_N; i++) {
-        /* Compute round(t * acc[i] / q) where acc[i] is bounded by 64 * 2^94 < 2^100 */
-        I128 v = acc[i];
-        /* Multiply mag (<= 2^100) by t (17-bit) -> fits cleanly inside U128 (<= 2^117) */
+        uint64_t r0 = res_crt[0][i];
+        uint64_t r1 = res_crt[1][i];
+        uint64_t r2 = res_crt[2][i];
+
+        /* Garner CRT reconstruction into [0, FULL_P) */
+        uint64_t x0 = r0;
+        uint64_t d1 = (r1 >= (x0 % primes[1])) ? (r1 - (x0 % primes[1])) : (primes[1] - ((x0 % primes[1]) - r1));
+        uint64_t x1 = ModMulCrandall(d1, INV_P0_P1, primes[1], 39, kc[1]);
+        uint64_t v01_p2 = (x0 + (x1 % primes[2]) * (primes[0] % primes[2])) % primes[2];
+        uint64_t d2 = (r2 >= v01_p2) ? (r2 - v01_p2) : (primes[2] - (v01_p2 - r2));
+        uint64_t x2 = ModMulCrandall(d2, INV_P01_P2, primes[2], 39, kc[2]);
+
+        U128 x1p0 = U128Mul64(x1, primes[0]);
+        U128 v01 = U128Add(U128FromU64(x0), x1p0);
+        U128 x2p01 = U128Mul64(P01_CONST.lo, x2);
+        x2p01.hi += P01_CONST.hi * x2;
+        U128 full_v = U128Add(v01, x2p01);
+
+        I128 v;
+        if (U128Cmp(full_v, HALF_P_CONST) > 0) {
+            v.neg = 1;
+            v.mag = U128Sub(FULL_P_CONST, full_v);
+        } else {
+            v.neg = 0;
+            v.mag = full_v;
+        }
+        if (v.mag.hi == 0 && v.mag.lo == 0) v.neg = 0;
+
         U128 mul_lo = U128Mul64(v.mag.lo, FHE_PLAIN_T);
         U128 mul_hi = U128Mul64(v.mag.hi, FHE_PLAIN_T);
-        U128 prod = mul_lo;
-        prod.hi += mul_hi.lo; /* mul_hi.hi is 0 since v.mag.hi < 2^36 and t < 2^17 */
-        prod = U128Add(prod, U128FromU64(half_q));
-        U128 quot = {0, 0};
-        U128DivMod64(prod, FHE_MOD_Q, &quot, NULL);
-        uint64_t qmod = 0;
-        U128DivMod64(quot, FHE_MOD_Q, NULL, &qmod);
+        uint64_t w0 = mul_lo.lo + half_q;
+        uint64_t c0 = (w0 < mul_lo.lo) ? 1ULL : 0ULL;
+        uint64_t mid1 = mul_lo.hi + mul_hi.lo;
+        uint64_t c1a = (mid1 < mul_lo.hi) ? 1ULL : 0ULL;
+        uint64_t w1 = mid1 + c0;
+        uint64_t c1b = (w1 < mid1) ? 1ULL : 0ULL;
+        uint64_t w2 = mul_hi.hi + c1a + c1b;
+        uint64_t w_words[3] = { w0, w1, w2 };
+        uint64_t r = 0, qmod = 0;
+        for (int bit = 191; bit >= 0; bit--) {
+            uint64_t bw = (w_words[bit >> 6] >> (bit & 63)) & 1ULL;
+            uint64_t ov = r >> 63;
+            r = (r << 1) | bw;
+            qmod = ModAddQ(qmod, qmod);
+            if (ov || r >= FHE_MOD_Q) {
+                r -= FHE_MOD_Q;
+                qmod = ModAddQ(qmod, 1ULL);
+            }
+        }
         out->coeff[i] = v.neg ? (qmod == 0 ? 0 : FHE_MOD_Q - qmod) : qmod;
     }
+
+    free(res_crt[0]);
+    free(res_crt[1]);
+    free(res_crt[2]);
 }
 
 void AksFheKeygen(FheSecretKey *sk_out, FheEvalKey *ek_out) {
@@ -229,14 +389,8 @@ void AksFheKeygen(FheSecretKey *sk_out, FheEvalKey *ek_out) {
     memset(sk_out, 0, sizeof(*sk_out));
     memset(ek_out, 0, sizeof(*ek_out));
 
-    /* Sample ternary secret s in {-1, 0, 1} */
-    uint8_t sb[FHE_RING_N];
-    AksCryptoRandomBytes(sb, sizeof(sb));
-    for (int i = 0; i < FHE_RING_N; i++) {
-        int8_t tr = (int8_t)((sb[i] % 3) - 1);
-        sk_out->s.coeff[i] = SignedToModQ((int64_t)tr);
-    }
-    AksCryptoSecureZero(sb, sizeof(sb));
+    /* Sample ternary secret s in {-1, 0, 1} without modulo bias */
+    PolyRandomTernary(&sk_out->s);
 
     /* pk = (-(a*s) + e, a) */
     FhePoly a, e, as, neg_as;
@@ -247,17 +401,17 @@ void AksFheKeygen(FheSecretKey *sk_out, FheEvalKey *ek_out) {
     PolyAddQ(&neg_as, &e, &ek_out->pk0);
     ek_out->pk1 = a;
 
-    /* Relinearization keys for s^2 under base B = 2^24 (2 limbs: B^0=1, B^1=2^24) */
+    /* Relinearization keys for s^2 under base B = 2^18 (3 limbs: 1, 2^18, 2^36) */
     FhePoly s2;
     PolyMulNegacyclicQ(&sk_out->s, &sk_out->s, &s2);
-    const uint64_t B1 = (1ULL << 24);
-    for (int l = 0; l < 2; l++) {
+    const uint64_t B_scales[3] = { 1ULL, (1ULL << 18), (1ULL << 36) };
+    for (int l = 0; l < 3; l++) {
         FhePoly ra, re, ras, neg_ras, scaled_s2;
         PolyRandomUniformQ(&ra);
         PolyRandomError(&re);
         PolyMulNegacyclicQ(&ra, &sk_out->s, &ras);
         PolyNegQ(&ras, &neg_ras);
-        uint64_t scale = (l == 0) ? 1ULL : B1;
+        uint64_t scale = B_scales[l];
         for (int i = 0; i < FHE_RING_N; i++) scaled_s2.coeff[i] = ModMulQ(s2.coeff[i], scale);
         PolyAddQ(&neg_ras, &re, &ek_out->rlk0[l]);
         PolyAddQ(&ek_out->rlk0[l], &scaled_s2, &ek_out->rlk0[l]);
@@ -275,10 +429,7 @@ void AksFheEncrypt(const FheEvalKey *ek, int64_t msg, FheCiphertext *ct_out) {
     uint64_t delta = FHE_MOD_Q / FHE_PLAIN_T;
 
     FhePoly u, e1, e2, upk0, upk1;
-    uint8_t ub[FHE_RING_N];
-    AksCryptoRandomBytes(ub, sizeof(ub));
-    for (int i = 0; i < FHE_RING_N; i++) u.coeff[i] = SignedToModQ((int64_t)((ub[i] % 3) - 1));
-    AksCryptoSecureZero(ub, sizeof(ub));
+    PolyRandomTernary(&u);
     PolyRandomError(&e1);
     PolyRandomError(&e2);
 
@@ -339,21 +490,26 @@ void AksFheMul(const FheEvalKey *ek, const FheCiphertext *a, const FheCiphertext
     PolyAddQ(&a0b1, &a1b0, &d1);
     PolyMulCenteredScaleTQ(&a->c1, &b->c1, &d2);
 
-    /* Base-2^24 balanced gadget decomposition of d2 */
-    FhePoly d2_limb[2];
-    const int64_t B = (1LL << 24);
+    /* Base-2^18 balanced gadget decomposition of d2 across 3 limbs */
+    FhePoly d2_limb[3];
+    const int64_t B = (1LL << 18);
     for (int i = 0; i < FHE_RING_N; i++) {
         int64_t v = CenterLiftQ(d2.coeff[i]);
         int64_t l0 = v % B;
         if (l0 > B / 2) l0 -= B;
         else if (l0 < -B / 2) l0 += B;
-        int64_t l1 = (v - l0) / B;
+        int64_t v1 = (v - l0) / B;
+        int64_t l1 = v1 % B;
+        if (l1 > B / 2) l1 -= B;
+        else if (l1 < -B / 2) l1 += B;
+        int64_t l2 = (v1 - l1) / B;
         d2_limb[0].coeff[i] = SignedToModQ(l0);
         d2_limb[1].coeff[i] = SignedToModQ(l1);
+        d2_limb[2].coeff[i] = SignedToModQ(l2);
     }
 
     FhePoly out0 = d0, out1 = d1;
-    for (int l = 0; l < 2; l++) {
+    for (int l = 0; l < 3; l++) {
         FhePoly t0, t1;
         PolyMulNegacyclicQ(&d2_limb[l], &ek->rlk0[l], &t0);
         PolyMulNegacyclicQ(&d2_limb[l], &ek->rlk1[l], &t1);

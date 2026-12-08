@@ -32,6 +32,7 @@ typedef struct AksChoreoAction {
     int  branch_targets[AKS_CHOREO_MAX_BRANCHES];
     char branch_labels[AKS_CHOREO_MAX_BRANCHES][48];
     int  branch_count;
+    int  choice_id;
 } AksChoreoAction;
 
 typedef struct {

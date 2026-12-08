@@ -17,8 +17,8 @@
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L &&              \
     !defined(__STDC_NO_ATOMICS__)
 #include <stdatomic.h>
-#define AtomicIncrement(ptr) atomic_fetch_add((atomic_int *)(ptr), 1)
-#define AtomicDecrement(ptr) atomic_fetch_sub((atomic_int *)(ptr), 1)
+#define AtomicIncrement(ptr) (atomic_fetch_add((_Atomic int *)(ptr), 1) + 1)
+#define AtomicDecrement(ptr) (atomic_fetch_sub((_Atomic int *)(ptr), 1) - 1)
 #else
 #error                                                                         \
     "Compiler does not support atomic operations. Use GCC, Clang, MSVC, or a C11 compiler with stdatomic.h support."
@@ -412,6 +412,9 @@ void AksGcUnregisterContainer(void *ptr, int kind);
 void AksGcRecordSuspect(void *ptr, int kind);
 void AksGcCollectIfReady(void);
 void AksCollectCycles(void);
+void AksGcWorkerThreadInit(void);
+void AksGcWorkerEnterSlice(void);
+void AksGcWorkerLeaveSlice(void);
 AKSValue ValCopySlow(AKSValue v);
 AKSValue ValDeepClone(AKSValue v);
 static inline AKSValue ValCopy(AKSValue v) {

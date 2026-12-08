@@ -1,6 +1,6 @@
 # Contributing to `aks-lang`
 
-Thank you for your interest in contributing to **AKS**. Before proposing changes, please review the repository license terms in [`LICENSE`](LICENSE).
+Thank you for your interest in contributing to **AKS**. All contributions are accepted under the **MIT License** ([`LICENSE`](LICENSE)).
 
 ## Development Environment
 
@@ -56,4 +56,5 @@ cmake --build build-cmake --parallel
 1. Fork or branch from `main` cleanly.
 2. Add focused regression coverage in `tests/StaticModeTests.c` or `tests/*.aks`.
 3. Run `StaticModeTests` and the platform test suite (`test.bat` / `test.sh`).
-4. Complete the checklist in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+4. Certify your contribution under the inbound = outbound MIT license and Developer Certificate of Origin (DCO) by signing commits (`git commit -s` / `Signed-off-by:`).
+5. Complete the checklist in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).

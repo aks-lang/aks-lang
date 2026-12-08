@@ -11,7 +11,7 @@ echo "Running core VM & compiler tests..."
 ./build/aks run tests/testBounds.aks
 ./build/aks run --no-bounds-check tests/testBounds.aks
 ./build/aks run tests/testOverflow.aks
-./build/aks run --strict-overflow tests/testOverflow.aks >/dev/null 2>&1 || true
+! ./build/aks run --strict-overflow tests/testOverflow.aks >/dev/null 2>&1
 ./build/aks run tests/testUaf.aks
 ! ./build/aks run tests/testTypeError.aks >/dev/null 2>&1
 ! ./build/aks run --immutable-by-default tests/testConstError.aks >/dev/null 2>&1
@@ -110,13 +110,26 @@ echo "Running Cross-Backend Differential Verification..."
 ./build/aks run --parallel tests/TestDifferentialSuite.aks > build/diff_parallel.out
 cmp -s build/diff_vm.out build/diff_jit.out
 cmp -s build/diff_vm.out build/diff_parallel.out
-rm -f build/diff_vm.out build/diff_jit.out build/diff_parallel.out
+./build/aks compile-exe tests/TestDifferentialSuite.aks -o build/diff_aot >/dev/null 2>&1
+if [ -x build/diff_aot ]; then
+  ./build/diff_aot > build/diff_aot.out
+  grep -v '^Memory diagnostics:' build/diff_aot.out > build/diff_aot_clean.out
+  grep -v '^Memory diagnostics:' build/diff_vm.out > build/diff_vm_clean.out
+  cmp -s build/diff_vm_clean.out build/diff_aot_clean.out
+  rm -f build/diff_aot build/diff_aot.out build/diff_aot_clean.out build/diff_vm_clean.out
+fi
+./build/aks compile-llvm tests/TestDifferentialSuite.aks build/TestDifferentialSuite.ll
+test -f build/TestDifferentialSuite.ll
+if command -v lli >/dev/null 2>&1; then
+  if lli build/TestDifferentialSuite.ll > build/diff_llvm.out 2>/dev/null; then
+    cmp -s build/diff_vm.out build/diff_llvm.out
+  fi
+  rm -f build/diff_llvm.out
+fi
+rm -f build/diff_vm.out build/diff_jit.out build/diff_parallel.out build/TestDifferentialSuite.ll
 ./build/aks compile-mlir tests/TestDifferentialSuite.aks build/TestDifferentialSuite.mlir
 test -f build/TestDifferentialSuite.mlir
 rm -f build/TestDifferentialSuite.mlir
-./build/aks compile-llvm tests/TestDifferentialSuite.aks build/TestDifferentialSuite.ll
-test -f build/TestDifferentialSuite.ll
-rm -f build/TestDifferentialSuite.ll
 
 echo "Running strict type tests..."
 ./build/aks run --strict-types tests/teststrict.aks
@@ -129,7 +142,7 @@ echo "Running strict type tests..."
 ! ./build/aks run --strict-types tests/testfaileffect.aks >/dev/null 2>&1
 ./build/aks run --strict-types tests/TestDynTraits.aks
 ! ./build/aks run --strict-types tests/TestFailDynTrait.aks >/dev/null 2>&1
-./build/aks run --strict-types tests/TestErrorRecovery.aks >/dev/null 2>&1 || true
+! ./build/aks run --strict-types tests/TestErrorRecovery.aks >/dev/null 2>&1
 
 echo "Running package manager tests..."
 rm -rf mylib myapp mypathlib mypathapp build/outtarget.c build/outtarget.c.map
@@ -191,7 +204,13 @@ rm -f build/test_adv.akspcc
 ./build/aks pcc-verify tests/TestMirPasses.aks build/test_cli.akspcc
 rm -f build/test_cli.akspcc
 
-echo "Running Editor Protocol tests (LSP and DAP)..."
+echo "Running C Unit & Editor Protocol tests..."
+./build/tests/BorrowCheckerTests
+./build/tests/TypeSystemTests
+./build/tests/StdlibTests
+./build/tests/EcosystemTests
+./build/tests/UniqueFeaturesTests
+./build/tests/StaticModeTests
 ./build/tests/TestProtocols
 
 echo "Running Industry Standard Benchmarks..."

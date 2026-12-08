@@ -2921,67 +2921,252 @@ int StaticCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
 
 /* Enforced static borrow/lifetime check */
 
-static void ValidateStaticNodeBorrows(Compiler *c, Node *n, const char **locals, int *is_mut_borrowed, int *is_moved, int *count) {
-    if (!n || !c) return;
-    if (n->type == NVARDECL) {
-        if (n->decl.name && *count < MAXLOCALS) {
-            locals[*count] = n->decl.name;
-            is_mut_borrowed[*count] = 0;
-            is_moved[*count] = 0;
-            (*count)++;
-        }
+static int StaticFindLocalIdx(const char **locals, int count, const char *name) {
+    if (!name) return -1;
+    for (int i = count - 1; i >= 0; i--) {
+        if (locals[i] && strcmp(locals[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+static int StaticIsCopyTypeName(const char *t) {
+    if (!t || !t[0]) return 1;
+    if (t[0] == '&' || t[0] == '*') return 1;
+    if (!strcmp(t, "int") || !strcmp(t, "float") || !strcmp(t, "bool") ||
+        !strcmp(t, "void") || !strcmp(t, "i64") || !strcmp(t, "i32") ||
+        !strcmp(t, "i16") || !strcmp(t, "i8") || !strcmp(t, "u64") ||
+        !strcmp(t, "u32") || !strcmp(t, "u16") || !strcmp(t, "u8") ||
+        !strcmp(t, "f64") || !strcmp(t, "f32")) {
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *locals[MAXLOCALS];
+    const char *types[MAXLOCALS];
+    int is_mut_borrowed[MAXLOCALS];   /* >0 if actively mutably borrowed */
+    int is_immut_borrowed[MAXLOCALS]; /* >0 if actively immutably borrowed */
+    int is_moved[MAXLOCALS];
+    int borrowed_from[MAXLOCALS];     /* local index this ref variable borrows, or -1 */
+    int count;
+} StaticBorrowCtx;
+
+static void StaticEmitDiag(Compiler *c, int line, const char *code, const char *msg, const char *span_lbl, const char *note) {
+    if (c->currentfilepath[0] != '\0' && line > 0) {
+        Diagnostic diag;
+        DiagnosticInit(&diag, DIAG_ERROR, code, msg);
+        DiagnosticAddSpan(&diag, c->currentfilepath, line, 1, 4, span_lbl, 1);
+        if (note) DiagnosticSetNote(&diag, note);
+        DiagnosticEmit(&diag);
+    }
+    fprintf(stderr, "error[%s]: %s\n", code, msg);
+    c->haderror = 1;
+}
+
+static void ValidateStaticNodeBorrows(Compiler *c, Node *n, StaticBorrowCtx *ctx) {
+    if (!n || !c || !ctx) return;
+    switch (n->type) {
+    case NVARDECL:
+    case NCONSTDECL: {
         if (n->decl.init) {
-            ValidateStaticNodeBorrows(c, n->decl.init, locals, is_mut_borrowed, is_moved, count);
+            ValidateStaticNodeBorrows(c, n->decl.init, ctx);
         }
-    } else if (n->type == NRETURN) {
-        if (n->single.expr && n->single.expr->type == NREF) {
-            if (c->currentfilepath[0] != '\0' && n->line > 0) {
-                Diagnostic diag;
-                DiagnosticInit(&diag, DIAG_ERROR, "E0515", "cannot return reference to local variable in static mode");
-                DiagnosticAddSpan(&diag, c->currentfilepath, n->line, 1, 6, "returns a reference to data owned by the current function", 1);
-                DiagnosticSetHelp(&diag, "functions cannot return references to local variables; return an owned value instead");
-                DiagnosticEmit(&diag);
-            }
-            fprintf(stderr, "error[E0515]: cannot return reference to local variable in static mode\n");
-            c->haderror = 1;
-        }
-    } else if (n->type == NIDENT) {
-        for (int i = 0; i < *count; i++) {
-            if (locals[i] && strcmp(locals[i], n->sval) == 0 && is_moved[i]) {
-                if (c->currentfilepath[0] != '\0' && n->line > 0) {
-                    Diagnostic diag;
-                    char dmsg[256];
-                    snprintf(dmsg, sizeof(dmsg), "use of moved value: `%s`", n->sval);
-                    DiagnosticInit(&diag, DIAG_ERROR, "E0382", dmsg);
-                    DiagnosticAddSpan(&diag, c->currentfilepath, n->line, 1, (int)strlen(n->sval), "value used here after move", 1);
-                    DiagnosticSetNote(&diag, "value was moved because it does not implement the `Copy` trait");
-                    DiagnosticEmit(&diag);
+        if (n->decl.name && ctx->count < MAXLOCALS) {
+            int idx = ctx->count++;
+            ctx->locals[idx] = n->decl.name;
+            ctx->types[idx] = n->decl.tname ? n->decl.tname : "";
+            ctx->is_mut_borrowed[idx] = 0;
+            ctx->is_immut_borrowed[idx] = 0;
+            ctx->is_moved[idx] = 0;
+            ctx->borrowed_from[idx] = -1;
+            if (n->decl.init) {
+                Node *init = n->decl.init;
+                if (init->type == NREF || init->type == NMUTREF) {
+                    int is_mut = (init->type == NMUTREF);
+                    Node *op = init->refnode.expr;
+                    while (op && op->type == NMEMBER) op = op->member.obj;
+                    while (op && op->type == NINDEX) op = op->index.arr;
+                    if (op && op->type == NIDENT) {
+                        int src_i = StaticFindLocalIdx(ctx->locals, idx, op->sval);
+                        if (src_i >= 0) {
+                            if (is_mut && (ctx->is_mut_borrowed[src_i] || ctx->is_immut_borrowed[src_i])) {
+                                char dmsg[256];
+                                snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` as mutable while already borrowed", op->sval);
+                                StaticEmitDiag(c, n->line, ctx->is_mut_borrowed[src_i] ? "E0499" : "E0502", dmsg, "conflicting borrow occurs here", NULL);
+                            } else if (!is_mut && ctx->is_mut_borrowed[src_i]) {
+                                char dmsg[256];
+                                snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` as immutable because it is also borrowed as mutable", op->sval);
+                                StaticEmitDiag(c, n->line, "E0502", dmsg, "immutable borrow occurs here", NULL);
+                            }
+                            if (is_mut) ctx->is_mut_borrowed[src_i]++;
+                            else ctx->is_immut_borrowed[src_i]++;
+                            ctx->borrowed_from[idx] = src_i;
+                        }
+                    }
+                } else if (init->type == NIDENT) {
+                    int src_i = StaticFindLocalIdx(ctx->locals, idx, init->sval);
+                    if (src_i >= 0 && !StaticIsCopyTypeName(ctx->types[src_i])) {
+                        if (ctx->is_mut_borrowed[src_i] || ctx->is_immut_borrowed[src_i]) {
+                            char dmsg[256];
+                            snprintf(dmsg, sizeof(dmsg), "cannot move out of `%s` because it is borrowed", init->sval);
+                            StaticEmitDiag(c, n->line, "E0505", dmsg, "move out of borrowed variable occurs here", NULL);
+                        }
+                        ctx->is_moved[src_i] = 1;
+                    }
                 }
-                fprintf(stderr, "error[E0382]: use of moved value: '%s'\n", n->sval);
-                c->haderror = 1;
-                break;
             }
         }
-    } else if (n->type == NBLOCK) {
-        for (int i = 0; i < n->block.count; i++) {
-            ValidateStaticNodeBorrows(c, n->block.stmts[i], locals, is_mut_borrowed, is_moved, count);
+        break;
+    }
+    case NASSIGN: {
+        ValidateStaticNodeBorrows(c, n->assign.value, ctx);
+        Node *t = n->assign.target;
+        while (t && t->type == NMEMBER) t = t->member.obj;
+        while (t && t->type == NINDEX) t = t->index.arr;
+        if (t && t->type == NIDENT) {
+            int ti = StaticFindLocalIdx(ctx->locals, ctx->count, t->sval);
+            if (ti >= 0) {
+                if (ctx->is_mut_borrowed[ti] || ctx->is_immut_borrowed[ti]) {
+                    char dmsg[256];
+                    snprintf(dmsg, sizeof(dmsg), "cannot assign to `%s` because it is borrowed", t->sval);
+                    StaticEmitDiag(c, n->line, "E0506", dmsg, "assignment to borrowed variable occurs here", NULL);
+                }
+                ctx->is_moved[ti] = 0;
+            }
+        } else {
+            ValidateStaticNodeBorrows(c, n->assign.target, ctx);
         }
+        if (n->assign.value && n->assign.value->type == NIDENT) {
+            int si = StaticFindLocalIdx(ctx->locals, ctx->count, n->assign.value->sval);
+            if (si >= 0 && !StaticIsCopyTypeName(ctx->types[si])) {
+                ctx->is_moved[si] = 1;
+            }
+        }
+        break;
+    }
+    case NRETURN:
+        if (n->single.expr) {
+            int returns_local_ref = 0;
+            if (n->single.expr->type == NREF || n->single.expr->type == NMUTREF) {
+                Node *op = n->single.expr->refnode.expr;
+                if (op && op->type == NIDENT && StaticFindLocalIdx(ctx->locals, ctx->count, op->sval) >= 0) {
+                    returns_local_ref = 1;
+                }
+            } else if (n->single.expr->type == NIDENT) {
+                int ri = StaticFindLocalIdx(ctx->locals, ctx->count, n->single.expr->sval);
+                if (ri >= 0 && ctx->borrowed_from[ri] >= 0) returns_local_ref = 1;
+            }
+            if (returns_local_ref) {
+                StaticEmitDiag(c, n->line, "E0515", "cannot return reference to local variable in static mode",
+                               "returns a reference to data owned by the current function",
+                               "functions cannot return references to local variables; return an owned value instead");
+            } else {
+                ValidateStaticNodeBorrows(c, n->single.expr, ctx);
+            }
+        }
+        break;
+    case NIDENT: {
+        int i = StaticFindLocalIdx(ctx->locals, ctx->count, n->sval);
+        if (i >= 0 && ctx->is_moved[i]) {
+            char dmsg[256];
+            snprintf(dmsg, sizeof(dmsg), "use of moved value: `%s`", n->sval);
+            StaticEmitDiag(c, n->line, "E0382", dmsg, "value used here after move",
+                           "value was moved because it does not implement the `Copy` trait");
+        }
+        break;
+    }
+    case NBLOCK:
+    case NPROGRAM: {
+        int saved_count = ctx->count;
+        for (int i = 0; i < n->block.count; i++) {
+            ValidateStaticNodeBorrows(c, n->block.stmts[i], ctx);
+        }
+        for (int i = saved_count; i < ctx->count; i++) {
+            int bf = ctx->borrowed_from[i];
+            if (bf >= 0 && bf < saved_count) {
+                if (ctx->is_mut_borrowed[bf] > 0) ctx->is_mut_borrowed[bf]--;
+                if (ctx->is_immut_borrowed[bf] > 0) ctx->is_immut_borrowed[bf]--;
+            }
+        }
+        ctx->count = saved_count;
+        break;
+    }
+    case NIF: {
+        ValidateStaticNodeBorrows(c, n->ifn.cond, ctx);
+        StaticBorrowCtx then_ctx = *ctx;
+        StaticBorrowCtx else_ctx = *ctx;
+        ValidateStaticNodeBorrows(c, n->ifn.then, &then_ctx);
+        if (n->ifn.els) ValidateStaticNodeBorrows(c, n->ifn.els, &else_ctx);
+        for (int i = 0; i < ctx->count; i++) {
+            ctx->is_moved[i] = then_ctx.is_moved[i] || (n->ifn.els ? else_ctx.is_moved[i] : 0);
+        }
+        break;
+    }
+    case NWHILE:
+        ValidateStaticNodeBorrows(c, n->whilen.cond, ctx);
+        ValidateStaticNodeBorrows(c, n->whilen.body, ctx);
+        break;
+    case NFOR:
+        ValidateStaticNodeBorrows(c, n->forn.init, ctx);
+        ValidateStaticNodeBorrows(c, n->forn.cond, ctx);
+        ValidateStaticNodeBorrows(c, n->forn.body, ctx);
+        ValidateStaticNodeBorrows(c, n->forn.post, ctx);
+        break;
+    case NBINOP:
+        ValidateStaticNodeBorrows(c, n->binop.left, ctx);
+        ValidateStaticNodeBorrows(c, n->binop.right, ctx);
+        break;
+    case NUNOP:
+        ValidateStaticNodeBorrows(c, n->unop.operand, ctx);
+        break;
+    case NREF:
+    case NMUTREF:
+        ValidateStaticNodeBorrows(c, n->refnode.expr, ctx);
+        break;
+    case NCALL:
+        ValidateStaticNodeBorrows(c, n->call.callee, ctx);
+        for (int i = 0; i < n->call.argc; i++) {
+            ValidateStaticNodeBorrows(c, n->call.args[i], ctx);
+        }
+        break;
+    case NPRINT:
+    case NEXPRSTMT:
+        ValidateStaticNodeBorrows(c, n->single.expr, ctx);
+        break;
+    case NUNSAFE:
+        break;
+    default:
+        break;
     }
 }
 
 void StaticBorrowCheck(Compiler *c, Node *fn_node) {
     if (!fn_node || !c) return;
-    const char *locals[MAXLOCALS];
-    int is_mut[MAXLOCALS];
-    int is_moved[MAXLOCALS];
-    int count = 0;
+    StaticBorrowCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    for (int i = 0; i < MAXLOCALS; i++) ctx.borrowed_from[i] = -1;
     if (fn_node->type == NFNDECL && fn_node->fn.body) {
-        ValidateStaticNodeBorrows(c, fn_node->fn.body, locals, is_mut, is_moved, &count);
+        ValidateStaticNodeBorrows(c, fn_node->fn.body, &ctx);
     }
 }
 
 void StaticLifetimeInfer(Compiler *c, Node *fn_node) {
-    if (!fn_node || !c) return;
-    // Infers lifetime bounds across &T/&mut T parameters with zero runtime tagging
+    if (!fn_node || !c || fn_node->type != NFNDECL) return;
+    if (fn_node->fn.ret && fn_node->fn.ret[0] == '&') {
+        int ref_params = 0;
+        for (int i = 0; i < fn_node->fn.pc; i++) {
+            if (fn_node->fn.ptypes && fn_node->fn.ptypes[i] && fn_node->fn.ptypes[i][0] == '&') {
+                ref_params++;
+            }
+        }
+        if (ref_params == 0 && fn_node->fn.lifetime_count == 0) {
+            StaticEmitDiag(c, fn_node->line, "E0106",
+                           "missing lifetime specifier on return reference without reference parameter source",
+                           "expected named lifetime parameter or '&T' input reference",
+                           NULL);
+        }
+    }
+    StaticBorrowCheck(c, fn_node);
 }
 

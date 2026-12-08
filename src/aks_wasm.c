@@ -88,6 +88,11 @@ static int WasmRunSourceInternal(const char *source) {
     gTypeCheckingEnabled = savedType;
     gBorrowCheckerEnabled = savedBorrow;
 
+    if (!source) {
+        CompFree(aksCompiler);
+        return -10;
+    }
+
     Node *programast = Parse(source, &parseError);
     if (parseError || !programast) {
         if (programast) NodeFree(programast);
