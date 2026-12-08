@@ -19,6 +19,9 @@ if [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
     if $CC -mavx2 -x c -E /dev/null >/dev/null 2>&1; then
         AVX2_SRC_FLAGS="-mavx2 -mfma -msse4.2"
     fi
+    if $CC -mbmi2 -x c -E /dev/null >/dev/null 2>&1; then
+        AVX2_SRC_FLAGS="$AVX2_SRC_FLAGS -mbmi2"
+    fi
 fi
 
 CFLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC"

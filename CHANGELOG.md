@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [1.2.6] - 2026-12-08
+
 ### Added
 - **Native ZK-VM Execution Prover (`include/zkvm_prover.h`, `src/zkvm_prover.c`):** Added Goldilocks $\mathbb{F}_p$ ($2^{64} - 2^{32} + 1$) field arithmetic, live VM instruction trace capture (`vm->zk_trace`), AIR transition constraints, Blake2b Merkle trace/quotient commitments (`AKSZK01`), Fiat-Shamir queries, constant-check verifier (`AksZkVerifyExecProof`), native `@zkprove fn` determinacy checks + `ZkProveCall`, `aks prove <file.aks>`, and `Zk*` builtins.
 - **Reversible Time-Travel & Counterfactual Forking VM (`include/time_travel.h`, `src/time_travel.c`):** Added step-granular local/global undo deltas (`TT_DELTA_LOCAL`/`TT_DELTA_GLOBAL`) and restartable VM snapshots (`AksTtRewindTo`, `AksTtStepBack`, `AksTtWhoChanged`, `AksTtGetVarAtCursor`, `AksTtForkCounterfactual`), `aks timetravel <file.aks> [--fork var=val]`, and `TimeTravel*` builtins.
@@ -20,11 +22,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
   - Added `AKS_INT48_MIN / -1` and `% -1` guards and aligned stack vs register `OPSHL`/`OPSHR`/`regopmod` semantics (`include/value.h`, `src/vm.c`, `src/vm_reg.c`).
   - Added checked `AksStructAppendField` / `CompStructAddMethod` / `CompBuildFnSig` / `CompSafeCat` / `CompClampPos`, fixed `+= snprintf` and stack `strcat`/`sprintf` hazards across `compiler*.c`, `ctfe.c`, `inferexpr.c`, `staticcodegen.c`, `learning.c`, `lsp.c`, `dap.c`, `vm_ops.c`, `vm_formats.c`, and `vm_runtime.c`.
   - Moved `emit_depth` into `Compiler`, made `hyg_counter` & SMT query filenames thread-safe, added `FrontierExtLock` mutex protection around frontier handle pools, and aligned `"value.h"`/`"vm_stdlib.h"` include ordering across all `COMMON_SRCS`, embedding, and tool translation units for ASLR debug consistency.
+  - Hardened stack and register VM dispatch (`VMFormatUnhandledBuiltin`, `RAISE_UNHANDLED_BUILTIN`, unknown-opcode failure propagation), fixed `TranslateToRegister`/`CloneFnProto` local and chunk bounds, reduced compiler AST stack usage with 16 MiB worker stacks, resolved ASan/UBSan signed-shift and zero-length copy findings, and isolated BMI2 intrinsics (`_pext_u64`/`_pdep_u64`/`_bzhi_u64`) into `src/simd_avx2.c` behind runtime `AksCpuHasBmi2()` CPUID dispatch in `src/simd_dispatch.c` so baseline GCC builds cleanly even on `x86-64-v3` toolchains (`ubuntu-26.04`).
 
 ### Verified
-- `BorrowCheckerTests` (`18 Passed, 0 Failed`), `StaticModeTests` (`92 Passed, 0 Failed`), `TestNextGenBreakthroughs.aks`, full `test.bat`, `aksdebug.exe` ASLR leak checks (`0 leaks`), Linux GCC `-Wall -Wextra -Werror` (`build.sh` & `Makefile`), and `objdump -d` `%ymm` baseline isolation (`0` `%ymm` in baseline objects, `332` in `simd_avx2.o`).
+- `BorrowCheckerTests` (`18 Passed, 0 Failed`), `StaticModeTests` (`92 Passed, 0 Failed`), `TestNextGenBreakthroughs.aks`, `TestFastBmi2.aks`, full `test.bat` & `test.sh`, `aksdebug.exe` ASLR stress & leak checks (`0 leaks`), Linux GCC `-Wall -Wextra -Werror` (including `-march=x86-64-v3`), GCC ASan/UBSan (`10/10` runs clean), and `objdump -d` baseline ISA isolation.
 
-## [1.2.7-prev]
+### Included Feature Foundations (Since 1.2.5)
 - **Deterministic Simulation Testing (`include/dst_sim.h`, `src/dst_sim.c`):** Added `AksDstContext` seeded virtual clock/PRNG and fault schedule hooks across `VM`/`VMTask` (`TimerNowNanos`, `TimerNowMicros`, `TimerNowMillis`, `clock`, `Random`), exposing `DstSweepChaos`, `DstReplaySeed`, `DstRandFloat`, `DstClockNs`, and `DstPacketDeliver` for chaos fault injection and bit-identical replay.
 - **Live Mid-Function Task Teleportation (`include/task_teleport.h`, `src/task_teleport.c`):** Added stack-VM execution suspension at `TeleportCheckpoint()` (`OPCALL`, `OPCALLDYNAMIC`, `OPTAILCALL`), live `CallFrame`/PC/stack/global serialization into Ed25519-signed `AKSTEL01` bundles, TCP migration over `AKST01`/`AKST02` frames in `src/mir_swarm_net.c`, `AKS_CAP_NET` enforcement in `src/cap_sandbox.c`, and `TeleportRunAndMigrate`.
 - **Secret Taint Verifier & Blinded Encrypted-RAM Vault (`include/secret_taint.h`, `src/secret_taint.c`):** Added `AksSecretVerifyProgram` AST information-flow verifier blocking secret leaks to `print`, FS/net/process sinks, secret-dependent branches/indices, and unsanitized returns, alongside CSPRNG XOR-reblinded vault slots (`SecretBind`, `SecretVerifyEqual`, `SecretHash`, `SecretDestroy`) with constant-time comparison and `AksCryptoSecureZero` cleanup.

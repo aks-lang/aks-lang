@@ -605,4 +605,47 @@ uint32_t AksSse42Crc32cUpdate(uint32_t crc, const uint8_t *data, size_t len) {
     return crc;
 }
 
+uint64_t AksBmi2PextU64(uint64_t src, uint64_t mask) {
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) || \
+    (defined(__BMI2__) && (defined(__x86_64__) || defined(__amd64__)))
+    return (uint64_t)_pext_u64(src, mask);
+#else
+    uint64_t res = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & (1ULL << i)) {
+            if (src & (1ULL << i)) res |= bit;
+            bit <<= 1;
+        }
+    }
+    return res;
+#endif
+}
+
+uint64_t AksBmi2PdepU64(uint64_t src, uint64_t mask) {
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) || \
+    (defined(__BMI2__) && (defined(__x86_64__) || defined(__amd64__)))
+    return (uint64_t)_pdep_u64(src, mask);
+#else
+    uint64_t res = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & (1ULL << i)) {
+            if (src & bit) res |= (1ULL << i);
+            bit <<= 1;
+        }
+    }
+    return res;
+#endif
+}
+
+uint64_t AksBmi2BzhiU64(uint64_t src, int64_t index) {
+    if (index <= 0) return 0;
+    if (index >= 64) return src;
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) || \
+    (defined(__BMI2__) && (defined(__x86_64__) || defined(__amd64__)))
+    return (uint64_t)_bzhi_u64(src, (unsigned int)index);
+#else
+    return src & ((1ULL << index) - 1ULL);
+#endif
+}
+
 #endif

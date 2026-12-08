@@ -8,6 +8,10 @@ ifeq ($(filter x86_64 amd64,$(UNAME_M)),$(UNAME_M))
   ifeq ($(AVX2_OK),1)
     SIMD_AVX2_FLAGS := -mavx2 -mfma -msse4.2
   endif
+  BMI2_OK := $(shell $(CC) -mbmi2 -x c -E /dev/null >/dev/null 2>&1 && echo 1)
+  ifeq ($(BMI2_OK),1)
+    SIMD_AVX2_FLAGS += -mbmi2
+  endif
 endif
 
 CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC

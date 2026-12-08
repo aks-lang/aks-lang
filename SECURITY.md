@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are applied to the latest release on the `main` branch (`VERSION`: **1.2.5**).
+Security fixes are applied to the latest release on the `main` branch (`VERSION`: **1.2.6**).
 
 ## Built-in Security & Verification Architecture
 

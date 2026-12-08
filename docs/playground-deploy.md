@@ -24,7 +24,7 @@ Verify the service is running:
 
 ```bash
 curl http://localhost:8000/health
-# {"status":"ok","service":"aks-playground","version":"1.2.5"}
+# {"status":"ok","service":"aks-playground","version":"1.2.6"}
 ```
 
 Execute code via curl:

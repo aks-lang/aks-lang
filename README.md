@@ -2,7 +2,7 @@
 
 [![AKS Matrix CI/CD](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml)
 [![AKS CI](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml)
-[![Version](https://img.shields.io/badge/version-v1.2.5-informational.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.2.6-informational.svg)](VERSION)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20ARM64-blue.svg)](#quick-start)
 [![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
 [![License](https://img.shields.io/badge/license-Strict%20Proprietary%20%28All%20Rights%20Reserved%29-red.svg)](LICENSE)

@@ -1477,20 +1477,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue SrcVal = POP();
     uint64_t Src = (uint64_t)ValToInt(SrcVal);
     uint64_t Mask = (uint64_t)ValToInt(MaskVal);
-    uint64_t Res = 0;
-#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) ||           \
-    defined(__BMI2__)
-    Res = _pext_u64(Src, Mask);
-#else
-    uint64_t Bit = 1;
-    for (int i = 0; i < 64; i++) {
-      if (Mask & (1ULL << i)) {
-        if (Src & (1ULL << i))
-          Res |= Bit;
-        Bit <<= 1;
-      }
-    }
-#endif
+    uint64_t Res = AksSimdBmi2Pext(Src, Mask);
     ValFree(&SrcVal);
     ValFree(&MaskVal);
     PUSH(ValInt((int64_t)Res));
@@ -1508,20 +1495,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue SrcVal = POP();
     uint64_t Src = (uint64_t)ValToInt(SrcVal);
     uint64_t Mask = (uint64_t)ValToInt(MaskVal);
-    uint64_t Res = 0;
-#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) ||           \
-    defined(__BMI2__)
-    Res = _pdep_u64(Src, Mask);
-#else
-    uint64_t Bit = 1;
-    for (int i = 0; i < 64; i++) {
-      if (Mask & (1ULL << i)) {
-        if (Src & Bit)
-          Res |= (1ULL << i);
-        Bit <<= 1;
-      }
-    }
-#endif
+    uint64_t Res = AksSimdBmi2Pdep(Src, Mask);
     ValFree(&SrcVal);
     ValFree(&MaskVal);
     PUSH(ValInt((int64_t)Res));
@@ -1539,23 +1513,7 @@ int ExecuteStdlibMathSimd(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue SrcVal = POP();
     uint64_t Src = (uint64_t)ValToInt(SrcVal);
     int64_t Index = ValToInt(IndexVal);
-    uint64_t Res = 0;
-#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))) ||           \
-    defined(__BMI2__)
-    if (Index <= 0)
-      Res = 0;
-    else if (Index >= 64)
-      Res = Src;
-    else
-      Res = _bzhi_u64(Src, (unsigned int)Index);
-#else
-    if (Index <= 0)
-      Res = 0;
-    else if (Index >= 64)
-      Res = Src;
-    else
-      Res = Src & ((1ULL << Index) - 1ULL);
-#endif
+    uint64_t Res = AksSimdBmi2Bzhi(Src, Index);
     ValFree(&SrcVal);
     ValFree(&IndexVal);
     PUSH(ValInt((int64_t)Res));

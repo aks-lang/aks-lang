@@ -14,15 +14,17 @@ static volatile int g_cpu_caps_inited = 0;
 static int g_cpu_has_avx2 = 0;
 static int g_cpu_has_fma = 0;
 static int g_cpu_has_sse42 = 0;
+static int g_cpu_has_bmi2 = 0;
 static volatile int g_force_scalar_simd = 0;
 
 static void DetectCpuFeaturesOnce(void) {
     if (g_cpu_caps_inited) return;
-    int sse42 = 0, avx2 = 0, fma = 0;
+    int sse42 = 0, avx2 = 0, fma = 0, bmi2 = 0;
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     int info[4] = {0};
     __cpuid(info, 0);
     int max_leaf = info[0];
+    int avx_xcr0_ok = 0;
     if (max_leaf >= 1) {
         int l1[4] = {0};
         __cpuid(l1, 1);
@@ -34,17 +36,20 @@ static void DetectCpuFeaturesOnce(void) {
             unsigned long long xcr0 = _xgetbv(0);
             if ((xcr0 & 0x6ULL) == 0x6ULL) {
                 fma = fma_bit;
-                if (max_leaf >= 7) {
-                    int l7[4] = {0};
-                    __cpuidex(l7, 7, 0);
-                    avx2 = (l7[1] & (1 << 5)) != 0;
-                }
+                avx_xcr0_ok = 1;
             }
         }
+    }
+    if (max_leaf >= 7) {
+        int l7[4] = {0};
+        __cpuidex(l7, 7, 0);
+        bmi2 = (l7[1] & (1 << 8)) != 0;
+        if (avx_xcr0_ok) avx2 = (l7[1] & (1 << 5)) != 0;
     }
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    int avx_xcr0_ok = 0;
     if (max_leaf >= 1 && __get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         sse42 = (ecx & (1u << 20)) != 0;
         int osxsave = (ecx & (1u << 27)) != 0;
@@ -56,16 +61,19 @@ static void DetectCpuFeaturesOnce(void) {
             (void)x_hi;
             if ((x_lo & 0x6u) == 0x6u) {
                 fma = fma_bit;
-                if (max_leaf >= 7 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
-                    avx2 = (ebx & (1u << 5)) != 0;
-                }
+                avx_xcr0_ok = 1;
             }
         }
+    }
+    if (max_leaf >= 7 && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+        bmi2 = (ebx & (1u << 8)) != 0;
+        if (avx_xcr0_ok) avx2 = (ebx & (1u << 5)) != 0;
     }
 #endif
     g_cpu_has_sse42 = sse42;
     g_cpu_has_fma = fma;
     g_cpu_has_avx2 = avx2;
+    g_cpu_has_bmi2 = bmi2;
     g_cpu_caps_inited = 1;
 }
 
@@ -85,6 +93,12 @@ int AksCpuHasSse42(void) {
     DetectCpuFeaturesOnce();
     if (g_force_scalar_simd) return 0;
     return g_cpu_has_sse42;
+}
+
+int AksCpuHasBmi2(void) {
+    DetectCpuFeaturesOnce();
+    if (g_force_scalar_simd) return 0;
+    return g_cpu_has_bmi2;
 }
 
 void AksSimdSetForceScalar(int enable) {
@@ -454,4 +468,41 @@ uint32_t AksSimdCrc32cUpdate(uint32_t crc, const uint8_t *data, size_t len) {
     if (AksCpuHasSse42()) return AksSse42Crc32cUpdate(crc, data, len);
 #endif
     return Crc32cSoftware(crc, data, len);
+}
+
+uint64_t AksSimdBmi2Pext(uint64_t src, uint64_t mask) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__amd64__) || defined(_M_AMD64) || defined(__i386__) || defined(_M_IX86)
+    if (AksCpuHasBmi2()) return AksBmi2PextU64(src, mask);
+#endif
+    uint64_t res = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & (1ULL << i)) {
+            if (src & (1ULL << i)) res |= bit;
+            bit <<= 1;
+        }
+    }
+    return res;
+}
+
+uint64_t AksSimdBmi2Pdep(uint64_t src, uint64_t mask) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__amd64__) || defined(_M_AMD64) || defined(__i386__) || defined(_M_IX86)
+    if (AksCpuHasBmi2()) return AksBmi2PdepU64(src, mask);
+#endif
+    uint64_t res = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & (1ULL << i)) {
+            if (src & bit) res |= (1ULL << i);
+            bit <<= 1;
+        }
+    }
+    return res;
+}
+
+uint64_t AksSimdBmi2Bzhi(uint64_t src, int64_t index) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__amd64__) || defined(_M_AMD64) || defined(__i386__) || defined(_M_IX86)
+    if (AksCpuHasBmi2()) return AksBmi2BzhiU64(src, index);
+#endif
+    if (index <= 0) return 0;
+    if (index >= 64) return src;
+    return src & ((1ULL << index) - 1ULL);
 }
