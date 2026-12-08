@@ -226,11 +226,7 @@ static AKSValue ParseJSONObj(const char **ptr, int *Error) {
       ValFree(&s->fieldvals[found]);
       s->fieldvals[found] = val;
     } else {
-      s->fieldcount++;
-      s->fieldnames = realloc(s->fieldnames, s->fieldcount * sizeof(char *));
-      s->fieldvals = realloc(s->fieldvals, s->fieldcount * sizeof(AKSValue));
-      s->fieldnames[s->fieldcount - 1] = strdup(ValToStrPtr(keyval)->data);
-      s->fieldvals[s->fieldcount - 1] = val;
+      AksStructAppendField(s, ValToStrPtr(keyval)->data, val);
     }
     ValFree(&keyval);
 

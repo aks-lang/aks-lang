@@ -1,6 +1,6 @@
 # The AKS Programming Language: Complete Guide & Systems Architecture Manual
 
-Welcome to the official manual for **AKS (`1.2.5+`)**, a systems and application programming language engineered for predictable hardware throughput, static and runtime memory safety, formal MIR verification, post-quantum cryptography, and deterministic distributed execution across `112` C source modules (`66` headers, `1,128` builtins).
+Welcome to the official manual for **AKS (`1.2.6+`)**, a systems and application programming language engineered for predictable hardware throughput, static and runtime memory safety, formal MIR/ZK verification, differential privacy, cryptographic erasure, multiparty session choreographies, and deterministic distributed execution across `122` C source modules (`74` headers, `1,153` builtins).
 
 ---
 

@@ -26,6 +26,59 @@ static inline void CompSafeCopy(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+static inline void CompSafeCat(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || !src) return;
+    size_t cur = strnlen(dst, cap);
+    if (cur + 1 >= cap) return;
+    size_t n = strlen(src);
+    size_t avail = cap - cur - 1;
+    if (n > avail) n = avail;
+    memcpy(dst + cur, src, n);
+    dst[cur + n] = '\0';
+}
+
+static inline int CompClampPos(int pos, int wrote, size_t cap) {
+    if (cap == 0) return 0;
+    int limit = (int)(cap - 1);
+    if (wrote < 0) return pos;
+    if (pos + wrote >= limit) return limit;
+    return pos + wrote;
+}
+
+static inline void CompBuildFnSig(char *dst, size_t cap, char **ptypes, int pc, const char *ret) {
+    CompSafeCopy(dst, cap, "fn(");
+    for (int p = 0; p < pc; p++) {
+        CompSafeCat(dst, cap, (ptypes && ptypes[p]) ? ptypes[p] : "any");
+        if (p + 1 < pc) CompSafeCat(dst, cap, ",");
+    }
+    CompSafeCat(dst, cap, ")->");
+    CompSafeCat(dst, cap, ret ? ret : "any");
+}
+
+static inline int CompStructAddMethod(CompilerStruct *s, const char *methodname, const char *sig) {
+    if (!s || !methodname || !sig) return 0;
+    for (int j = 0; j < s->fc; j++) {
+        if (s->fnames[j] && strcmp(s->fnames[j], methodname) == 0) return 1;
+    }
+    char **nfnames = (char **)realloc(s->fnames, (size_t)(s->fc + 1) * sizeof(char *));
+    if (!nfnames) return 0;
+    s->fnames = nfnames;
+    char **nftypes = (char **)realloc(s->ftypes, (size_t)(s->fc + 1) * sizeof(char *));
+    if (!nftypes) return 0;
+    s->ftypes = nftypes;
+    char *mn = strdup(methodname);
+    char *sg = strdup(sig);
+    if (!mn || !sg) {
+        free(mn);
+        free(sg);
+        return 0;
+    }
+    s->fnames[s->fc] = mn;
+    s->ftypes[s->fc] = sg;
+    s->fc++;
+    return 1;
+}
+
 #define COMP_ENSURE_CAP(arr, count, cap, elem_type) do { \
     if ((count) >= (cap)) { \
         int _new_cap = ((cap) > 0) ? ((cap) * 2) : 64; \

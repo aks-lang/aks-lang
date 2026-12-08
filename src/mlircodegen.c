@@ -2,6 +2,7 @@
 // Multi-Level Intermediate Representation (MLIR) Dialect Code Generator.
 // Lowers aksmir SSA CFG into MLIR dialects: func, arith, cf, memref, scf, affine, vector, and gpu.
 
+#include "value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

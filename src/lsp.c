@@ -1,9 +1,21 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include "aks_plat.h"
+
+static void LspSafeCat(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || !src) return;
+    size_t cur = strnlen(dst, cap);
+    if (cur + 1 >= cap) return;
+    size_t slen = strlen(src);
+    size_t avail = cap - cur - 1;
+    if (slen > avail) slen = avail;
+    memcpy(dst + cur, src, slen);
+    dst[cur + slen] = '\0';
+}
 #include <fcntl.h>
 
 #ifdef _WIN32
@@ -1196,7 +1208,7 @@ static void CheckDiagnostics(const char *uri, const char *text) {
 
         char rel_json[4096] = "";
         if (item->related_span_count > 0) {
-            strcat(rel_json, ",\"relatedInformation\":[");
+            LspSafeCat(rel_json, sizeof(rel_json), ",\"relatedInformation\":[");
             for (int r = 0; r < item->related_span_count; r++) {
                 DiagnosticSpan *span = &item->related_spans[r];
                 int r_start_line = span->line > 0 ? span->line - 1 : 0;
@@ -1212,9 +1224,10 @@ static void CheckDiagnostics(const char *uri, const char *text) {
                          "%s{\"location\":{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}},\"message\":\"%s\"}",
                          r > 0 ? "," : "",
                          r_uri, r_start_line, r_start_char, r_end_line, r_end_char, esc_label);
-                strcat(rel_json, rel_entry);
+                if (strlen(rel_json) + strlen(rel_entry) + 4 >= sizeof(rel_json)) break;
+                LspSafeCat(rel_json, sizeof(rel_json), rel_entry);
             }
-            strcat(rel_json, "]");
+            LspSafeCat(rel_json, sizeof(rel_json), "]");
         }
 
         char item_json[8192];
@@ -1232,10 +1245,11 @@ static void CheckDiagnostics(const char *uri, const char *text) {
             if (!new_buf) break;
             diag_json = new_buf;
         }
-        strcat(diag_json, item_json);
+        memcpy(diag_json + diag_len, item_json, item_len + 1);
         diag_len += item_len;
     }
-    strcat(diag_json, "]");
+    memcpy(diag_json + diag_len, "]", 2);
+    diag_len += 1;
 
     size_t notif_len = strlen(uri) + strlen(diag_json) + 64;
     char *notification_buf = malloc(notif_len);
@@ -1474,7 +1488,7 @@ static void HandleRename(JsonValue *id, const char *uri, int line, int character
     char edits[8192] = "{\"changes\":{";
     char uri_key[512];
     snprintf(uri_key, sizeof(uri_key), "\"%s\":[", uri);
-    strcat(edits, uri_key);
+    LspSafeCat(edits, sizeof(edits), uri_key);
 
     const char *p = doc->text;
     int cur_line = 0;
@@ -1497,7 +1511,7 @@ static void HandleRename(JsonValue *id, const char *uri, int line, int character
                         snprintf(edit, sizeof(edit),
                                  "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\"%s\"},",
                                  cur_line, line_char_offset, cur_line, line_char_offset + len, new_name);
-                        if (strlen(edits) + strlen(edit) + 8 < sizeof(edits)) strcat(edits, edit);
+                        if (strlen(edits) + strlen(edit) + 8 < sizeof(edits)) LspSafeCat(edits, sizeof(edits), edit);
                     }
                 }
                 line_char_offset += len;
@@ -1509,7 +1523,7 @@ static void HandleRename(JsonValue *id, const char *uri, int line, int character
     }
     int elen = (int)strlen(edits);
     if (elen > 0 && edits[elen - 1] == ',') edits[elen - 1] = '\0';
-    strcat(edits, "]}}");
+    LspSafeCat(edits, sizeof(edits), "]}}");
     SendResponse(id, edits);
 }
 
@@ -1518,7 +1532,7 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
     int action_count = 0;
 
     int num_diags = (diags_arr && diags_arr->type == JSON_ARRAY) ? diags_arr->array.count : 0;
-    for (int d = 0; d < num_diags; d++) {
+    for (int d = 0; d < num_diags && strlen(actions) < sizeof(actions) - 64; d++) {
         JsonValue *diag_item = diags_arr->array.items[d];
         const char *msg = JSONGetStr(diag_item, "message");
         const char *code = JSONGetStr(diag_item, "code");
@@ -1526,7 +1540,7 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
         // 1. Missing semicolon
         if ((code && strcmp(code, "E0001") == 0 && msg && strstr(msg, "expected ';'") != NULL) ||
             (msg && strstr(msg, "expected ';'") != NULL)) {
-            if (action_count++ > 0) strcat(actions, ",");
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
             char act[512];
             snprintf(act, sizeof(act),
                      "{\"title\":\"Add missing semicolon ';'\","
@@ -1535,12 +1549,12 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
                      "\"edit\":{\"changes\":{\"%s\":["
                      "{\"range\":{\"start\":{\"line\":%d,\"character\":80},\"end\":{\"line\":%d,\"character\":80}},\"newText\":\";\"}"
                      "]}}}", uri ? uri : "", line, line);
-            strcat(actions, act);
+            LspSafeCat(actions, sizeof(actions), act);
         }
 
         // 2. Use of moved value (E0382)
         if ((code && strcmp(code, "E0382") == 0) || (msg && strstr(msg, "use of moved value") != NULL)) {
-            if (action_count++ > 0) strcat(actions, ",");
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
             char act1[512];
             snprintf(act1, sizeof(act1),
                      "{\"title\":\"Borrow value with '&' to prevent transfer of ownership\","
@@ -1549,52 +1563,44 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
                      "\"edit\":{\"changes\":{\"%s\":["
                      "{\"range\":{\"start\":{\"line\":%d,\"character\":0},\"end\":{\"line\":%d,\"character\":0}},\"newText\":\"// suggestion: borrow with '&'\\n\"}"
                      "]}}}", uri ? uri : "", line, line);
-            strcat(actions, act1);
+            LspSafeCat(actions, sizeof(actions), act1);
 
-            if (action_count++ > 0) strcat(actions, ",");
-            char act2[512];
-            snprintf(act2, sizeof(act2),
-                     "{\"title\":\"Clone value with '.clone()'\","
-                     "\"kind\":\"quickfix\","
-                     "\"isPreferred\":false}");
-            strcat(actions, act2);
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
+            LspSafeCat(actions, sizeof(actions),
+                       "{\"title\":\"Clone value with '.clone()'\","
+                       "\"kind\":\"quickfix\","
+                       "\"isPreferred\":false}");
         }
 
         // 3. Mutable borrow / immutable assignment error (E0596)
         if ((code && strcmp(code, "E0596") == 0) || (msg && strstr(msg, "cannot borrow") && strstr(msg, "mutable"))) {
-            if (action_count++ > 0) strcat(actions, ",");
-            char act[512];
-            snprintf(act, sizeof(act),
-                     "{\"title\":\"Make variable mutable: 'let mut'\","
-                     "\"kind\":\"quickfix\","
-                     "\"isPreferred\":true}");
-            strcat(actions, act);
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
+            LspSafeCat(actions, sizeof(actions),
+                       "{\"title\":\"Make variable mutable: 'let mut'\","
+                       "\"kind\":\"quickfix\","
+                       "\"isPreferred\":true}");
         }
 
         // 4. Mismatched types (E0308)
         if ((code && strcmp(code, "E0308") == 0) || (msg && strstr(msg, "mismatched types") != NULL)) {
-            if (action_count++ > 0) strcat(actions, ",");
-            char act[512];
-            snprintf(act, sizeof(act),
-                     "{\"title\":\"Add explicit type cast or conversion\","
-                     "\"kind\":\"quickfix\","
-                     "\"isPreferred\":true}");
-            strcat(actions, act);
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
+            LspSafeCat(actions, sizeof(actions),
+                       "{\"title\":\"Add explicit type cast or conversion\","
+                       "\"kind\":\"quickfix\","
+                       "\"isPreferred\":true}");
         }
 
         // 5. Non-exhaustive match patterns (E0004)
         if ((code && strcmp(code, "E0004") == 0) || (msg && strstr(msg, "non-exhaustive") != NULL)) {
-            if (action_count++ > 0) strcat(actions, ",");
-            char act[512];
-            snprintf(act, sizeof(act),
-                     "{\"title\":\"Add wildcard pattern arm: '_ => { ... }'\","
-                     "\"kind\":\"quickfix\","
-                     "\"isPreferred\":true}");
-            strcat(actions, act);
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
+            LspSafeCat(actions, sizeof(actions),
+                       "{\"title\":\"Add wildcard pattern arm: '_ => { ... }'\","
+                       "\"kind\":\"quickfix\","
+                       "\"isPreferred\":true}");
         }
     }
 
-    strcat(actions, "]");
+    LspSafeCat(actions, sizeof(actions), "]");
     SendResponse(id, actions);
 }
 

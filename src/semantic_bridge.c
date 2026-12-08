@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "value.h"
 #include "semantic_bridge.h"
 #include <ctype.h>
 #include <math.h>

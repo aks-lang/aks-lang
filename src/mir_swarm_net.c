@@ -422,10 +422,14 @@ int AksWorkerStartThread(const char *bind_host, uint16_t port, int max_requests,
     g_worker_bg.ls = ls;
     g_worker_bg.max_requests = max_requests > 0 ? max_requests : 1;
 #ifdef _WIN32
-    g_worker_th = CreateThread(NULL, 0, BgWorkerProc, &g_worker_bg, 0, NULL);
+    g_worker_th = CreateThread(NULL, 16 * 1024 * 1024, BgWorkerProc, &g_worker_bg, 0, NULL);
     return g_worker_th != NULL;
 #else
-    g_worker_th_ok = (pthread_create(&g_worker_th, NULL, BgWorkerProc, &g_worker_bg) == 0);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16 * 1024 * 1024);
+    g_worker_th_ok = (pthread_create(&g_worker_th, &attr, BgWorkerProc, &g_worker_bg) == 0);
+    pthread_attr_destroy(&attr);
     return g_worker_th_ok;
 #endif
 }

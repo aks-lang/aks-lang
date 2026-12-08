@@ -540,5 +540,21 @@ This appendix provides an exhaustive, categorized reference for all built-in fun
 | `SynthCegisFn` | `SynthCegisFn(examples, inv_mask, depth)` | `array` | Bottom-up observational-equivalence CEGIS synthesizer emitting PCC-certified MIR. |
 | `WcetVerifyFn` | `WcetVerifyFn(src, fn, budget_ops)` | `array` | Static `@realtime` WCET verifier checking zero allocation, acyclic call graph, bounded loops, and op budget. |
 
+---
+
+## A.16 ZK-VM Proving, Time-Travel, Choreographies, DBSP, Differential Privacy, Epochs & Hot Upgrade (`stdlib_frontier_next.c`)
+
+| Function | Signature | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `ZkProveExec` / `ZkProveCall` | `ZkProveCall(fn: fn, args: array)` | `array` | Captures live Goldilocks $\mathbb{F}_p$ VM trace + Blake2b Merkle AIR proof (`AKSZK01`) and verifies output. |
+| `ZkVerifyExec` / `ZkVerifyTamperReject` / `ZkFreeProof` | `ZkVerifyExec(handle: int)` | `bool` | Constant-check proof verifier, 3-mode tamper detector, and handle cleanup. |
+| `TimeTravelRun` / `TimeTravelRewind` / `TimeTravelStepBack` | `TimeTravelRun(src: str)` | `array` / `bool` / `int` | Records step deltas/snapshots and rewinds or steps backwards through VM execution history. |
+| `TimeTravelGetVar` / `TimeTravelWhoChanged` / `TimeTravelFork` / `TimeTravelFree` | `TimeTravelFork(h: int, step: int, var: str, val: int)` | `array` / `int` / `bool` | Queries variable timeline watchpoints and forks live execution with overridden state. |
+| `ChoreoVerifyAndRun` | `ChoreoVerifyAndRun(dsl: str, branch: str)` | `array` | Verifies Knowledge-of-Choice + deadlock freedom via EPP and executes typestate state machines. |
+| `DbspJoinNew` / `DbspJoinStep` / `DbspJoinFree` | `DbspJoinStep(h: int, dA: array, dB: array, check: bool)` | `int` / `array` / `bool` | Maintains algebraic $\mathbb{Z}$-set bilinear $O(|\Delta|)$ equi-join with positive/negative retractions and full-scan parity checks. |
+| `DpAnalyzeCode` / `DpBudgetNew` / `DpRelease` / `DpBudgetFree` | `DpRelease(lg: int, val: float, sens: float, eps: float)` | `array` / `int` / `bool` | Enforces $(\varepsilon, \delta)$ sensitivity bounds, Blake2b budget ledgers, and CSPRNG Laplace noise release. |
+| `EpochVerifyCode` / `EpochCreate` / `EpochStore` / `EpochRead` / `EpochObliterate` | `EpochObliterate(h: int)` | `array` / `int` / `str` | Encrypts tenant secrets per epoch, wipes the root key in $O(1)$, and signs Ed25519 `AKSEPH01` erasure receipts. |
+| `HotUpgradeSimulate` | `HotUpgradeSimulate(v1: str, v2: str, global: str, probe_fn: str, inject_fail: bool)` | `array` | Performs MIR safety-gated V1->V2 swap, canonical struct state-lens migration, and auto-rollback on probe failure. |
+
 
 

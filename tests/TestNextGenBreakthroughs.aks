@@ -1,0 +1,203 @@
+print("Running Next-Generation Breakthrough Verification Suite (ZK-VM, TimeTravel, Choreo, DBSP, DP, Epochs, HotUpgrade)...");
+
+// 1. Native ZK-VM Execution Prover (@zkprove)
+let zk_res = ZkProveExec(r'
+let mut total = 0;
+let mut i = 1;
+while (i <= 6) {
+    total = total + (i * 10);
+    i = i + 1;
+}
+let __aks_zk_out = total;
+');
+if (!zk_res[1] || zk_res[5] != 210 || zk_res[2] < 10) {
+    panic("ZkProveExec failed on arithmetic loop proof");
+}
+if (!ZkVerifyExec(zk_res[0]) ||
+    !ZkVerifyTamperReject(zk_res[0], 0) ||
+    !ZkVerifyTamperReject(zk_res[0], 1) ||
+    !ZkVerifyTamperReject(zk_res[0], 2)) {
+    panic("ZkVerifyExec or tamper rejection failed");
+}
+ZkFreeProof(zk_res[0]);
+print("  [AKS] ZK-VM Proof output=");
+print(zk_res[5]);
+
+// 2. Reversible Time-Travel & Counterfactual Forking VM
+let tt = TimeTravelRun(r'
+let mut __aks_tt_rate = 5;
+let mut __aks_tt_total = 0;
+let mut n = 1;
+while (n <= 4) {
+    __aks_tt_total = __aks_tt_total + __aks_tt_rate + n;
+    n = n + 1;
+}
+let __aks_tt_out = __aks_tt_total;
+');
+if (!tt[1] || tt[3] != 30) { panic("TimeTravelRun expected 30"); }
+let wc = TimeTravelWhoChanged(tt[0], "__aks_tt_total", tt[2]);
+if (!wc[0] || wc[4] != 30) { panic("TimeTravelWhoChanged failed"); }
+TimeTravelRewind(tt[0], wc[1]);
+TimeTravelStepBack(tt[0]);
+let prev_total = TimeTravelGetVar(tt[0], "__aks_tt_total");
+if (prev_total != wc[3]) { panic("TimeTravelGetVar rewind mismatch"); }
+let mid_step = tt[2] / 2;
+let cf = TimeTravelFork(tt[0], mid_step, "__aks_tt_rate", 100);
+if (!cf[0] || cf[1] != 30 || cf[2] <= 30) { panic("TimeTravelFork counterfactual failed"); }
+TimeTravelFree(tt[0]);
+print("  [AKS] TimeTravel counterfactual=");
+print(cf[2]);
+
+// 3. Multiparty Session-Typed Choreographies
+let ch = ChoreoVerifyAndRun(r'
+choreo OrderFlow(Client, Broker, Vault) {
+    Client -> Broker : Request(int);
+    Broker -> Vault : Authorize(int);
+    choice Vault {
+        Granted => {
+            Vault -> Broker : Token(int);
+            Broker -> Client : Ok(int);
+        }
+        Denied => {
+            Vault -> Broker : Reject(int);
+            Broker -> Client : Fail(int);
+        }
+    }
+}
+', "Granted");
+if (!ch[0] || !ch[1] || ch[2] != 3 || ch[4] != 4 || !ch[5] || ch[6] != "Granted") {
+    panic("ChoreoVerifyAndRun protocol check failed");
+}
+print("  [AKS] Choreo messages=");
+print(ch[4]);
+
+// 4. DBSP Z-Set Incremental Computation Engine
+let dj = DbspJoinNew();
+let dA1 = [[1, 10, 1], [2, 20, 1], [3, 30, 1]];
+let dB1 = [[1, 5, 1],  [2, 5, 1],  [3, 5, 1]];
+let s1 = DbspJoinStep(dj, dA1, dB1, true);
+// Join vals: (1:15, 2:25, 3:35) => sum = 75, weight = 3
+if (!s1[0] || !s1[1] || s1[2] != 75 || s1[3] != 3) {
+    panic("DbspJoinStep tick 1 mismatch");
+}
+// Retract key 2 from A (-1), insert updated [2, 100, +1] -> delta should yield sum 155, weight 3
+let dA2 = [[2, 20, -1], [2, 100, 1]];
+let dB2 = [];
+let s2 = DbspJoinStep(dj, dA2, dB2, true);
+if (!s2[0] || !s2[1] || s2[2] != 155 || s2[3] != 3) {
+    panic("DbspJoinStep tick 2 retraction/update parity failed");
+}
+DbspJoinFree(dj);
+print("  [AKS] DBSP Z-Set incremental_sum=");
+print(s2[2]);
+
+// 5. Differential Privacy & Privacy Budget Ledger
+let dp_ok = DpAnalyzeCode(r'fn q(priv_s: int): float { let c = DpClamp(priv_s, 0, 1000); return DpReleaseLaplace(c, 1000.0, 0.5); }');
+let dp_leak = DpAnalyzeCode(r'fn q(priv_s: int): int { print(priv_s); return priv_s; }');
+if (!dp_ok[0] || dp_leak[0] || dp_leak[3] < 1) {
+    panic("DpAnalyzeCode check failed");
+}
+let dpl = DpBudgetNew(1.0, 0.000001);
+let rel_a = DpRelease(dpl, 100.0, 5.0, 0.7);
+let rel_b = DpRelease(dpl, 100.0, 5.0, 0.4); // exceeds 1.0 budget!
+if (!rel_a[0] || rel_b[0] || !rel_b[1]) {
+    panic("DpRelease budget enforcement failed");
+}
+DpBudgetFree(dpl);
+print("  [AKS] DifferentialPrivacy noisy_val=");
+print(rel_a[2]);
+
+// 6. Cryptographic Right-to-Be-Forgotten Epochs
+let ev_ok = EpochVerifyCode(r'fn f(eph_x: str): int { let h = EpochCreate(); let id = EpochStore(h, eph_x); return 1; }');
+let ev_leak = EpochVerifyCode(r'let mut out_g = ""; fn bad(eph_x: str): str { out_g = eph_x; return eph_x; }');
+if (!ev_ok[0] || ev_leak[0] || ev_leak[2] < 1) { panic("EpochVerifyCode check failed"); }
+let eh = EpochCreate();
+let item_id = EpochStore(eh, "sensitive-tenant-payload");
+let dec = EpochRead(eh, item_id);
+if (dec != "sensitive-tenant-payload") { panic("EpochRead failed before obliteration"); }
+let ob = EpochObliterate(eh);
+let post_dec = EpochRead(eh, item_id);
+if (!ob[0] || !ob[1] || !ob[2] || post_dec != "") {
+    panic("EpochObliterate erasure or post-read blocking failed");
+}
+print("  [AKS] EpochObliterate receipt=");
+print(ob[4]);
+
+// 7. Zero-Downtime Proof-Carrying Live Hot Upgrade (+ Auto-Rollback)
+let v1 = r'
+struct Cfg { max_conn: int; label: string; }
+let mut cfg = new Cfg();
+cfg.max_conn = 15;
+cfg.label = "prod";
+fn calc(): int { return cfg.max_conn + 5; }
+';
+let v2 = r'
+struct Cfg { maxconn: int; label: string; tier: string; }
+let mut cfg = new Cfg();
+cfg.maxconn = 0;
+cfg.label = "";
+cfg.tier = "";
+fn calc(): int { return cfg.maxconn * 3; }
+';
+let up = HotUpgradeSimulate(v1, v2, "cfg", "calc", false);
+let rb = HotUpgradeSimulate(v1, v2, "cfg", "calc", true);
+if (!up[0] || up[1] || up[6] != 20 || up[7] != 45 || up[4] < 1 || up[5] < 1 || !rb[1]) {
+    panic("HotUpgradeSimulate migration/rollback failed");
+}
+print("  [AKS] HotUpgrade v1->v2 score=");
+print(up[7]);
+
+// 8. Native First-Class Language Decorators & Choreography Syntax
+@zkprove
+fn ZkNativeMath(x: int, y: int): int {
+    return (x * x) + y;
+}
+let zcall = ZkProveCall(ZkNativeMath, [12, 66]);
+if (!zcall[1] || zcall[5] != 210 || !ZkVerifyExec(zcall[0]) || !ZkVerifyTamperReject(zcall[0], 0)) {
+    panic("Native @zkprove + ZkProveCall failed");
+}
+ZkFreeProof(zcall[0]);
+
+@dp
+fn DpNativeQuery(priv_salary: int): float {
+    let clamped = DpClamp(priv_salary, 0, 50000);
+    return DpReleaseLaplace(clamped, 50000.0, 0.25);
+}
+
+@realtime(300)
+fn RtNativeControl(a: int, b: int): int {
+    return (a * 3) + (b * 7);
+}
+if (RtNativeControl(4, 5) != 47) { panic("Native @realtime fn mismatch"); }
+
+@ephemeral
+fn EphNativeProcess(eph_secret: str): int {
+    let ep = EpochCreate();
+    let sid = EpochStore(ep, eph_secret);
+    let rec = EpochObliterate(ep);
+    return (sid == 0 && rec[0] && rec[1]) ? 1 : 0;
+}
+if (EphNativeProcess("tenant-ephemeral-key") != 1) { panic("Native @ephemeral fn failed"); }
+
+choreo NativeOrderFlow(Client, Broker, Vault) {
+    Client -> Broker : Request(int);
+    Broker -> Vault : Authorize(int);
+    choice Vault {
+        Granted => {
+            Vault -> Broker : Token(int);
+            Broker -> Client : Ok(int);
+        }
+        Denied => {
+            Vault -> Broker : Reject(int);
+            Broker -> Client : Fail(int);
+        }
+    }
+}
+let ch_native = ChoreoVerifyAndRun(NativeOrderFlow, "Granted");
+if (!ch_native[0] || !ch_native[1] || ch_native[4] != 4) {
+    panic("Native choreo declaration failed");
+}
+print("  [AKS] Native Syntax (@zkprove/@dp/@realtime/@ephemeral/choreo) ZkCall=");
+print(zcall[5]);
+
+print("ALL NEXT-GEN WORLD BREAKTHROUGH TESTS PASSED!");

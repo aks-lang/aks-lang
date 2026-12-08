@@ -40,6 +40,9 @@
 #include "mir_swarm_net.h"
 #include "mir_telescope.h"
 #include "mir_verify_opt.h"
+#include "zkvm_prover.h"
+#include "time_travel.h"
+#include "choreo.h"
 #include "mlircodegen.h"
 #include "nostdcodegen.h"
 #include "opcode.h"
@@ -717,6 +720,9 @@ static void PrintUsage(const char *programname) {
     printf("  %s ct-verify <file.aks> [--harden]               Verify constant-time secrets & harden branches\n", programname);
     printf("  %s pcc-emit <file.aks> [-o <cert.akspcc>]        Emit Ed25519-signed Proof-Carrying Code cert\n", programname);
     printf("  %s pcc-verify <file.aks> <cert.akspcc>           Verify Proof-Carrying Code certificate\n", programname);
+    printf("  %s prove <file.aks>                              Execute with ZK-VM algebraic STARK proof\n", programname);
+    printf("  %s timetravel <file.aks> [--fork <var=val>]      Record reversible VM trace & inspect history\n", programname);
+    printf("  %s choreo-check <file.choreo>                    Verify & execute deadlock-free session choreography\n", programname);
     printf("  %s worker [port] [--max <n>]                     Start TCP distributed compute worker\n", programname);
     printf("  %s cc [args...]                                 Embedded C/C++ cross-compiler driver\n", programname);
     printf("  %s targets                                      List supported cross-compilation targets\n", programname);
@@ -2731,6 +2737,85 @@ int main(int argc, char **argv) {
       printf("[pcc-verify] verified=%d witnesses=%d cert_bytes=%zu\n",
              rep.verified, rep.witness_count, rep.cert_bytes_len);
       return ok ? 0 : 1;
+    } else if (strcmp(command, "prove") == 0) {
+      if (argc < 3) {
+        fprintf(stderr, "Usage: %s prove <file.aks>\n", argv[0]);
+        return 1;
+      }
+      char *rawsource = ReadFileToStr(argv[2]);
+      if (!rawsource) {
+        fprintf(stderr, "Error: Could not read '%s'\n", argv[2]);
+        return 1;
+      }
+      AksZkExecProof *pf = (AksZkExecProof *)calloc(1, sizeof(AksZkExecProof));
+      AksZkReport zrep = {0};
+      int ok = pf && AksZkProveProgram(rawsource, pf, &zrep);
+      free(pf);
+      free(rawsource);
+      printf("[zk-prove] verified=%d steps=%u padded=%u queries=%u output=%lld root=%s digest=%s\n",
+             zrep.verified, zrep.trace_steps, zrep.padded_steps, zrep.queries_verified,
+             (long long)zrep.output_i64, zrep.trace_root_hex, zrep.proof_digest_hex);
+      if (!ok && zrep.failure_reason[0]) fprintf(stderr, "  reason: %s\n", zrep.failure_reason);
+      return ok ? 0 : 1;
+    } else if (strcmp(command, "timetravel") == 0) {
+      if (argc < 3) {
+        fprintf(stderr, "Usage: %s timetravel <file.aks> [--fork var=val]\n", argv[0]);
+        return 1;
+      }
+      char *rawsource = ReadFileToStr(argv[2]);
+      if (!rawsource) {
+        fprintf(stderr, "Error: Could not read '%s'\n", argv[2]);
+        return 1;
+      }
+      AksTtSession *sess = AksTtRunSession(rawsource);
+      free(rawsource);
+      if (!sess || !sess->completed) {
+        fprintf(stderr, "[timetravel] execution failed\n");
+        AksTtFreeSession(sess);
+        return 1;
+      }
+      printf("[timetravel] completed=%d steps=%u deltas=%u snapshots=%u final=%lld\n",
+             sess->completed, sess->step_count, sess->delta_count, sess->snap_count,
+             (long long)sess->final_result_i64);
+      for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--fork") == 0 && i + 1 < argc) {
+          char kv[128];
+          snprintf(kv, sizeof(kv), "%s", argv[++i]);
+          char *eq = strchr(kv, '=');
+          if (eq) {
+            *eq = '\0';
+            uint32_t mid = sess->step_count > 1 ? (sess->step_count / 2) : 0;
+            AksTtForkReport frep = {0};
+            AksTtForkCounterfactual(sess, mid, kv, (int64_t)strtoll(eq + 1, NULL, 10), &frep);
+            printf("[timetravel-fork] step=%u %s=%lld orig=%lld counterfactual=%lld\n",
+                   mid, kv, (long long)frep.override_i64,
+                   (long long)frep.original_result_i64, (long long)frep.counterfactual_result_i64);
+          }
+        }
+      }
+      AksTtFreeSession(sess);
+      return 0;
+    } else if (strcmp(command, "choreo-check") == 0) {
+      if (argc < 3) {
+        fprintf(stderr, "Usage: %s choreo-check <file.choreo>\n", argv[0]);
+        return 1;
+      }
+      char *rawsource = ReadFileToStr(argv[2]);
+      if (!rawsource) {
+        fprintf(stderr, "Error: Could not read '%s'\n", argv[2]);
+        return 1;
+      }
+      AksChoreoReport crep = {0}, erep = {0};
+      int c_ok = AksChoreoCompile(rawsource, &crep);
+      int e_ok = c_ok && AksChoreoExecute(&crep, NULL, &erep);
+      free(rawsource);
+      printf("[choreo] valid=%d deadlock_free=%d roles=%d states=%d msgs=%d\n",
+             c_ok && e_ok, crep.deadlock_free, crep.role_count,
+             crep.states_explored, erep.messages_executed);
+      if ((!c_ok || !e_ok) && (crep.error_msg[0] || erep.error_msg[0])) {
+        fprintf(stderr, "  error: %s\n", crep.error_msg[0] ? crep.error_msg : erep.error_msg);
+      }
+      return (c_ok && e_ok) ? 0 : 1;
     } else if (strcmp(command, "worker") == 0) {
       uint16_t port =
           (argc >= 3 && argv[2][0] != '-') ? (uint16_t)atoi(argv[2]) : 7799;

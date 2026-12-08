@@ -58,11 +58,12 @@ SType *CompInferExprSType(Compiler *c, Node *expr) {
         case NNEW: {
             if (expr->newobj.tc > 0 && expr->newobj.name) {
                 char mangled[256];
-                int len = snprintf(mangled, sizeof(mangled), "%s", expr->newobj.name);
+                int len = CompClampPos(0, snprintf(mangled, sizeof(mangled), "%s", expr->newobj.name), sizeof(mangled));
                 for (int i = 0; i < expr->newobj.tc; i++) {
                     char argmangled[128];
                     CompMangleTypeName(expr->newobj.targs[i], argmangled, sizeof(argmangled));
-                    len += snprintf(mangled + len, sizeof(mangled) - len, "_%s", argmangled);
+                    int w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "_%s", argmangled);
+                    len = CompClampPos(len, w, sizeof(mangled));
                 }
                 res = StypeResolve(c, mangled);
             } else {
@@ -1061,7 +1062,7 @@ static int TypesCompatibleInternal(Compiler *c, const char *expected, const char
                     if (strcmp(str->fnames[j], intf->fnames[i]) == 0) {
                         foundfield = 1;
                         char expectedsig[512];
-                        strcpy(expectedsig, "fn(");
+                        CompSafeCopy(expectedsig, sizeof(expectedsig), "fn(");
                         for (int k = 0; k < intf->paramcounts[i]; k++) {
                             const char *ptype = intf->paramtypes[i][k];
                             for (int a = 0; a < intf->assoccount && a < 32; a++) {
@@ -1070,12 +1071,12 @@ static int TypesCompatibleInternal(Compiler *c, const char *expected, const char
                                     break;
                                 }
                             }
-                            strcat(expectedsig, ptype);
+                            CompSafeCat(expectedsig, sizeof(expectedsig), ptype);
                             if (k + 1 < intf->paramcounts[i]) {
-                                strcat(expectedsig, ",");
+                                CompSafeCat(expectedsig, sizeof(expectedsig), ",");
                             }
                         }
-                        strcat(expectedsig, ")->");
+                        CompSafeCat(expectedsig, sizeof(expectedsig), ")->");
                         const char *rtype = intf->rettypes[i];
                         for (int a = 0; a < intf->assoccount && a < 32; a++) {
                             if (resolvedassoc[a] && strcmp(rtype, intf->assoctypes[a]) == 0) {
@@ -1083,7 +1084,7 @@ static int TypesCompatibleInternal(Compiler *c, const char *expected, const char
                                 break;
                             }
                         }
-                        strcat(expectedsig, rtype);
+                        CompSafeCat(expectedsig, sizeof(expectedsig), rtype);
                         
                         if (!TypesCompatibleInternal(c, expectedsig, str->ftypes[j])) {
                             allmethodsok = 0;

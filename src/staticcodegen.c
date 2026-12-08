@@ -3,6 +3,7 @@
 // Emits native-type LLVM IR from a typer-annotated AST.
 // No AKSValue tags, no valtype() dispatch, no valadd/valsub calls.
 // Includes bounds check elision and async continuation-passing style (CPS) transforms.
+#include "value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2411,14 +2412,20 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                     char fsig[256];
                     if (tcs) {
                         int pos = snprintf(fsig, sizeof(fsig), "%s (", tcs->ret_type);
+                        if (pos < 0) pos = 0;
+                        if (pos >= (int)sizeof(fsig)) pos = (int)sizeof(fsig) - 1;
                         for (int a = 0; a < tcs->param_count && a < 16 && pos < (int)sizeof(fsig) - 16; a++) {
-                            pos += snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%s%s", a ? ", " : "", tcs->param_types[a]);
+                            int w = snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%s%s", a ? ", " : "", tcs->param_types[a]);
+                            if (w > 0) pos = (pos + w < (int)sizeof(fsig)) ? pos + w : (int)sizeof(fsig) - 1;
                         }
                         snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, ")*");
                     } else {
                         int pos = snprintf(fsig, sizeof(fsig), "i64 (");
+                        if (pos < 0) pos = 0;
+                        if (pos >= (int)sizeof(fsig)) pos = (int)sizeof(fsig) - 1;
                         for (int a = 0; a < in->argc && pos < (int)sizeof(fsig) - 10; a++) {
-                            pos += snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%si64", a ? ", " : "");
+                            int w = snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, "%si64", a ? ", " : "");
+                            if (w > 0) pos = (pos + w < (int)sizeof(fsig)) ? pos + w : (int)sizeof(fsig) - 1;
                         }
                         snprintf(fsig + pos, sizeof(fsig) - (size_t)pos, ")*");
                     }

@@ -165,6 +165,11 @@ typedef struct {
     int is_simd;
     int is_adaptive;
     int sec_flags;
+    int is_zkprove;
+    int is_dp;
+    int is_ephemeral;
+    int is_realtime;
+    int64_t realtime_budget;
     char rettype[64];
     char paramtypes[32][64];
     void *regcode;
@@ -388,6 +393,7 @@ typedef struct {
     SType *current_ret_stype;
     void  *mir_mod; /* Optional MIRModule* retained for AOT/LLVM/C lowering */
     OwnershipState ownership;
+    int emit_depth;
 
     /* Instance-level compilation flags (for safe multi-threaded reentrancy) */
     int no_bounds_check;

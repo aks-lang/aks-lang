@@ -26,6 +26,10 @@ static Node *ParseStmtInternal(Parser *p) {
     return ParseTypeAlias(p, 1);
   }
 
+  if (Check(p, TIDENT) && strcmp(p->cur.val, "choreo") == 0 && Check2(p, TIDENT)) {
+    return ParseChoreo(p);
+  }
+
   /* lazy import "file.aks"   -  deferred module loading */
   if (Check(p, TIDENT) && strcmp(p->cur.val, "lazy") == 0 && Check2(p, TIMPORT)) {
     Token lk = Consume(p);  /* consume 'lazy' */
@@ -2163,7 +2167,7 @@ Node *ParseExpr(const char *source, int *haderror) {
   return expr;
 }
 
-static int hyg_counter = 0;
+static volatile int hyg_counter = 0;
 
 static void FindAndRenameLocals(Node *node, char **pnames, int pc, char ***old_names, char ***new_names, int *count, int *cap) {
     if (!node) return;
@@ -2182,11 +2186,20 @@ static void FindAndRenameLocals(Node *node, char **pnames, int pc, char ***old_n
                 }
                 if (idx < 0) {
                     char newname[256];
-                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, ++hyg_counter);
+                    int hid = AtomicIncrement(&hyg_counter);
+                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
                     if (*count >= *cap) {
-                        *cap *= 2;
-                        *old_names = realloc(*old_names, *cap * sizeof(char*));
-                        *new_names = realloc(*new_names, *cap * sizeof(char*));
+                        int ncap = *cap * 2;
+                        char **no = (char **)realloc(*old_names, (size_t)ncap * sizeof(char*));
+                        char **nn = (char **)realloc(*new_names, (size_t)ncap * sizeof(char*));
+                        if (!no || !nn) {
+                            if (no) *old_names = no;
+                            if (nn) *new_names = nn;
+                            return;
+                        }
+                        *old_names = no;
+                        *new_names = nn;
+                        *cap = ncap;
                     }
                     (*old_names)[*count] = strdup(name);
                     (*new_names)[*count] = strdup(newname);
@@ -2216,11 +2229,20 @@ static void FindAndRenameLocals(Node *node, char **pnames, int pc, char ***old_n
                 }
                 if (idx < 0) {
                     char newname[256];
-                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, ++hyg_counter);
+                    int hid = AtomicIncrement(&hyg_counter);
+                    snprintf(newname, sizeof(newname), "__hyg_%s_%d", name, hid);
                     if (*count >= *cap) {
-                        *cap *= 2;
-                        *old_names = realloc(*old_names, *cap * sizeof(char*));
-                        *new_names = realloc(*new_names, *cap * sizeof(char*));
+                        int ncap = *cap * 2;
+                        char **no = (char **)realloc(*old_names, (size_t)ncap * sizeof(char*));
+                        char **nn = (char **)realloc(*new_names, (size_t)ncap * sizeof(char*));
+                        if (!no || !nn) {
+                            if (no) *old_names = no;
+                            if (nn) *new_names = nn;
+                            return;
+                        }
+                        *old_names = no;
+                        *new_names = nn;
+                        *cap = ncap;
                     }
                     (*old_names)[*count] = strdup(name);
                     (*new_names)[*count] = strdup(newname);

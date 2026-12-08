@@ -89,6 +89,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       } \
     } \
   } while (0)
+#define RAISE_UNHANDLED_BUILTIN(callee_fn, call_argc) \
+  do { \
+    char _ub_msg[192]; \
+    VMFormatUnhandledBuiltin(&stacktop, (call_argc), (callee_fn), _ub_msg, sizeof(_ub_msg)); \
+    RaiseX(vm, _ub_msg, &ip, &stacktop, &frame, &frameslots); \
+  } while (0)
 #define VMExecuteStdlib(vmptr, name, argc, stptr) VMDispatchFastOrStdlib(vmptr, task, NULL, name, argc, stptr)
 #define DispatchStdlib(vmptr, callee, name, argc, stptr) VMDispatchFastOrStdlib(vmptr, task, callee, name, argc, stptr)
 #define PUSH(val) do { \
@@ -753,7 +759,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
                    &stacktop, &frame, &frameslots);
             continue;
           } else {
-            res = ValFloat(0.0);
+            res = ValInt(0);
           }
         } else {
           res = ValInt(va % vb);
@@ -1318,6 +1324,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         frameslots[dst] = ret;
       } else {
         frame->ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
+        ip = frame->ip;
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
         VMEnsureFnCountCap(vm, fnid); if (fnid < vm->fncallcounts_cap) {
           vm->fncallcounts[fnid]++;
           if (DetectHotFunction(vm, callee) &&
@@ -1542,6 +1553,11 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         frameslots[dst] = ret;
       } else {
         frame->ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
+        ip = frame->ip;
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
         if (callee && callee->id < 4096) {
           vm->fncallcounts[callee->id]++;
           if (DetectHotFunction(vm, callee) && !VMHasJITCompiled(callee, -1, vm)) {
@@ -2294,11 +2310,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         ValFree(&s->fieldvals[found]);
         s->fieldvals[found] = val;
       } else {
-        s->fieldcount++;
-        s->fieldnames = realloc(s->fieldnames, s->fieldcount * sizeof(char *));
-        s->fieldvals = realloc(s->fieldvals, s->fieldcount * sizeof(AKSValue));
-        s->fieldnames[s->fieldcount - 1] = strdup(curr_inst->fieldname);
-        s->fieldvals[s->fieldcount - 1] = val;
+        AksStructAppendField(s, curr_inst->fieldname, val);
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -2685,6 +2697,12 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
           { frame->ip = ip; task->stacktop = (int)(stacktop - task->stack); *io_instructionsrun = instructionsrun; return 3; }
         }
       } else {
+        frame->ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
+        ip = frame->ip;
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
         while (task->tryhandlercount > 0 &&
                task->tryhandlers[task->tryhandlercount - 1].frameindex ==
                    task->framecount - 1) {
@@ -2836,12 +2854,22 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       AKSValue a = frameslots[curr_inst->src1];
       AKSValue b = frameslots[curr_inst->src2];
       if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t sa = ValToIntUnchecked(a);
+        int64_t sb = ValToIntUnchecked(b);
+        if (sb < 0 || sb >= 64) {
+          ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+                 &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
         if (ValKind(frameslots[curr_inst->dst]) >= VALSTR) {
           ValFreeFunc(&frameslots[curr_inst->dst]);
         } else {
           vm->static_rc_eliminated++;
         }
-        frameslots[curr_inst->dst] = ValInt(ValToInt(a) << ValToInt(b));
+        frameslots[curr_inst->dst] = ValInt((int64_t)((uint64_t)sa << sb));
       } else {
         ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
         frame->ip = ip;
@@ -2861,8 +2889,18 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
       AKSValue a = frameslots[curr_inst->src1];
       AKSValue b = frameslots[curr_inst->src2];
       if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t sa = ValToIntUnchecked(a);
+        int64_t sb = ValToIntUnchecked(b);
+        if (sb < 0 || sb >= 64) {
+          ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
+          frame->ip = ip;
+          task->stacktop = (int)(stacktop - task->stack);
+          RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+                 &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
         ValFree(&frameslots[curr_inst->dst]);
-        frameslots[curr_inst->dst] = ValInt(ValToInt(a) >> ValToInt(b));
+        frameslots[curr_inst->dst] = ValInt(sa >> sb);
       } else {
         ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
         frame->ip = ip;
@@ -3114,6 +3152,10 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
         ValFree(&frameslots[dst]);
         frameslots[dst] = ret;
       } else {
+        if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+          RAISE_UNHANDLED_BUILTIN(callee, argc);
+          continue;
+        }
         if (task->framecount >= MAXFRAMES) {
           RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
                  &frame, &frameslots);
@@ -3353,6 +3395,7 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instruction
   *io_instructionsrun = instructionsrun;
   return 1;
 }
+#undef RAISE_UNHANDLED_BUILTIN
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif

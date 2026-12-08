@@ -130,11 +130,12 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
     }
     if (!hasconstant) return callnode;
     char mangled[512];
-    int len = snprintf(mangled, sizeof(mangled), "%sspec", name);
+    int len = CompClampPos(0, snprintf(mangled, sizeof(mangled), "%sspec", name), sizeof(mangled));
     for (int i = 0; i < callnode->call.argc; i++) {
         Node *arg = callnode->call.args[i];
+        int w = 0;
         if (arg->type == NINT) {
-            len += snprintf(mangled + len, sizeof(mangled) - len, "int%lld", (long long)arg->ival);
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "int%lld", (long long)arg->ival);
         } else if (arg->type == NFLOAT) {
             char fltbuf[64];
             snprintf(fltbuf, sizeof(fltbuf), "%g", arg->fval);
@@ -144,9 +145,9 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
                 if (*p == '-') *p = 'n';
                 p++;
             }
-            len += snprintf(mangled + len, sizeof(mangled) - len, "flt%s", fltbuf);
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "flt%s", fltbuf);
         } else if (arg->type == NBOOL) {
-            len += snprintf(mangled + len, sizeof(mangled) - len, "bool%s", arg->ival ? "t" : "f");
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "bool%s", arg->ival ? "t" : "f");
         } else if (arg->type == NSTR) {
             char safe[128];
             char *d = safe;
@@ -160,12 +161,13 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
                 s++;
             }
             *d = '\0';
-            len += snprintf(mangled + len, sizeof(mangled) - len, "str%s%lx", safe, hash);
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "str%s%lx", safe, hash);
         } else if (arg->type == NNULL) {
-            len += snprintf(mangled + len, sizeof(mangled) - len, "null");
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "null");
         } else {
-            len += snprintf(mangled + len, sizeof(mangled) - len, "any");
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "any");
         }
+        len = CompClampPos(len, w, sizeof(mangled));
     }
 
     Node *specfn = NULL;

@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "value.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,12 +7,22 @@
 #include "aks_plat.h"
 
 #include "vm.h"
-#include "value.h"
 #include "compiler.h"
 #include "effect_replay.h"
 #include "ast.h"
 #include "parser.h"
 #include "mir_hybrid_inv.h"
+
+static void DapSafeCat(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || !src) return;
+    size_t cur = strnlen(dst, cap);
+    if (cur + 1 >= cap) return;
+    size_t slen = strlen(src);
+    size_t avail = cap - cur - 1;
+    if (slen > avail) slen = avail;
+    memcpy(dst + cur, src, slen);
+    dst[cur + slen] = '\0';
+}
 
 static AksEffectCapsule *GDapCapsule = NULL;
 
@@ -707,13 +718,15 @@ static void HandleDAPRequest(JsonValue *Req) {
         
         // Return confirmed lines
         char Body[4096] = "{\"breakpoints\":[";
+        int added = 0;
         for (int I = 0; I < GBreakpointCount; I++) {
             char BpItem[128];
-            snprintf(BpItem, sizeof(BpItem), "{\"verified\":true,\"line\":%d},", GBreakpoints[I].Line);
-            strcat(Body, BpItem);
+            snprintf(BpItem, sizeof(BpItem), "%s{\"verified\":true,\"line\":%d}", added ? "," : "", GBreakpoints[I].Line);
+            if (strlen(Body) + strlen(BpItem) + 4 >= sizeof(Body)) break;
+            DapSafeCat(Body, sizeof(Body), BpItem);
+            added++;
         }
-        if (GBreakpointCount > 0) Body[strlen(Body) - 1] = '\0'; // strip trailing comma
-        strcat(Body, "]}");
+        DapSafeCat(Body, sizeof(Body), "]}");
         DAPSendResponse(Id, "setBreakpoints", Body);
     }
     else if (strcmp(command, "threads") == 0) {
@@ -724,23 +737,26 @@ static void HandleDAPRequest(JsonValue *Req) {
         VMTask *Task = GActiveVm ? GActiveVm->maintask : NULL;
         
         char Body[8192] = "{\"stackFrames\":[";
+        int added = 0;
         if (Task) {
             for (int I = Task->framecount - 1; I >= 0; I--) {
                 CallFrame *Cf = &Task->frames[I];
                 int Offset = 0;
-                if (Cf->ip && Cf->fn->chunk.code) {
+                if (Cf->ip && Cf->fn && Cf->fn->chunk.code) {
                     Offset = (int)(Cf->ip - Cf->fn->chunk.code);
+                    if (Offset < 0 || Offset >= Cf->fn->chunk.count) Offset = 0;
                 }
                 int Line = (Cf->fn && Cf->fn->chunk.lines) ? Cf->fn->chunk.lines[Offset] : 0;
                 char FrameItem[512];
                 snprintf(FrameItem, sizeof(FrameItem),
-                         "{\"id\":%d,\"name\":\"%s\",\"source\":{\"name\":\"main.aks\",\"path\":\"main.aks\"},\"line\":%d,\"column\":1},",
-                         I, Cf->fn ? Cf->fn->name : "anon", Line);
-                strcat(Body, FrameItem);
+                         "%s{\"id\":%d,\"name\":\"%s\",\"source\":{\"name\":\"main.aks\",\"path\":\"main.aks\"},\"line\":%d,\"column\":1}",
+                         added ? "," : "", I, Cf->fn ? Cf->fn->name : "anon", Line);
+                if (strlen(Body) + strlen(FrameItem) + 4 >= sizeof(Body)) break;
+                DapSafeCat(Body, sizeof(Body), FrameItem);
+                added++;
             }
         }
-        if (Task && Task->framecount > 0) Body[strlen(Body) - 1] = '\0';
-        strcat(Body, "]}");
+        DapSafeCat(Body, sizeof(Body), "]}");
         DAPSendResponse(Id, "stackTrace", Body);
     }
     else if (strcmp(command, "scopes") == 0) {
@@ -756,6 +772,7 @@ static void HandleDAPRequest(JsonValue *Req) {
     else if (strcmp(command, "variables") == 0) {
         int Ref = JSONGetInt(Arguments, "variablesReference", 0);
         char Body[8192] = "{\"variables\":[";
+        int added = 0;
         
         extern VM *GActiveVm;
         VMTask *Task = GActiveVm ? GActiveVm->maintask : NULL;
@@ -779,9 +796,11 @@ static void HandleDAPRequest(JsonValue *Req) {
                     
                     char VarItem[512];
                     snprintf(VarItem, sizeof(VarItem),
-                             "{\"name\":\"%s\",\"value\":\"%s\",\"type\":\"%s\",\"variablesReference\":%d},",
-                             Loc->name, ValStr, Loc->typename, VarRef);
-                    strcat(Body, VarItem);
+                             "%s{\"name\":\"%s\",\"value\":\"%s\",\"type\":\"%s\",\"variablesReference\":%d}",
+                             added ? "," : "", Loc->name, ValStr, Loc->typename, VarRef);
+                    if (strlen(Body) + strlen(VarItem) + 4 >= sizeof(Body)) break;
+                    DapSafeCat(Body, sizeof(Body), VarItem);
+                    added++;
                 }
             }
         }
@@ -800,9 +819,11 @@ static void HandleDAPRequest(JsonValue *Req) {
                 
                 char VarItem[512];
                 snprintf(VarItem, sizeof(VarItem),
-                         "{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d},",
-                         G->name, ValStr, VarRef);
-                strcat(Body, VarItem);
+                         "%s{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d}",
+                         added ? "," : "", G->name, ValStr, VarRef);
+                if (strlen(Body) + strlen(VarItem) + 4 >= sizeof(Body)) break;
+                DapSafeCat(Body, sizeof(Body), VarItem);
+                added++;
             }
         }
         else if (Ref >= 3000) {
@@ -828,9 +849,11 @@ static void HandleDAPRequest(JsonValue *Req) {
                             
                             char VarItem[512];
                             snprintf(VarItem, sizeof(VarItem),
-                                     "{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d},",
-                                     IdxName, ValStr, ChildRef);
-                            strcat(Body, VarItem);
+                                     "%s{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d}",
+                                     added ? "," : "", IdxName, ValStr, ChildRef);
+                            if (strlen(Body) + strlen(VarItem) + 4 >= sizeof(Body)) break;
+                            DapSafeCat(Body, sizeof(Body), VarItem);
+                            added++;
                         }
                     }
                 }
@@ -849,17 +872,18 @@ static void HandleDAPRequest(JsonValue *Req) {
                             
                             char VarItem[512];
                             snprintf(VarItem, sizeof(VarItem),
-                                     "{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d},",
-                                     St->fieldnames[I], ValStr, ChildRef);
-                            strcat(Body, VarItem);
+                                     "%s{\"name\":\"%s\",\"value\":\"%s\",\"variablesReference\":%d}",
+                                     added ? "," : "", St->fieldnames[I], ValStr, ChildRef);
+                            if (strlen(Body) + strlen(VarItem) + 4 >= sizeof(Body)) break;
+                            DapSafeCat(Body, sizeof(Body), VarItem);
+                            added++;
                         }
                     }
                 }
             }
         }
         
-        if (Body[strlen(Body) - 1] == ',') Body[strlen(Body) - 1] = '\0';
-        strcat(Body, "]}");
+        DapSafeCat(Body, sizeof(Body), "]}");
         DAPSendResponse(Id, "variables", Body);
     }
     else if (strcmp(command, "continue") == 0) {
@@ -915,9 +939,9 @@ static void HandleDAPRequest(JsonValue *Req) {
         for (int I = 0; I < count && I < 128; I++) {
             char Hex[8];
             snprintf(Hex, sizeof(Hex), "%02X", (unsigned char)(I ^ 0xAA));
-            strcat(Body, Hex);
+            DapSafeCat(Body, sizeof(Body), Hex);
         }
-        strcat(Body, "\"}");
+        DapSafeCat(Body, sizeof(Body), "\"}");
         DAPSendResponse(Id, "readMemory", Body);
     }
     else if (strcmp(command, "aks/capsuleRecord") == 0) {

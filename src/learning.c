@@ -924,14 +924,17 @@ void LearnTutorial(const char *action, const char *arg) {
             return;
         }
         Lesson les = LESSONS[currentlesson - 1];
-        char *fullcode = malloc(strlen(studentcode) + strlen(les.chkcode) + 64);
-        sprintf(fullcode, "%s%s", studentcode, les.chkcode);
-        LearnWriteFile("tutorialexerciseverify.aks", fullcode);
+        size_t full_sz = strlen(studentcode) + strlen(les.chkcode) + 64;
+        char *fullcode = malloc(full_sz);
+        if (fullcode) {
+            snprintf(fullcode, full_sz, "%s%s", studentcode, les.chkcode);
+            LearnWriteFile("tutorialexerciseverify.aks", fullcode);
+        }
         free(studentcode); free(fullcode);
 
         printf("Executing automated verification tests...\n");
         char cmd[512];
-        sprintf(cmd, "\"%s\" run tutorialexerciseverify.aks > tutorialres.txt 2>&1", gProgramName);
+        snprintf(cmd, sizeof(cmd), "\"%s\" run tutorialexerciseverify.aks > tutorialres.txt 2>&1", gProgramName);
         int sys_rc = system(cmd);
         (void)sys_rc;
         char *output = LearnReadFile("tutorialres.txt");
@@ -1237,7 +1240,7 @@ void LearnPlayground(int port) {
             send(clientfd, hresp, (int)strlen(hresp), 0);
         } else if (strncmp(requestbuffer, "GET /", 5) == 0) {
             char hdr[256];
-            sprintf(hdr, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", (int)strlen(PLAYGROUNDHTML));
+            snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", (int)strlen(PLAYGROUNDHTML));
             send(clientfd, hdr, (int)strlen(hdr), 0);
             send(clientfd, PLAYGROUNDHTML, (int)strlen(PLAYGROUNDHTML), 0);
         } else if (strncmp(requestbuffer, "POST /run", 9) == 0) {
@@ -1246,15 +1249,17 @@ void LearnPlayground(int port) {
                 body += 4;
                 LearnWriteFile("playgroundtemp.aks", body);
                 char cmd[512];
-                sprintf(cmd, "\"%s\" run playgroundtemp.aks > playgroundout.txt 2>&1", gProgramName);
+                snprintf(cmd, sizeof(cmd), "\"%s\" run playgroundtemp.aks > playgroundout.txt 2>&1", gProgramName);
                 int sys_rc = system(cmd);
                 (void)sys_rc;
                 char *output = LearnReadFile("playgroundout.txt");
                 if (!output) output = strdup("No output produced.");
+                int out_len = output ? (int)strlen(output) : 0;
 
-                char response[16384];
-                sprintf(response, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", (int)strlen(output), output);
-                send(clientfd, response, (int)strlen(response), 0);
+                char hdr[512];
+                snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", out_len);
+                send(clientfd, hdr, (int)strlen(hdr), 0);
+                if (output && out_len > 0) send(clientfd, output, out_len, 0);
                 
                 free(output);
                 remove("playgroundtemp.aks");

@@ -332,21 +332,29 @@ AKS_INLINE AKSValue ValMulIntInt(AKSValue a, AKSValue b) {
 }
 
 AKS_INLINE AKSValue ValDivIntInt(AKSValue a, AKSValue b) {
+  int64_t ia = ValToIntUnchecked(a);
   int64_t ib = ValToIntUnchecked(b);
   if (ib == 0) {
     fprintf(stderr, "Runtime error: division by zero\n");
     return ValNull();
   }
-  return ValInt(ValToIntUnchecked(a) / ib);
+  if (ia == AKS_INT48_MIN && ib == -1) {
+    return ValFloat((double)ia / -1.0);
+  }
+  return ValInt(ia / ib);
 }
 
 AKS_INLINE AKSValue ValModIntInt(AKSValue a, AKSValue b) {
+  int64_t ia = ValToIntUnchecked(a);
   int64_t ib = ValToIntUnchecked(b);
   if (ib == 0) {
     fprintf(stderr, "Runtime error: modulo by zero\n");
     return ValNull();
   }
-  return ValInt(ValToIntUnchecked(a) % ib);
+  if (ia == AKS_INT48_MIN && ib == -1) {
+    return ValInt(0);
+  }
+  return ValInt(ia % ib);
 }
 
 extern int gStaticSafeMode;
@@ -498,15 +506,43 @@ void *AslrcAlloc(size_t num, size_t size);
 #define calloc(n, sz) AslrcAlloc(n, sz)
 #endif
 
+static inline int AksStructAppendField(AKSStruct *s, const char *fieldname, AKSValue val) {
+  if (!s || !fieldname) return 0;
+  int nc = s->fieldcount + 1;
+  if (nc <= 0 || (size_t)nc > (size_t)-1 / sizeof(AKSValue)) return 0;
+  char *dup_name = strdup(fieldname);
+  if (!dup_name) return 0;
+  char **nn = (char **)realloc(s->fieldnames, (size_t)nc * sizeof(char *));
+  if (!nn) {
+    free(dup_name);
+    return 0;
+  }
+  s->fieldnames = nn;
+  AKSValue *nv = (AKSValue *)realloc(s->fieldvals, (size_t)nc * sizeof(AKSValue));
+  if (!nv) {
+    free(dup_name);
+    return 0;
+  }
+  s->fieldvals = nv;
+  s->fieldnames[nc - 1] = dup_name;
+  s->fieldvals[nc - 1] = val;
+  s->fieldcount = nc;
+  return 1;
+}
+
 static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
-  if (!a)
+  if (!a || needed <= 0)
     return;
   if (a->isslice) {
-    int new_cap = a->capacity == 0 ? 4 : a->capacity * 2;
+    int new_cap = a->capacity <= 0 ? 4 : a->capacity * 2;
     if (new_cap < needed)
       new_cap = needed;
-    AKSValue *new_items = (AKSValue *)malloc(new_cap * sizeof(AKSValue));
-    if (a->count > 0 && a->items && new_items) {
+    if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
+      return;
+    AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+    if (!new_items)
+      return;
+    if (a->count > 0 && a->items) {
       for (int i = 0; i < a->count; i++) {
         new_items[i] = ValCopy(a->items[i]);
       }
@@ -522,11 +558,15 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
     return;
   }
   if (a->has_slices) {
-    int new_cap = a->capacity == 0 ? 4 : a->capacity * 2;
+    int new_cap = a->capacity <= 0 ? 4 : a->capacity * 2;
     if (new_cap < needed)
       new_cap = needed;
-    AKSValue *new_items = (AKSValue *)malloc(new_cap * sizeof(AKSValue));
-    if (a->count > 0 && a->items && new_items) {
+    if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
+      return;
+    AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+    if (!new_items)
+      return;
+    if (a->count > 0 && a->items) {
       for (int i = 0; i < a->count; i++) {
         new_items[i] = ValCopy(a->items[i]);
       }
@@ -546,20 +586,27 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
     return;
   }
   if (a->capacity < needed) {
-    int new_cap = a->capacity == 0 ? 4 : a->capacity * 2;
+    int new_cap = a->capacity <= 0 ? 4 : a->capacity * 2;
     if (new_cap < needed)
       new_cap = needed;
+    if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
+      return;
     if (a->isstack == 1) {
-      AKSValue *new_items = (AKSValue *)malloc(new_cap * sizeof(AKSValue));
-      if (a->count > 0 && a->items && new_items) {
-        memcpy(new_items, a->items, a->count * sizeof(AKSValue));
+      AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+      if (!new_items)
+        return;
+      if (a->count > 0 && a->items) {
+        memcpy(new_items, a->items, (size_t)a->count * sizeof(AKSValue));
       }
       a->items = new_items;
       a->capacity = new_cap;
       a->isstack = 2; // header on stack arena, items migrated to CRT heap
     } else {
+      AKSValue *new_items = (AKSValue *)realloc(a->items, (size_t)new_cap * sizeof(AKSValue));
+      if (!new_items)
+        return;
+      a->items = new_items;
       a->capacity = new_cap;
-      a->items = (AKSValue *)realloc(a->items, a->capacity * sizeof(AKSValue));
     }
   }
 }

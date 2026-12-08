@@ -7,7 +7,8 @@
 extern const char *gcompiletarget;
 
 static int32_t GetJumpOffset(uint8_t op, uint8_t *ip) {
-  return (int32_t)((ip[1] << 24) | (ip[2] << 16) | (ip[3] << 8) | ip[4]);
+  return (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
+                   ((uint32_t)ip[3] << 8) | (uint32_t)ip[4]);
 }
 
 static int GetMaxLocalSlot(FnProto *fn) {

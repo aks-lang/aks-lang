@@ -573,6 +573,11 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
       ip += len;
     }
   }
+  if (computedlocals > fn->localcap) {
+    if (!FnEnsureLocals(fn, computedlocals)) {
+      computedlocals = fn->localcap;
+    }
+  }
   fn->localcount = computedlocals;
   VMFreeRegIfNotNull(fn);
   if (!fn->chunk.code || fn->chunk.count == 0) {
@@ -614,8 +619,10 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
    (uint16_t)((bytecode[ipoffset - 2] << 8) | bytecode[ipoffset - 1]))
 #define RDI32()                                                                \
   (ipoffset += 4,                                                              \
-   (int32_t)((bytecode[ipoffset - 4] << 24) | (bytecode[ipoffset - 3] << 16) | \
-             (bytecode[ipoffset - 2] << 8) | bytecode[ipoffset - 1]))
+   (int32_t)(((uint32_t)bytecode[ipoffset - 4] << 24) |                        \
+             ((uint32_t)bytecode[ipoffset - 3] << 16) |                        \
+             ((uint32_t)bytecode[ipoffset - 2] << 8) |                         \
+             (uint32_t)bytecode[ipoffset - 1]))
 #define RDI64()                                                                \
   (ipoffset += 8, (int64_t)(((uint64_t)bytecode[ipoffset - 8] << 56) |         \
                             ((uint64_t)bytecode[ipoffset - 7] << 48) |         \

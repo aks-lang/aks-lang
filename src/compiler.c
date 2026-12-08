@@ -73,6 +73,11 @@ void CompSetFnAst(FnProto *fn, Node *n) {
             sig->fn.is_adaptive = n->fn.is_adaptive;
             sig->fn.is_verified = n->fn.is_verified;
             sig->fn.sec_flags = n->fn.sec_flags;
+            sig->fn.is_zkprove = n->fn.is_zkprove;
+            sig->fn.is_dp = n->fn.is_dp;
+            sig->fn.is_ephemeral = n->fn.is_ephemeral;
+            sig->fn.is_realtime = n->fn.is_realtime;
+            sig->fn.realtime_budget = n->fn.realtime_budget;
             fn->ast = sig;
             fn->owns_ast = 1;
             return;
@@ -95,6 +100,11 @@ void CompCopyProtoMeta(FnProto *dst, const FnProto *src) {
     dst->is_simd = src->is_simd;
     dst->is_adaptive = src->is_adaptive;
     dst->sec_flags = src->sec_flags;
+    dst->is_zkprove = src->is_zkprove;
+    dst->is_dp = src->is_dp;
+    dst->is_ephemeral = src->is_ephemeral;
+    dst->is_realtime = src->is_realtime;
+    dst->realtime_budget = src->realtime_budget;
     CompSafeCopy(dst->rettype, sizeof(dst->rettype), src->rettype);
     for (int p = 0; p < src->paramcount && p < 32; p++) {
         CompSafeCopy(dst->paramtypes[p], sizeof(dst->paramtypes[p]), src->paramtypes[p]);
@@ -207,67 +217,89 @@ void VerifyFnContracts(Compiler *c, Node *n) {
     char query[8192] = "";
     int len = 0;
     
-    for (int i = 0; i < n->fn.pc; i++) {
-        len += snprintf(query + len, sizeof(query) - len, "(declare-const %s Int)\n", n->fn.pnames[i]);
+    for (int i = 0; i < n->fn.pc && len < (int)sizeof(query) - 1; i++) {
+        int w = snprintf(query + len, sizeof(query) - (size_t)len, "(declare-const %s Int)\n", n->fn.pnames[i]);
+        len = CompClampPos(len, w, sizeof(query));
     }
-    len += snprintf(query + len, sizeof(query) - len, "(declare-const result Int)\n");
+    {
+        int w = snprintf(query + len, sizeof(query) - (size_t)len, "(declare-const result Int)\n");
+        len = CompClampPos(len, w, sizeof(query));
+    }
     
-    for (int i = 0; i < n->fn.req_count; i++) {
+    for (int i = 0; i < n->fn.req_count && len < (int)sizeof(query) - 1; i++) {
         char *smt_req = ASTToSMT(n->fn.requires[i]);
         if (smt_req) {
-            len += snprintf(query + len, sizeof(query) - len, "(assert %s)\n", smt_req);
+            int w = snprintf(query + len, sizeof(query) - (size_t)len, "(assert %s)\n", smt_req);
+            len = CompClampPos(len, w, sizeof(query));
             free(smt_req);
         }
     }
     
     char *smt_body = ASTToSMT(n->fn.body);
     if (smt_body && strcmp(smt_body, "0") != 0) {
-        len += snprintf(query + len, sizeof(query) - len, "(assert (= result %s))\n", smt_body);
-        free(smt_body);
+        int w = snprintf(query + len, sizeof(query) - (size_t)len, "(assert (= result %s))\n", smt_body);
+        len = CompClampPos(len, w, sizeof(query));
     }
+    if (smt_body) free(smt_body);
     
     if (n->fn.ens_count > 0) {
         if (n->fn.ens_count == 1) {
             char *smt_ens = ASTToSMT(n->fn.ensures[0]);
             if (smt_ens) {
-                len += snprintf(query + len, sizeof(query) - len, "(assert (not %s))\n", smt_ens);
+                int w = snprintf(query + len, sizeof(query) - (size_t)len, "(assert (not %s))\n", smt_ens);
+                len = CompClampPos(len, w, sizeof(query));
                 free(smt_ens);
             }
         } else {
-            len += snprintf(query + len, sizeof(query) - len, "(assert (not (and");
-            for (int i = 0; i < n->fn.ens_count; i++) {
+            int w = snprintf(query + len, sizeof(query) - (size_t)len, "(assert (not (and");
+            len = CompClampPos(len, w, sizeof(query));
+            for (int i = 0; i < n->fn.ens_count && len < (int)sizeof(query) - 1; i++) {
                 char *smt_ens = ASTToSMT(n->fn.ensures[i]);
                 if (smt_ens) {
-                    len += snprintf(query + len, sizeof(query) - len, " %s", smt_ens);
+                    int w2 = snprintf(query + len, sizeof(query) - (size_t)len, " %s", smt_ens);
+                    len = CompClampPos(len, w2, sizeof(query));
                     free(smt_ens);
                 }
             }
-            len += snprintf(query + len, sizeof(query) - len, ")))\n");
+            {
+                int w3 = snprintf(query + len, sizeof(query) - (size_t)len, ")))\n");
+                len = CompClampPos(len, w3, sizeof(query));
+            }
         }
     }
     
-    len += snprintf(query + len, sizeof(query) - len, "(check-sat)\n");
-    
-    FILE *tmp = fopen("temp_query.smt2", "w");
+    {
+        int w = snprintf(query + len, sizeof(query) - (size_t)len, "(check-sat)\n");
+        len = CompClampPos(len, w, sizeof(query));
+    }
+    if (len >= (int)sizeof(query) - 1) return;
+
+    static volatile int g_smt_seq = 0;
+    int smt_id = AtomicIncrement(&g_smt_seq);
+    char smt_path[64];
+    snprintf(smt_path, sizeof(smt_path), "temp_query_%d.smt2", smt_id);
+    FILE *tmp = fopen(smt_path, "w");
     if (tmp) {
         fputs(query, tmp);
         fclose(tmp);
-        
+        char cmd_buf[128];
 #ifdef _WIN32
-        FILE *z3_run = _popen("z3 temp_query.smt2 2>nul", "r");
+        snprintf(cmd_buf, sizeof(cmd_buf), "z3 %s 2>nul", smt_path);
+        FILE *z3_run = _popen(cmd_buf, "r");
 #else
-        FILE *z3_run = _popen("z3 temp_query.smt2 2>/dev/null", "r");
+        snprintf(cmd_buf, sizeof(cmd_buf), "z3 %s 2>/dev/null", smt_path);
+        FILE *z3_run = _popen(cmd_buf, "r");
 #endif
         if (!z3_run) {
-            z3_run = _popen("z3 temp_query.smt2", "r");
+            snprintf(cmd_buf, sizeof(cmd_buf), "z3 %s", smt_path);
+            z3_run = _popen(cmd_buf, "r");
         }
         if (z3_run) {
             char response[128] = "";
             if (fgets(response, sizeof(response), z3_run)) {
-                char *end = response + strlen(response) - 1;
-                while (end >= response && (*end == '\r' || *end == '\n' || *end == ' ')) {
-                    *end = '\0';
-                    end--;
+                size_t rlen = strlen(response);
+                while (rlen > 0 && (response[rlen - 1] == '\r' || response[rlen - 1] == '\n' || response[rlen - 1] == ' ')) {
+                    response[--rlen] = '\0';
                 }
                 if (strcmp(response, "unsat") == 0) {
                     printf("[SMT Verifier] Function '%s' contract verified successfully by Z3.\n", n->fn.name);
@@ -276,14 +308,12 @@ void VerifyFnContracts(Compiler *c, Node *n) {
                 } else {
                     printf("[SMT Verifier] Warning: Z3 returned: %s\n", response);
                 }
-            } else {
-                // printf("[SMT Verifier] Warning: Z3 solver not found in PATH. Static contract verification skipped.\n");
             }
             _pclose(z3_run);
         } else {
             printf("[SMT Verifier] Warning: Z3 solver execution failed. Static contract verification skipped.\n");
         }
-        remove("temp_query.smt2");
+        remove(smt_path);
     }
 }
 
@@ -785,9 +815,17 @@ void EmitDestructureStore(Compiler *c, Node *target, int line) {
 // chunk helpers
 void ChunkWrite(Chunk *ch, uint8_t byte, int line) {
     if(ch->count==ch->cap){
-        ch->cap=ch->cap?ch->cap*2:64;
-        ch->code=realloc(ch->code,ch->cap);
-        ch->lines=realloc(ch->lines,ch->cap*sizeof(int));
+        int ncap = ch->cap ? ch->cap * 2 : 64;
+        uint8_t *nc = (uint8_t *)realloc(ch->code, (size_t)ncap);
+        int *nl = (int *)realloc(ch->lines, (size_t)ncap * sizeof(int));
+        if (!nc || !nl) {
+            if (nc) ch->code = nc;
+            if (nl) ch->lines = nl;
+            return;
+        }
+        ch->code = nc;
+        ch->lines = nl;
+        ch->cap = ncap;
     }
     ch->lines[ch->count]=line;
     ch->code[ch->count++]=byte;
@@ -957,14 +995,26 @@ int AddStr(Compiler *c, const char *s) {
         }
     }
     if (c->strcount == c->strcap) {
-        c->strcap = c->strcap ? c->strcap * 2 : 16;
-        c->strpool = realloc(c->strpool, c->strcap * sizeof(char*));
+        int ncap = c->strcap ? c->strcap * 2 : 16;
+        char **np = (char **)realloc(c->strpool, (size_t)ncap * sizeof(char*));
+        if (!np) {
+            CompError(c, 0, "Out of memory growing string pool");
+            return 0;
+        }
+        c->strpool = np;
+        c->strcap = ncap;
+    }
+    char *sdup = strdup(s);
+    StrPoolEntry *e = (StrPoolEntry *)malloc(sizeof(StrPoolEntry));
+    if (!sdup || !e) {
+        free(sdup);
+        free(e);
+        CompError(c, 0, "Out of memory interning string");
+        return 0;
     }
     int idx = c->strcount++;
-    c->strpool[idx] = strdup(s);
-
-    StrPoolEntry *e = malloc(sizeof(StrPoolEntry));
-    e->str = c->strpool[idx];
+    c->strpool[idx] = sdup;
+    e->str = sdup;
     e->idx = idx;
     e->next = c->str_hash[h];
     c->str_hash[h] = e;
@@ -1402,17 +1452,15 @@ void TypeSubstitute(Node *n, char **tparams, char **targs, int tc) {
 void CompEmitNode(Compiler *c, Node *n);
 void CompEmitExpr(Compiler *c, Node *n);
 
-static int emit_depth = 0;
-
 void CompEmitNode(Compiler *c, Node *n) {
-    if (!n) return;
-    emit_depth++;
-    if (emit_depth > 500) {
-        fprintf(stderr, "INFINITE RECURSION in emitnode: type=%d, line=%d\n", n->type, n->line);
-        exit(1);
+    if (!c || !n) return;
+    if (c->emit_depth >= 500) {
+        CompError(c, n->line, "Maximum AST emission recursion depth exceeded (500)");
+        return;
     }
+    c->emit_depth++;
     CompEmitNodeInternal(c, n);
-    emit_depth--;
+    c->emit_depth--;
 }
 
 // public APIs
@@ -2655,6 +2703,32 @@ Compiler *CompNew(void) {
     CompNewFn(c, "SecretDestroy");
     CompNewFn(c, "SynthCegisFn");
     CompNewFn(c, "WcetVerifyFn");
+    CompNewFn(c, "ZkProveExec");
+    CompNewFn(c, "ZkProveCall");
+    CompNewFn(c, "ZkVerifyExec");
+    CompNewFn(c, "ZkVerifyTamperReject");
+    CompNewFn(c, "ZkFreeProof");
+    CompNewFn(c, "TimeTravelRun");
+    CompNewFn(c, "TimeTravelRewind");
+    CompNewFn(c, "TimeTravelStepBack");
+    CompNewFn(c, "TimeTravelGetVar");
+    CompNewFn(c, "TimeTravelWhoChanged");
+    CompNewFn(c, "TimeTravelFork");
+    CompNewFn(c, "TimeTravelFree");
+    CompNewFn(c, "ChoreoVerifyAndRun");
+    CompNewFn(c, "DbspJoinNew");
+    CompNewFn(c, "DbspJoinStep");
+    CompNewFn(c, "DbspJoinFree");
+    CompNewFn(c, "DpAnalyzeCode");
+    CompNewFn(c, "DpBudgetNew");
+    CompNewFn(c, "DpRelease");
+    CompNewFn(c, "DpBudgetFree");
+    CompNewFn(c, "EpochVerifyCode");
+    CompNewFn(c, "EpochCreate");
+    CompNewFn(c, "EpochStore");
+    CompNewFn(c, "EpochRead");
+    CompNewFn(c, "EpochObliterate");
+    CompNewFn(c, "HotUpgradeSimulate");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

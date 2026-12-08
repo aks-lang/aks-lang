@@ -492,6 +492,11 @@ aks ct-verify src/crypto.aks --harden
 
 # Authenticated TCP compute offload & live task teleportation worker node
 aks worker 7799
+
+# ZK-VM execution proofs, counterfactual time-travel VM, and deadlock-free choreographies
+aks prove src/kernel.aks
+aks timetravel src/model.aks --fork __aks_tt_rate=100
+aks choreo-check protocol.choreo
 ```
 
 ---
@@ -507,7 +512,7 @@ In this chapter, we explored:
 6. Writing and registering custom native C functions inside the AKS core engine.
 7. The dynamic in-memory tracing & Cytron SSA method JIT compiler (`--jit`).
 8. The module dependency graph, circular import detection, and parallel compilation scaling (`--parallel`, `-j`).
-9. Virtual machine subsystem modularization architecture (`112` C modules, all $\le 3,500$ LOC).
+9. Virtual machine subsystem modularization architecture (`122` C modules, including `zkvm_prover.c`, `time_travel.c`, `choreo.c`, `dbsp_zset.c`, `dp_privacy.c`, `ephemeral_epoch.c`, and `hot_upgrade.c`).
 10. Parser statement synchronization (`ParseSynchronize`), caret context rendering (`^~~~`), and fuzzy symbol suggestions.
 11. Multi-suite benchmark runner (`aks bench [file | dir] --save --compare`).
 12. Ahead-of-time static compilation targets (`compile-exe`, `compile-aot`, `compile-llvm`, `compile-nostd`, `wasm`).

@@ -6,6 +6,22 @@
 #include <pthread.h>
 #endif
 
+static int64_t ReadChunkI64(const uint8_t *p) {
+    uint64_t u = 0;
+    for (int k = 0; k < 8; k++) {
+        u = (u << 8) | (uint64_t)p[k];
+    }
+    return (int64_t)u;
+}
+
+static void WriteChunkI64(uint8_t *p, int64_t v) {
+    uint64_t u = (uint64_t)v;
+    for (int k = 7; k >= 0; k--) {
+        p[k] = (uint8_t)(u & 0xFF);
+        u >>= 8;
+    }
+}
+
 static int GetInstructionSize(uint8_t *code, int count, int ip) {
     if (ip >= count) return 0;
     uint8_t op = code[ip];
@@ -279,27 +295,15 @@ void CompOptBytecode(Chunk *ch) {
             if (ch->code[i] == OPPUSHINT && i + 9 < ch->count && !IsJumpTarget(ch, i + 9)) {
                 uint8_t next_op = ch->code[i+9];
                 if (next_op == OPBITNOT) {
-                    int64_t val = 0;
-                    for (int k = 1; k <= 8; k++) val = (val << 8) | ch->code[i+k];
-                    val = ~val;
-                    uint64_t uval = (uint64_t)val;
-                    for (int k = 8; k >= 1; k--) {
-                        ch->code[i+k] = (uint8_t)(uval & 0xFF);
-                        uval >>= 8;
-                    }
+                    int64_t val = ~ReadChunkI64(&ch->code[i + 1]);
+                    WriteChunkI64(&ch->code[i + 1], val);
                     CompActChunk(ch, i + 9, 1);
                     changed = 1;
                     continue;
                 } else if (next_op == OPNEG) {
-                    int64_t val = 0;
-                    for (int k = 1; k <= 8; k++) val = (val << 8) | ch->code[i+k];
+                    int64_t val = ReadChunkI64(&ch->code[i + 1]);
                     if (val != INT64_MIN) {
-                        val = -val;
-                        uint64_t uval = (uint64_t)val;
-                        for (int k = 8; k >= 1; k--) {
-                            ch->code[i+k] = (uint8_t)(uval & 0xFF);
-                            uval >>= 8;
-                        }
+                        WriteChunkI64(&ch->code[i + 1], -val);
                         CompActChunk(ch, i + 9, 1);
                         changed = 1;
                         continue;
@@ -311,11 +315,8 @@ void CompOptBytecode(Chunk *ch) {
             if (ch->code[i] == OPPUSHINT && i + 18 < ch->count && ch->code[i+9] == OPPUSHINT &&
                 !IsJumpTarget(ch, i + 9) && !IsJumpTarget(ch, i + 18)) {
                 uint8_t op = ch->code[i+18];
-                int64_t v1 = 0, v2 = 0;
-                for (int k = 1; k <= 8; k++) {
-                    v1 = (v1 << 8) | ch->code[i+k];
-                    v2 = (v2 << 8) | ch->code[i+9+k];
-                }
+                int64_t v1 = ReadChunkI64(&ch->code[i + 1]);
+                int64_t v2 = ReadChunkI64(&ch->code[i + 10]);
                 int64_t res = 0;
                 int ok = 0;
                 if (op == OPADD) ok = !ChkAddOvf(v1, v2, &res);
@@ -326,15 +327,11 @@ void CompOptBytecode(Chunk *ch) {
                 else if (op == OPBITAND) { res = v1 & v2; ok = 1; }
                 else if (op == OPBITOR)  { res = v1 | v2; ok = 1; }
                 else if (op == OPBITXOR) { res = v1 ^ v2; ok = 1; }
-                else if (op == OPSHL) { if (v2 >= 0 && v2 < 64) { res = v1 << v2; ok = 1; } }
+                else if (op == OPSHL) { if (v2 >= 0 && v2 < 64) { res = (int64_t)((uint64_t)v1 << v2); ok = 1; } }
                 else if (op == OPSHR) { if (v2 >= 0 && v2 < 64) { res = v1 >> v2; ok = 1; } }
 
                 if (ok) {
-                    uint64_t ures = (uint64_t)res;
-                    for (int k = 8; k >= 1; k--) {
-                        ch->code[i+k] = (uint8_t)(ures & 0xFF);
-                        ures >>= 8;
-                    }
+                    WriteChunkI64(&ch->code[i + 1], res);
                     CompActChunk(ch, i + 9, 10);
                     changed = 1;
                     continue;
@@ -359,8 +356,7 @@ void CompOptBytecode(Chunk *ch) {
 
             // 7. Identity operands and INC/DEC reduction
             if (ch->code[i] == OPPUSHINT && i + 9 < ch->count && !IsJumpTarget(ch, i + 9)) {
-                int64_t val = 0;
-                for (int k = 1; k <= 8; k++) val = (val << 8) | ch->code[i+k];
+                int64_t val = ReadChunkI64(&ch->code[i + 1]);
                 uint8_t next_op = ch->code[i+9];
 
                 if (val == 0 && (next_op == OPADD || next_op == OPSUB || next_op == OPBITOR ||

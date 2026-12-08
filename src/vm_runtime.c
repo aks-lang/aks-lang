@@ -340,12 +340,7 @@ AKSValue AksJPParseValue(AksJP *p) {
       AksJPSkip(p);
       AKSValue val = AksJPParseValue(p);
       AksJPSkip(p);
-      int fc = s->fieldcount;
-      s->fieldnames = realloc(s->fieldnames, (fc + 1) * sizeof(char *));
-      s->fieldvals = realloc(s->fieldvals, (fc + 1) * sizeof(AKSValue));
-      s->fieldnames[fc] = strdup(ValToStrPtr(key)->data);
-      s->fieldvals[fc] = val;
-      s->fieldcount++;
+      AksStructAppendField(s, ValToStrPtr(key)->data, val);
       ValFree(&key);
       if (p->s[p->pos] == ',')
         p->pos++;
@@ -982,13 +977,15 @@ void VMRecordTraceStep(VMTask *task, uint8_t op, uint8_t *ip,
   }
   case OPJUMP: {
     int32_t offset =
-        (int32_t)((ip[1] << 24) | (ip[2] << 16) | (ip[3] << 8) | ip[4]);
+        (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
+                  ((uint32_t)ip[3] << 8) | (uint32_t)ip[4]);
     step->jumpoffset = offset;
     break;
   }
   case OPJUMPIFFALSE: {
     int32_t offset =
-        (int32_t)((ip[1] << 24) | (ip[2] << 16) | (ip[3] << 8) | ip[4]);
+        (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
+                  ((uint32_t)ip[3] << 8) | (uint32_t)ip[4]);
     step->jumpoffset = offset;
     int truthy = ValIsTruthy(stacktop[-1]);
     step->guardoutcome = !truthy; // if falsy jump taken, 0 if truthy
@@ -1168,7 +1165,7 @@ VM *VMNew(void) {
       ctx->vm = vm;
       ctx->workerid = i;
       vm->workers[i].threadhandle =
-          CreateThread(NULL, 0, WorkerThreadFunc, ctx, 0, NULL);
+          CreateThread(NULL, 16 * 1024 * 1024, WorkerThreadFunc, ctx, 0, NULL);
     }
   }
   return vm;
@@ -1883,9 +1880,12 @@ uint8_t *Base64DecodeStr(const char *src, size_t *outlen) {
 }
 
 char *UrlEncodeStr(const char *str) {
+  if (!str) return strdup("");
   size_t len = strlen(str);
+  if (len > ((size_t)-1 - 1) / 3) return strdup("");
   size_t cap = len * 3 + 1;
   char *buf = malloc(cap);
+  if (!buf) return strdup("");
   char *dst = buf;
   for (size_t i = 0; i < len; i++) {
     char c = str[i];
@@ -1893,7 +1893,7 @@ char *UrlEncodeStr(const char *str) {
         c == '~') {
       *dst++ = c;
     } else {
-      sprintf(dst, "%%%02X", (unsigned char)c);
+      snprintf(dst, 4, "%%%02X", (unsigned char)c);
       dst += 3;
     }
   }
@@ -1902,8 +1902,10 @@ char *UrlEncodeStr(const char *str) {
 }
 
 char *UrlDecodeStr(const char *str) {
+  if (!str) return strdup("");
   size_t len = strlen(str);
   char *buf = malloc(len + 1);
+  if (!buf) return strdup("");
   char *dst = buf;
   for (size_t i = 0; i < len; i++) {
     if (str[i] == '%' && i + 2 < len) {

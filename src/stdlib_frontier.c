@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 /* clang-format off */
-#include "aks_plat.h"
 #include "vm_stdlib.h"
+#include "aks_plat.h"
 /* clang-format on */
 #include "aksmir.h"
 #include "ast.h"
@@ -1076,6 +1076,7 @@ int ExecuteStdlibFrontier(VM *vm, VMTask *task, const char *name, int argc,
   }
 
   if (strcmp(name, "ClusterSemanticEval") == 0 && argc >= 6) {
+    if (argc > 6) FrontierPopN(stacktopptr, argc - 6);
     AKSValue comp_v = (*stacktopptr)[-1];
     AKSValue arg_v = (*stacktopptr)[-2];
     AKSValue fn_v = (*stacktopptr)[-3];

@@ -315,9 +315,9 @@ static SType *StypeMakePtr(Compiler *c, SType *inner, int is_mut) {
 
 SType *StypeMakeFn(Compiler *c, SType **params, int pc, SType *ret) {
     SType *t = StypeAlloc(c, STYPE_FN);
-    t->params = (SType**)malloc(pc * sizeof(SType*));
-    memcpy(t->params, params, pc * sizeof(SType*));
-    t->param_count = pc; t->ret = ret;
+    t->params = (pc > 0 && params) ? (SType**)malloc((size_t)pc * sizeof(SType*)) : NULL;
+    if (pc > 0 && params && t->params) memcpy(t->params, params, (size_t)pc * sizeof(SType*));
+    t->param_count = (pc > 0 && params && t->params) ? pc : 0; t->ret = ret;
     return t;
 }
 

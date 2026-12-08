@@ -1,4 +1,5 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
+#include "value.h"
 #include "cap_sandbox.h"
 #include "aks_plat.h"
 #include "compiler.h"

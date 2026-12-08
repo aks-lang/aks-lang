@@ -1251,11 +1251,12 @@ void CompEmitExpr(Compiler *c, Node *n) {
         case NNEW: {
             char mangledname[256];
             if (n->newobj.tc > 0) {
-                int len = snprintf(mangledname, sizeof(mangledname), "%s", n->newobj.name);
+                int len = CompClampPos(0, snprintf(mangledname, sizeof(mangledname), "%s", n->newobj.name), sizeof(mangledname));
                 for (int i = 0; i < n->newobj.tc; i++) {
                     char argmangled[128];
                     CompMangleTypeName(n->newobj.targs[i], argmangled, sizeof(argmangled));
-                    len += snprintf(mangledname + len, sizeof(mangledname) - len, "_%s", argmangled);
+                    int w = snprintf(mangledname + len, sizeof(mangledname) - (size_t)len, "_%s", argmangled);
+                    len = CompClampPos(len, w, sizeof(mangledname));
                 }
                 
                 int templateidx = -1;
@@ -1633,6 +1634,11 @@ void CompEmitExpr(Compiler *c, Node *n) {
             fn->is_simd = n->fn.is_simd;
             fn->is_adaptive = n->fn.is_adaptive;
             fn->sec_flags = n->fn.sec_flags;
+            fn->is_zkprove = n->fn.is_zkprove;
+            fn->is_dp = n->fn.is_dp;
+            fn->is_ephemeral = n->fn.is_ephemeral;
+            fn->is_realtime = n->fn.is_realtime;
+            fn->realtime_budget = n->fn.realtime_budget;
             if (n->fn.ret) strncpy(fn->rettype, n->fn.ret, 63);
             else strcpy(fn->rettype, "any");
             for (int i = 0; i < n->fn.pc; i++) {

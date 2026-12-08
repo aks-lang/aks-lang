@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 /* clang-format off */
-#include "aks_plat.h"
 #include "vm_stdlib.h"
+#include "aks_plat.h"
 /* clang-format on */
 #include "fhe_compute.h"
 #include "zk_pq_auth.h"
@@ -79,6 +79,28 @@ typedef struct {
 } CrdtSlot;
 static CrdtSlot g_crdt_slots[MAX_CRDT_SLOTS];
 
+#ifdef _WIN32
+static CRITICAL_SECTION g_frontier_ext_cs;
+static volatile LONG g_frontier_ext_init = 0;
+static inline void FrontierExtLock(void) {
+    if (g_frontier_ext_init == 0) {
+        if (InterlockedCompareExchange(&g_frontier_ext_init, 1, 0) == 0) {
+            InitializeCriticalSection(&g_frontier_ext_cs);
+            g_frontier_ext_init = 2;
+        } else {
+            while (g_frontier_ext_init != 2) Sleep(0);
+        }
+    }
+    EnterCriticalSection(&g_frontier_ext_cs);
+}
+static inline void FrontierExtUnlock(void) { LeaveCriticalSection(&g_frontier_ext_cs); }
+#else
+#include <pthread.h>
+static pthread_mutex_t g_frontier_ext_mtx = PTHREAD_MUTEX_INITIALIZER;
+static inline void FrontierExtLock(void) { pthread_mutex_lock(&g_frontier_ext_mtx); }
+static inline void FrontierExtUnlock(void) { pthread_mutex_unlock(&g_frontier_ext_mtx); }
+#endif
+
 int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
                              int argc, AKSValue **stacktopptr) {
     (void)vm;
@@ -88,11 +110,13 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
     if (strcmp(name, "FheKeygen") == 0 && argc >= 0) {
         for (int i = 0; i < argc; i++) { AKSValue v = (*stacktopptr)[-1]; *stacktopptr -= 1; ValFree(&v); }
         int h = -1;
+        FrontierExtLock();
         for (int i = 0; i < MAX_FHE_CTX; i++) if (!g_fhe_ctxs[i].in_use) { h = i; break; }
         if (h >= 0) {
             g_fhe_ctxs[h].in_use = 1;
             AksFheKeygen(&g_fhe_ctxs[h].sk, &g_fhe_ctxs[h].ek);
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(h);
         return 1;
     }
@@ -104,6 +128,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int64_t m = ValToInt(mv);
         ValFree(&hv); ValFree(&mv);
         int ch = -1;
+        FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX && g_fhe_ctxs[h].in_use) {
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { ch = i; break; }
             if (ch >= 0) {
@@ -111,6 +136,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
                 AksFheEncrypt(&g_fhe_ctxs[h].ek, m, &g_fhe_cts[ch].ct);
             }
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(ch);
         return 1;
     }
@@ -121,6 +147,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int a = (int)ValToInt(av), b = (int)ValToInt(bv);
         ValFree(&av); ValFree(&bv);
         int out = -1;
+        FrontierExtLock();
         if (a >= 0 && a < MAX_FHE_CTS && g_fhe_cts[a].in_use &&
             b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use) {
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { out = i; break; }
@@ -129,6 +156,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
                 AksFheAdd(&g_fhe_cts[a].ct, &g_fhe_cts[b].ct, &g_fhe_cts[out].ct);
             }
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(out);
         return 1;
     }
@@ -140,6 +168,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int h = (int)ValToInt(hv), a = (int)ValToInt(av), b = (int)ValToInt(bv);
         ValFree(&hv); ValFree(&av); ValFree(&bv);
         int out = -1;
+        FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX && g_fhe_ctxs[h].in_use &&
             a >= 0 && a < MAX_FHE_CTS && g_fhe_cts[a].in_use &&
             b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use) {
@@ -149,6 +178,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
                 AksFheMul(&g_fhe_ctxs[h].ek, &g_fhe_cts[a].ct, &g_fhe_cts[b].ct, &g_fhe_cts[out].ct);
             }
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(out);
         return 1;
     }
@@ -159,10 +189,12 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int h = (int)ValToInt(hv), c = (int)ValToInt(cv);
         ValFree(&hv); ValFree(&cv);
         int64_t val = 0;
+        FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX && g_fhe_ctxs[h].in_use &&
             c >= 0 && c < MAX_FHE_CTS && g_fhe_cts[c].in_use) {
             val = AksFheDecrypt(&g_fhe_ctxs[h].sk, &g_fhe_cts[c].ct);
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(val);
         return 1;
     }
@@ -171,10 +203,12 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 1;
         int h = (int)ValToInt(hv);
         ValFree(&hv);
+        FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX) {
             AksCryptoSecureZero(&g_fhe_ctxs[h], sizeof(g_fhe_ctxs[h]));
         }
         for (int i = 0; i < MAX_FHE_CTS; i++) g_fhe_cts[i].in_use = 0;
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValBool(1);
         return 1;
     }
@@ -185,6 +219,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 1;
         const char *u = ExtCStr(uv);
         int h = -1;
+        FrontierExtLock();
         for (int i = 0; i < MAX_ZK_IDS; i++) if (!g_zk_ids[i].in_use) { h = i; break; }
         if (h >= 0 && AksZkPqGenerateIdentity(g_zk_ids[h].pk, g_zk_ids[h].sk) && AksZkPqRegisterUser(u, g_zk_ids[h].pk)) {
             g_zk_ids[h].in_use = 1;
@@ -192,6 +227,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         } else {
             h = -1;
         }
+        FrontierExtUnlock();
         ValFree(&uv);
         *(*stacktopptr)++ = ValInt(h);
         return 1;
@@ -201,12 +237,14 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue orig_v = (*stacktopptr)[-2];
         *stacktopptr -= 2;
         int h = -1;
+        FrontierExtLock();
         for (int i = 0; i < MAX_ZK_IDS; i++) if (!g_zk_chal_slots[i].in_use) { h = i; break; }
         if (h >= 0 && AksZkPqIssueChallenge(ExtCStr(orig_v), ValToInt(ttl_v), &g_zk_chal_slots[h].chal, &g_zk_chal_slots[h].ctx_id)) {
             g_zk_chal_slots[h].in_use = 1;
         } else {
             h = -1;
         }
+        FrontierExtUnlock();
         ValFree(&orig_v); ValFree(&ttl_v);
         *(*stacktopptr)++ = ValInt(h);
         return 1;
@@ -218,6 +256,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 3;
         int idh = (int)ValToInt(id_v), chh = (int)ValToInt(ch_v);
         int ph = -1;
+        FrontierExtLock();
         if (idh >= 0 && idh < MAX_ZK_IDS && g_zk_ids[idh].in_use &&
             chh >= 0 && chh < MAX_ZK_IDS && g_zk_chal_slots[chh].in_use) {
             for (int i = 0; i < MAX_ZK_PROOFS; i++) if (!g_zk_proofs[i].in_use) { ph = i; break; }
@@ -230,6 +269,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
                 ph = -1;
             }
         }
+        FrontierExtUnlock();
         ValFree(&id_v); ValFree(&ch_v); ValFree(&orig_v);
         *(*stacktopptr)++ = ValInt(ph);
         return 1;
@@ -241,10 +281,12 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         ValFree(&pv);
         AksAuthVerifyReport rep = {0};
         char ck_hex[65] = {0};
+        FrontierExtLock();
         if (ph >= 0 && ph < MAX_ZK_PROOFS && g_zk_proofs[ph].in_use) {
             AksZkPqVerifyProof(g_zk_proofs[ph].server_ctx_id, &g_zk_proofs[ph].proof, &rep);
             BytesToHexStr(g_zk_proofs[ph].client_k, 32, ck_hex);
         }
+        FrontierExtUnlock();
         AKSValue res = ValArr(6);
         AKSArray *ra = ValToArr(res);
         ra->items[0] = ValBool(rep.authenticated);
@@ -312,11 +354,13 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         uint32_t rid = (uint32_t)ValToInt(rv);
         ValFree(&rv);
         int h = -1;
+        FrontierExtLock();
         for (int i = 0; i < MAX_CRDT_SLOTS; i++) if (!g_crdt_slots[i].in_use) { h = i; break; }
         if (h >= 0) {
             g_crdt_slots[h].in_use = 1;
             AksCrdtInit(&g_crdt_slots[h].rep, rid);
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValInt(h);
         return 1;
     }
@@ -326,9 +370,14 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 2;
         int h = (int)ValToInt(hv); int64_t d = ValToInt(dv);
         ValFree(&hv); ValFree(&dv);
-        int ok = (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use);
-        if (ok) AksCrdtCounterAdd(&g_crdt_slots[h].rep, d);
-        *(*stacktopptr)++ = ValInt(ok ? AksCrdtCounterValue(&g_crdt_slots[h].rep) : 0);
+        int64_t val = 0;
+        FrontierExtLock();
+        if (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) {
+            AksCrdtCounterAdd(&g_crdt_slots[h].rep, d);
+            val = AksCrdtCounterValue(&g_crdt_slots[h].rep);
+        }
+        FrontierExtUnlock();
+        *(*stacktopptr)++ = ValInt(val);
         return 1;
     }
     if (strcmp(name, "CrdtSetAdd") == 0 && argc >= 2) {
@@ -336,8 +385,10 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue hv = (*stacktopptr)[-2];
         *stacktopptr -= 2;
         int h = (int)ValToInt(hv);
+        FrontierExtLock();
         int ok = (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) &&
                  AksCrdtSetAdd(&g_crdt_slots[h].rep, ExtCStr(ev));
+        FrontierExtUnlock();
         ValFree(&hv); ValFree(&ev);
         *(*stacktopptr)++ = ValBool(ok);
         return 1;
@@ -347,8 +398,10 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue hv = (*stacktopptr)[-2];
         *stacktopptr -= 2;
         int h = (int)ValToInt(hv);
+        FrontierExtLock();
         int ok = (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) &&
                  AksCrdtSetRemove(&g_crdt_slots[h].rep, ExtCStr(ev));
+        FrontierExtUnlock();
         ValFree(&hv); ValFree(&ev);
         *(*stacktopptr)++ = ValBool(ok);
         return 1;
@@ -360,8 +413,10 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue hv = (*stacktopptr)[-4];
         *stacktopptr -= 4;
         int h = (int)ValToInt(hv);
+        FrontierExtLock();
         int ok = (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) &&
                  AksCrdtMapPut(&g_crdt_slots[h].rep, ExtCStr(kv), ExtCStr(vv), (uint64_t)ValToInt(tsv));
+        FrontierExtUnlock();
         ValFree(&hv); ValFree(&kv); ValFree(&vv); ValFree(&tsv);
         *(*stacktopptr)++ = ValBool(ok);
         return 1;
@@ -372,9 +427,11 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 2;
         int d = (int)ValToInt(dv), s = (int)ValToInt(sv);
         ValFree(&dv); ValFree(&sv);
+        FrontierExtLock();
         int ok = (d >= 0 && d < MAX_CRDT_SLOTS && g_crdt_slots[d].in_use &&
                   s >= 0 && s < MAX_CRDT_SLOTS && g_crdt_slots[s].in_use) &&
-                 AksCrdtMerge(&g_crdt_slots[d].rep, &g_crdt_slots[s].rep);
+                 (d == s ? 1 : AksCrdtMerge(&g_crdt_slots[d].rep, &g_crdt_slots[s].rep));
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValBool(ok);
         return 1;
     }
@@ -384,9 +441,11 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int h = (int)ValToInt(hv);
         ValFree(&hv);
         char hex[65] = {0};
+        FrontierExtLock();
         if (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) {
             AksCrdtStateHash(&g_crdt_slots[h].rep, hex);
         }
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValStr(hex);
         return 1;
     }
@@ -398,18 +457,22 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int h = (int)ValToInt(hv);
         int64_t cnt = 0; int has_e = 0, scnt = 0;
         const char *mval = "";
+        char mval_buf[256] = {0};
+        FrontierExtLock();
         if (h >= 0 && h < MAX_CRDT_SLOTS && g_crdt_slots[h].in_use) {
             cnt = AksCrdtCounterValue(&g_crdt_slots[h].rep);
             has_e = AksCrdtSetContains(&g_crdt_slots[h].rep, ExtCStr(elem_v));
             scnt = AksCrdtSetCount(&g_crdt_slots[h].rep);
             mval = AksCrdtMapGet(&g_crdt_slots[h].rep, ExtCStr(key_v));
+            if (mval) snprintf(mval_buf, sizeof(mval_buf), "%s", mval);
         }
+        FrontierExtUnlock();
         AKSValue res = ValArr(4);
         AKSArray *ra = ValToArr(res);
         ra->items[0] = ValInt(cnt);
         ra->items[1] = ValBool(has_e);
         ra->items[2] = ValInt(scnt);
-        ra->items[3] = ValStr(mval);
+        ra->items[3] = ValStr(mval_buf);
         ra->count = 4;
         ValFree(&hv); ValFree(&elem_v); ValFree(&key_v);
         *(*stacktopptr)++ = res;
@@ -420,7 +483,9 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 1;
         int h = (int)ValToInt(hv);
         ValFree(&hv);
+        FrontierExtLock();
         if (h >= 0 && h < MAX_CRDT_SLOTS) g_crdt_slots[h].in_use = 0;
+        FrontierExtUnlock();
         *(*stacktopptr)++ = ValBool(1);
         return 1;
     }
@@ -801,5 +866,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         return 1;
     }
 
-    return 0;
+    extern int ExecuteStdlibFrontierNext(VM *vm, VMTask *task, const char *name,
+                                         int argc, AKSValue **stacktopptr);
+    return ExecuteStdlibFrontierNext(vm, task, name, argc, stacktopptr);
 }

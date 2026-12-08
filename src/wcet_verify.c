@@ -218,38 +218,28 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
     return total_ops;
 }
 
-int AksWcetVerifyFunction(const char *src, const char *fn_name,
-                          int64_t max_ops_budget, AksWcetReport *report_out) {
+static int WcetVerifyAstInternal(Node *program_ast, const char *fn_name,
+                                 int64_t max_ops_budget, AksWcetReport *report_out) {
     AksWcetReport rep;
     memset(&rep, 0, sizeof(rep));
     rep.budget_ops = max_ops_budget;
     if (fn_name) snprintf(rep.fn_name, sizeof(rep.fn_name), "%.63s", fn_name);
-    if (!src || !src[0] || !fn_name || !fn_name[0]) {
-        snprintf(rep.first_violation, sizeof(rep.first_violation), "Invalid input to WcetVerifyFn");
-        if (report_out) *report_out = rep;
-        return 0;
-    }
-
-    int had_err = 0;
-    Node *ast = Parse(src, &had_err);
-    if (!ast || had_err) {
-        if (ast) NodeFree(ast);
-        snprintf(rep.first_violation, sizeof(rep.first_violation), "Parse error in WcetVerifyFn");
+    if (!program_ast || !fn_name || !fn_name[0]) {
+        snprintf(rep.first_violation, sizeof(rep.first_violation), "Invalid AST to WcetVerify");
         if (report_out) *report_out = rep;
         return 0;
     }
 
     int ast_allocs = 0, ast_unbounded = 0;
     int64_t ast_loop_bound = 1;
-    CheckAstAllocationsAndBounds(ast, fn_name, &ast_allocs, &ast_loop_bound, &ast_unbounded);
+    CheckAstAllocationsAndBounds(program_ast, fn_name, &ast_allocs, &ast_loop_bound, &ast_unbounded);
     rep.alloc_violations += ast_allocs;
     if (ast_allocs > 0) {
         snprintf(rep.first_violation, sizeof(rep.first_violation),
                  "Heap literal/closure/spawn allocation inside @realtime function");
     }
 
-    MIRModule *m = MIRLowerProgram(ast, NULL);
-    NodeFree(ast);
+    MIRModule *m = MIRLowerProgram(program_ast, NULL);
     if (!m) {
         snprintf(rep.first_violation, sizeof(rep.first_violation), "MIR lowering failed");
         if (report_out) *report_out = rep;
@@ -273,12 +263,10 @@ int AksWcetVerifyFunction(const char *src, const char *fn_name,
 
     uint8_t *visit = (uint8_t *)calloc((size_t)(m->func_count > 0 ? m->func_count : 1), 1);
     if (visit) {
-        /* If telescoping removed loop back-edges, remaining MIR has no dynamic unbounded loops */
         rep.worst_case_ops = AnalyzeMirFuncWcet(m, fidx, visit, ast_unbounded, ast_loop_bound, &rep);
         free(visit);
     }
 
-    /* Check if any back-edges remain after telescoping; if none, bounded_loops = 1 even if AST loop was telescoped! */
     int remaining_backedges = 0;
     const MIRFunc *target = &m->funcs[fidx];
     for (int b = 0; b < target->block_count; b++) {
@@ -306,4 +294,43 @@ int AksWcetVerifyFunction(const char *src, const char *fn_name,
 
     if (report_out) *report_out = rep;
     return rep.verified_realtime;
+}
+
+int AksWcetVerifyAstNode(const struct Node *fn_decl, int64_t max_ops_budget,
+                         AksWcetReport *report_out) {
+    if (!fn_decl || fn_decl->type != NFNDECL || !fn_decl->fn.name) return 0;
+    Node wrap;
+    memset(&wrap, 0, sizeof(wrap));
+    Node *arr[1] = { (Node *)fn_decl };
+    wrap.type = NPROGRAM;
+    wrap.line = fn_decl->line;
+    wrap.block.stmts = arr;
+    wrap.block.count = 1;
+    return WcetVerifyAstInternal(&wrap, fn_decl->fn.name, max_ops_budget, report_out);
+}
+
+int AksWcetVerifyFunction(const char *src, const char *fn_name,
+                          int64_t max_ops_budget, AksWcetReport *report_out) {
+    AksWcetReport rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.budget_ops = max_ops_budget;
+    if (fn_name) snprintf(rep.fn_name, sizeof(rep.fn_name), "%.63s", fn_name);
+    if (!src || !src[0] || !fn_name || !fn_name[0]) {
+        snprintf(rep.first_violation, sizeof(rep.first_violation), "Invalid input to WcetVerifyFn");
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+
+    int had_err = 0;
+    Node *ast = Parse(src, &had_err);
+    if (!ast || had_err) {
+        if (ast) NodeFree(ast);
+        snprintf(rep.first_violation, sizeof(rep.first_violation), "Parse error in WcetVerifyFn");
+        if (report_out) *report_out = rep;
+        return 0;
+    }
+
+    int ok = WcetVerifyAstInternal(ast, fn_name, max_ops_budget, report_out);
+    NodeFree(ast);
+    return ok;
 }

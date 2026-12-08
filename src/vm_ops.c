@@ -275,11 +275,7 @@ void StructSetFieldNative(AKSStruct *s, const char *fieldname,
     ValFree(&s->fieldvals[found]);
     s->fieldvals[found] = ValCopy(val);
   } else {
-    s->fieldcount++;
-    s->fieldnames = realloc(s->fieldnames, s->fieldcount * sizeof(char *));
-    s->fieldvals = realloc(s->fieldvals, s->fieldcount * sizeof(AKSValue));
-    s->fieldnames[s->fieldcount - 1] = strdup(fieldname);
-    s->fieldvals[s->fieldcount - 1] = ValCopy(val);
+    AksStructAppendField(s, fieldname, ValCopy(val));
   }
 }
 
@@ -448,6 +444,22 @@ void VMRaiseEx(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr,
   VMRaiseExceptionValue(vm, task, exception_val, ipptr, stacktopptr, frameptr,
                       frameslotsptr);
   ValFree(&exception_val);
+}
+
+void VMFormatUnhandledBuiltin(AKSValue **stacktopptr, int argc, FnProto *callee,
+                              char *msg, size_t msgcap) {
+  if (stacktopptr && *stacktopptr) {
+    for (int i = 0; i < argc; i++) {
+      AKSValue v = *--(*stacktopptr);
+      ValFree(&v);
+    }
+  }
+  if (msg && msgcap > 0) {
+    const char *nm = (callee && callee->name[0]) ? callee->name : "<unknown>";
+    snprintf(msg, msgcap,
+             "Runtime error: unhandled builtin or empty function '%s' (argc=%d)",
+             nm, argc);
+  }
 }
 
 int VMRepl(VM *vm, int startipoffset) {

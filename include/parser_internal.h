@@ -108,5 +108,6 @@ Node *ParsePrimary(Parser *p);
 void EmitUnclosedDelimiterDiagnostic(const Parser *p);
 Node *ParseFnBody(Parser *p, int line, char *fname);
 Node *ParseMatch(Parser *p);
+Node *ParseChoreo(Parser *p);
 
 #endif

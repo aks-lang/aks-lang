@@ -79,6 +79,14 @@ int AksCryptoSign(uint8_t *sm, uint64_t *smlen, const uint8_t *m, uint64_t n,
 int AksCryptoSignOpen(uint8_t *m, uint64_t *mlen, const uint8_t *sm, uint64_t n,
                       const uint8_t *pk);
 
+static inline int AksCryptoConstTimeMemEq(const void *pa, const void *pb, size_t len) {
+    const volatile uint8_t *a = (const volatile uint8_t *)pa;
+    const volatile uint8_t *b = (const volatile uint8_t *)pb;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < len; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 #ifndef _WIN32
 void AksPosixHmacSha256(const uint8_t *key, size_t keylen, const uint8_t *data,
                         size_t datalen, uint8_t out[32]);

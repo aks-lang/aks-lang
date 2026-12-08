@@ -192,6 +192,12 @@ Combines RLWE-256 key encapsulation with origin-bound Ed25519 Fiat-Shamir single
 - **Ed25519 MIR Certificates & Branchless Hardening (`src/mir_pcc_ct.c`):** `aks pcc-emit` / `aks pcc-verify` sign and verify MIR proof witnesses; `aks ct-verify --harden` eliminates secret-dependent branch leaks.
 - **Policy Data Capsules & Media Provenance (`src/policy_capsule.c`, `src/media_provenance.c`):** Enforce burn-after-$N$-read rules (`AKSPOL01`) and tamper-evident redaction (`AKSPRV01`).
 
+### 13.7.5 Verifiable Compute (`@zkprove`), Differential Privacy (`@dp`), Ephemeral Epochs (`@ephemeral`) & Choreographies (`choreo`)
+- **Native ZK-VM Execution Prover (`@zkprove`, `src/zkvm_prover.c`):** Rejects nondeterministic calls (`Random`, `TimeNow`, I/O) in `@zkprove fn` bodies at compile time and captures Goldilocks $\mathbb{F}_p$ ($2^{64} - 2^{32} + 1$) AIR execution traces + Blake2b Merkle trees (`AKSZK01`) via `ZkProveCall(fn, args)`, `ZkProveExec`, and `aks prove`.
+- **Differential Privacy Flow & Budget Ledger (`@dp`, `src/dp_privacy.c`):** Statically tracks $L_1$ sensitivity across `DpClamp`, rejects raw un-noised `priv_` returns or `print` calls at compile time, and calibrates CSPRNG Laplace noise against a Blake2b-chained budget ledger (`DpBudgetNew`/`DpRelease`).
+- **Right-to-Be-Forgotten Ephemeral Epochs (`@ephemeral`, `src/ephemeral_epoch.c`):** Forbids ephemeral value escapes at compile time, encrypts tenant items under XOR + Blake2b-MAC keys in memory, wipes the epoch root key in $O(1)$ (`EpochObliterate`), blocks post-erase reads, and issues Ed25519-signed `AKSEPH01` erasure certificates.
+- **Session-Typed Choreographies (`choreo`, `src/choreo.c`):** Validates Knowledge-of-Choice and deadlock freedom via Endpoint Projection (EPP) at compile time for `choreo` declarations (and via `aks choreo-check` / `ChoreoVerifyAndRun`).
+
 ---
 
 ## 13.8 Summary & Next Steps

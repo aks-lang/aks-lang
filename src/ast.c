@@ -437,6 +437,10 @@ void NodeFree(Node *n) {
         case NATOMIC:
             if (n->atomicn.body) NodeFree(n->atomicn.body);
             break;
+        case NCHOREO:
+            if (n->choreodecl.name) free(n->choreodecl.name);
+            if (n->choreodecl.choreo_src) free(n->choreodecl.choreo_src);
+            break;
         default: break;
     }
     free(n);
@@ -513,6 +517,17 @@ Node *NodeCopyInternal(Node *n) {
             copy->fn.isvariadic = n->fn.isvariadic;
             copy->fn.isasync = n->fn.isasync;
             copy->fn.isgen = n->fn.isgen;
+            copy->fn.visibility = n->fn.visibility;
+            copy->fn.has_effects_spec = n->fn.has_effects_spec;
+            copy->fn.is_simd = n->fn.is_simd;
+            copy->fn.is_adaptive = n->fn.is_adaptive;
+            copy->fn.is_verified = n->fn.is_verified;
+            copy->fn.sec_flags = n->fn.sec_flags;
+            copy->fn.is_zkprove = n->fn.is_zkprove;
+            copy->fn.is_dp = n->fn.is_dp;
+            copy->fn.is_ephemeral = n->fn.is_ephemeral;
+            copy->fn.is_realtime = n->fn.is_realtime;
+            copy->fn.realtime_budget = n->fn.realtime_budget;
             if (n->fn.pc > 0) {
                 copy->fn.pnames = malloc(sizeof(char*) * n->fn.pc);
                 copy->fn.ptypes = malloc(sizeof(char*) * n->fn.pc);
@@ -1103,6 +1118,10 @@ Node *NodeCopyInternal(Node *n) {
             break;
         case NATOMIC:
             copy->atomicn.body = NodeCopy(n->atomicn.body);
+            break;
+        case NCHOREO:
+            copy->choreodecl.name = n->choreodecl.name ? strdup(n->choreodecl.name) : NULL;
+            copy->choreodecl.choreo_src = n->choreodecl.choreo_src ? strdup(n->choreodecl.choreo_src) : NULL;
             break;
         default:
             break;

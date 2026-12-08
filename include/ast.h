@@ -80,7 +80,8 @@ typedef enum {
     NADT_VARIANT,   /* ADT tagged-union variant access (compile-time discriminant) */
     NUNSAFE,        /* unsafe { ... } block  -  suspends borrow checker */
     NCONST_EVAL,    /* const expression  -  evaluated at compile time */
-    NSTATIC_ATTR    /* #![static] file-level attribute */
+    NSTATIC_ATTR,   /* #![static] file-level attribute */
+    NCHOREO         /* native multiparty session-typed choreography declaration */
 } NType;
 
 typedef struct Node Node;
@@ -119,6 +120,11 @@ struct Node {
             int    is_adaptive;
             int    is_verified;
             int    sec_flags;
+            int    is_zkprove;
+            int    is_dp;
+            int    is_ephemeral;
+            int    is_realtime;
+            int64_t realtime_budget;
             Node **requires; int req_count;
             Node **ensures; int ens_count;
             char **lifetimes; int lifetime_count;
@@ -261,6 +267,10 @@ struct Node {
         struct {
             Node *body;
         } atomicn;
+        struct {
+            char *name;
+            char *choreo_src;
+        } choreodecl;
     };
 };
 

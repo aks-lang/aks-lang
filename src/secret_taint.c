@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 /* clang-format off */
+#include "value.h"
 #include "aks_plat.h"
 #include "secret_taint.h"
 #include "crypto_internal.h"

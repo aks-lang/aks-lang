@@ -2,6 +2,8 @@
 #include "vm_internal.h"
 #include "effect_replay.h"
 #include "mir_autopar.h"
+#include "zkvm_prover.h"
+#include "time_travel.h"
 
 int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
                          AKSValue **stacktopptr, CallFrame **frameptr,
@@ -175,6 +177,13 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
       }                                                                        \
     }                                                                          \
   } while (0)
+#define RAISE_UNHANDLED_BUILTIN(callee_fn, call_argc)                          \
+  do {                                                                         \
+    char _ub_msg[192];                                                         \
+    VMFormatUnhandledBuiltin(&stacktop, (call_argc), (callee_fn), _ub_msg,     \
+                             sizeof(_ub_msg));                                 \
+    RaiseX(vm, _ub_msg, &ip, &stacktop, &frame, &frameslots);                  \
+  } while (0)
 #define VMExecuteStdlib(vmptr, name, argc, stptr)                                \
   VMDispatchFastOrStdlib(vmptr, task, NULL, name, argc, stptr)
 #define DispatchStdlib(vmptr, callee, name, argc, stptr)                      \
@@ -182,7 +191,8 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
 #define READBYTE() (*ip++)
 #define READU16() (ip += 2, (uint16_t)((ip[-2] << 8) | ip[-1]))
 #define READI32()                                                              \
-  (ip += 4, (int32_t)((ip[-4] << 24) | (ip[-3] << 16) | (ip[-2] << 8) | ip[-1]))
+  (ip += 4, (int32_t)(((uint32_t)ip[-4] << 24) | ((uint32_t)ip[-3] << 16) |    \
+                      ((uint32_t)ip[-2] << 8) | (uint32_t)ip[-1]))
 #define PUSH(val)                                                              \
   do {                                                                         \
     if (stacktop >= stacklimit) {                                              \
@@ -302,6 +312,18 @@ enter_stack_interpreter: for (;;) {
     continue;
   }
 
+  if (vm->zk_trace) {
+    AksZkTraceOnStep(vm, task, frame, ip, stacktop);
+  }
+  if (vm->tt_ctx) {
+    AksTtRecordStep(vm, task, frame, ip, stacktop);
+    if (task->teleport_paused) {
+      frame->ip = ip;
+      task->stacktop = (int)(stacktop - task->stack);
+      return 1;
+    }
+  }
+
   uint8_t op = READBYTE();
   if (vm->profilingmode)
     vm->instructioncounters[op]++;
@@ -351,6 +373,7 @@ enter_stack_interpreter: for (;;) {
       PUSH(ValNull());
     } else {
       task->result = ValNull();
+      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
       return 1;
     }
     break;
@@ -589,7 +612,16 @@ enter_stack_interpreter: for (;;) {
     AKSValue b = POP();
     AKSValue a = POP();
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValInt(ValToIntUnchecked(a) << ValToIntUnchecked(b)));
+      int64_t sa = ValToIntUnchecked(a);
+      int64_t sb = ValToIntUnchecked(b);
+      if (sb < 0 || sb >= 64) {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      PUSH(ValInt((int64_t)((uint64_t)sa << sb)));
     } else {
       ValFree(&a);
       ValFree(&b);
@@ -605,7 +637,16 @@ enter_stack_interpreter: for (;;) {
     AKSValue b = POP();
     AKSValue a = POP();
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
-      PUSH(ValInt(ValToIntUnchecked(a) >> ValToIntUnchecked(b)));
+      int64_t sa = ValToIntUnchecked(a);
+      int64_t sb = ValToIntUnchecked(b);
+      if (sb < 0 || sb >= 64) {
+        ValFree(&a);
+        ValFree(&b);
+        RaiseX(vm, "RangeError: bitwise shift count must be between 0 and 63",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      PUSH(ValInt(sa >> sb));
     } else {
       ValFree(&a);
       ValFree(&b);
@@ -1268,6 +1309,10 @@ enter_stack_interpreter: for (;;) {
           return 1;
         }
       } else {
+      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+        RAISE_UNHANDLED_BUILTIN(callee, argc);
+        continue;
+      }
       if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
           ValToInt(stacktop[-1]) >= 4096) {
         int64_t par_res = 0;
@@ -1541,6 +1586,10 @@ enter_stack_interpreter: for (;;) {
           return 1;
         }
       } else {
+      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+        RAISE_UNHANDLED_BUILTIN(callee, argc);
+        continue;
+      }
       if (callee->autopar_plan && argc == 1 && ValKind(stacktop[-1]) == VALINT &&
           ValToInt(stacktop[-1]) >= 4096) {
         int64_t par_res = 0;
@@ -1887,6 +1936,10 @@ enter_stack_interpreter: for (;;) {
           return 1;
         }
       } else {
+      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+        RAISE_UNHANDLED_BUILTIN(callee, argc);
+        continue;
+      }
       if (task->framecount >= MAXFRAMES) {
         RaiseX(vm, "stack overflow (too many call frames)", &ip, &stacktop,
                &frame, &frameslots);
@@ -2013,6 +2066,10 @@ enter_stack_interpreter: for (;;) {
         return 1;
       }
     } else {
+      if (!callee || callee->chunk.count == 0 || !callee->chunk.code) {
+        RAISE_UNHANDLED_BUILTIN(callee, argc);
+        continue;
+      }
       while (task->tryhandlercount > 0 &&
              task->tryhandlers[task->tryhandlercount - 1].frameindex ==
                  task->framecount - 1) {
@@ -2136,6 +2193,7 @@ enter_stack_interpreter: for (;;) {
       task->stacktop = base;
       task->result = ValNull();
       task->state = 3;
+      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
       return 1;
     }
     break;
@@ -2226,6 +2284,7 @@ enter_stack_interpreter: for (;;) {
       task->stacktop = base;
       task->result = ret;
       task->state = 3;
+      if (vm->zk_trace) AksZkTraceFinalize(vm, task);
       return 1;
     }
     break;
@@ -3464,7 +3523,9 @@ enter_stack_interpreter: for (;;) {
     fprintf(stderr,
             "Runtime error: unknown opcode: %d at PC: %d inside function: %s\n",
             op, (int)(ip - 1 - frame->fn->chunk.code), frame->fn->name);
+    task->haserror = 1;
     task->state = 3; // terminated/Completed (with error)
+    VMAtomicStoreInt(&vm->shouldterminate, 1);
     task->result = ValNull();
     task->stacktop = (int)(stacktop - task->stack);
     frame->ip = ip;
@@ -3483,6 +3544,7 @@ return 0;
 #elif defined(__GNUC__)
 #pragma GCC optimize("O2")
 #endif
+#undef RAISE_UNHANDLED_BUILTIN
 #undef RaiseX
 #undef ExecuteStdlib
 #undef DispatchStdlib

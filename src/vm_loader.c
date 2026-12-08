@@ -850,27 +850,44 @@ int VMLoadMem(VM *vm, Compiler *c) {
 
     destfn->chunk.count = srcfn->chunk.count;
     destfn->chunk.cap = srcfn->chunk.count;
-    destfn->chunk.code = malloc(srcfn->chunk.count);
-    memcpy(destfn->chunk.code, srcfn->chunk.code, srcfn->chunk.count);
+    if (srcfn->chunk.count > 0 && srcfn->chunk.code) {
+      destfn->chunk.code = malloc((size_t)srcfn->chunk.count);
+      if (destfn->chunk.code) {
+        memcpy(destfn->chunk.code, srcfn->chunk.code, (size_t)srcfn->chunk.count);
+      }
 
-    destfn->chunk.lines = malloc(srcfn->chunk.count * sizeof(int));
-    memcpy(destfn->chunk.lines, srcfn->chunk.lines,
-           srcfn->chunk.count * sizeof(int));
+      if (srcfn->chunk.lines) {
+        destfn->chunk.lines = malloc((size_t)srcfn->chunk.count * sizeof(int));
+        if (destfn->chunk.lines) {
+          memcpy(destfn->chunk.lines, srcfn->chunk.lines,
+                 (size_t)srcfn->chunk.count * sizeof(int));
+        }
+      }
 
-    destfn->chunk.globalcache = malloc(srcfn->chunk.count * sizeof(int));
-    for (int k = 0; k < srcfn->chunk.count; k++)
-      destfn->chunk.globalcache[k] = -1;
-    destfn->chunk.fieldcache = malloc(srcfn->chunk.count * sizeof(int));
-    for (int k = 0; k < srcfn->chunk.count; k++)
-      destfn->chunk.fieldcache[k] = -1;
+      destfn->chunk.globalcache = malloc((size_t)srcfn->chunk.count * sizeof(int));
+      if (destfn->chunk.globalcache) {
+        for (int k = 0; k < srcfn->chunk.count; k++)
+          destfn->chunk.globalcache[k] = -1;
+      }
+      destfn->chunk.fieldcache = malloc((size_t)srcfn->chunk.count * sizeof(int));
+      if (destfn->chunk.fieldcache) {
+        for (int k = 0; k < srcfn->chunk.count; k++)
+          destfn->chunk.fieldcache[k] = -1;
+      }
 
-    destfn->chunk.loopcounters = calloc(srcfn->chunk.count, sizeof(int));
-    destfn->chunk.executed = calloc(srcfn->chunk.count, sizeof(uint8_t));
+      destfn->chunk.loopcounters = calloc((size_t)srcfn->chunk.count, sizeof(int));
+      destfn->chunk.executed = calloc((size_t)srcfn->chunk.count, sizeof(uint8_t));
+    }
 
     destfn->isasync = srcfn->isasync;
     destfn->is_simd = srcfn->is_simd;
     destfn->is_adaptive = srcfn->is_adaptive;
     destfn->sec_flags = srcfn->sec_flags;
+    destfn->is_zkprove = srcfn->is_zkprove;
+    destfn->is_dp = srcfn->is_dp;
+    destfn->is_ephemeral = srcfn->is_ephemeral;
+    destfn->is_realtime = srcfn->is_realtime;
+    destfn->realtime_budget = srcfn->realtime_budget;
     destfn->autopar_plan = AksAutoParClonePlan(srcfn->autopar_plan);
     if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
       for (int p = 0; p < srcfn->localcount; p++) {

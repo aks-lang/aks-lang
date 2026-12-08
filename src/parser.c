@@ -516,8 +516,14 @@ Node *ParseBlock(Parser *p) {
       continue;
     }
     if (blk->block.count == cap) {
-      cap *= 2;
-      blk->block.stmts = realloc(blk->block.stmts, cap * sizeof(Node *));
+      int ncap = cap * 2;
+      Node **ns = (Node **)realloc(blk->block.stmts, (size_t)ncap * sizeof(Node *));
+      if (!ns) {
+        NodeFree(s);
+        break;
+      }
+      blk->block.stmts = ns;
+      cap = ncap;
     }
     blk->block.stmts[blk->block.count++] = s;
   }
@@ -2684,6 +2690,16 @@ Node *ParseDecoratedStmt(Parser *p) {
         if (strcmp(attr, "simd") == 0) decl->fn.is_simd = 1;
         else if (strcmp(attr, "adaptive") == 0) decl->fn.is_adaptive = 1;
         else if (strcmp(attr, "verify") == 0) decl->fn.is_verified = 1;
+        else if (strcmp(attr, "zkprove") == 0) decl->fn.is_zkprove = 1;
+        else if (strcmp(attr, "dp") == 0) decl->fn.is_dp = 1;
+        else if (strcmp(attr, "ephemeral") == 0) decl->fn.is_ephemeral = 1;
+        else if (strcmp(attr, "realtime") == 0) {
+          decl->fn.is_realtime = 1;
+          if (d && d->type == NCALL && d->call.argc >= 1 &&
+              d->call.args[0] && d->call.args[0]->type == NINT) {
+            decl->fn.realtime_budget = d->call.args[0]->ival;
+          }
+        }
         else if (strcmp(attr, "intel_cet") == 0) decl->fn.sec_flags |= SEC_INTEL_CET;
         else if (strcmp(attr, "arm_pac") == 0) decl->fn.sec_flags |= SEC_ARM_PAC;
         else if (strcmp(attr, "enclave") == 0) decl->fn.sec_flags |= SEC_ENCLAVE;
@@ -2881,17 +2897,27 @@ Node *ParseTypeAlias(Parser *p, int isopaque) {
     int first = 1;
     while (!Check(p, TSEMI) && !Check(p, TEOF)) {
       Token tok = Consume(p);
-      size_t vlen = strlen(tok.val);
-      if (len + vlen + 4 >= cap) {
-        cap *= 2;
-        clause = realloc(clause, cap);
+      size_t vlen = tok.val ? strlen(tok.val) : 0;
+      if (clause && len + vlen + 4 >= cap) {
+        size_t ncap = (cap * 2 > len + vlen + 4) ? cap * 2 : (len + vlen + 16);
+        char *ncl = realloc(clause, ncap);
+        if (!ncl) {
+          TokFree(&tok);
+          break;
+        }
+        clause = ncl;
+        cap = ncap;
       }
-      if (!first) {
-        strcat(clause, " ");
-        len++;
+      if (clause) {
+        if (!first) {
+          clause[len++] = ' ';
+        }
+        if (vlen > 0) {
+          memcpy(clause + len, tok.val, vlen);
+          len += vlen;
+        }
+        clause[len] = '\0';
       }
-      strcat(clause, tok.val);
-      len += vlen;
       TokFree(&tok);
       first = 0;
     }
@@ -2978,6 +3004,75 @@ Node *ParseSelect(Parser *p) {
   n->selectn.bodies = bodies;
   n->selectn.count = count;
   n->selectn.defaultbody = defaultbody;
+  return n;
+}
+
+Node *ParseChoreo(Parser *p) {
+  int line = p->cur.line;
+  Token ckw = Consume(p); /* 'choreo' */
+  TokFree(&ckw);
+
+  Token nametok = Expect(p, TIDENT);
+  char *cname = strdup(nametok.val ? nametok.val : "Protocol");
+  TypeStr ts;
+  TypeStrInit(&ts);
+  TypeStrAppend(&ts, "choreo ");
+  if (nametok.val) TypeStrAppend(&ts, nametok.val);
+  TokFree(&nametok);
+
+  /* Serialize role parameter list up to '{' */
+  while (!Check(p, TLBRACE) && !Check(p, TEOF)) {
+    Token tk = Consume(p);
+    if (tk.val) TypeStrAppend(&ts, tk.val);
+    if (tk.type == TCOMMA) TypeStrAppend(&ts, " ");
+    TokFree(&tk);
+  }
+  TypeStrAppend(&ts, " {\n");
+  Token lb = Expect(p, TLBRACE);
+  TokFree(&lb);
+
+  int depth = 1;
+  int need_space = 0;
+  while (depth > 0 && !Check(p, TEOF)) {
+    Token tk = Consume(p);
+    if (tk.type == TLBRACE) {
+      if (need_space) TypeStrAppend(&ts, " ");
+      TypeStrAppend(&ts, "{\n");
+      depth++;
+      need_space = 0;
+    } else if (tk.type == TRBRACE) {
+      depth--;
+      TypeStrAppend(&ts, "}\n");
+      need_space = 0;
+    } else if (tk.type == TARROW) {
+      TypeStrAppend(&ts, " -> ");
+      need_space = 0;
+    } else if (tk.type == TFATARROW) {
+      TypeStrAppend(&ts, " => ");
+      need_space = 0;
+    } else if (tk.type == TCOLON) {
+      TypeStrAppend(&ts, " : ");
+      need_space = 0;
+    } else if (tk.type == TSEMI) {
+      TypeStrAppend(&ts, ";\n");
+      need_space = 0;
+    } else if (tk.type == TCOMMA) {
+      TypeStrAppend(&ts, ", ");
+      need_space = 0;
+    } else if (tk.type == TLPAREN || tk.type == TRPAREN) {
+      TypeStrAppend(&ts, tk.val ? tk.val : "");
+      need_space = (tk.type == TRPAREN);
+    } else {
+      if (need_space) TypeStrAppend(&ts, " ");
+      if (tk.val) TypeStrAppend(&ts, tk.val);
+      need_space = 1;
+    }
+    TokFree(&tk);
+  }
+
+  Node *n = NodeNew(NCHOREO, line);
+  n->choreodecl.name = cname;
+  n->choreodecl.choreo_src = ts.buf; /* ownership transferred */
   return n;
 }
 

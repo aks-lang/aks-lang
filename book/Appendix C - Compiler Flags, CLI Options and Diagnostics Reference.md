@@ -29,6 +29,9 @@ Commands:
   pcc-emit <f>       Signs AKSPCC01 Ed25519 Proof-Carrying Code MIR certificates.
   pcc-verify <f> <c> Independently verifies MIR digests & witnesses against AKSPCC01.
   ct-verify <file>   Audits secret-tainted branches & applies branchless masking (--harden).
+  prove <file>       Executes under ZK-VM trace and emits Goldilocks AIR + Merkle proof (AKSZK01).
+  timetravel <file>  Records reversible VM deltas and forks counterfactual timelines (--fork var=val).
+  choreo-check <f>   Verifies Knowledge-of-Choice & deadlock freedom via EPP on .choreo protocols.
   worker [port]      Starts an authenticated TCP compute & task-teleportation daemon.
   pkg <subcommand>   Manages packages and dependencies (init, install, pack).
   debug <file>       Launches script under the DAP interactive debugger.

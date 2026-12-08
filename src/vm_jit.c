@@ -145,9 +145,10 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
                    op == OPCOALESCE || op == OPTRYPUSH) {
           if (ip + 4 < fn->chunk.count) {
             int32_t offset =
-                (int32_t)((fn->chunk.code[ip + 1] << 24) |
-                          (fn->chunk.code[ip + 2] << 16) |
-                          (fn->chunk.code[ip + 3] << 8) | fn->chunk.code[ip + 4]);
+                (int32_t)(((uint32_t)fn->chunk.code[ip + 1] << 24) |
+                          ((uint32_t)fn->chunk.code[ip + 2] << 16) |
+                          ((uint32_t)fn->chunk.code[ip + 3] << 8) |
+                          (uint32_t)fn->chunk.code[ip + 4]);
             trace[stepcount].jumpoffset = offset;
           }
         }
@@ -503,10 +504,10 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
       ipoffset += 1;
       break;
     case OPJUMPIFFALSE: {
-      int32_t offset = (int32_t)((fn->chunk.code[ipoffset + 1] << 24) |
-                                 (fn->chunk.code[ipoffset + 2] << 16) |
-                                 (fn->chunk.code[ipoffset + 3] << 8) |
-                                 fn->chunk.code[ipoffset + 4]);
+      int32_t offset = (int32_t)(((uint32_t)fn->chunk.code[ipoffset + 1] << 24) |
+                                 ((uint32_t)fn->chunk.code[ipoffset + 2] << 16) |
+                                 ((uint32_t)fn->chunk.code[ipoffset + 3] << 8) |
+                                 (uint32_t)fn->chunk.code[ipoffset + 4]);
       int destaddr = ipoffset + 5 + offset;
       if (destaddr < startoffset || destaddr >= endoffset) {
         fprintf(f, "    if (!valtobool(stack[--top])) { *stacktopptr = top; ");
@@ -522,10 +523,10 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
       break;
     }
     case OPJUMP: {
-      int32_t offset = (int32_t)((fn->chunk.code[ipoffset + 1] << 24) |
-                                 (fn->chunk.code[ipoffset + 2] << 16) |
-                                 (fn->chunk.code[ipoffset + 3] << 8) |
-                                 fn->chunk.code[ipoffset + 4]);
+      int32_t offset = (int32_t)(((uint32_t)fn->chunk.code[ipoffset + 1] << 24) |
+                                 ((uint32_t)fn->chunk.code[ipoffset + 2] << 16) |
+                                 ((uint32_t)fn->chunk.code[ipoffset + 3] << 8) |
+                                 (uint32_t)fn->chunk.code[ipoffset + 4]);
       int destaddr = ipoffset + 5 + offset;
       if (destaddr < startoffset || destaddr >= endoffset) {
         fprintf(f, "    *stacktopptr = top; ");
@@ -1424,9 +1425,10 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
                op == OPCOALESCE || op == OPTRYPUSH) {
       if (ip + 4 < fn->chunk.count) {
         int32_t offset =
-            (int32_t)((fn->chunk.code[ip + 1] << 24) |
-                      (fn->chunk.code[ip + 2] << 16) |
-                      (fn->chunk.code[ip + 3] << 8) | fn->chunk.code[ip + 4]);
+            (int32_t)(((uint32_t)fn->chunk.code[ip + 1] << 24) |
+                      ((uint32_t)fn->chunk.code[ip + 2] << 16) |
+                      ((uint32_t)fn->chunk.code[ip + 3] << 8) |
+                      (uint32_t)fn->chunk.code[ip + 4]);
         trace[stepcount].jumpoffset = offset;
       }
     }

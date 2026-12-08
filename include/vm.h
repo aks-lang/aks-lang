@@ -365,6 +365,8 @@ typedef struct {
     int default_cap_enforced;
     int disable_reg_vm;
     void *dst_ctx;
+    void *zk_trace;
+    void *tt_ctx;
     VMMethodCacheEntry method_cache[VM_METHOD_CACHE_SIZE];
 } VM;
 

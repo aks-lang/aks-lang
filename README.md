@@ -41,7 +41,8 @@ Combining high-level expressiveness with systems-level mechanical sympathy, AKS 
 ## Architectural Highlights
 
 - **Multi-Tier Execution & Compilation Pipeline**:
-  - Hybrid stack/register bytecode Virtual Machine with inline caching, live task teleportation checkpoints (`AKSTEL01`), Deterministic Simulation Testing (`AksDstContext`), and async `io_uring`/IOCP I/O integration.
+  - Hybrid stack/register bytecode Virtual Machine with inline caching, live task teleportation checkpoints (`AKSTEL01`), Deterministic Simulation Testing (`AksDstContext`), Reversible Time-Travel & Counterfactual Forking (`aks timetravel --fork`), Zero-Downtime State-Lens Hot Code Upgrades (`HotUpgradeSimulate`), and async `io_uring`/IOCP I/O integration.
+  - Built-in ZK-VM Execution Prover (`@zkprove`, `ZkProveCall`, `aks prove`) emitting Goldilocks $\mathbb{F}_p$ AIR traces, Blake2b Merkle commitments, and Fiat-Shamir proofs verifiable in constant time (`AKSZK01`).
   - Two-tier native JIT (`--jit`) combining hot-loop trace compilation with CFG Cytron SSA method compilation (`JitOptimizeMethodSSA`, linear-scan register allocation) on x86-64 and ARM64.
   - Mid-level SSA IR (`aksmir`) with `mem2reg`, dominators, LICM, GVN, superblock E-Graph equality saturation, affine difference-bound proof elision, closed-form polynomial/XOR loop telescoping, reverse-mode autodiff, Vulkan SPIR-V GPU offload, LLVM IR (`compile-llvm`), standalone C99 (`compile-exe`, `compile-aot`), freestanding kernels (`compile-nostd`), WebAssembly/WASI (`wasm`), and MLIR dialects.
 - **Hybrid Deterministic & Cycle-Safe Memory Model**:
@@ -51,9 +52,9 @@ Combining high-level expressiveness with systems-level mechanical sympathy, AKS 
   - Atomic reference counting paired with an incremental Bacon-Rajan suspect-root cycle collector and built-in ASan/TSan instrumentation (`--sanitize=address,thread`).
 - **Dual-Mode Static Typing, Synthesis & Formal Verification**:
   - Seamless transition from rapid dynamic scripting to strict static verification (`--strict-types`), Hindley-Milner inference, AST refinement predicates (`{...}`), incremental signature caching (`--incremental`), ADTs, dependent array shapes, and contracts (`requires` / `ensures`).
-  - Static `@realtime` WCET & zero-allocation verification (`WcetVerifyFn`), offline CEGIS program synthesis (`SynthCegisFn`), counterfactual causal MIR hot-patch repair (`CausalDiagnosePatch`), and Ed25519-signed Proof-Carrying Code (`AKSPCC01`).
+  - Static `@realtime` WCET & zero-allocation verification (`@realtime(budget)` / `WcetVerifyFn`), offline CEGIS program synthesis (`SynthCegisFn`), counterfactual causal MIR hot-patch repair (`CausalDiagnosePatch`), multiparty session-typed choreographies (`choreo` / `aks choreo-check`) with compile-time Knowledge-of-Choice + deadlock proofs, DBSP $\mathbb{Z}$-set $O(|\Delta|)$ incremental joins (`DbspJoin*`), and Ed25519-signed Proof-Carrying Code (`AKSPCC01`).
 - **Cryptographic Compute, Security & Taint Isolation**:
-  - Information-flow `secret` taint verifier blocking print/net/FS/branch leaks alongside CSPRNG XOR-reblinded encrypted RAM (`SecretVerifyProgram`, `SecretBind`), constant-time branchless MIR hardening (`aks ct-verify --harden`), Zero-Trust capability leases (`CapMintLease`), burn-after-$N$ policy capsules (`AKSPOL01`), and verifiable media redaction (`AKSPRV01`).
+  - Information-flow `secret` taint verifier blocking print/net/FS/branch leaks alongside CSPRNG XOR-reblinded encrypted RAM (`SecretVerifyProgram`, `SecretBind`), compile-time $(\varepsilon, \delta)$-differential privacy (`@dp` + Blake2b privacy budget ledger `DpBudgetNew`/`DpRelease`), cryptographic Right-to-Be-Forgotten ephemeral epochs (`@ephemeral`, XOR+MAC RAM, $O(1)$ root-key shred + Ed25519 `AKSEPH01` erasure receipts), constant-time branchless MIR hardening (`aks ct-verify --harden`), Zero-Trust capability leases (`CapMintLease`), burn-after-$N$ policy capsules (`AKSPOL01`), and verifiable media redaction (`AKSPRV01`).
   - Native negacyclic Ring-LWE BFV homomorphic compute (`FheKeygen`..`FheMul`) and post-quantum RLWE-256 + Ed25519 origin-bound zero-knowledge auth (`ZkPqRegister`..`ZkPqVerifyProof`).
 - **Hardware Acceleration, CRDT Fabric & Distributed Mesh**:
   - 256-bit AVX/AVX2 vector acceleration, native unboxed vector primitives (`Vec2`, `Vec3`, `Vec4`), component swizzling (`.xyzw`), and borrow-proven multi-thread AutoPar reductions.
@@ -486,6 +487,43 @@ let syn = SynthCegisFn([[0, 0, 0], [1, 0, 1], [1, 1, 4], [2, 3, 25]], 5, 3);
 // syn[7] -> "((x + y) * (x + y))", syn[2] -> true (AKSPCC01 Ed25519 certified)
 let wcet = WcetVerifyFn("fn tick(n: int): int { let mut s = 0; let mut i = 0; while (i < 16) { s = s + i; i = i + 1; } return s; }", "tick", 200);
 // wcet[0] -> true (0 heap allocs, acyclic, bounded, ops <= budget)
+
+// 26. Native @zkprove Execution Proof, @realtime, @dp & @ephemeral Compile-Time Guarantees
+@zkprove
+fn ZkLedgerChecksum(x: int, y: int): int { return (x * x) + y; }
+let zk = ZkProveCall(ZkLedgerChecksum, [12, 66]); // Goldilocks AIR + Merkle proof (output=210)
+ZkFreeProof(zk[0]);
+
+@dp
+fn PrivateRevenue(priv_val: int): float {
+    let clamped = DpClamp(priv_val, 0, 50000);
+    return DpReleaseLaplace(clamped, 50000.0, 0.25);
+}
+
+@ephemeral
+fn TenantKeySession(eph_key: str): int {
+    let h = EpochCreate();
+    EpochStore(h, eph_key);
+    let cert = EpochObliterate(h); // O(1) root-key wipe + Ed25519 AKSEPH01 erasure proof
+    return cert[0] ? 1 : 0;
+}
+
+// 27. Deadlock-Free Multiparty Choreographies (Compile-Time Knowledge-of-Choice & EPP)
+choreo OrderFlow(Client, Broker, Vault) {
+    Client -> Broker : Request(int);
+    Broker -> Vault : Authorize(int);
+    choice Vault {
+        Granted => { Vault -> Broker : Token(int); Broker -> Client : Ok(int); }
+        Denied  => { Vault -> Broker : Reject(int); Broker -> Client : Fail(int); }
+    }
+}
+let ch_res = ChoreoVerifyAndRun(OrderFlow, "Granted"); // valid=true, deadlock_free=true, msgs=4
+
+// 28. DBSP Z-Set O(|Delta|) Incremental Equi-Join, Time-Travel Fork & Live Hot Upgrade
+let dj = DbspJoinNew();
+let step1 = DbspJoinStep(dj, [[1, 10, 1], [2, 20, 1]], [[1, 5, 1], [2, 5, 1]], true);
+let step2 = DbspJoinStep(dj, [[2, 20, -1], [2, 100, 1]], [], true); // incremental retraction + update
+DbspJoinFree(dj);
 ```
 
 ---
@@ -550,9 +588,9 @@ Generated artifacts in `build/`:
 
 | Path | Description |
 | :--- | :--- |
-| [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, verification/crypto engines, stdlib, and CLI toolchain (`112` files, all $\le 3,500$ LOC) |
-| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`66` files) |
-| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `82` checks, `TestProtocols.c`) and AKS runtime suites |
+| [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, verification/crypto engines, stdlib, and CLI toolchain (`122` files) |
+| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`74` files) |
+| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `92` checks, `BorrowCheckerTests.c`: `18` checks, `TestProtocols.c`) and AKS runtime suites |
 | [`book/`](book/) | Complete 20-chapter technical reference book and appendices ([Master Index](book/README.md)) |
 | [`editors/`](editors/) | Official VS Code extension (`LSP` + `DAP`) and Neovim Lua plugin |
 | [`tree-sitter-aks/`](tree-sitter-aks/) | Tree-sitter grammar and syntax highlighting queries |
@@ -586,6 +624,9 @@ AKS ships with a complete toolchain out of the box:
 | **`pcc-emit`** | `aks pcc-emit <file.aks> [-o <cert.akspcc>]` | Generates an Ed25519-signed `AKSPCC01` Proof-Carrying Code certificate. |
 | **`pcc-verify`** | `aks pcc-verify <file.aks> <cert.akspcc>` | Independently verifies MIR digest and algebraic witnesses against `AKSPCC01`. |
 | **`ct-verify`** | `aks ct-verify <file.aks> [--harden]` | Audits secret-tainted branches/divisions and applies branchless masking. |
+| **`prove`** | `aks prove <file.aks>` | Executes under ZK-VM trace and emits verified Goldilocks AIR + Merkle proof (`AKSZK01`). |
+| **`timetravel`** | `aks timetravel <file.aks> [--fork <var=val>]` | Records reversible VM deltas/snapshots and branches live counterfactual execution. |
+| **`choreo-check`** | `aks choreo-check <file.choreo>` | Verifies Knowledge-of-Choice & deadlock freedom via EPP and executes typestate FSMs. |
 | **`worker`** | `aks worker [port] [--max <n>]` | Starts an authenticated TCP compute/teleportation worker daemon. |
 | **`targets`** | `aks targets` | Displays supported cross-compilation target triples and CPU architectures. |
 | **`profile`** | `aks profile <file.aks> [-o <out.svg>]` | Instruction profiling and interactive SVG execution flamegraph generation. |

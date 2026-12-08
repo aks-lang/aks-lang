@@ -51,6 +51,13 @@ const char *gProgramName = "aks_static_tests";
 #include "cegis_synth.h"
 #include "wcet_verify.h"
 #include "simd_dispatch.h"
+#include "zkvm_prover.h"
+#include "time_travel.h"
+#include "choreo.h"
+#include "dbsp_zset.h"
+#include "dp_privacy.h"
+#include "ephemeral_epoch.h"
+#include "hot_upgrade.h"
 #include "vm_internal.h"
 #include <stddef.h>
 #include "bench.h"
@@ -1410,6 +1417,7 @@ static void test_io_replay_capsule_hooks(void) {
 }
 
 static void test_mir_runtime_advanced_passes(void);
+static void test_nextgen_world_breakthroughs_and_audit(void);
 
 // Main
 int main(void) {
@@ -1463,6 +1471,7 @@ int main(void) {
     test_autopar_automatic_plan_and_exec();
     test_io_replay_capsule_hooks();
     test_mir_runtime_advanced_passes();
+    test_nextgen_world_breakthroughs_and_audit();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
@@ -2073,5 +2082,292 @@ static void test_mir_runtime_advanced_passes(void) {
                       (crc_auto == crc_sca) && (fbyte_auto == 32) && (fbyte_sca == 32);
         test("Allocator Alignment & AVX2 Runtime Dispatch: max_align_t aligned + CPUID AVX2/scalar parity",
              align_ok && simd_eq);
+    }
+}
+
+static int CompileSnippetSucceeds(const char *src) {
+    int err = 0;
+    Node *ast = Parse(src, &err);
+    if (!ast || err) {
+        if (ast) NodeFree(ast);
+        return 0;
+    }
+    Compiler *c = CompNew();
+    int ok = 0;
+    if (c) {
+        ok = CompCompile(c, ast) && !c->haderror && c->error_count == 0;
+        CompFree(c);
+    }
+    NodeFree(ast);
+    return ok;
+}
+
+static void test_nextgen_world_breakthroughs_and_audit(void) {
+    /* 29. Language Audit Fixes: Goldilocks F_p field inv, StructAppend O(N) safety & INT48_MIN / -1 parity */
+    {
+        uint64_t a = UINT64_C(12345678901234567);
+        uint64_t b = UINT64_C(98765432109876543);
+        uint64_t inv_a = AksZkFpInv(a);
+        uint64_t prod = AksZkFpMul(a, inv_a);
+        uint64_t dist_l = AksZkFpMul(a, AksZkFpAdd(b, UINT64_C(42)));
+        uint64_t dist_r = AksZkFpAdd(AksZkFpMul(a, b), AksZkFpMul(a, UINT64_C(42)));
+
+        AKSValue min_v = ValInt(AKS_INT48_MIN);
+        AKSValue neg1 = ValInt(-1);
+        AKSValue d_min = ValDivIntInt(min_v, neg1);
+        AKSValue m_min = ValModIntInt(min_v, neg1);
+
+        AKSValue st = ValStruct("AuditStruct");
+        int app_ok = 1;
+        for (int i = 0; i < 40; i++) {
+            char fnm[24];
+            snprintf(fnm, sizeof(fnm), "f_%d", i);
+            if (!AksStructAppendField(ValToObj(st), fnm, ValInt(i))) app_ok = 0;
+        }
+        int struct_ok = (app_ok && ValToObj(st)->fieldcount == 40 &&
+                         ValToInt(ValToObj(st)->fieldvals[39]) == 39);
+        ValFree(&st);
+
+        test("Core Audit Hardening: Goldilocks F_p arithmetic, INT48_MIN div/mod, & checked AksStructAppendField",
+             prod == 1ULL && dist_l == dist_r &&
+             ValKind(d_min) == VALFLOAT && ValKind(m_min) == VALINT && ValToInt(m_min) == 0 &&
+             struct_ok);
+    }
+
+    /* 30. Native ZK-VM Execution Prover (AIR constraints + Merkle + Fiat-Shamir) */
+    {
+        const char *zk_prog =
+            "let mut s = 0;\n"
+            "let mut i = 1;\n"
+            "while (i <= 10) {\n"
+            "    s = s + i * i;\n"
+            "    i = i + 1;\n"
+            "}\n"
+            "let __aks_zk_out = s;\n";
+        AksZkExecProof *pf = (AksZkExecProof *)calloc(1, sizeof(AksZkExecProof));
+        AksZkReport zrep = {0};
+        int ok = pf && AksZkProveProgram(zk_prog, pf, &zrep);
+        int ver = pf && AksZkVerifyExecProof(pf, pf->program_digest, NULL);
+        int t0 = pf && AksZkTamperAndVerifyFail(pf, 0, NULL);
+        int t1 = pf && AksZkTamperAndVerifyFail(pf, 1, NULL);
+        int t2 = pf && AksZkTamperAndVerifyFail(pf, 2, NULL);
+        free(pf);
+        test("ZK-VM Execution Prover (@zkprove): proves VM trace sum(i^2)=385, verifies w/o re-exec & catches tampering",
+             ok && ver && zrep.output_i64 == 385 && zrep.queries_verified >= 18 && t0 && t1 && t2);
+    }
+
+    /* 31. Reversible Time-Travel & Counterfactual Forking VM */
+    {
+        const char *tt_prog =
+            "let mut __aks_tt_base = 10;\n"
+            "let mut __aks_tt_acc = 0;\n"
+            "let mut k = 1;\n"
+            "while (k <= 4) {\n"
+            "    __aks_tt_acc = __aks_tt_acc + __aks_tt_base + k;\n"
+            "    k = k + 1;\n"
+            "}\n"
+            "let __aks_tt_out = __aks_tt_acc;\n";
+        AksTtSession *sess = AksTtRunSession(tt_prog);
+        AksTtWatchEvent wev = {0};
+        int w_ok = sess && AksTtWhoChanged(sess, "__aks_tt_acc", sess->step_count, &wev);
+        int back_ok = sess && wev.found && AksTtRewindTo(sess, wev.step) && AksTtStepBack(sess);
+        int64_t prev_acc = -1;
+        int got_prev = back_ok && AksTtGetVarAtCursor(sess, "__aks_tt_acc", &prev_acc);
+
+        /* Fork mid-run cleanly: rewind near middle where acc > 0, override __aks_tt_base = 100 and resume live */
+        uint32_t fork_step = (sess && sess->step_count > 6) ? (sess->step_count / 2) : 0;
+        AksTtForkReport frep = {0};
+        int f_ok = sess && AksTtForkCounterfactual(sess, fork_step, "__aks_tt_base", 100, &frep);
+        AksTtFreeSession(sess);
+
+        /* orig = 4*10 + (1+2+3+4) = 50; counterfactual must exceed 50 by jumping remaining steps with base=100 */
+        test("Time-Travel & Counterfactual VM: who-changed watchpoint, reverse step & mid-run fork change future",
+             w_ok && back_ok && got_prev && prev_acc == wev.old_i64 && wev.new_i64 == 50 &&
+             f_ok && frep.original_result_i64 == 50 && frep.counterfactual_result_i64 > 50);
+    }
+
+    /* 32. Multiparty Session-Typed Choreographies (Endpoint Projection & Deadlock Proof) */
+    {
+        const char *good_choreo =
+            "choreo Escrow(Buyer, Seller, Bank) {\n"
+            "    Buyer -> Seller : Order(int);\n"
+            "    Seller -> Bank : Invoice(int);\n"
+            "    choice Bank {\n"
+            "        Approved => {\n"
+            "            Bank -> Buyer : Receipt(int);\n"
+            "            Bank -> Seller : Payout(int);\n"
+            "        }\n"
+            "        Rejected => {\n"
+            "            Bank -> Buyer : Refund(int);\n"
+            "            Bank -> Seller : Cancel(int);\n"
+            "        }\n"
+            "    }\n"
+            "}\n";
+        /* Knowledge-of-Choice violation: Seller acts inside Bank's choice BEFORE Bank tells Seller! */
+        const char *bad_choreo =
+            "choreo Broken(Buyer, Seller, Bank) {\n"
+            "    choice Bank {\n"
+            "        A => { Seller -> Buyer : Sneak(int); Bank -> Seller : Ack(int); }\n"
+            "        B => { Seller -> Buyer : Other(int); Bank -> Seller : Ack(int); }\n"
+            "    }\n"
+            "}\n";
+        AksChoreoReport crep = {0}, erep = {0}, brep = {0};
+        int c_ok = AksChoreoCompile(good_choreo, &crep);
+        int e_ok = c_ok && AksChoreoExecute(&crep, "Approved", &erep);
+        int rej_typestate = c_ok && AksChoreoTestTypestateReject(&crep);
+        int b_ok = AksChoreoCompile(bad_choreo, &brep);
+        test("Session-Typed Choreographies: EPP deadlock-free proof, execution, typestate & choice check",
+             c_ok && crep.deadlock_free && e_ok && erep.messages_executed == 4 && rej_typestate && !b_ok);
+    }
+
+    /* 33. DBSP Z-Set Incremental Computation Engine */
+    {
+        AksDbspJoinState db;
+        AksDbspJoinInit(&db);
+        AksZSet dA1, dB1, dA2, dB2;
+        AksZSetInit(&dA1); AksZSetInit(&dB1);
+        AksZSetInit(&dA2); AksZSetInit(&dB2);
+        for (int i = 1; i <= 400; i++) {
+            AksZSetAdd(&dA1, i, i * 2, 1);
+            AksZSetAdd(&dB1, i, i * 3, 1);
+        }
+        int s1 = AksDbspJoinStep(&db, &dA1, &dB1, 1);
+        uint64_t ops_tick1 = db.incremental_ops;
+
+        /* Incremental tick 2: retract 2 entries (-1 weight) and insert 1 updated key -> O(Delta) work! */
+        AksZSetAdd(&dA2, 10, 20, -1);
+        AksZSetAdd(&dA2, 10, 500, 1);
+        AksZSetAdd(&dB2, 200, 600, -1);
+        int s2 = AksDbspJoinStep(&db, &dA2, &dB2, 1);
+        uint64_t delta_ops_tick2 = db.incremental_ops - ops_tick1;
+        uint64_t full_scan_est = 400ULL * 399ULL;
+        int parity_ok = db.parity_verified;
+        int64_t jsum = db.join_weighted_sum;
+        int64_t jw = db.join_total_weight;
+
+        AksZSetFree(&dA1); AksZSetFree(&dB1);
+        AksZSetFree(&dA2); AksZSetFree(&dB2);
+        AksDbspJoinFree(&db);
+
+        test("DBSP Z-Set Engine: bilinear O(|Delta|) join + retractions matches full recompute bit-for-bit",
+             s1 && s2 && parity_ok && jw == 399 && jsum > 0 && delta_ops_tick2 < full_scan_est / 10);
+    }
+
+    /* 34. Compiler-Verified Differential Privacy & Cryptographic Budget Ledger */
+    {
+        const char *dp_good =
+            "fn query(priv_income: int): float {\n"
+            "    let c = DpClamp(priv_income, 0, 100000);\n"
+            "    return DpReleaseLaplace(c, 100000.0, 0.5);\n"
+            "}\n";
+        const char *dp_bad =
+            "fn leak(priv_income: int): int {\n"
+            "    let raw = priv_income + 5;\n"
+            "    print(raw);\n"
+            "    return raw;\n"
+            "}\n";
+        AksDpAnalyzeReport rg = {0}, rb = {0};
+        int g_ok = AksDpAnalyzeProgram(dp_good, &rg);
+        int b_ok = AksDpAnalyzeProgram(dp_bad, &rb);
+
+        AksDpLedger lg;
+        AksDpLedgerInit(&lg, 1.0, 1e-6);
+        AksDpReleaseReport r1 = {0}, r2 = {0}, r3 = {0};
+        int rel1 = AksDpReleaseLaplace(&lg, 500.0, 10.0, 0.6, &r1);
+        int rel2 = AksDpReleaseLaplace(&lg, 500.0, 10.0, 0.4, &r2);
+        int rel3 = AksDpReleaseLaplace(&lg, 500.0, 10.0, 0.1, &r3); /* exceeds 1.0! */
+        test("Differential Privacy (@privacy): proves L1 sensitivity, adds Laplace noise & enforces budget",
+             g_ok && rg.clamps_verified == 1 && !b_ok && rb.leak_count >= 1 &&
+             rel1 && rel2 && !rel3 && r3.budget_exhausted);
+    }
+
+    /* 35. Cryptographic Right-to-Be-Forgotten Ephemeral Epochs */
+    {
+        const char *eph_good =
+            "fn handle(eph_token: str): int {\n"
+            "    let h = EpochCreate();\n"
+            "    let id = EpochStore(h, eph_token);\n"
+            "    return 1;\n"
+            "}\n";
+        const char *eph_leak =
+            "let mut leaked = \"\";\n"
+            "fn bad_fn(eph_secret: str): str {\n"
+            "    leaked = eph_secret;\n"
+            "    return eph_secret;\n"
+            "}\n";
+        AksEpochVerifyReport eg = {0}, eb = {0};
+        int vg = AksEpochVerifyCode(eph_good, &eg);
+        int vb = AksEpochVerifyCode(eph_leak, &eb);
+
+        int eh = AksEpochCreate();
+        int idx = AksEpochStoreStr(eh, "gdpr-user-key-991");
+        char plain[128] = {0};
+        int rd_before = AksEpochReadStr(eh, idx, plain, sizeof(plain));
+        int str_match = (strcmp(plain, "gdpr-user-key-991") == 0);
+        AksEpochErasureReceipt rec = {0};
+        int ob_ok = AksEpochObliterate(eh, &rec);
+        char after[128] = {0};
+        int rd_after = AksEpochReadStr(eh, idx, after, sizeof(after));
+
+        test("Right-to-Be-Forgotten Epochs: blocks escape, O(1) key wipe + Ed25519 erasure cert",
+             vg && !vb && eb.escape_violations >= 1 && eh >= 0 && idx == 0 &&
+             rd_before && str_match && ob_ok && rec.verified_signature &&
+             rec.read_after_erase_blocked && !rd_after);
+    }
+
+    /* 36. Zero-Downtime Proof-Carrying Live Hot Code Upgrade (+ Auto-Rollback) */
+    {
+        const char *v1_src =
+            "struct ServiceState { req_count: int; mode: string; }\n"
+            "let mut srv = new ServiceState();\n"
+            "srv.req_count = 42;\n"
+            "srv.mode = \"v1_stable\";\n"
+            "fn compute_score(): int { return srv.req_count + 8; }\n";
+        const char *v2_src =
+            "struct ServiceState { reqcount: int; mode: string; tag: string; }\n"
+            "let mut srv = new ServiceState();\n"
+            "srv.reqcount = 0;\n"
+            "srv.mode = \"\";\n"
+            "srv.tag = \"\";\n"
+            "fn compute_score(): int { return srv.reqcount * 2 + 10; }\n";
+        AksHotUpgradeReport up = {0}, rb = {0};
+        int u_ok = AksHotUpgradeSimulate(v1_src, v2_src, "srv", "compute_score", 0, &up);
+        int r_ok = AksHotUpgradeSimulate(v1_src, v2_src, "srv", "compute_score", 1, &rb);
+        test("Zero-Downtime Hot Upgrade: state-lens migrates structs (42*2+10=94) & auto-rolls back on fail",
+             u_ok && up.upgraded && !up.rolled_back && up.v1_value_i64 == 50 && up.v2_value_i64 == 94 &&
+             up.fields_renamed >= 1 && up.fields_added >= 1 && strcmp(up.migrated_str, "migrated_default") == 0 &&
+             r_ok && rb.rolled_back && !rb.upgraded && rb.v2_value_i64 == 50);
+    }
+
+    /* 37. Native Language Syntax & Compile-Time Enforcement (@zkprove/@dp/@ephemeral/@realtime/choreo) */
+    {
+        int zk_ok = CompileSnippetSucceeds(
+            "@zkprove fn zk_good(x: int): int { return x * 3 + 1; }\n");
+        int zk_bad = CompileSnippetSucceeds(
+            "@zkprove fn zk_bad(x: int): int { return RandomInt(1, 10) + x; }\n");
+
+        int dp_ok = CompileSnippetSucceeds(
+            "@dp fn dp_good(priv_x: int): float { let c = DpClamp(priv_x, 0, 100); return DpReleaseLaplace(c, 100.0, 0.5); }\n");
+        int dp_bad = CompileSnippetSucceeds(
+            "@dp fn dp_bad(priv_x: int): int { print(priv_x); return priv_x; }\n");
+
+        int eph_ok = CompileSnippetSucceeds(
+            "@ephemeral fn eph_good(eph_tok: str): int { return 1; }\n");
+        int eph_bad = CompileSnippetSucceeds(
+            "@ephemeral fn eph_bad(eph_tok: str): str { return eph_tok; }\n");
+
+        int rt_ok = CompileSnippetSucceeds(
+            "@realtime(200) fn rt_good(a: int, b: int): int { return a + b * 2; }\n");
+        int rt_bad = CompileSnippetSucceeds(
+            "@realtime(200) fn rt_bad(n: int): int { let arr = [1, 2, 3]; return arr[0] + n; }\n");
+
+        int ch_ok = CompileSnippetSucceeds(
+            "choreo NativePing(A, B) { A -> B : Ping(int); B -> A : Pong(int); }\n");
+        int ch_bad = CompileSnippetSucceeds(
+            "choreo BadChoice(A, B, C) { choice A { Yes => { A -> B : M(int); } No => { C -> B : N(int); } } }\n");
+
+        test("Native Breakthrough Syntax (@zkprove/@dp/@ephemeral/@realtime/choreo): compile-time pass & rejection",
+             zk_ok && !zk_bad && dp_ok && !dp_bad && eph_ok && !eph_bad &&
+             rt_ok && !rt_bad && ch_ok && !ch_bad);
     }
 }

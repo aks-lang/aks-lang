@@ -1671,8 +1671,10 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
             di->slot = (code[ip + 1] << 8) | code[ip + 2];
             di->argc = code[ip + 3];
         } else if ((op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL || op == OPCOALESCE) && ip + 4 < len) {
-            int32_t off = (int32_t)((code[ip + 1] << 24) | (code[ip + 2] << 16) |
-                                    (code[ip + 3] << 8) | code[ip + 4]);
+            int32_t off = (int32_t)(((uint32_t)code[ip + 1] << 24) |
+                                    ((uint32_t)code[ip + 2] << 16) |
+                                    ((uint32_t)code[ip + 3] << 8) |
+                                    (uint32_t)code[ip + 4]);
             di->jump_ip = ip + olen + off;
         }
         if (!JitOpSupported(op, fn, di)) {

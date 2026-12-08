@@ -148,8 +148,11 @@ static void QTok(Lexer *l, Token t) {
             l->queued_head = 0;
         }
         if (l->queued_count >= l->queued_capacity) {
-            l->queued_capacity = l->queued_capacity == 0 ? 8 : l->queued_capacity * 2;
-            l->queued = realloc(l->queued, l->queued_capacity * sizeof(Token));
+            int ncap = l->queued_capacity == 0 ? 8 : l->queued_capacity * 2;
+            Token *nq = (Token *)realloc(l->queued, (size_t)ncap * sizeof(Token));
+            if (!nq) return;
+            l->queued = nq;
+            l->queued_capacity = ncap;
         }
     }
     l->queued[l->queued_head + l->queued_count++] = t;

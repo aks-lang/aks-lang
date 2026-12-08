@@ -298,13 +298,20 @@ Node *NodeOpt(Node *n) {
             } else if (strcmp(op, "+") == 0 && n->binop.left->type == NSTR && n->binop.right->type == NSTR) {
                 size_t len1 = strlen(n->binop.left->sval);
                 size_t len2 = strlen(n->binop.right->sval);
-                char *newstr = malloc(len1 + len2 + 1);
-                strcpy(newstr, n->binop.left->sval);
-                strcat(newstr, n->binop.right->sval);
-                Node *res = NodeNew(NSTR, n->line);
-                res->sval = newstr;
-                NodeFree(n);
-                return res;
+                if (len1 + len2 + 1 > len1) {
+                    char *newstr = malloc(len1 + len2 + 1);
+                    if (newstr) {
+                        memcpy(newstr, n->binop.left->sval, len1);
+                        memcpy(newstr + len1, n->binop.right->sval, len2 + 1);
+                        Node *res = NodeNew(NSTR, n->line);
+                        if (res) {
+                            res->sval = newstr;
+                            NodeFree(n);
+                            return res;
+                        }
+                        free(newstr);
+                    }
+                }
             }
 
             if (n->binop.left->type == NINT && n->binop.right->type == NINT) {

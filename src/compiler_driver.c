@@ -56,6 +56,11 @@ void CompPreregisterFns(Compiler *c, Node *n) {
             fn->is_simd = n->fn.is_simd;
             fn->is_adaptive = n->fn.is_adaptive;
             fn->sec_flags = n->fn.sec_flags;
+            fn->is_zkprove = n->fn.is_zkprove;
+            fn->is_dp = n->fn.is_dp;
+            fn->is_ephemeral = n->fn.is_ephemeral;
+            fn->is_realtime = n->fn.is_realtime;
+            fn->realtime_budget = n->fn.realtime_budget;
             if (n->fn.ret) strncpy(fn->rettype, n->fn.ret, 63);
             else strcpy(fn->rettype, "any");
             for (int i = 0; i < n->fn.pc; i++) {
@@ -79,34 +84,10 @@ void CompPreregisterFns(Compiler *c, Node *n) {
                     if (structidx >= 0) {
                         CompilerStruct *s = &c->structs[structidx];
                         char *methodname = dot + 1;
-                        int exists = 0;
-                        for (int j = 0; j < s->fc; j++) {
-                            if (strcmp(s->fnames[j], methodname) == 0) {
-                                exists = 1;
-                                break;
-                            }
-                        }
-                        if (!exists) {
-                            s->fnames = realloc(s->fnames, (s->fc + 1) * sizeof(char*));
-                            s->ftypes = realloc(s->ftypes, (s->fc + 1) * sizeof(char*));
-                            s->fnames[s->fc] = strdup(methodname);
-                            char sig[512] = "fn(";
-                            for (int p = 0; p < n->fn.pc; p++) {
-                                if (n->fn.ptypes && n->fn.ptypes[p]) {
-                                    strcat(sig, n->fn.ptypes[p]);
-                                } else {
-                                    strcat(sig, "any");
-                                }
-                                if (p + 1 < n->fn.pc) strcat(sig, ",");
-                            }
-                            strcat(sig, ")->");
-                            if (n->fn.ret) {
-                                strcat(sig, n->fn.ret);
-                            } else {
-                                strcat(sig, "any");
-                            }
-                            s->ftypes[s->fc] = strdup(sig);
-                            s->fc++;
+                        char sig[512];
+                        CompBuildFnSig(sig, sizeof(sig), n->fn.ptypes, n->fn.pc, n->fn.ret);
+                        if (!CompStructAddMethod(s, methodname, sig)) {
+                            CompError(c, n->line, "Out of memory registering struct method");
                         }
                     }
                 }
@@ -682,7 +663,7 @@ int CompWrt(Compiler *c, const char *path) {
     for(int i=0;i<c->strcount;i++){
         uint32_t len=(uint32_t)strlen(c->strpool[i]);
         fwrite(&len,4,1,f);
-        fwrite(c->strpool[i],1,len,f);
+        if (len > 0) fwrite(c->strpool[i],1,len,f);
     }
 
     // functions
@@ -690,14 +671,16 @@ int CompWrt(Compiler *c, const char *path) {
         FnProto *fn=c->fns[i];
         uint32_t nlen=(uint32_t)strlen(fn->name);
         fwrite(&nlen,4,1,f);
-        fwrite(fn->name,1,nlen,f);
+        if (nlen > 0) fwrite(fn->name,1,nlen,f);
         uint32_t pc=(uint32_t)fn->paramcount;
         fwrite(&pc,4,1,f);
         uint32_t Lc=(uint32_t)fn->localcount;
         fwrite(&Lc,4,1,f);
         uint32_t codesize=(uint32_t)fn->chunk.count;
         fwrite(&codesize,4,1,f);
-        fwrite(fn->chunk.code,1,fn->chunk.count,f);
+        if (fn->chunk.count > 0 && fn->chunk.code) {
+            fwrite(fn->chunk.code,1,fn->chunk.count,f);
+        }
 
         uint8_t isasync = (uint8_t)fn->isasync;
         fwrite(&isasync, 1, 1, f);
@@ -718,12 +701,16 @@ int CompWrt(Compiler *c, const char *path) {
         }
 
         // Write lines array
-        if (fn->chunk.lines && codesize > 0) {
-            fwrite(fn->chunk.lines, sizeof(int), codesize, f);
-        } else {
-            int *zeros = calloc(codesize > 0 ? codesize : 1, sizeof(int));
-            fwrite(zeros, sizeof(int), codesize, f);
-            free(zeros);
+        if (codesize > 0) {
+            if (fn->chunk.lines) {
+                fwrite(fn->chunk.lines, sizeof(int), codesize, f);
+            } else {
+                int *zeros = calloc(codesize, sizeof(int));
+                if (zeros) {
+                    fwrite(zeros, sizeof(int), codesize, f);
+                    free(zeros);
+                }
+            }
         }
     }
 

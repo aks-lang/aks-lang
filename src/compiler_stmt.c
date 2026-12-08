@@ -1,5 +1,21 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "compiler_internal.h"
+#include "zkvm_prover.h"
+#include "dp_privacy.h"
+#include "ephemeral_epoch.h"
+#include "wcet_verify.h"
+#include "choreo.h"
+
+#ifdef _MSC_VER
+#define COMP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define COMP_NOINLINE __attribute__((noinline))
+#else
+#define COMP_NOINLINE
+#endif
+
+static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n);
+static COMP_NOINLINE void CompEmitImportNode(Compiler *c, Node *n);
 
 void CompEmitNodeInternal(Compiler *c, Node *n) {
     if(!n) return;
@@ -99,103 +115,9 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             free(end_jumps);
             break;
         }
-        case NMATCH: {
-            const char *exprtype = CompInferExprType(c, n->match.expr);
-            int enumidx = -1;
-            for (int i = 0; i < c->enumcount; i++) {
-                if (strcmp(c->enums[i].name, exprtype) == 0) {
-                    enumidx = i; break;
-                }
-            }
-            if (enumidx >= 0) {
-                CompilerEnum *en = &c->enums[enumidx];
-                int haswildcard = 0;
-                for (int i = 0; i < n->match.count; i++) {
-                    Node *pat = n->match.patterns[i];
-                    if (pat && pat->type == NIDENT &&
-                        (strcmp(pat->sval, "_") == 0 || strcmp(pat->sval, "default") == 0 || strcmp(pat->sval, "else") == 0)) {
-                        haswildcard = 1; break;
-                    }
-                }
-                if (!haswildcard) {
-                    char missingbuf[512] = "";
-                    int missingcount = 0;
-                    for (int m = 0; m < en->count; m++) {
-                        int matched = 0;
-                        for (int i = 0; i < n->match.count; i++) {
-                            if (MatchPatternMatchesVariant(n->match.patterns[i], en->members[m])) {
-                                matched = 1; break;
-                            }
-                        }
-                        if (!matched) {
-                            if (missingcount > 0 && strlen(missingbuf) + 2 < sizeof(missingbuf)) {
-                                strcat(missingbuf, ", ");
-                            }
-                            strncat(missingbuf, en->members[m], sizeof(missingbuf) - strlen(missingbuf) - 1);
-                            missingcount++;
-                        }
-                    }
-                    if (missingcount > 0) {
-                        char warnmsg[1024];
-                        snprintf(warnmsg, sizeof(warnmsg), "Non-exhaustive match on '%s': missing variants: %s", en->name, missingbuf);
-                        if (gStrictTypes) {
-                            CompError(c, n->line, warnmsg);
-                        } else {
-                            CompWarning(c, n->line, warnmsg);
-                        }
-                    }
-                }
-            }
-
-            CompEmitExpr(c, n->match.expr);
-            int tmpslot = CompAddLocal(c, "matchtmp", 0);
-            if (tmpslot < 0) break;
-            strcpy(c->current->locals[tmpslot].typename, "any");
-            ChunkWrite(ch, OPSTORE, n->line);
-            ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
-            
-            int *endjumps = malloc(n->match.count * sizeof(int));
-            int endjumpcount = 0;
-            
-            for (int i = 0; i < n->match.count; i++) {
-                c->current->scopedepth++;
-                int localstart = c->current->localcount;
-                
-                int armfails[256];
-                int armfailcount = 0;
-                
-                EmitPatternCheck(c, n->match.patterns[i], tmpslot, armfails, &armfailcount);
-                
-                if (n->match.guards[i]) {
-                    CompEmitExpr(c, n->match.guards[i]);
-                    armfails[armfailcount++] = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
-                }
-                
-                Node *bnode = n->match.bodies[i];
-                if (bnode->type == NEXPRSTMT) {
-                    CompEmitExpr(c, bnode->single.expr);
-                } else {
-                    CompEmitNode(c, bnode);
-                }
-                
-                endjumps[endjumpcount++] = ChunkEmitJump(ch, OPJUMP, n->line);
-                
-                for (int j = 0; j < armfailcount; j++) {
-                    ChunkPatchJump(ch, armfails[j]);
-                }
-                
-                c->current->scopedepth--;
-                c->current->localcount = localstart;
-            }
-            
-            for (int j = 0; j < endjumpcount; j++) {
-                ChunkPatchJump(ch, endjumps[j]);
-            }
-            free(endjumps);
-            
-            c->current->localcount--;
+        case NMATCH:
+            CompEmitMatchNode(c, n);
             break;
-        }
         case NNURSERY: {
             const char *nvar = (n->nursery.name && strlen(n->nursery.name) > 0) ? n->nursery.name : "n";
             int nslot = CompAddLocal(c, nvar, 0);
@@ -1003,27 +925,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                             }
                         }
                         if (!exists) {
-                            s->fnames = realloc(s->fnames, (s->fc + 1) * sizeof(char*));
-                            s->ftypes = realloc(s->ftypes, (s->fc + 1) * sizeof(char*));
-                            s->fnames[s->fc] = strdup(methodname);
-                            
-                            char sig[512] = "fn(";
-                            for (int p = 0; p < n->fn.pc; p++) {
-                                if (n->fn.ptypes && n->fn.ptypes[p]) {
-                                    strcat(sig, n->fn.ptypes[p]);
-                                } else {
-                                    strcat(sig, "any");
-                                }
-                                if (p + 1 < n->fn.pc) strcat(sig, ",");
+                            char sig[512];
+                            CompBuildFnSig(sig, sizeof(sig), n->fn.ptypes, n->fn.pc, n->fn.ret);
+                            if (!CompStructAddMethod(s, methodname, sig)) {
+                                CompError(c, n->line, "Out of memory registering struct method");
                             }
-                            strcat(sig, ")->");
-                            if (n->fn.ret) {
-                                strcat(sig, n->fn.ret);
-                            } else {
-                                strcat(sig, "any");
-                            }
-                            s->ftypes[s->fc] = strdup(sig);
-                            s->fc++;
                         }
                     }
                 }
@@ -1068,6 +974,41 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             CompSetFnAst(fn, n);
             fn->paramcount=n->fn.pc;
             fn->isasync=n->fn.isasync;
+            fn->is_simd=n->fn.is_simd;
+            fn->is_adaptive=n->fn.is_adaptive;
+            fn->sec_flags=n->fn.sec_flags;
+            fn->is_zkprove=n->fn.is_zkprove;
+            fn->is_dp=n->fn.is_dp;
+            fn->is_ephemeral=n->fn.is_ephemeral;
+            fn->is_realtime=n->fn.is_realtime;
+            fn->realtime_budget=n->fn.realtime_budget;
+            if (n->fn.is_zkprove) {
+                char zk_reason[256] = {0};
+                if (!AksZkCheckAstNode(n, zk_reason, sizeof(zk_reason))) {
+                    CompError(c, n->line, zk_reason[0] ? zk_reason : "@zkprove verification failed");
+                }
+            }
+            if (n->fn.is_dp) {
+                AksDpAnalyzeReport drep;
+                if (!AksDpAnalyzeAstNode(n, &drep)) {
+                    CompError(c, drep.first_leak_line > 0 ? drep.first_leak_line : n->line,
+                              drep.first_leak_reason[0] ? drep.first_leak_reason : "@dp sensitivity check failed");
+                }
+            }
+            if (n->fn.is_ephemeral) {
+                AksEpochVerifyReport erep;
+                if (!AksEpochVerifyAstNode(n, &erep)) {
+                    CompError(c, erep.first_violation_line > 0 ? erep.first_violation_line : n->line,
+                              erep.first_violation[0] ? erep.first_violation : "@ephemeral escape check failed");
+                }
+            }
+            if (n->fn.is_realtime) {
+                AksWcetReport wrep;
+                if (!AksWcetVerifyAstNode(n, n->fn.realtime_budget, &wrep)) {
+                    CompError(c, n->line,
+                              wrep.first_violation[0] ? wrep.first_violation : "@realtime WCET verification failed");
+                }
+            }
             if (n->fn.ret) strncpy(fn->rettype, n->fn.ret, 63);
             else strcpy(fn->rettype, "any");
             for (int i = 0; i < n->fn.pc; i++) {
@@ -1356,19 +1297,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                                         c->current = parent;
                                     }
                                     
-                                    s->fnames = realloc(s->fnames, (s->fc + 1) * sizeof(char*));
-                                    s->ftypes = realloc(s->ftypes, (s->fc + 1) * sizeof(char*));
-                                    s->fnames[s->fc] = strdup(inf->fnames[j]);
-                                    
-                                    char sig[512] = "fn(";
-                                    for (int k = 0; k < inf->paramcounts[j]; k++) {
-                                        strcat(sig, inf->paramtypes[j][k]);
-                                        if (k + 1 < inf->paramcounts[j]) strcat(sig, ",");
+                                    char sig[512];
+                                    CompBuildFnSig(sig, sizeof(sig), inf->paramtypes[j], inf->paramcounts[j], inf->rettypes[j]);
+                                    if (!CompStructAddMethod(s, inf->fnames[j], sig)) {
+                                        CompError(c, n->line, "Out of memory registering default trait method");
                                     }
-                                    strcat(sig, ")->");
-                                    strcat(sig, inf->rettypes[j]);
-                                    s->ftypes[s->fc] = strdup(sig);
-                                    s->fc++;
                                 } else if (!foundinstruct) {
                                     char implfn[256];
                                     snprintf(implfn, sizeof(implfn), "%s.%s", s->name, inf->fnames[j]);
@@ -1680,6 +1613,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                 if (fntostr) {
                     fntostr->paramcount = 1;
                     fntostr->localcount = 1;
+                    FnEnsureLocals(fntostr, 1);
                     strncpy(fntostr->rettype, "string", 63);
                     strcpy(fntostr->paramtypes[0], en->name);
                     
@@ -1764,6 +1698,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                 if (fneq) {
                     fneq->paramcount = 2;
                     fneq->localcount = 2;
+                    FnEnsureLocals(fneq, 2);
                     strncpy(fneq->rettype, "bool", 63);
                     strcpy(fneq->paramtypes[0], en->name);
                     strcpy(fneq->paramtypes[1], en->name);
@@ -1905,120 +1840,9 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             }
             break;
         }
-        case NIMPORT: {
-            /* Lazy imports are compiled on first use via load_lazy_module */
-            if (n->decl.isconstflag) break;
-            const char *path = n->single.var;
-            char *resolved = PkgResolveImport(path, c->currentfilepath);
-            /* Make a stable copy of the final path */
-            char finalpath_buf[512];
-            strncpy(finalpath_buf, resolved ? resolved : path, 511);
-            finalpath_buf[511] = '\0';
-            if (resolved) { free(resolved); resolved = NULL; }
-            const char *finalpath = finalpath_buf;
-
-            /* Circular import detection */
-            int is_circular = 0;
-            for (int ci = 0; ci < c->import_depth; ci++) {
-                if (strcmp(c->active_imports[ci], finalpath) == 0) {
-                    is_circular = 1;
-                    char chain[2048] = "";
-                    for (int ci2 = 0; ci2 < c->import_depth; ci2++) {
-                        if (chain[0]) strncat(chain, " -> ", sizeof(chain)-strlen(chain)-1);
-                        strncat(chain, c->active_imports[ci2], sizeof(chain)-strlen(chain)-1);
-                    }
-                    strncat(chain, " -> ", sizeof(chain)-strlen(chain)-1);
-                    strncat(chain, finalpath, sizeof(chain)-strlen(chain)-1);
-                    strncat(chain, " (cycle!)", sizeof(chain)-strlen(chain)-1);
-                    char errbuf2[2200];
-                    snprintf(errbuf2, sizeof(errbuf2),
-                             "CircularImportError: circular import detected:\n  %s", chain);
-                    CompError(c, n->line, errbuf2);
-                    break;
-                }
-            }
-            if (is_circular) break;
-
-            /* Import deduplication: skip if already compiled */
-            int already_done = 0;
-            for (int di = 0; di < c->compiled_file_count; di++) {
-                if (strcmp(c->compiled_files[di], finalpath) == 0) {
-                    already_done = 1;
-                    break;
-                }
-            }
-            if (already_done) break;
-
-            Module *existing_mod = CompilerFindModule(c, finalpath);
-            if (!existing_mod) existing_mod = CompilerFindModule(c, path);
-            Node *importedast = (existing_mod && existing_mod->ast) ? existing_mod->ast : NULL;
-            if (!importedast) {
-                char *src = CompLoadImportSource(n, finalpath);
-                if (!src) {
-                    char errbuf3[600];
-                    snprintf(errbuf3, sizeof(errbuf3),
-                             "Could not open imported module file: %s", finalpath);
-                    CompError(c, n->line, errbuf3);
-                    break;
-                }
-                int parseerr = 0;
-                importedast = Parse(src, &parseerr);
-                free(src);
-                if (parseerr || !importedast) {
-                    char errbuf4[600];
-                    snprintf(errbuf4, sizeof(errbuf4),
-                             "Failed to parse imported module: %s", finalpath);
-                    CompError(c, n->line, errbuf4);
-                    if (importedast) NodeFree(importedast);
-                    break;
-                }
-            }
-            /* Push active import stack */
-            if (c->import_depth < 64) {
-                CompSafeCopy(c->active_imports[c->import_depth],
-                             sizeof(c->active_imports[c->import_depth]), finalpath);
-                c->import_depth++;
-            }
-            char savedpath[512];
-            CompSafeCopy(savedpath, sizeof(savedpath), c->currentfilepath);
-            CompSafeCopy(c->currentfilepath, sizeof(c->currentfilepath), finalpath);
-            CompEmitNode(c, importedast);
-            CompSafeCopy(c->currentfilepath, sizeof(c->currentfilepath), savedpath);
-            /* Pop active import stack */
-            if (c->import_depth > 0) c->import_depth--;
-            /* Mark file as compiled and track dependency in module table */
-            if (c->compiled_file_count < 256) {
-                CompSafeCopy(c->compiled_files[c->compiled_file_count],
-                             sizeof(c->compiled_files[c->compiled_file_count]), finalpath);
-                c->compiled_file_count++;
-            }
-            CompilerAddModule(c, path, finalpath, importedast);
-            if (savedpath[0] != '\0') {
-                Module *parent_mod = CompilerFindModule(c, savedpath);
-                if (!parent_mod) parent_mod = CompilerAddModule(c, savedpath, savedpath, NULL);
-                if (parent_mod && parent_mod->dep_count < 32) {
-                    int exists = 0;
-                    for (int di = 0; di < parent_mod->dep_count; di++) {
-                        if (strcmp(parent_mod->dependencies[di], path) == 0) { exists = 1; break; }
-                    }
-                    if (!exists) {
-                        strncpy(parent_mod->dependencies[parent_mod->dep_count++], path, 255);
-                    }
-                }
-            }
-            if (c->imported_ast_count < 1024) {
-                int already_tracked = 0;
-                for (int ai = 0; ai < c->imported_ast_count; ai++) {
-                    if (c->imported_asts[ai] == importedast) { already_tracked = 1; break; }
-                }
-                if (!already_tracked) {
-                    c->imported_asts[c->imported_ast_count++] = importedast;
-                }
-            } else {
-                NodeFree(importedast);
-            }
+        case NIMPORT:
+            CompEmitImportNode(c, n);
             break;
-        }
         case NFORIN: {
             if (n->forin.isasync) {
                 char itervar[64];
@@ -2495,10 +2319,243 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             ChunkWrite(ch, OPPOP, n->line);
             break;
         }
+        case NCHOREO: {
+            if (n->choreodecl.choreo_src) {
+                AksChoreoReport crep;
+                memset(&crep, 0, sizeof(crep));
+                if (!AksChoreoCompile(n->choreodecl.choreo_src, &crep)) {
+                    CompError(c, n->line,
+                              crep.error_msg[0] ? crep.error_msg : "Choreography verification failed");
+                }
+                if (n->choreodecl.name) {
+                    int val_sid = AddStr(c, n->choreodecl.choreo_src);
+                    int slot = CompAddLocal(c, n->choreodecl.name, 1);
+                    if (slot >= 0) {
+                        CompSafeCopy(c->current->locals[slot].typename,
+                                     sizeof(c->current->locals[slot].typename), "string");
+                        ChunkWrite(ch, OPPUSHSTR, n->line);
+                        ChunkWriteU16(ch, (uint16_t)val_sid, n->line);
+                        ChunkWrite(ch, OPSTORE, n->line);
+                        ChunkWriteU16(ch, (uint16_t)slot, n->line);
+                    }
+                    if (c->current->scopedepth == 0) {
+                        int gsid = AddStr(c, n->choreodecl.name);
+                        ChunkWrite(ch, OPPUSHSTR, n->line);
+                        ChunkWriteU16(ch, (uint16_t)val_sid, n->line);
+                        ChunkWrite(ch, OPSTOREGLOBAL, n->line);
+                        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
+                    }
+                }
+            }
+            break;
+        }
         default:
             // expression statement
             CompEmitExpr(c,n);
             ChunkWrite(ch,OPPOP,n->line);
             break;
+    }
+}
+
+static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
+    Chunk *ch = &c->current->chunk;
+    const char *exprtype = CompInferExprType(c, n->match.expr);
+    int enumidx = -1;
+    for (int i = 0; i < c->enumcount; i++) {
+        if (strcmp(c->enums[i].name, exprtype) == 0) {
+            enumidx = i; break;
+        }
+    }
+    if (enumidx >= 0) {
+        CompilerEnum *en = &c->enums[enumidx];
+        int haswildcard = 0;
+        for (int i = 0; i < n->match.count; i++) {
+            Node *pat = n->match.patterns[i];
+            if (pat && pat->type == NIDENT &&
+                (strcmp(pat->sval, "_") == 0 || strcmp(pat->sval, "default") == 0 || strcmp(pat->sval, "else") == 0)) {
+                haswildcard = 1; break;
+            }
+        }
+        if (!haswildcard) {
+            char missingbuf[512] = "";
+            int missingcount = 0;
+            for (int m = 0; m < en->count; m++) {
+                int matched = 0;
+                for (int i = 0; i < n->match.count; i++) {
+                    if (MatchPatternMatchesVariant(n->match.patterns[i], en->members[m])) {
+                        matched = 1; break;
+                    }
+                }
+                if (!matched) {
+                    if (missingcount > 0) {
+                        CompSafeCat(missingbuf, sizeof(missingbuf), ", ");
+                    }
+                    CompSafeCat(missingbuf, sizeof(missingbuf), en->members[m]);
+                    missingcount++;
+                }
+            }
+            if (missingcount > 0) {
+                char warnmsg[1024];
+                snprintf(warnmsg, sizeof(warnmsg), "Non-exhaustive match on '%s': missing variants: %s", en->name, missingbuf);
+                if (gStrictTypes) {
+                    CompError(c, n->line, warnmsg);
+                } else {
+                    CompWarning(c, n->line, warnmsg);
+                }
+            }
+        }
+    }
+
+    CompEmitExpr(c, n->match.expr);
+    int tmpslot = CompAddLocal(c, "matchtmp", 0);
+    if (tmpslot < 0) return;
+    strcpy(c->current->locals[tmpslot].typename, "any");
+    ChunkWrite(ch, OPSTORE, n->line);
+    ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
+
+    int *endjumps = (n->match.count > 0) ? malloc((size_t)n->match.count * sizeof(int)) : NULL;
+    if (n->match.count > 0 && !endjumps) return;
+    int endjumpcount = 0;
+
+    for (int i = 0; i < n->match.count; i++) {
+        c->current->scopedepth++;
+        int localstart = c->current->localcount;
+
+        int armfails[256];
+        int armfailcount = 0;
+
+        EmitPatternCheck(c, n->match.patterns[i], tmpslot, armfails, &armfailcount);
+
+        if (n->match.guards[i]) {
+            CompEmitExpr(c, n->match.guards[i]);
+            if (armfailcount < 256) {
+                armfails[armfailcount++] = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
+            }
+        }
+
+        Node *bnode = n->match.bodies[i];
+        if (bnode->type == NEXPRSTMT) {
+            CompEmitExpr(c, bnode->single.expr);
+        } else {
+            CompEmitNode(c, bnode);
+        }
+
+        endjumps[endjumpcount++] = ChunkEmitJump(ch, OPJUMP, n->line);
+
+        for (int j = 0; j < armfailcount; j++) {
+            ChunkPatchJump(ch, armfails[j]);
+        }
+
+        c->current->scopedepth--;
+        c->current->localcount = localstart;
+    }
+
+    for (int j = 0; j < endjumpcount; j++) {
+        ChunkPatchJump(ch, endjumps[j]);
+    }
+    free(endjumps);
+
+    c->current->localcount--;
+}
+
+static COMP_NOINLINE void CompEmitImportNode(Compiler *c, Node *n) {
+    /* Lazy imports are compiled on first use via load_lazy_module */
+    if (n->decl.isconstflag) return;
+    const char *path = n->single.var;
+    char *resolved = PkgResolveImport(path, c->currentfilepath);
+    char finalpath_buf[512];
+    strncpy(finalpath_buf, resolved ? resolved : path, 511);
+    finalpath_buf[511] = '\0';
+    if (resolved) { free(resolved); resolved = NULL; }
+    const char *finalpath = finalpath_buf;
+
+    for (int ci = 0; ci < c->import_depth; ci++) {
+        if (strcmp(c->active_imports[ci], finalpath) == 0) {
+            char chain[2048] = "";
+            for (int ci2 = 0; ci2 < c->import_depth; ci2++) {
+                if (chain[0]) strncat(chain, " -> ", sizeof(chain)-strlen(chain)-1);
+                strncat(chain, c->active_imports[ci2], sizeof(chain)-strlen(chain)-1);
+            }
+            strncat(chain, " -> ", sizeof(chain)-strlen(chain)-1);
+            strncat(chain, finalpath, sizeof(chain)-strlen(chain)-1);
+            strncat(chain, " (cycle!)", sizeof(chain)-strlen(chain)-1);
+            char errbuf2[2200];
+            snprintf(errbuf2, sizeof(errbuf2),
+                     "CircularImportError: circular import detected:\n  %s", chain);
+            CompError(c, n->line, errbuf2);
+            return;
+        }
+    }
+
+    for (int di = 0; di < c->compiled_file_count; di++) {
+        if (strcmp(c->compiled_files[di], finalpath) == 0) {
+            return;
+        }
+    }
+
+    Module *existing_mod = CompilerFindModule(c, finalpath);
+    if (!existing_mod) existing_mod = CompilerFindModule(c, path);
+    Node *importedast = (existing_mod && existing_mod->ast) ? existing_mod->ast : NULL;
+    if (!importedast) {
+        char *src = CompLoadImportSource(n, finalpath);
+        if (!src) {
+            char errbuf3[600];
+            snprintf(errbuf3, sizeof(errbuf3),
+                     "Could not open imported module file: %s", finalpath);
+            CompError(c, n->line, errbuf3);
+            return;
+        }
+        int parseerr = 0;
+        importedast = Parse(src, &parseerr);
+        free(src);
+        if (parseerr || !importedast) {
+            char errbuf4[600];
+            snprintf(errbuf4, sizeof(errbuf4),
+                     "Failed to parse imported module: %s", finalpath);
+            CompError(c, n->line, errbuf4);
+            if (importedast) NodeFree(importedast);
+            return;
+        }
+    }
+    if (c->import_depth < 64) {
+        CompSafeCopy(c->active_imports[c->import_depth],
+                     sizeof(c->active_imports[c->import_depth]), finalpath);
+        c->import_depth++;
+    }
+    char savedpath[512];
+    CompSafeCopy(savedpath, sizeof(savedpath), c->currentfilepath);
+    CompSafeCopy(c->currentfilepath, sizeof(c->currentfilepath), finalpath);
+    CompEmitNode(c, importedast);
+    CompSafeCopy(c->currentfilepath, sizeof(c->currentfilepath), savedpath);
+    if (c->import_depth > 0) c->import_depth--;
+    if (c->compiled_file_count < 256) {
+        CompSafeCopy(c->compiled_files[c->compiled_file_count],
+                     sizeof(c->compiled_files[c->compiled_file_count]), finalpath);
+        c->compiled_file_count++;
+    }
+    CompilerAddModule(c, path, finalpath, importedast);
+    if (savedpath[0] != '\0') {
+        Module *parent_mod = CompilerFindModule(c, savedpath);
+        if (!parent_mod) parent_mod = CompilerAddModule(c, savedpath, savedpath, NULL);
+        if (parent_mod && parent_mod->dep_count < 32) {
+            int exists = 0;
+            for (int di = 0; di < parent_mod->dep_count; di++) {
+                if (strcmp(parent_mod->dependencies[di], path) == 0) { exists = 1; break; }
+            }
+            if (!exists) {
+                strncpy(parent_mod->dependencies[parent_mod->dep_count++], path, 255);
+            }
+        }
+    }
+    if (c->imported_ast_count < 1024) {
+        int already_tracked = 0;
+        for (int ai = 0; ai < c->imported_ast_count; ai++) {
+            if (c->imported_asts[ai] == importedast) { already_tracked = 1; break; }
+        }
+        if (!already_tracked) {
+            c->imported_asts[c->imported_ast_count++] = importedast;
+        }
+    } else {
+        NodeFree(importedast);
     }
 }

@@ -128,6 +128,14 @@ set(AKS_COMMON_SRCS
   src/wcet_verify.c
   src/stdlib_frontier.c
   src/stdlib_frontier_ext.c
+  src/zkvm_prover.c
+  src/time_travel.c
+  src/choreo.c
+  src/dbsp_zset.c
+  src/dp_privacy.c
+  src/ephemeral_epoch.c
+  src/hot_upgrade.c
+  src/stdlib_frontier_next.c
   src/simd_dispatch.c
   src/simd_avx2.c
 )
