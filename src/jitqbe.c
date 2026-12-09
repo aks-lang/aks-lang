@@ -63,8 +63,8 @@ static int GetQBEOpLen(uint8_t op) {
         case OPDEC: return 1;
         case OPPUSHFN: return 3;
         case OPCALLDYNAMIC: return 2;
-        case OPTRYPUSH: return 5;
-        case OPTRYPOP: return 1;
+        case OPTRYPUSH: case OPDEFERPUSH: case OPERRDEFERPUSH: return 5;
+        case OPTRYPOP: case OPDEFERPOP: case OPDEFERRET: return 1;
         case OPTHROW: return 1;
         case OPCOALESCE: return 5;
         case OPRANGE: return 1;

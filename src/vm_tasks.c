@@ -142,6 +142,7 @@ void TaskFree(VMTask *t) {
   ValFree(&t->result);
   free(t->awaiters);
   free(t->tryhandlers);
+  free(t->deferhandlers);
   free(t->select_ops);
   free(t->effect_handlers);
   free(t->effect_handler_frames);
@@ -497,6 +498,12 @@ int VMGetInstrLen(uint8_t op, uint8_t *ip) {
   case OPTRYPUSH:
     return 5;
   case OPTRYPOP:
+    return 1;
+  case OPDEFERPUSH:
+  case OPERRDEFERPUSH:
+    return 5;
+  case OPDEFERPOP:
+  case OPDEFERRET:
     return 1;
   case OPTHROW:
     return 1;
@@ -1223,6 +1230,26 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
     }
     case OPTRYPOP: {
       insts[count].op = regoptrypop;
+      count++;
+      break;
+    }
+    case OPDEFERPUSH:
+    case OPERRDEFERPUSH: {
+      int offset = RDI32();
+      int handler_pc = ipoffset + offset;
+      insts[count].op = (op == OPDEFERPUSH) ? regopdeferpush : regoperrdeferpush;
+      insts[count].cachedindex = handler_pc;
+      count++;
+      break;
+    }
+    case OPDEFERPOP: {
+      insts[count].op = regopdeferpop;
+      count++;
+      break;
+    }
+    case OPDEFERRET: {
+      insts[count].op = regopdeferret;
+      simstacktop = 0;
       count++;
       break;
     }

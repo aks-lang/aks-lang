@@ -112,6 +112,8 @@ static int GetInstructionSize(uint8_t *code, int count, int ip) {
         case OPJUMPIFNULL:
         case OPTRYPUSH:
         case OPCOALESCE:
+        case OPDEFERPUSH:
+        case OPERRDEFERPUSH:
             return 5;
 
         case OPSELECT: {
@@ -138,7 +140,8 @@ static void AdjustJumps(Chunk *ch, int start, int deletecount) {
         uint8_t op = ch->code[i];
         int size = GetInstructionSize(ch->code, ch->count, i);
         if (op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL || 
-            op == OPTRYPUSH || op == OPCOALESCE) {
+            op == OPTRYPUSH || op == OPCOALESCE ||
+            op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
             int32_t offset = (int32_t)(((uint32_t)ch->code[i+1] << 24) |
                                        ((uint32_t)ch->code[i+2] << 16) |
                                        ((uint32_t)ch->code[i+3] << 8) |
@@ -184,7 +187,8 @@ static int IsJumpTarget(const Chunk *ch, int target_ip) {
         uint8_t op = ch->code[i];
         int size = GetInstructionSize(ch->code, ch->count, i);
         if (op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL || 
-            op == OPTRYPUSH || op == OPCOALESCE) {
+            op == OPTRYPUSH || op == OPCOALESCE ||
+            op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
             if (i + 4 < ch->count) {
                 int32_t offset = (int32_t)(((uint32_t)ch->code[i+1] << 24) |
                                            ((uint32_t)ch->code[i+2] << 16) |

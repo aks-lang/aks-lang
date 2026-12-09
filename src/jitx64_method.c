@@ -654,16 +654,16 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
                     break;
                 case JIR_CALL_SELF: {
                     int child_start_off = lay.child_base_off - (ssa->nlocals - 1) * 8;
-                    /* Clean ascending write using R10 = child_start */
-                    X64LeaRbp(&buf, 10 /* R10 */, child_start_off);
+                    /* Write args directly via RBP before setting R10 so caller-saved R10 arg vregs aren't clobbered */
                     for (int a = 0; a < inst->call_argc; a++) {
                         X64LoadVReg(&buf, &lay, ssa, inst->call_args[a], 0);
-                        X64MovMR_Reg(&buf, 10, (int32_t)(a * 8), 0);
+                        X64MovMR_Rbp(&buf, child_start_off + a * 8, 0);
                     }
                     for (int m = inst->call_argc; m < ssa->nlocals; m++) {
                         X64MovRI64(&buf, 0, ValNull());
-                        X64MovMR_Reg(&buf, 10, (int32_t)(m * 8), 0);
+                        X64MovMR_Rbp(&buf, child_start_off + m * 8, 0);
                     }
+                    X64LeaRbp(&buf, 10 /* R10 */, child_start_off);
 #ifdef _WIN32
                     X64MovRR(&buf, 1 /* RCX child_locals */, 10);
                     X64MovRM_Rbp(&buf, 2 /* RDX vm */, lay.vm_off);
@@ -684,11 +684,11 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
                 case JIR_CALL_FN: {
                     int nslots = (inst->call_argc > 0) ? inst->call_argc : 1;
                     int child_start_off = lay.child_base_off - (nslots - 1) * 8;
-                    X64LeaRbp(&buf, 10 /* R10 */, child_start_off);
                     for (int a = 0; a < inst->call_argc; a++) {
                         X64LoadVReg(&buf, &lay, ssa, inst->call_args[a], 0);
-                        X64MovMR_Reg(&buf, 10, (int32_t)(a * 8), 0);
+                        X64MovMR_Rbp(&buf, child_start_off + a * 8, 0);
                     }
+                    X64LeaRbp(&buf, 10 /* R10 */, child_start_off);
                     X64MovRM_Rbp(&buf, 0 /* RAX = vm */, lay.vm_off);
                     X64MovRI64(&buf, 1 /* RCX = fnid */, (uint64_t)(uint32_t)inst->slot);
                     X64MovRI64(&buf, 2 /* RDX = argc */, (uint64_t)(uint32_t)inst->call_argc);

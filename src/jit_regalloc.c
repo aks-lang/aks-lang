@@ -41,6 +41,7 @@ static int JitOpLen(uint8_t op) {
             return 1;
         case OPJUMP: case OPJUMPIFFALSE: case OPTRYPUSH:
         case OPCOALESCE: case OPJUMPIFNULL:
+        case OPDEFERPUSH: case OPERRDEFERPUSH:
             return 5;
         case OPCALL: case OPTAILCALL: case OPSPAWN:
             return 4;

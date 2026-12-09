@@ -206,13 +206,13 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
         for (int i = 0; i < fndecl->fn.pc; i++) {
             Node *arg = (i < callnode->call.argc) ? callnode->call.args[i] : NULL;
             if (arg && (arg->type == NINT || arg->type == NFLOAT || arg->type == NBOOL || arg->type == NSTR || arg->type == NNULL)) {
-                Node *decl = NodeNew(NCONSTDECL, fndecl->line);
+                Node *decl = NodeNew(NVARDECL, fndecl->line);
                 decl->decl.name = strdup((fndecl->fn.pnames && fndecl->fn.pnames[i]) ? fndecl->fn.pnames[i] : "");
                 const char *orig_ptype = (fndecl->fn.ptypes && fndecl->fn.ptypes[i] && fndecl->fn.ptypes[i][0])
                                          ? fndecl->fn.ptypes[i] : "any";
                 decl->decl.tname = strdup(orig_ptype);
                 decl->decl.init = NodeCopy(arg);
-                decl->decl.isconstflag = 1;
+                decl->decl.isconstflag = 0;
                 if (conststmts && constidx < constcount) conststmts[constidx++] = decl;
             } else {
                 if (i < fndecl->fn.pc && newpnames && newptypes && newpdefaults && pidx < newpc) {

@@ -124,7 +124,9 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions,
       &&do_regopaddreg,    &&do_regopaddint,      &&do_regopcopy,
       &&do_regopwriteln,   &&do_regopinputstr,    &&do_regopprintrepl,
       &&do_regoptypeof,    &&do_regopclonestruct, &&do_regopcastint,
-      &&do_regopcastfloat, &&do_regopcastbool,    &&do_regopcaststr};
+      &&do_regopcastfloat, &&do_regopcastbool,    &&do_regopcaststr,
+      &&do_regopdeferpush, &&do_regoperrdeferpush, &&do_regopdeferpop,
+      &&do_regopdeferret};
 #define REG_DISPATCH()                                                         \
   do {                                                                         \
     curr_inst = regip++;                                                       \
@@ -1228,29 +1230,12 @@ enter_register_interpreter_loop:
 #endif
       int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
       if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-        RegInst *target_inst =
-            (RegInst *)frame->fn->regcode + curr_inst->targetip;
-        int targetoffset = target_inst->bytecodeoffset;
-        int endoffset = curr_inst->bytecodeoffset;
-        if (targetoffset >= 0 && targetoffset < frame->fn->chunk.count) {
-          AksGcCollectIfReady();
-          frame->fn->chunk.loopcounters[targetoffset]++;
-          if (DetectHotLoop(vm, frame->fn, targetoffset) &&
-              !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-            VMTriggerJIT(vm, frame->fn, targetoffset, endoffset);
-          }
-          if (VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-            task->tracingmode = 0;
-            task->tracestepcount = 0;
-            task->stacktop = (int)(stacktop - task->stack);
-            VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
-                                 &frame, &frameslots, &ip);
-            regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
-            REG_DISPATCH_OR_BREAK();
-          }
-        }
+        AksGcCollectIfReady();
+        RegInst *ti = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+        VMRegHotLoopStep(vm, task, &regip, &stacktop, &frame, &frameslots, &ip, ti, curr_inst);
+      } else {
+        regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
       }
-      regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
       REG_DISPATCH_OR_BREAK();
     }
 
@@ -1262,28 +1247,11 @@ enter_register_interpreter_loop:
       if (!ValIsTruthy(frameslots[curr_inst->src1])) {
         int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
         if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-          RegInst *target_inst =
-              (RegInst *)frame->fn->regcode + curr_inst->targetip;
-          int targetoffset = target_inst->bytecodeoffset;
-          int endoffset = curr_inst->bytecodeoffset;
-          if (targetoffset >= 0 && targetoffset < frame->fn->chunk.count) {
-            frame->fn->chunk.loopcounters[targetoffset]++;
-            if (DetectHotLoop(vm, frame->fn, targetoffset) &&
-                !VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-              VMTriggerJIT(vm, frame->fn, targetoffset, endoffset);
-            }
-            if (VMHasJITCompiled(frame->fn, targetoffset, vm)) {
-              task->tracingmode = 0;
-              task->tracestepcount = 0;
-              task->stacktop = (int)(stacktop - task->stack);
-              VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
-                                   &frame, &frameslots, &ip);
-              regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
-              REG_DISPATCH_OR_BREAK();
-            }
-          }
+          RegInst *ti = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+          VMRegHotLoopStep(vm, task, &regip, &stacktop, &frame, &frameslots, &ip, ti, curr_inst);
+        } else {
+          regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
         }
-        regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -1699,6 +1667,7 @@ enter_register_interpreter_loop:
         }
         ValFree(&task->stack[canaryidx]);
         VMRestoreEffectContOnFramePop(task);
+        VMPopDefersAboveFrame(task, task->framecount);
         task->framecount--;
         VM_EXIT_FRAME();
         CallFrame *prevframe = &task->frames[task->framecount - 1];
@@ -1709,7 +1678,7 @@ enter_register_interpreter_loop:
           uint8_t *call_ip = NULL;
           uint8_t *ip_val = frame->ip;
           if (ip_val >= frame->fn->chunk.code &&
-              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
+              ip_val < frame->fn->chunk.count + frame->fn->chunk.code) {
             if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
               call_ip = ip_val;
             }
@@ -1789,6 +1758,7 @@ enter_register_interpreter_loop:
         }
         ValFree(&task->stack[canaryidx]);
         VMRestoreEffectContOnFramePop(task);
+        VMPopDefersAboveFrame(task, task->framecount);
         task->framecount--;
         VM_EXIT_FRAME();
         CallFrame *prevframe = &task->frames[task->framecount - 1];
@@ -2564,21 +2534,12 @@ enter_register_interpreter_loop:
 #else
   case regoptrypush: {
 #endif
-      if (!TaskEnsureTryHandlerCap(task)) {
+      uint8_t *catch_bytecode = frame->fn->chunk.code + VMGetBytecodeOffset(frame->fn, curr_inst->targetip);
+      if (!VMTryPushHandler(task, stacktop, catch_bytecode)) {
         fprintf(stderr, "Runtime error: out of memory for try-catch handler\n");
-        {
-          *io_instructionsrun = instructionsrun;
-          return 0;
-        }
+        *io_instructionsrun = instructionsrun;
+        return 0;
       }
-      uint8_t *catch_bytecode =
-          frame->fn->chunk.code +
-          VMGetBytecodeOffset(frame->fn, curr_inst->targetip);
-      task->tryhandlers[task->tryhandlercount].frameindex = task->framecount;
-      task->tryhandlers[task->tryhandlercount].stacktopbase =
-          (int)(stacktop - task->stack);
-      task->tryhandlers[task->tryhandlercount].catchip = catch_bytecode;
-      task->tryhandlercount++;
       REG_DISPATCH_OR_BREAK();
     }
 
@@ -3477,6 +3438,45 @@ enter_register_interpreter_loop:
 #endif
       AKSValue val = frameslots[curr_inst->src1];
       VMPrintReplValue(val);
+      REG_DISPATCH_FAST();
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    do_regopdeferpush:
+    do_regoperrdeferpush: {
+#else
+  case regopdeferpush:
+  case regoperrdeferpush: {
+#endif
+      int pc = curr_inst->cachedindex;
+      if (pc >= 0 && pc < frame->fn->chunk.count &&
+          VMDeferPushHandler(task, frame->fn, frame->fn->chunk.code + pc,
+                             (uint8_t)(curr_inst->op == regoperrdeferpush ? 1 : 0)) == -1) {
+        *io_instructionsrun = instructionsrun;
+        return 0;
+      }
+      REG_DISPATCH_FAST();
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    do_regopdeferpop: {
+#else
+  case regopdeferpop: {
+#endif
+      VMDeferPopHandler(task);
+      REG_DISPATCH_FAST();
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    do_regopdeferret: {
+#else
+  case regopdeferret: {
+#endif
+      if (task->defer_unwinding > 0) {
+        task->stacktop = (int)(stacktop - task->stack);
+        *io_instructionsrun = instructionsrun;
+        return 4;
+      }
       REG_DISPATCH_FAST();
     }
 

@@ -158,6 +158,10 @@ int main(void) {
         }
         if (iter % 4 == 0 && sz >= 4) {
             memcpy(bbuf, valid_hdr, 4);
+        } else if (iter % 4 == 1 && sz >= 4) {
+            /* Real AKSMAGIC (0x534B4100) little-endian + valid version (AKSVERSION) + random body */
+            bbuf[0] = 0x00; bbuf[1] = 0x41; bbuf[2] = 0x4B; bbuf[3] = 0x53;
+            if (sz >= 8) { bbuf[4] = (uint8_t)AKSVERSION; bbuf[5] = 0x00; bbuf[6] = 0x00; bbuf[7] = 0x00; }
         }
         FuzzBytecodeInput(bbuf, sz);
         bytecode_cases++;

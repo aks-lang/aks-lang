@@ -56,7 +56,6 @@
 #include "wasmcodegen.h"
 #include "zkvm_prover.h"
 
-
 #include "cli_commands.h"
 #include <time.h>
 
@@ -227,7 +226,10 @@ static void RunRepl(void) {
   int parseError = 0;
   Node *preludeAst = Parse(AKSPRELUDE, &parseError);
   if (!parseError && preludeAst) {
-    if (CompCompile(c, preludeAst)) {
+    c->is_prelude_compile = 1;
+    int prelude_ok = CompCompile(c, preludeAst);
+    c->is_prelude_compile = 0;
+    if (prelude_ok) {
       gTypeCheckingEnabled = savedType;
       gBorrowCheckerEnabled = savedBorrow;
       VMSync(vm, c, 1);
@@ -794,6 +796,14 @@ static const char *RegOpName(int op) {
     return "PRINTREPL";
   case regopclonestruct:
     return "CLONESTRUCT";
+  case regopdeferpush:
+    return "DEFERPUSH";
+  case regoperrdeferpush:
+    return "ERRDEFERPUSH";
+  case regopdeferpop:
+    return "DEFERPOP";
+  case regopdeferret:
+    return "DEFERRET";
   default:
     return "UNKNOWN";
   }
@@ -823,7 +833,9 @@ static int ExecuteProfile(const char *sourcepath, const char *svgpath) {
     free(rawsource);
     return 1;
   }
+  aksCompiler->is_prelude_compile = 1;
   CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
   NodeFree(preludeAst);
   if (aksCompiler->fns[0]->chunk.count > 0 &&
       aksCompiler->fns[0]->chunk.code[aksCompiler->fns[0]->chunk.count - 1] ==
@@ -996,7 +1008,10 @@ static int ExecuteDAP(const char *sourcepath, int port) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -1351,7 +1366,10 @@ int ExecuteRunTest(const char *sourcepath, int coverage) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -2850,15 +2868,14 @@ int main(int argc, char **argv) {
           gDebugBuild = 1;
         }
       }
-      char ll_file[1024], bin_file[512];
+      char ll_file[512], bin_file[512];
       if (!outfile) {
         /* Derive output name from source */
-        snprintf(bin_file, sizeof(bin_file), "%s", srcfile);
+        strncpy(bin_file, srcfile, sizeof(bin_file) - 1);
         char *dot = strrchr(bin_file, '.');
         if (dot)
           *dot = '\0';
-        snprintf(bin_file + strlen(bin_file),
-                 sizeof(bin_file) - strlen(bin_file), ".exe");
+        strncat(bin_file, ".exe", sizeof(bin_file) - strlen(bin_file) - 1);
         outfile = bin_file;
       }
       snprintf(ll_file, sizeof(ll_file), "%s.ll", outfile);
@@ -2911,24 +2928,32 @@ int main(int argc, char **argv) {
       NodeFree(ast);
       CompFree(sc);
       printf("[static] LLVM IR written to: %s\n", ll_file);
-      if (strcmp(subcmd, "build") == 0 || strcmp(subcmd, "run") == 0) {
+      if (strcmp(subcmd, "build") == 0) {
         /* Shell out to clang for native compilation
            -O3 in release, -O0 -g in debug */
-        char clang_cmd[2048];
+        char clang_cmd[1024];
         const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
         snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
                  outfile, ll_file);
-        if (strcmp(subcmd, "build") == 0)
-          printf("[static] Compiling: %s\n", clang_cmd);
+        printf("[static] Compiling: %s\n", clang_cmd);
         int r = system(clang_cmd);
         if (r != 0) {
           fprintf(stderr, "[static] clang compilation failed (exit %d)\n", r);
           return 1;
         }
-        if (strcmp(subcmd, "build") == 0)
-          printf("[static] Native binary: %s\n", outfile);
-        else
-          return ExecuteRunBinary(outfile);
+        printf("[static] Native binary: %s\n", outfile);
+      } else if (strcmp(subcmd, "run") == 0) {
+        /* Build then run */
+        char clang_cmd[1024];
+        const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
+        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
+                 outfile, ll_file);
+        int r = system(clang_cmd);
+        if (r != 0) {
+          fprintf(stderr, "[static] clang compilation failed\n");
+          return 1;
+        }
+        return ExecuteRunBinary(outfile);
       }
       return 0;
 

@@ -5,14 +5,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+/* clang-format off */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <windows.h>
 #include <dbghelp.h>
-
 #pragma comment(lib, "dbghelp.lib")
+/* clang-format on */
 #else
 #include <dirent.h>
 #include <pthread.h>
@@ -43,11 +44,9 @@
 #include "vm.h"
 #include "wasmcodegen.h"
 
-
 #include "cli_commands.h"
 #include "prelude.h"
 #include <time.h>
-
 
 static int RunAksSuiteDir(const char *dirpath, const char *subcmd,
                           const char *label, SuiteFilterFn filter,
@@ -166,7 +165,10 @@ int ExecuteRunCheck(const char *sourcepath) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -320,7 +322,10 @@ int ExecuteRunBench(const char *sourcepath, const char *savepath,
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -671,7 +676,10 @@ int ExecuteRunFuzz(const char *sourcepath) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -828,7 +836,10 @@ int ExecuteEval(const char *code) {
     CompFree(aksCompiler);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -896,7 +907,7 @@ int ExecuteEval(const char *code) {
 }
 
 int ExecuteRun(const char *sourcepath) {
-  if (!gBorrowCheckerEnabled && !gTypeCheckingEnabled) {
+  if (!gPgoProfile) {
     char *cached = PkgGetBytecodeCache(sourcepath);
     if (cached) {
       int res = ExecuteRunBinary(cached);
@@ -930,7 +941,10 @@ int ExecuteRun(const char *sourcepath) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -1032,7 +1046,10 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -1155,7 +1172,10 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
     free(rawsource);
     return 1;
   }
-  if (!CompCompile(aksCompiler, preludeAst)) {
+  aksCompiler->is_prelude_compile = 1;
+  int prelude_ok = CompCompile(aksCompiler, preludeAst);
+  aksCompiler->is_prelude_compile = 0;
+  if (!prelude_ok) {
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -1279,6 +1299,7 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
       strcpy(sanflag, "-fsanitize=thread -fno-omit-frame-pointer -g");
     }
 
+#ifdef _WIN32
     snprintf(buildcmd, sizeof(buildcmd),
              "clang %s %s %s %s %s \"%s\" -o \"%s\" -luser32 -lgdi32 -lshell32 "
              "2>nul",
@@ -1291,6 +1312,22 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
                sanflag, ltoflags, targetflags, targetcpath, outputpath);
       res = system(buildcmd);
     }
+#else
+    snprintf(buildcmd, sizeof(buildcmd),
+             "clang %s %s %s %s %s \"%s\" -o \"%s\" -lm -lpthread -ldl "
+             ">/dev/null 2>&1",
+             optflag, dbgflag, sanflag, ltoflags, targetflags, targetcpath,
+             outputpath);
+    int res = system(buildcmd);
+    if (res != 0) {
+      snprintf(buildcmd, sizeof(buildcmd),
+               "gcc %s %s %s %s %s \"%s\" -o \"%s\" -lm -lpthread -ldl "
+               ">/dev/null 2>&1",
+               optflag, dbgflag, sanflag, ltoflags, targetflags, targetcpath,
+               outputpath);
+      res = system(buildcmd);
+    }
+#endif
     if (res != 0) {
       char cl_opt[64] = "/O2 /Oi /Ot /fp:precise /arch:AVX2 /DNDEBUG /GS /Gy";
       char cl_dbg[64] = "";
@@ -1638,7 +1675,9 @@ void RunBuildScriptIfExists() {
       gImmutableByDefault = 0;
       gTypeCheckingEnabled = 0;
       gBorrowCheckerEnabled = 0;
+      c->is_prelude_compile = 1;
       CompCompile(c, preludeAst);
+      c->is_prelude_compile = 0;
       NodeFree(preludeAst);
       gImmutableByDefault = savedImmutable;
       gTypeCheckingEnabled = savedType;
@@ -1703,75 +1742,207 @@ int ExecuteWatch(const char *filepath) {
 void PrintUsage(const char *programname) {
   printf("AKS Programming Language & Runtime CLI (2026)\n");
   printf("Usage:\n");
-  printf("  %s                                              Start interactive REPL\n", programname);
-  printf("  %s repl                                         Start interactive REPL\n", programname);
-  printf("  %s -e \"<code>\"                                            Evaluate code expression directly\n", programname);
-  printf("  %s run <file.aks>                               Compile in memory and execute script\n", programname);
-  printf("  %s build [file.aks] [-o <out>] [--static]       Build standalone executable or package\n", programname);
-  printf("  %s watch <file.aks>                             Watch file and live hot-reload on change\n", programname);
-  printf("  %s compile <file.aks> -o <file.aksb>            Compile source to binary bytecode\n", programname);
-  printf("  %s run-bin <file.aksb>                          Execute precompiled binary bytecode\n", programname);
-  printf("  %s compile-exe <file.aks> [-o <out.exe>]        Compile source to standalone executable directly\n", programname);
-  printf("  %s compile-aot <file.aks> <out.exe|out.c>       Compile source to standalone native executable or C\n", programname);
-  printf("  %s static <build|run> <file.aks> [-o <out>]     Compile directly to LLVM IR and native binary\n", programname);
-  printf("  %s wasm <file.aks> [-o <output.wasm|wat>]       Compile source to WebAssembly binary (.wasm) or text (.wat)\n", programname);
-  printf("  %s compile-wasm <file.aks> [-o <out.wasm>]      Compile source directly to standalone WebAssembly binary (.wasm)\n", programname);
-  printf("  %s compile-nostd <file.aks> [-o <out.c>]        Compile source to freestanding bare-metal C\n", programname);
-  printf("  %s profile <file.aks> [-o <out.svg>]            Profile execution and generate SVG flamegraph\n", programname);
+  printf("  %s                                              Start interactive "
+         "REPL\n",
+         programname);
+  printf("  %s repl                                         Start interactive "
+         "REPL\n",
+         programname);
+  printf("  %s -e \"<code>\"                                            "
+         "Evaluate code expression directly\n",
+         programname);
+  printf("  %s run <file.aks>                               Compile in memory "
+         "and execute script\n",
+         programname);
+  printf("  %s build [file.aks] [-o <out>] [--static]       Build standalone "
+         "executable or package\n",
+         programname);
+  printf("  %s watch <file.aks>                             Watch file and "
+         "live hot-reload on change\n",
+         programname);
+  printf("  %s compile <file.aks> -o <file.aksb>            Compile source to "
+         "binary bytecode\n",
+         programname);
+  printf("  %s run-bin <file.aksb>                          Execute "
+         "precompiled binary bytecode\n",
+         programname);
+  printf("  %s compile-exe <file.aks> [-o <out.exe>]        Compile source to "
+         "standalone executable directly\n",
+         programname);
+  printf("  %s compile-aot <file.aks> <out.exe|out.c>       Compile source to "
+         "standalone native executable or C\n",
+         programname);
+  printf("  %s static <build|run> <file.aks> [-o <out>]     Compile directly "
+         "to LLVM IR and native binary\n",
+         programname);
+  printf("  %s wasm <file.aks> [-o <output.wasm|wat>]       Compile source to "
+         "WebAssembly binary (.wasm) or text (.wat)\n",
+         programname);
+  printf("  %s compile-wasm <file.aks> [-o <out.wasm>]      Compile source "
+         "directly to standalone WebAssembly binary (.wasm)\n",
+         programname);
+  printf("  %s compile-nostd <file.aks> [-o <out.c>]        Compile source to "
+         "freestanding bare-metal C\n",
+         programname);
+  printf("  %s profile <file.aks> [-o <out.svg>]            Profile execution "
+         "and generate SVG flamegraph\n",
+         programname);
   printf("\nQuality & Testing Tools:\n");
-  printf("  %s test [file.aks] [--coverage[=lcov|html]]    Run tests with optional text/lcov/HTML coverage\n", programname);
-  printf("  %s check [file.aks]                             Perform static type checking and safety validation\n", programname);
-  printf("  %s bench [file.aks | dir]                       Run performance benchmark suites\n", programname);
-  printf("  %s fuzz [file.aks]                              Execute automated fuzz testing loop\n", programname);
-  printf("  %s fmt [file.aks]                               Format source code to standard style\n", programname);
-  printf("  %s lint [file.aks]                              Lint source code and enforce best practices\n", programname);
-  printf("  %s fix [file.aks]                               Automatically fix lint warnings and code style issues\n", programname);
-  printf("  %s dap <file.aks> [port]                        Start Debug Adapter Protocol (DAP) server\n", programname);
+  printf("  %s test [file.aks] [--coverage[=lcov|html]]    Run tests with "
+         "optional text/lcov/HTML coverage\n",
+         programname);
+  printf("  %s check [file.aks]                             Perform static "
+         "type checking and safety validation\n",
+         programname);
+  printf("  %s bench [file.aks | dir]                       Run performance "
+         "benchmark suites\n",
+         programname);
+  printf("  %s fuzz [file.aks]                              Execute automated "
+         "fuzz testing loop\n",
+         programname);
+  printf("  %s fmt [file.aks]                               Format source code "
+         "to standard style\n",
+         programname);
+  printf("  %s lint [file.aks]                              Lint source code "
+         "and enforce best practices\n",
+         programname);
+  printf("  %s fix [file.aks]                               Automatically fix "
+         "lint warnings and code style issues\n",
+         programname);
+  printf("  %s dap <file.aks> [port]                        Start Debug "
+         "Adapter Protocol (DAP) server\n",
+         programname);
   printf("\nLearning & Documentation:\n");
-  printf("  %s help [topic]                                 Show documentation on syntax, types, and concurrency\n", programname);
-  printf("  %s tutorial [start|verify|reset]                Interactive multi-step coding tutorial\n", programname);
-  printf("  %s examples [list|show|copy]                    Browse and extract built-in example programs\n", programname);
-  printf("  %s doc <input.aks> [output.md]                  Generate Markdown API documentation from comments\n", programname);
-  printf("  %s playground                                   Launch local web playground at http://localhost:8000\n", programname);
-  printf("  %s explain <errormsg>                           Explain errors and suggest fixes\n", programname);
-  printf("  %s highlight <input.aks> [output.html]          Render syntax-highlighted terminal or HTML code\n", programname);
-  printf("  %s tour [step]                                  Interactive tour of language features\n", programname);
-  printf("  %s migrate <input.aks>                          Refactor legacy source code to modern syntax\n", programname);
-  printf("  %s cheatsheet [output.md]                       Display or export language syntax cheatsheet\n", programname);
+  printf("  %s help [topic]                                 Show documentation "
+         "on syntax, types, and concurrency\n",
+         programname);
+  printf("  %s tutorial [start|verify|reset]                Interactive "
+         "multi-step coding tutorial\n",
+         programname);
+  printf("  %s examples [list|show|copy]                    Browse and extract "
+         "built-in example programs\n",
+         programname);
+  printf("  %s doc <input.aks> [output.md]                  Generate Markdown "
+         "API documentation from comments\n",
+         programname);
+  printf("  %s playground                                   Launch local web "
+         "playground at http://localhost:8000\n",
+         programname);
+  printf("  %s explain <errormsg>                           Explain errors and "
+         "suggest fixes\n",
+         programname);
+  printf("  %s highlight <input.aks> [output.html]          Render "
+         "syntax-highlighted terminal or HTML code\n",
+         programname);
+  printf("  %s tour [step]                                  Interactive tour "
+         "of language features\n",
+         programname);
+  printf("  %s migrate <input.aks>                          Refactor legacy "
+         "source code to modern syntax\n",
+         programname);
+  printf("  %s cheatsheet [output.md]                       Display or export "
+         "language syntax cheatsheet\n",
+         programname);
   printf("\nPackage & Security Commands:\n");
-  printf("  %s init [name]                                 Scaffold a new AKS project in current or named directory\n", programname);
-  printf("  %s new <name>                                   Create and scaffold a new AKS project directory\n", programname);
-  printf("  %s sbom [output.json]                           Export CycloneDX Software Bill of Materials (SBOM)\n", programname);
-  printf("  %s pkg init [name]                              Initialize a new package project\n", programname);
-  printf("  %s pkg add <pkg>@<version>                      Add a dependency constraint to aks.json\n", programname);
-  printf("  %s pkg install                                  Resolve and install package dependencies\n", programname);
-  printf("  %s pkg run                                      Run the package entrypoint\n", programname);
-  printf("  %s pkg publish [--remote|--registry=<url>]     Publish package to local or remote registry\n", programname);
-  printf("  %s pkg search <query>                           Search packages in registry\n", programname);
-  printf("  %s pkg build [--bundle]                         Build package cache or standalone bundle\n", programname);
-  printf("  %s pkg keygen <prefix>                          Generate cryptographic keypair for package signing\n", programname);
-  printf("  %s pkg sign <bundle.aksb> <privkey.pem>         Sign package bundle for secure distribution\n", programname);
-  printf("  %s pkg verify <bundle.aksb> <pubkey.pem>        Verify cryptographic signature of a package bundle\n", programname);
-  printf("  %s pkg sbom [output.json]                       Export Software Bill of Materials (SBOM)\n", programname);
-  printf("  %s login <token> [--registry=<url>]             Authenticate CLI session with package registry\n", programname);
-  printf("  %s logout                                       Clear stored package registry credentials\n", programname);
+  printf("  %s init [name]                                 Scaffold a new AKS "
+         "project in current or named directory\n",
+         programname);
+  printf("  %s new <name>                                   Create and "
+         "scaffold a new AKS project directory\n",
+         programname);
+  printf("  %s sbom [output.json]                           Export CycloneDX "
+         "Software Bill of Materials (SBOM)\n",
+         programname);
+  printf("  %s pkg init [name]                              Initialize a new "
+         "package project\n",
+         programname);
+  printf("  %s pkg add <pkg>@<version>                      Add a dependency "
+         "constraint to aks.json\n",
+         programname);
+  printf("  %s pkg install                                  Resolve and "
+         "install package dependencies\n",
+         programname);
+  printf("  %s pkg run                                      Run the package "
+         "entrypoint\n",
+         programname);
+  printf("  %s pkg publish [--remote|--registry=<url>]     Publish package to "
+         "local or remote registry\n",
+         programname);
+  printf("  %s pkg search <query>                           Search packages in "
+         "registry\n",
+         programname);
+  printf("  %s pkg build [--bundle]                         Build package "
+         "cache or standalone bundle\n",
+         programname);
+  printf("  %s pkg keygen <prefix>                          Generate "
+         "cryptographic keypair for package signing\n",
+         programname);
+  printf("  %s pkg sign <bundle.aksb> <privkey.pem>         Sign package "
+         "bundle for secure distribution\n",
+         programname);
+  printf("  %s pkg verify <bundle.aksb> <pubkey.pem>        Verify "
+         "cryptographic signature of a package bundle\n",
+         programname);
+  printf("  %s pkg sbom [output.json]                       Export Software "
+         "Bill of Materials (SBOM)\n",
+         programname);
+  printf("  %s login <token> [--registry=<url>]             Authenticate CLI "
+         "session with package registry\n",
+         programname);
+  printf("  %s logout                                       Clear stored "
+         "package registry credentials\n",
+         programname);
   printf("\nInterop & Bindings:\n");
-  printf("  %s bind <header.h> <output.aks>                 Generate AKS FFI bindings from C/C++ header\n", programname);
-  printf("  %s wasm-bind <component.wit> <out.js> <out.ts>  Generate WebAssembly component glue code\n", programname);
+  printf("  %s bind <header.h> <output.aks>                 Generate AKS FFI "
+         "bindings from C/C++ header\n",
+         programname);
+  printf("  %s wasm-bind <component.wit> <out.js> <out.ts>  Generate "
+         "WebAssembly component glue code\n",
+         programname);
   printf("\nArchitecture & Multi-Target Codegen:\n");
-  printf("  %s compile-llvm <file.aks> [-o <out.ll>]        Compile source to target-optimized LLVM IR\n", programname);
-  printf("  %s compile-mlir <file.aks> [-o <out.mlir>]      Compile source to multi-dialect MLIR\n", programname);
-  printf("  %s egraph <file.aks>                            Run E-Graph saturation & proof-erased MIR passes\n", programname);
-  printf("  %s inverse <file.aks> --fn <name> --target <y>  Synthesize MIR adjoint & solve inverse parameters\n", programname);
-  printf("  %s offload <file.aks> [--fn <name>] [-o <spv>]  Analyze Roofline CPU/GPU morphing & emit SPIR-V\n", programname);
-  printf("  %s telescope <file.aks> [--dump]                 Collapse closed-form loops to O(1) math in MIR\n", programname);
-  printf("  %s ct-verify <file.aks> [--harden]               Verify constant-time secrets & harden branches\n", programname);
-  printf("  %s pcc-emit <file.aks> [-o <cert.akspcc>]        Emit Ed25519-signed Proof-Carrying Code cert\n", programname);
-  printf("  %s pcc-verify <file.aks> <cert.akspcc>           Verify Proof-Carrying Code certificate\n", programname);
-  printf("  %s prove <file.aks>                              Execute with ZK-VM algebraic STARK proof\n", programname);
-  printf("  %s timetravel <file.aks> [--fork <var=val>]      Record reversible VM trace & inspect history\n", programname);
-  printf("  %s choreo-check <file.choreo>                    Verify & execute deadlock-free session choreography\n", programname);
-  printf("  %s worker [port] [--max <n>]                     Start TCP distributed compute worker\n", programname);
-  printf("  %s cc [args...]                                 Embedded C/C++ cross-compiler driver\n", programname);
-  printf("  %s targets                                      List supported cross-compilation targets\n", programname);
+  printf("  %s compile-llvm <file.aks> [-o <out.ll>]        Compile source to "
+         "target-optimized LLVM IR\n",
+         programname);
+  printf("  %s compile-mlir <file.aks> [-o <out.mlir>]      Compile source to "
+         "multi-dialect MLIR\n",
+         programname);
+  printf("  %s egraph <file.aks>                            Run E-Graph "
+         "saturation & proof-erased MIR passes\n",
+         programname);
+  printf("  %s inverse <file.aks> --fn <name> --target <y>  Synthesize MIR "
+         "adjoint & solve inverse parameters\n",
+         programname);
+  printf("  %s offload <file.aks> [--fn <name>] [-o <spv>]  Analyze Roofline "
+         "CPU/GPU morphing & emit SPIR-V\n",
+         programname);
+  printf("  %s telescope <file.aks> [--dump]                 Collapse "
+         "closed-form loops to O(1) math in MIR\n",
+         programname);
+  printf("  %s ct-verify <file.aks> [--harden]               Verify "
+         "constant-time secrets & harden branches\n",
+         programname);
+  printf("  %s pcc-emit <file.aks> [-o <cert.akspcc>]        Emit "
+         "Ed25519-signed Proof-Carrying Code cert\n",
+         programname);
+  printf("  %s pcc-verify <file.aks> <cert.akspcc>           Verify "
+         "Proof-Carrying Code certificate\n",
+         programname);
+  printf("  %s prove <file.aks>                              Execute with "
+         "ZK-VM algebraic STARK proof\n",
+         programname);
+  printf("  %s timetravel <file.aks> [--fork <var=val>]      Record reversible "
+         "VM trace & inspect history\n",
+         programname);
+  printf("  %s choreo-check <file.choreo>                    Verify & execute "
+         "deadlock-free session choreography\n",
+         programname);
+  printf("  %s worker [port] [--max <n>]                     Start TCP "
+         "distributed compute worker\n",
+         programname);
+  printf("  %s cc [args...]                                 Embedded C/C++ "
+         "cross-compiler driver\n",
+         programname);
+  printf("  %s targets                                      List supported "
+         "cross-compilation targets\n",
+         programname);
 }

@@ -278,6 +278,81 @@ static inline void VMRestoreEffectContOnFramePop(VMTask *task) {
   }
 }
 
+static inline int TaskEnsureDeferHandlerCap(VMTask *t) {
+  if (!t) return 0;
+  if (t->deferhandlercount < t->deferhandlercap) return 1;
+  int nc = t->deferhandlercap > 0 ? t->deferhandlercap * 2 : 32;
+  VMDeferHandler *np = (VMDeferHandler *)realloc(
+      t->deferhandlers, (size_t)nc * sizeof(VMDeferHandler));
+  if (!np) return 0;
+  t->deferhandlers = np;
+  t->deferhandlercap = nc;
+  return 1;
+}
+
+static inline void VMPopDefersAboveFrame(VMTask *task, int frame_threshold) {
+  if (!task) return;
+  while (task->deferhandlercount > 0 &&
+         task->deferhandlers[task->deferhandlercount - 1].frameindex >= frame_threshold) {
+    task->deferhandlercount--;
+  }
+}
+
+static inline int VMTryPushHandler(VMTask *task, AKSValue *stacktop, uint8_t *catch_ip) {
+  if (!TaskEnsureTryHandlerCap(task)) return 0;
+  task->tryhandlers[task->tryhandlercount].frameindex = task->framecount;
+  task->tryhandlers[task->tryhandlercount].stacktopbase = (int)(stacktop - task->stack);
+  task->tryhandlers[task->tryhandlercount].catchip = catch_ip;
+  task->tryhandlers[task->tryhandlercount].deferbase = task->deferhandlercount;
+  task->tryhandlercount++;
+  return 1;
+}
+
+static inline int VMDeferPushHandler(VMTask *task, const FnProto *fn, uint8_t *targetip, uint8_t is_err) {
+  if (!TaskEnsureDeferHandlerCap(task)) return -1;
+  const uint8_t *cs = fn->chunk.code;
+  const uint8_t *ce = cs + fn->chunk.count;
+  if (targetip < cs || targetip >= ce) return -2;
+  task->deferhandlers[task->deferhandlercount].frameindex = task->framecount;
+  task->deferhandlers[task->deferhandlercount].is_errdefer = is_err;
+  task->deferhandlers[task->deferhandlercount].handler_ip = targetip;
+  task->deferhandlercount++;
+  return 1;
+}
+
+static inline void VMDeferPopHandler(VMTask *task) {
+  if (task->deferhandlercount > 0 &&
+      task->deferhandlers[task->deferhandlercount - 1].frameindex == task->framecount) {
+    task->deferhandlercount--;
+  }
+}
+
+static inline void VMRegHotLoopStep(VM *vm, VMTask *task, RegInst **regip_ptr,
+                                    AKSValue **stacktopptr, CallFrame **frameptr,
+                                    AKSValue **frameslotsptr, uint8_t **ipptr,
+                                    const RegInst *target_inst, const RegInst *curr_inst) {
+  int targetoffset = target_inst->bytecodeoffset;
+  int endoffset = curr_inst->bytecodeoffset;
+  if (targetoffset >= 0 && targetoffset < (*frameptr)->fn->chunk.count) {
+    (*frameptr)->fn->chunk.loopcounters[targetoffset]++;
+    if (DetectHotLoop(vm, (*frameptr)->fn, targetoffset) &&
+        !VMHasJITCompiled((*frameptr)->fn, targetoffset, vm)) {
+      VMTriggerJIT(vm, (*frameptr)->fn, targetoffset, endoffset);
+    }
+    if (VMHasJITCompiled((*frameptr)->fn, targetoffset, vm)) {
+      task->tracingmode = 0;
+      task->tracestepcount = 0;
+      task->stacktop = (int)(*stacktopptr - task->stack);
+      VMExecuteJITCompiled(vm, task, (*frameptr)->fn, targetoffset, stacktopptr,
+                           frameptr, frameslotsptr, ipptr);
+    }
+  }
+  *regip_ptr = (RegInst *)(*frameptr)->fn->regcode + curr_inst->targetip;
+}
+
+int VMVerifyBytecode(const VM *vm);
+int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size);
+
 void VMPrintReplValue(AKSValue val);
 int VMExecRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
                       AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,

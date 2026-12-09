@@ -611,6 +611,17 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
           }
         }
       }
+      for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+        if (c->current->errdefer_depths[i] > loop_scope) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+        }
+      }
+      for (int i = c->current->defer_count - 1; i >= 0; i--) {
+        if (c->current->defer_depths[i] > loop_scope) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+          CompEmitNode(c, c->current->defers[i]);
+        }
+      }
       int offset = ChunkEmitJump(ch, OPJUMP, n->line);
       COMP_ENSURE_CAP(lf->breaks, lf->breakcount, lf->breakcap, int);
       lf->breaks[lf->breakcount++] = offset;
@@ -640,6 +651,17 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
               ChunkWrite(ch, OPPOP, n->line);
             }
           }
+        }
+      }
+      for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+        if (c->current->errdefer_depths[i] > loop_scope) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+        }
+      }
+      for (int i = c->current->defer_count - 1; i >= 0; i--) {
+        if (c->current->defer_depths[i] > loop_scope) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+          CompEmitNode(c, c->current->defers[i]);
         }
       }
       int offset = ChunkEmitJump(ch, OPJUMP, n->line);
@@ -807,12 +829,14 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
           ChunkWrite(ch, OPISERR, n->line);
           int skip_err = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
           for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+            ChunkWrite(ch, OPDEFERPOP, n->line);
             CompEmitNode(c, c->current->errdefers[i]);
           }
           ChunkPatchJump(ch, skip_err);
         }
 
         for (int i = c->current->defer_count - 1; i >= 0; i--) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
           CompEmitNode(c, c->current->defers[i]);
         }
 
@@ -840,7 +864,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
 
       ChunkWrite(ch, OPRETURNVAL, n->line);
     } else {
+      for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+        ChunkWrite(ch, OPDEFERPOP, n->line);
+      }
       for (int i = c->current->defer_count - 1; i >= 0; i--) {
+        ChunkWrite(ch, OPDEFERPOP, n->line);
         CompEmitNode(c, c->current->defers[i]);
       }
 
@@ -884,6 +912,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
            c->current->defer_depths[c->current->defer_count - 1] ==
                c->current->scopedepth) {
       c->current->defer_count--;
+      ChunkWrite(ch, OPDEFERPOP, n->line);
       CompEmitNode(c, c->current->defers[c->current->defer_count]);
     }
     for (int i = c->current->localcount - 1; i >= 0; i--) {
@@ -910,6 +939,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
            c->current->errdefer_depths[c->current->errdefer_count - 1] ==
                c->current->scopedepth) {
       c->current->errdefer_count--;
+      ChunkWrite(ch, OPDEFERPOP, n->line);
     }
     c->current->scopedepth--;
     break;
@@ -920,6 +950,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       c->current->defer_depths[c->current->defer_count] =
           c->current->scopedepth;
       c->current->defer_count++;
+      int skip_def = ChunkEmitJump(ch, OPJUMP, n->line);
+      int handler_pc = ch->count;
+      CompEmitNode(c, n->single.expr);
+      ChunkWrite(ch, OPDEFERRET, n->line);
+      ChunkPatchJump(ch, skip_def);
+      ChunkWrite(ch, OPDEFERPUSH, n->line);
+      ChunkWriteI32(ch, (int32_t)(handler_pc - (ch->count + 4)), n->line);
     }
     break;
   }
@@ -929,6 +966,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       c->current->errdefer_depths[c->current->errdefer_count] =
           c->current->scopedepth;
       c->current->errdefer_count++;
+      int skip_def = ChunkEmitJump(ch, OPJUMP, n->line);
+      int handler_pc = ch->count;
+      CompEmitNode(c, n->single.expr);
+      ChunkWrite(ch, OPDEFERRET, n->line);
+      ChunkPatchJump(ch, skip_def);
+      ChunkWrite(ch, OPERRDEFERPUSH, n->line);
+      ChunkWriteI32(ch, (int32_t)(handler_pc - (ch->count + 4)), n->line);
     }
     break;
   }
@@ -1148,9 +1192,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         CompileContractCheck(c, n->fn.ensures[i], err_msg, n->line);
       }
     }
-    fn->errdefer_count = 0;
+    while (fn->errdefer_count > 0) {
+      fn->errdefer_count--;
+      ChunkWrite(&fn->chunk, OPDEFERPOP, n->line);
+    }
     while (fn->defer_count > 0) {
       fn->defer_count--;
+      ChunkWrite(&fn->chunk, OPDEFERPOP, n->line);
       CompEmitNode(c, fn->defers[fn->defer_count]);
     }
     // make sure we always return
@@ -1964,8 +2012,8 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       iterdecl->decl.isconstflag = 0;
       iterdecl->decl.init = NodeCopy(n->forin.iter);
 
-                Node *cond = NodeNew(NBOOL, n->line);
-                cond->ival = 1;
+      Node *cond = NodeNew(NBOOL, n->line);
+      cond->ival = 1;
 
       Node *whilebody = NodeNew(NBLOCK, n->line);
       whilebody->block.count = 3;
@@ -2315,9 +2363,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
   case NTHROW: {
     if (c->current) {
       for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+        ChunkWrite(ch, OPDEFERPOP, n->line);
         CompEmitNode(c, c->current->errdefers[i]);
       }
       for (int i = c->current->defer_count - 1; i >= 0; i--) {
+        ChunkWrite(ch, OPDEFERPOP, n->line);
         CompEmitNode(c, c->current->defers[i]);
       }
     }

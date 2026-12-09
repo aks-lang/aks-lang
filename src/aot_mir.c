@@ -95,8 +95,12 @@ int AotGetInstrLen(uint8_t op, uint8_t *ip) {
   case OPCALLDYNAMIC:
     return 2;
   case OPTRYPUSH:
+  case OPDEFERPUSH:
+  case OPERRDEFERPUSH:
     return 5;
   case OPTRYPOP:
+  case OPDEFERPOP:
+  case OPDEFERRET:
     return 1;
   case OPTHROW:
     return 1;
@@ -1308,197 +1312,362 @@ void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn,
       }
     }
     if (!has_term)
-      fprintf(f, "    return%s;\n", mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
+      fprintf(f, "    return%s;\n",
+              mfn->ret_ty.kind == MIR_TY_VOID ? "" : " 0");
   }
   free(vty);
   free(alloc_ty);
   fprintf(f, "}\n\n");
 
-fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
-for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
-  MIRTypeKind pk = mfn->locals[p].ty.kind;
-  if (pk == MIR_TY_F64) {
-    fprintf(f,
-            "    double a%d = (%d < argc) ? ((valtype(args[%d]) == VALFLOAT) "
-            "? valtofloat(args[%d]) : (double)valtoint(args[%d])) : 0.0;\n",
-            p, p, p, p, p);
-  } else if (pk == MIR_TY_I1) {
-    fprintf(f, "    int a%d = (%d < argc) ? (valtoint(args[%d]) != 0) : 0;\n",
-            p, p, p);
-  } else if (pk == MIR_TY_STR) {
-    fprintf(
-        f,
-        "    const char* a%d = (%d < argc && valtype(args[%d]) == VALSTR && "
-        "valtostrptr(args[%d])) ? valtostrptr(args[%d])->data : \"\";\n",
-        p, p, p, p, p);
-  } else {
-    fprintf(f, "    %s a%d = (%d < argc) ? (%s)valtoint(args[%d]) : 0;\n",
-            AotCTypeFromMIR(pk), p, p, AotCTypeFromMIR(pk), p);
+  fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
+  for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+    MIRTypeKind pk = mfn->locals[p].ty.kind;
+    if (pk == MIR_TY_F64) {
+      fprintf(f,
+              "    double a%d = (%d < argc) ? ((valtype(args[%d]) == VALFLOAT) "
+              "? valtofloat(args[%d]) : (double)valtoint(args[%d])) : 0.0;\n",
+              p, p, p, p, p);
+    } else if (pk == MIR_TY_I1) {
+      fprintf(f, "    int a%d = (%d < argc) ? (valtoint(args[%d]) != 0) : 0;\n",
+              p, p, p);
+    } else if (pk == MIR_TY_STR) {
+      fprintf(
+          f,
+          "    const char* a%d = (%d < argc && valtype(args[%d]) == VALSTR && "
+          "valtostrptr(args[%d])) ? valtostrptr(args[%d])->data : \"\";\n",
+          p, p, p, p, p);
+    } else {
+      fprintf(f, "    %s a%d = (%d < argc) ? (%s)valtoint(args[%d]) : 0;\n",
+              AotCTypeFromMIR(pk), p, p, AotCTypeFromMIR(pk), p);
+    }
   }
-}
-if (mfn->ret_ty.kind == MIR_TY_VOID) {
-  fprintf(f, "    aot_mir_%d(", fn->id);
-  for (int p = 0; p < mfn->param_count; p++)
-    fprintf(f, "%sa%d", p ? ", " : "", p);
-  fprintf(f, ");\n    return valnull();\n");
-} else {
-  fprintf(f, "    %s r = aot_mir_%d(", ret_ct, fn->id);
-  for (int p = 0; p < mfn->param_count; p++)
-    fprintf(f, "%sa%d", p ? ", " : "", p);
-  fprintf(f, ");\n");
-  if (mfn->ret_ty.kind == MIR_TY_F64)
-    fprintf(f, "    return valfloat(r);\n");
-  else if (mfn->ret_ty.kind == MIR_TY_I1)
-    fprintf(f, "    return valbool(r != 0);\n");
-  else if (mfn->ret_ty.kind == MIR_TY_STR)
-    fprintf(f, "    return valstr(r ? r : \"\");\n");
-  else
-    fprintf(f, "    return valint((int64_t)r);\n");
-}
-fprintf(f, "}\n\n");
+  if (mfn->ret_ty.kind == MIR_TY_VOID) {
+    fprintf(f, "    aot_mir_%d(", fn->id);
+    for (int p = 0; p < mfn->param_count; p++)
+      fprintf(f, "%sa%d", p ? ", " : "", p);
+    fprintf(f, ");\n    return valnull();\n");
+  } else {
+    fprintf(f, "    %s r = aot_mir_%d(", ret_ct, fn->id);
+    for (int p = 0; p < mfn->param_count; p++)
+      fprintf(f, "%sa%d", p ? ", " : "", p);
+    fprintf(f, ");\n");
+    if (mfn->ret_ty.kind == MIR_TY_F64)
+      fprintf(f, "    return valfloat(r);\n");
+    else if (mfn->ret_ty.kind == MIR_TY_I1)
+      fprintf(f, "    return valbool(r != 0);\n");
+    else if (mfn->ret_ty.kind == MIR_TY_STR)
+      fprintf(f, "    return valstr(r ? r : \"\");\n");
+    else
+      fprintf(f, "    return valint((int64_t)r);\n");
+  }
+  fprintf(f, "}\n\n");
 }
 
-void AotEmitStdlibHelpers(FILE *f) { fputs(aot_stdlib_helpers, f); }
+static const char *aot_native_hashmap_helpers =
+    "typedef struct { AKSValue key; AKSValue val; uint64_t hash; uint8_t state; } AOTMapSlot;\n"
+    "typedef struct { AOTMapSlot *slots; int cap; int count; int tombed; } AOTNativeHashMap;\n"
+    "static inline uint64_t aot_map_mix64(uint64_t x) {\n"
+    "    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;\n"
+    "    x ^= x >> 27; x *= 0x94D049BB133111EBULL; return x ^ (x >> 31);\n"
+    "}\n"
+    "static uint64_t aot_map_hash(AKSValue v, int d) {\n"
+    "    if (d > 8) return 0x9E3779B97F4A7C15ULL;\n"
+    "    switch (valtype(v)) {\n"
+    "        case VALINT: return aot_map_mix64((uint64_t)valtoint(v));\n"
+    "        case VALFLOAT: {\n"
+    "            double dv = valtofloat(v); if (dv == 0.0) return aot_map_mix64(0);\n"
+    "            if (dv >= -4503599627370496.0 && dv <= 4503599627370496.0) {\n"
+    "                int64_t iv = (int64_t)dv; if ((double)iv == dv) return aot_map_mix64((uint64_t)iv);\n"
+    "            }\n"
+    "            uint64_t bits = 0; memcpy(&bits, &dv, sizeof(bits)); return aot_map_mix64(bits);\n"
+    "        }\n"
+    "        case VALBOOL: return valtobool(v) ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;\n"
+    "        case VALNULL: return 0x243F6A8885A308D3ULL;\n"
+    "        case VALSTR: {\n"
+    "            AKSString *s = valtostrptr(v); if (!s || !s->data) return 0x811C9DC5ULL;\n"
+    "            uint64_t h = 14695981039346656037ULL;\n"
+    "            for (int i = 0; i < s->len; i++) { h ^= (uint8_t)s->data[i]; h *= 1099511628211ULL; }\n"
+    "            return aot_map_mix64(h);\n"
+    "        }\n"
+    "        default: return aot_map_mix64((uint64_t)v);\n"
+    "    }\n"
+    "}\n"
+    "static void aot_map_free(void *raw) {\n"
+    "    AOTNativeHashMap *m = (AOTNativeHashMap *)raw; if (!m) return;\n"
+    "    if (m->slots) {\n"
+    "        for (int i = 0; i < m->cap; i++) {\n"
+    "            if (m->slots[i].state == 1) { valfree(&m->slots[i].key); valfree(&m->slots[i].val); }\n"
+    "        }\n"
+    "        free(m->slots);\n"
+    "    }\n"
+    "    free(m);\n"
+    "}\n"
+    "static int aot_map_rehash(AOTNativeHashMap *m, int nc) {\n"
+    "    int cap = 16; while (cap < nc && cap < (1 << 28)) cap <<= 1;\n"
+    "    AOTMapSlot *ns = (AOTMapSlot *)calloc((size_t)cap, sizeof(AOTMapSlot));\n"
+    "    if (!ns) return 0;\n"
+    "    uint32_t mask = (uint32_t)(cap - 1);\n"
+    "    for (int i = 0; i < m->cap; i++) {\n"
+    "        if (m->slots[i].state == 1) {\n"
+    "            uint32_t idx = (uint32_t)m->slots[i].hash & mask;\n"
+    "            while (ns[idx].state == 1) idx = (idx + 1) & mask;\n"
+    "            ns[idx] = m->slots[i];\n"
+    "        }\n"
+    "    }\n"
+    "    free(m->slots); m->slots = ns; m->cap = cap; m->tombed = m->count; return 1;\n"
+    "}\n"
+    "static int aot_map_find(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft) {\n"
+    "    uint32_t mask = (uint32_t)(m->cap - 1), idx = (uint32_t)h & mask;\n"
+    "    int tomb = -1;\n"
+    "    for (;;) {\n"
+    "        AOTMapSlot *s = &m->slots[idx];\n"
+    "        if (s->state == 0) { if (ft) *ft = (tomb >= 0) ? tomb : (int)idx; return -1; }\n"
+    "        if (s->state == 1) { if (s->hash == h && (s->key == k || valtobool(valeq(s->key, k)))) return (int)idx; }\n"
+    "        else if (tomb < 0) tomb = (int)idx;\n"
+    "        idx = (idx + 1) & mask;\n"
+    "    }\n"
+    "}\n\n";
 
-void AotEmitStdlibBenchmarks(FILE *f) { fputs(aot_stdlib_benchmarks, f); }
+static const char *aot_native_hashmap_dispatch =
+    "    if (strcmp(name, \"_NativeHashMapNew\") == 0) {\n"
+    "        AKSValue obj = valstruct(\"HashMap\"); AKSStruct *st = valtoobj(obj);\n"
+    "        AOTNativeHashMap *m = (AOTNativeHashMap *)calloc(1, sizeof(AOTNativeHashMap));\n"
+    "        m->cap = 16; m->slots = (AOTMapSlot *)calloc(16, sizeof(AOTMapSlot));\n"
+    "        st->native_data = m; st->native_free = aot_map_free;\n"
+    "        PUSH(obj); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapLen\") == 0) {\n"
+    "        if (argc != 1) return -1; AKSValue mv = POP(); int64_t n = 0;\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) n = ((AOTNativeHashMap*)valtoobj(mv)->native_data)->count;\n"
+    "        valfree(&mv); PUSH(valint(n)); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapPut\") == 0) {\n"
+    "        if (argc != 3) return -1; AKSValue v = POP(), k = POP(), mv = POP();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            if ((m->tombed + 1) * 10 >= m->cap * 7) aot_map_rehash(m, (m->count * 2 >= m->cap) ? (m->cap * 2) : m->cap);\n"
+    "            uint64_t h = aot_map_hash(k, 0); int ins = -1, f = aot_map_find(m, k, h, &ins);\n"
+    "            if (f >= 0) { valfree(&m->slots[f].val); m->slots[f].val = v; valfree(&k); }\n"
+    "            else { if (m->slots[ins].state == 0) m->tombed++; m->slots[ins].key = k; m->slots[ins].val = v; m->slots[ins].hash = h; m->slots[ins].state = 1; m->count++; }\n"
+    "        } else { valfree(&v); valfree(&k); }\n"
+    "        valfree(&mv); PUSH(valnull()); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapGet\") == 0) {\n"
+    "        if (argc != 2) return -1; AKSValue k = POP(), mv = POP(), r = valnull();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            int f = aot_map_find(m, k, aot_map_hash(k, 0), NULL); if (f >= 0) r = valcopy(m->slots[f].val);\n"
+    "        }\n"
+    "        valfree(&k); valfree(&mv); PUSH(r); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapHas\") == 0) {\n"
+    "        if (argc != 2) return -1; AKSValue k = POP(), mv = POP(); int found = 0;\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            found = aot_map_find(m, k, aot_map_hash(k, 0), NULL) >= 0;\n"
+    "        }\n"
+    "        valfree(&k); valfree(&mv); PUSH(valbool(found)); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapRemove\") == 0) {\n"
+    "        if (argc != 2) return -1; AKSValue k = POP(), mv = POP(), r = valnull();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            int f = aot_map_find(m, k, aot_map_hash(k, 0), NULL);\n"
+    "            if (f >= 0) { valfree(&m->slots[f].key); r = m->slots[f].val; m->slots[f].key = valnull(); m->slots[f].val = valnull(); m->slots[f].state = 2; m->count--; }\n"
+    "        }\n"
+    "        valfree(&k); valfree(&mv); PUSH(r); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapResize\") == 0) {\n"
+    "        if (argc != 2) return -1; AKSValue cv = POP(), mv = POP();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data && valtype(cv) == VALINT) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            int nc = (int)valtoint(cv); if (nc < m->count * 2) nc = m->count * 2; aot_map_rehash(m, nc);\n"
+    "        }\n"
+    "        valfree(&cv); valfree(&mv); PUSH(valnull()); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapKeys\") == 0) {\n"
+    "        if (argc != 1) return -1; AKSValue mv = POP(), arr = valnull();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            arr = valarr(m->count); AKSArray *a = valtoarr(arr);\n"
+    "            for (int i = 0; i < m->cap; i++) if (m->slots[i].state == 1) a->items[a->count++] = valcopy(m->slots[i].key);\n"
+    "        } else arr = valarr(0);\n"
+    "        valfree(&mv); PUSH(arr); *stacktopptr = stacktop; return 1;\n"
+    "    }\n"
+    "    if (strcmp(name, \"_NativeHashMapValues\") == 0) {\n"
+    "        if (argc != 1) return -1; AKSValue mv = POP(), arr = valnull();\n"
+    "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
+    "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
+    "            arr = valarr(m->count); AKSArray *a = valtoarr(arr);\n"
+    "            for (int i = 0; i < m->cap; i++) if (m->slots[i].state == 1) a->items[a->count++] = valcopy(m->slots[i].val);\n"
+    "        } else arr = valarr(0);\n"
+    "        valfree(&mv); PUSH(arr); *stacktopptr = stacktop; return 1;\n"
+    "    }\n";
+
+void AotEmitStdlibHelpers(FILE *f) {
+  fputs(aot_stdlib_helpers, f);
+  fputs(aot_native_hashmap_helpers, f);
+}
+
+void AotEmitStdlibBenchmarks(FILE *f) {
+  fputs(aot_native_hashmap_dispatch, f);
+  fputs(aot_stdlib_benchmarks, f);
+}
 
 void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels) {
-    // Output self-contained runtime headers & definitions
-    fprintf(f, "// Standalone AOT Executable generated by AKS Compiler\n");
-    fprintf(f, "// Tree-shaking optimizations active: threads=%d, channels=%d\n", has_threads, has_channels);
-    fprintf(f, "#include <stdio.h>\n");
-    fprintf(f, "#include <stdlib.h>\n");
-    fprintf(f, "#include <string.h>\n");
-    fprintf(f, "#include <stdint.h>\n");
-    fprintf(f, "#include <math.h>\n");
-    fprintf(f, "#include <time.h>\n");
-    fprintf(f, "#include <setjmp.h>\n");
-    fprintf(f, "#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)\n");
-    fprintf(f, "#include <immintrin.h>\n");
-    fprintf(f, "#endif\n");
-    fprintf(f, "#ifdef _WIN32\n");
-    fprintf(f, "#include <windows.h>\n");
-    fprintf(f, "#define STRICMP _stricmp\n");
-    fprintf(f, "#else\n");
-    fprintf(f, "#include <pthread.h>\n");
-    fprintf(f, "#include <unistd.h>\n");
-    fprintf(f, "#include <sys/time.h>\n");
-    fprintf(f, "#include <strings.h>\n");
-    fprintf(f, "#define STRICMP strcasecmp\n");
-    fprintf(f, "#include <dlfcn.h>\n");
-    fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
-    fprintf(f, "#define CRITICAL_SECTION pthread_mutex_t\n");
-    fprintf(f, "#define InitializeCriticalSection(lock) pthread_mutex_init(lock, NULL)\n");
-    fprintf(f, "#define DeleteCriticalSection(lock) pthread_mutex_destroy(lock)\n");
-    fprintf(f, "#define EnterCriticalSection(lock) pthread_mutex_lock(lock)\n");
-    fprintf(f, "#define LeaveCriticalSection(lock) pthread_mutex_unlock(lock)\n");
-    fprintf(f, "#define InitializeConditionVariable(cond) pthread_cond_init(cond, NULL)\n");
-    fprintf(f, "#define SleepConditionVariableCS(cond, lock, timeout) pthread_cond_wait(cond, lock)\n");
-    fprintf(f, "#define WakeAllConditionVariable(cond) pthread_cond_broadcast(cond)\n");
-    fprintf(f, "#define InterlockedDecrement(ptr) __sync_sub_and_fetch(ptr, 1)\n");
-    fprintf(f, "#define InterlockedIncrement(ptr) __sync_add_and_fetch(ptr, 1)\n");
-    fprintf(f, "#define LONG int\n");
-    fprintf(f, "#define DWORD unsigned long\n");
-    fprintf(f, "#define WINAPI\n");
-    fprintf(f, "#define LPVOID void*\n");
-    fprintf(f, "#define HANDLE void*\n");
-    fprintf(f, "#define CloseHandle(h) lnx_close_handle(h)\n");
-    fprintf(f, "#define INFINITE 0\n");
-    fprintf(f, "#define CreateEvent(attr, manual, initial, name) lnx_create_event()\n");
-    fprintf(f, "#define SetEvent(h) lnx_set_event(h)\n");
-    fprintf(f, "#define WaitForSingleObject(h, timeout) lnx_wait_event(h)\n");
-    fprintf(f, "#define WAIT_TIMEOUT 258\n");
-    fprintf(f, "#define CREATE_SUSPENDED 4\n");
-    fprintf(f, "#define ResumeThread(h) ((void)(h))\n");
-    fprintf(f, "#define CreateThread(attr, stack, func, arg, flags, tid) lnx_create_thread(attr, stack, (void*)func, arg, flags, tid)\n");
-    if (has_threads) {
-        fprintf(f, "typedef struct {\n");
-        fprintf(f, "    int kind; /* 1 = thread, 2 = event */\n");
-        fprintf(f, "    pthread_t tid;\n");
-        fprintf(f, "    int joined;\n");
-        fprintf(f, "    pthread_mutex_t mutex;\n");
-        fprintf(f, "    pthread_cond_t cond;\n");
-        fprintf(f, "    int signaled;\n");
-        fprintf(f, "} LinuxHandle;\n");
-        fprintf(f, "static inline void* lnx_create_thread(void* unused, size_t stack, void* func, void* arg, unsigned long flags, void* unused2) {\n");
-        fprintf(f, "    (void)unused; (void)stack; (void)flags; (void)unused2;\n");
-        fprintf(f, "    LinuxHandle *h = calloc(1, sizeof(LinuxHandle));\n");
-        fprintf(f, "    if (!h) return NULL;\n");
-        fprintf(f, "    h->kind = 1;\n");
-        fprintf(f, "    if (pthread_create(&h->tid, NULL, (void*(*)(void*))func, arg) != 0) {\n");
-        fprintf(f, "        free(h); return NULL;\n");
-        fprintf(f, "    }\n");
-        fprintf(f, "    return h;\n");
-        fprintf(f, "}\n");
-        fprintf(f, "static inline void lnx_resume_thread(void *h) { (void)h; }\n\n");
-        fprintf(f, "static inline void* lnx_create_event(void) {\n");
-        fprintf(f, "    LinuxHandle *e = calloc(1, sizeof(LinuxHandle));\n");
-        fprintf(f, "    if (!e) return NULL;\n");
-        fprintf(f, "    e->kind = 2;\n");
-        fprintf(f, "    pthread_mutex_init(&e->mutex, NULL);\n");
-        fprintf(f, "    pthread_cond_init(&e->cond, NULL);\n");
-        fprintf(f, "    e->signaled = 0;\n");
-        fprintf(f, "    return e;\n");
-        fprintf(f, "}\n");
-        fprintf(f, "static inline void lnx_set_event(void *h) {\n");
-        fprintf(f, "    if (!h) return;\n");
-        fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
-        fprintf(f, "    if (e->kind != 2) return;\n");
-        fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
-        fprintf(f, "    e->signaled = 1;\n");
-        fprintf(f, "    pthread_cond_broadcast(&e->cond);\n");
-        fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
-        fprintf(f, "}\n");
-        fprintf(f, "static inline void lnx_close_handle(void *h) {\n");
-        fprintf(f, "    if (!h) return;\n");
-        fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
-        fprintf(f, "    if (e->kind == 1) {\n");
-        fprintf(f, "        if (!e->joined) pthread_detach(e->tid);\n");
-        fprintf(f, "        free(e);\n");
-        fprintf(f, "    } else if (e->kind == 2) {\n");
-        fprintf(f, "        pthread_mutex_destroy(&e->mutex);\n");
-        fprintf(f, "        pthread_cond_destroy(&e->cond);\n");
-        fprintf(f, "        free(e);\n");
-        fprintf(f, "    }\n");
-        fprintf(f, "}\n");
-        fprintf(f, "static inline DWORD lnx_wait_event(void *h) {\n");
-        fprintf(f, "    if (!h) return 0;\n");
-        fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
-        fprintf(f, "    if (e->kind == 1) {\n");
-        fprintf(f, "        if (!e->joined) { pthread_join(e->tid, NULL); e->joined = 1; }\n");
-        fprintf(f, "        return 0;\n");
-        fprintf(f, "    }\n");
-        fprintf(f, "    if (e->kind != 2) return 0;\n");
-        fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
-        fprintf(f, "    while (!e->signaled) {\n");
-        fprintf(f, "        pthread_cond_wait(&e->cond, &e->mutex);\n");
-        fprintf(f, "    }\n");
-        fprintf(f, "    e->signaled = 0;\n");
-        fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
-        fprintf(f, "    return 0;\n");
-        fprintf(f, "}\n");
-    }
-    fprintf(f, "#endif\n\n");
-    fprintf(f, "#ifdef _WIN32\n");
-    fprintf(f, "#define CONDITIONVAR CONDITION_VARIABLE\n");
-    fprintf(f, "#else\n");
-    fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
-    fprintf(f, "#endif\n\n");
-    fprintf(f, "#ifdef _WIN32\n");
-    fprintf(f, "#define sleepms(ms) Sleep((DWORD)(ms))\n");
-    fprintf(f, "#else\n");
-    fprintf(f, "#define sleepms(ms) usleep((ms) * 1000)\n");
-    fprintf(f, "#endif\n\n");
-    fprintf(f, "static inline uint64_t aot_get_time_ms(void) {\n");
-    fprintf(f, "#ifdef _WIN32\n");
-    fprintf(f, "    return GetTickCount64();\n");
-    fprintf(f, "#else\n");
-    fprintf(f, "    struct timeval tv;\n");
-    fprintf(f, "    gettimeofday(&tv, NULL);\n");
-    fprintf(f, "    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;\n");
-    fprintf(f, "#endif\n");
-    fprintf(f, "}\n\n");
-
+  // Output self-contained runtime headers & definitions
+  fprintf(f, "// Standalone AOT Executable generated by AKS Compiler\n");
+  fprintf(f, "// Tree-shaking optimizations active: threads=%d, channels=%d\n",
+          has_threads, has_channels);
+  fprintf(f, "#include <stdio.h>\n");
+  fprintf(f, "#include <stdlib.h>\n");
+  fprintf(f, "#include <string.h>\n");
+  fprintf(f, "#include <stdint.h>\n");
+  fprintf(f, "#include <math.h>\n");
+  fprintf(f, "#include <time.h>\n");
+  fprintf(f, "#include <setjmp.h>\n");
+  fprintf(f, "#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) "
+             "|| defined(_M_IX86)\n");
+  fprintf(f, "#include <immintrin.h>\n");
+  fprintf(f, "#endif\n");
+  fprintf(f, "#ifdef _WIN32\n");
+  fprintf(f, "#include <windows.h>\n");
+  fprintf(f, "#define STRICMP _stricmp\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "#include <pthread.h>\n");
+  fprintf(f, "#include <unistd.h>\n");
+  fprintf(f, "#include <sys/time.h>\n");
+  fprintf(f, "#include <strings.h>\n");
+  fprintf(f, "#define STRICMP strcasecmp\n");
+  fprintf(f, "#include <dlfcn.h>\n");
+  fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
+  fprintf(f, "#define CRITICAL_SECTION pthread_mutex_t\n");
+  fprintf(f, "#define InitializeCriticalSection(lock) pthread_mutex_init(lock, "
+             "NULL)\n");
+  fprintf(f,
+          "#define DeleteCriticalSection(lock) pthread_mutex_destroy(lock)\n");
+  fprintf(f, "#define EnterCriticalSection(lock) pthread_mutex_lock(lock)\n");
+  fprintf(f, "#define LeaveCriticalSection(lock) pthread_mutex_unlock(lock)\n");
+  fprintf(f, "#define InitializeConditionVariable(cond) "
+             "pthread_cond_init(cond, NULL)\n");
+  fprintf(f, "#define SleepConditionVariableCS(cond, lock, timeout) "
+             "pthread_cond_wait(cond, lock)\n");
+  fprintf(
+      f,
+      "#define WakeAllConditionVariable(cond) pthread_cond_broadcast(cond)\n");
+  fprintf(f,
+          "#define InterlockedDecrement(ptr) __sync_sub_and_fetch(ptr, 1)\n");
+  fprintf(f,
+          "#define InterlockedIncrement(ptr) __sync_add_and_fetch(ptr, 1)\n");
+  fprintf(f, "#define LONG int\n");
+  fprintf(f, "#define DWORD unsigned long\n");
+  fprintf(f, "#define WINAPI\n");
+  fprintf(f, "#define LPVOID void*\n");
+  fprintf(f, "#define HANDLE void*\n");
+  fprintf(f, "#define CloseHandle(h) lnx_close_handle(h)\n");
+  fprintf(f, "#define INFINITE 0\n");
+  fprintf(
+      f,
+      "#define CreateEvent(attr, manual, initial, name) lnx_create_event()\n");
+  fprintf(f, "#define SetEvent(h) lnx_set_event(h)\n");
+  fprintf(f, "#define WaitForSingleObject(h, timeout) lnx_wait_event(h)\n");
+  fprintf(f, "#define WAIT_TIMEOUT 258\n");
+  fprintf(f, "#define CREATE_SUSPENDED 4\n");
+  fprintf(f, "#define ResumeThread(h) ((void)(h))\n");
+  fprintf(f, "#define CreateThread(attr, stack, func, arg, flags, tid) "
+             "lnx_create_thread(attr, stack, (void*)func, arg, flags, tid)\n");
+  if (has_threads) {
+    fprintf(f, "typedef struct {\n");
+    fprintf(f, "    int kind; /* 1 = thread, 2 = event */\n");
+    fprintf(f, "    pthread_t tid;\n");
+    fprintf(f, "    int joined;\n");
+    fprintf(f, "    pthread_mutex_t mutex;\n");
+    fprintf(f, "    pthread_cond_t cond;\n");
+    fprintf(f, "    int signaled;\n");
+    fprintf(f, "} LinuxHandle;\n");
+    fprintf(f,
+            "static inline void* lnx_create_thread(void* unused, size_t stack, "
+            "void* func, void* arg, unsigned long flags, void* unused2) {\n");
+    fprintf(f, "    (void)unused; (void)stack; (void)flags; (void)unused2;\n");
+    fprintf(f, "    LinuxHandle *h = calloc(1, sizeof(LinuxHandle));\n");
+    fprintf(f, "    if (!h) return NULL;\n");
+    fprintf(f, "    h->kind = 1;\n");
+    fprintf(f, "    if (pthread_create(&h->tid, NULL, (void*(*)(void*))func, "
+               "arg) != 0) {\n");
+    fprintf(f, "        free(h); return NULL;\n");
+    fprintf(f, "    }\n");
+    fprintf(f, "    return h;\n");
+    fprintf(f, "}\n");
+    fprintf(f,
+            "static inline void lnx_resume_thread(void *h) { (void)h; }\n\n");
+    fprintf(f, "static inline void* lnx_create_event(void) {\n");
+    fprintf(f, "    LinuxHandle *e = calloc(1, sizeof(LinuxHandle));\n");
+    fprintf(f, "    if (!e) return NULL;\n");
+    fprintf(f, "    e->kind = 2;\n");
+    fprintf(f, "    pthread_mutex_init(&e->mutex, NULL);\n");
+    fprintf(f, "    pthread_cond_init(&e->cond, NULL);\n");
+    fprintf(f, "    e->signaled = 0;\n");
+    fprintf(f, "    return e;\n");
+    fprintf(f, "}\n");
+    fprintf(f, "static inline void lnx_set_event(void *h) {\n");
+    fprintf(f, "    if (!h) return;\n");
+    fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
+    fprintf(f, "    if (e->kind != 2) return;\n");
+    fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
+    fprintf(f, "    e->signaled = 1;\n");
+    fprintf(f, "    pthread_cond_broadcast(&e->cond);\n");
+    fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
+    fprintf(f, "}\n");
+    fprintf(f, "static inline void lnx_close_handle(void *h) {\n");
+    fprintf(f, "    if (!h) return;\n");
+    fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
+    fprintf(f, "    if (e->kind == 1) {\n");
+    fprintf(f, "        if (!e->joined) pthread_detach(e->tid);\n");
+    fprintf(f, "        free(e);\n");
+    fprintf(f, "    } else if (e->kind == 2) {\n");
+    fprintf(f, "        pthread_mutex_destroy(&e->mutex);\n");
+    fprintf(f, "        pthread_cond_destroy(&e->cond);\n");
+    fprintf(f, "        free(e);\n");
+    fprintf(f, "    }\n");
+    fprintf(f, "}\n");
+    fprintf(f, "static inline DWORD lnx_wait_event(void *h) {\n");
+    fprintf(f, "    if (!h) return 0;\n");
+    fprintf(f, "    LinuxHandle *e = (LinuxHandle*)h;\n");
+    fprintf(f, "    if (e->kind == 1) {\n");
+    fprintf(f, "        if (!e->joined) { pthread_join(e->tid, NULL); "
+               "e->joined = 1; }\n");
+    fprintf(f, "        return 0;\n");
+    fprintf(f, "    }\n");
+    fprintf(f, "    if (e->kind != 2) return 0;\n");
+    fprintf(f, "    pthread_mutex_lock(&e->mutex);\n");
+    fprintf(f, "    while (!e->signaled) {\n");
+    fprintf(f, "        pthread_cond_wait(&e->cond, &e->mutex);\n");
+    fprintf(f, "    }\n");
+    fprintf(f, "    e->signaled = 0;\n");
+    fprintf(f, "    pthread_mutex_unlock(&e->mutex);\n");
+    fprintf(f, "    return 0;\n");
+    fprintf(f, "}\n");
+  }
+  fprintf(f, "#endif\n\n");
+  fprintf(f, "#ifdef _WIN32\n");
+  fprintf(f, "#define CONDITIONVAR CONDITION_VARIABLE\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "#define CONDITIONVAR pthread_cond_t\n");
+  fprintf(f, "#endif\n\n");
+  fprintf(f, "#ifdef _WIN32\n");
+  fprintf(f, "#define sleepms(ms) Sleep((DWORD)(ms))\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "#define sleepms(ms) usleep((ms) * 1000)\n");
+  fprintf(f, "#endif\n\n");
+  fprintf(f, "static inline uint64_t aot_get_time_ms(void) {\n");
+  fprintf(f, "#ifdef _WIN32\n");
+  fprintf(f, "    return GetTickCount64();\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "    struct timeval tv;\n");
+  fprintf(f, "    gettimeofday(&tv, NULL);\n");
+  fprintf(f, "    return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;\n");
+  fprintf(f, "#endif\n");
+  fprintf(f, "}\n\n");
 }
 
 void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath) {
@@ -1636,19 +1805,25 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue cap_val = POP();\n");
   fprintf(f, "        AKSValue arena_val = POP();\n");
-  fprintf(f, "        if (valtype(arena_val) != VALARENA || valtype(cap_val) != VALINT) {\n");
-  fprintf(f, "            valfree(&arena_val); valfree(&cap_val); return -1;\n");
+  fprintf(f, "        if (valtype(arena_val) != VALARENA || valtype(cap_val) "
+             "!= VALINT) {\n");
+  fprintf(f,
+          "            valfree(&arena_val); valfree(&cap_val); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        AKSArena *arena = valtoarena(arena_val);\n");
   fprintf(f, "        if (arena->invalidated) {\n");
-  fprintf(f, "            valfree(&arena_val); valfree(&cap_val); return -1;\n");
+  fprintf(f,
+          "            valfree(&arena_val); valfree(&cap_val); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        int cap = (int)valtoint(cap_val);\n");
   fprintf(f, "        AKSValue res = valarr_arena(cap, arena);\n");
   fprintf(f, "        if (arena->count >= arena->capacity) {\n");
-  fprintf(f, "            arena->capacity = arena->capacity == 0 ? 8 : arena->capacity * 2;\n");
-  fprintf(f, "            arena->allocations = realloc(arena->allocations, arena->capacity * sizeof(void*));\n");
-  fprintf(f, "            arena->alloc_types = realloc(arena->alloc_types, arena->capacity * sizeof(int));\n");
+  fprintf(f, "            arena->capacity = arena->capacity == 0 ? 8 : "
+             "arena->capacity * 2;\n");
+  fprintf(f, "            arena->allocations = realloc(arena->allocations, "
+             "arena->capacity * sizeof(void*));\n");
+  fprintf(f, "            arena->alloc_types = realloc(arena->alloc_types, "
+             "arena->capacity * sizeof(int));\n");
   fprintf(f, "        }\n");
   fprintf(f, "        arena->allocations[arena->count] = valtoarr(res);\n");
   fprintf(f, "        arena->alloc_types[arena->count] = 1;\n");
@@ -1662,19 +1837,25 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue type_val = POP();\n");
   fprintf(f, "        AKSValue arena_val = POP();\n");
-  fprintf(f, "        if (valtype(arena_val) != VALARENA || valtype(type_val) != VALSTR) {\n");
-  fprintf(f, "            valfree(&arena_val); valfree(&type_val); return -1;\n");
+  fprintf(f, "        if (valtype(arena_val) != VALARENA || valtype(type_val) "
+             "!= VALSTR) {\n");
+  fprintf(f,
+          "            valfree(&arena_val); valfree(&type_val); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        AKSArena *arena = valtoarena(arena_val);\n");
   fprintf(f, "        if (arena->invalidated) {\n");
-  fprintf(f, "            valfree(&arena_val); valfree(&type_val); return -1;\n");
+  fprintf(f,
+          "            valfree(&arena_val); valfree(&type_val); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        const char *tname = valtostrptr(type_val)->data;\n");
   fprintf(f, "        AKSValue res = valstruct_arena(tname, arena);\n");
   fprintf(f, "        if (arena->count >= arena->capacity) {\n");
-  fprintf(f, "            arena->capacity = arena->capacity == 0 ? 8 : arena->capacity * 2;\n");
-  fprintf(f, "            arena->allocations = realloc(arena->allocations, arena->capacity * sizeof(void*));\n");
-  fprintf(f, "            arena->alloc_types = realloc(arena->alloc_types, arena->capacity * sizeof(int));\n");
+  fprintf(f, "            arena->capacity = arena->capacity == 0 ? 8 : "
+             "arena->capacity * 2;\n");
+  fprintf(f, "            arena->allocations = realloc(arena->allocations, "
+             "arena->capacity * sizeof(void*));\n");
+  fprintf(f, "            arena->alloc_types = realloc(arena->alloc_types, "
+             "arena->capacity * sizeof(int));\n");
   fprintf(f, "        }\n");
   fprintf(f, "        arena->allocations[arena->count] = valtoobj(res);\n");
   fprintf(f, "        arena->alloc_types[arena->count] = 2;\n");
@@ -1698,7 +1879,8 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "                if (type == 1) {\n");
   fprintf(f, "                    AKSArray *arr = (AKSArray*)ptr;\n");
   fprintf(f, "                    if (!arr->invalidated) {\n");
-  fprintf(f, "                        for (int j = 0; j < arr->count; j++) valfree(&arr->items[j]);\n");
+  fprintf(f, "                        for (int j = 0; j < arr->count; j++) "
+             "valfree(&arr->items[j]);\n");
   fprintf(f, "                        free(arr->items);\n");
   fprintf(f, "                        arr->invalidated = 1;\n");
   fprintf(f, "                        free(arr);\n");
@@ -1707,19 +1889,24 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "                } else if (type == 2) {\n");
   fprintf(f, "                    AKSStruct *obj = (AKSStruct*)ptr;\n");
   fprintf(f, "                    if (!obj->invalidated) {\n");
-  fprintf(f, "                        for (int j = 0; j < obj->fieldcount; j++) {\n");
+  fprintf(
+      f,
+      "                        for (int j = 0; j < obj->fieldcount; j++) {\n");
   fprintf(f, "                            free(obj->fieldnames[j]);\n");
   fprintf(f, "                            valfree(&obj->fieldvals[j]);\n");
   fprintf(f, "                        }\n");
-  fprintf(f, "                        free(obj->fieldnames); free(obj->fieldvals); free(obj->typename);\n");
+  fprintf(f, "                        free(obj->fieldnames); "
+             "free(obj->fieldvals); free(obj->typename);\n");
   fprintf(f, "                        obj->invalidated = 1;\n");
   fprintf(f, "                        free(obj);\n");
   fprintf(f, "                        gactivestructs--;\n");
   fprintf(f, "                    }\n");
   fprintf(f, "                }\n");
   fprintf(f, "            }\n");
-  fprintf(f, "            if (arena->allocations) { free(arena->allocations); arena->allocations = NULL; }\n");
-  fprintf(f, "            if (arena->alloc_types) { free(arena->alloc_types); arena->alloc_types = NULL; }\n");
+  fprintf(f, "            if (arena->allocations) { free(arena->allocations); "
+             "arena->allocations = NULL; }\n");
+  fprintf(f, "            if (arena->alloc_types) { free(arena->alloc_types); "
+             "arena->alloc_types = NULL; }\n");
   fprintf(f, "            arena->count = 0;\n");
   fprintf(f, "            arena->capacity = 0;\n");
   fprintf(f, "            arena->invalidated = 1;\n");
@@ -1734,13 +1921,22 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "        AKSValue val = stacktop[-1];\n");
   fprintf(f, "        if (valtype(val) == VALARR && valtoarr(val)) {\n");
   fprintf(f, "            valtoarr(val)->invalidated = 1;\n");
-  fprintf(f, "            for (int i = 0; i < valtoarr(val)->count; i++) valfree(&valtoarr(val)->items[i]);\n");
-  fprintf(f, "            free(valtoarr(val)->items); valtoarr(val)->items = NULL; valtoarr(val)->count = 0; valtoarr(val)->capacity = 0;\n");
-  fprintf(f, "        } else if (valtype(val) == VALSTRUCT && valtoobj(val)) {\n");
+  fprintf(f, "            for (int i = 0; i < valtoarr(val)->count; i++) "
+             "valfree(&valtoarr(val)->items[i]);\n");
+  fprintf(f, "            free(valtoarr(val)->items); valtoarr(val)->items = "
+             "NULL; valtoarr(val)->count = 0; valtoarr(val)->capacity = 0;\n");
+  fprintf(f,
+          "        } else if (valtype(val) == VALSTRUCT && valtoobj(val)) {\n");
   fprintf(f, "            valtoobj(val)->invalidated = 1;\n");
-  fprintf(f, "            for (int i = 0; i < valtoobj(val)->fieldcount; i++) { free(valtoobj(val)->fieldnames[i]); valfree(&valtoobj(val)->fieldvals[i]); }\n");
-  fprintf(f, "            free(valtoobj(val)->fieldnames); free(valtoobj(val)->fieldvals); free(valtoobj(val)->typename);\n");
-  fprintf(f, "            valtoobj(val)->fieldnames = NULL; valtoobj(val)->fieldvals = NULL; valtoobj(val)->fieldcount = 0;\n");
+  fprintf(f, "            for (int i = 0; i < valtoobj(val)->fieldcount; i++) "
+             "{ free(valtoobj(val)->fieldnames[i]); "
+             "valfree(&valtoobj(val)->fieldvals[i]); }\n");
+  fprintf(f,
+          "            free(valtoobj(val)->fieldnames); "
+          "free(valtoobj(val)->fieldvals); free(valtoobj(val)->typename);\n");
+  fprintf(f,
+          "            valtoobj(val)->fieldnames = NULL; "
+          "valtoobj(val)->fieldvals = NULL; valtoobj(val)->fieldcount = 0;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        AKSValue popped = POP(); valfree(&popped);\n");
   fprintf(f, "        PUSH(valnull()); *stacktopptr = stacktop; return 1;\n");
@@ -1748,7 +1944,9 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "    if (strcmp(name, \"cancel\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALTASK) { valfree(&arg); return -1; }\n");
+  fprintf(
+      f,
+      "        if (valtype(arg) != VALTASK) { valfree(&arg); return -1; }\n");
   fprintf(f, "        AOTTask *t = (AOTTask*)valtotask(arg);\n");
   fprintf(f, "        EnterCriticalSection(&t->lock);\n");
   fprintf(f, "        t->cancelled = 1;\n");
@@ -1765,7 +1963,9 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "    if (strcmp(name, \"is_cancelled\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALTASK) { valfree(&arg); return -1; }\n");
+  fprintf(
+      f,
+      "        if (valtype(arg) != VALTASK) { valfree(&arg); return -1; }\n");
   fprintf(f, "        AOTTask *t = (AOTTask*)valtotask(arg);\n");
   fprintf(f, "        PUSH(valbool(t->was_cancelled));\n");
   fprintf(f, "        valfree(&arg);\n");
@@ -1782,88 +1982,128 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    if (strcmp(name, \"chanrecv\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue chanval = POP();\n");
-  fprintf(f, "        if (valtype(chanval) != VALCHANNEL) { valfree(&chanval); return -1; }\n");
-  fprintf(f, "        AKSValue val = aotchanrecv((AOTChannel*)valtochan(chanval));\n");
-  fprintf(f, "        valfree(&chanval); PUSH(val); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        if (valtype(chanval) != VALCHANNEL) { valfree(&chanval); "
+             "return -1; }\n");
+  fprintf(
+      f,
+      "        AKSValue val = aotchanrecv((AOTChannel*)valtochan(chanval));\n");
+  fprintf(f, "        valfree(&chanval); PUSH(val); *stacktopptr = stacktop; "
+             "return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"chanclose\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue chanval = POP();\n");
-  fprintf(f, "        if (valtype(chanval) != VALCHANNEL) { valfree(&chanval); return -1; }\n");
+  fprintf(f, "        if (valtype(chanval) != VALCHANNEL) { valfree(&chanval); "
+             "return -1; }\n");
   fprintf(f, "        aotchanclose((AOTChannel*)valtochan(chanval));\n");
-  fprintf(f, "        valfree(&chanval); PUSH(valnull()); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        valfree(&chanval); PUSH(valnull()); *stacktopptr = "
+             "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"concat\") == 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue b = POP(); AKSValue a = POP();\n");
-  fprintf(f, "        if (valtype(a) != VALARR || valtype(b) != VALARR) { valfree(&a); valfree(&b); return -1; }\n");
+  fprintf(f, "        if (valtype(a) != VALARR || valtype(b) != VALARR) { "
+             "valfree(&a); valfree(&b); return -1; }\n");
   fprintf(f, "        int total = valtoarr(a)->count + valtoarr(b)->count;\n");
   fprintf(f, "        AKSValue res = valarr(total);\n");
   fprintf(f, "        valtoarr(res)->count = total;\n");
-  fprintf(f, "        for (int i = 0; i < valtoarr(a)->count; i++) valtoarr(res)->items[i] = valcopy(valtoarr(a)->items[i]);\n");
-  fprintf(f, "        for (int i = 0; i < valtoarr(b)->count; i++) valtoarr(res)->items[valtoarr(a)->count + i] = valcopy(valtoarr(b)->items[i]);\n");
-  fprintf(f, "        PUSH(res); valfree(&a); valfree(&b); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        for (int i = 0; i < valtoarr(a)->count; i++) "
+             "valtoarr(res)->items[i] = valcopy(valtoarr(a)->items[i]);\n");
+  fprintf(f, "        for (int i = 0; i < valtoarr(b)->count; i++) "
+             "valtoarr(res)->items[valtoarr(a)->count + i] = "
+             "valcopy(valtoarr(b)->items[i]);\n");
+  fprintf(f, "        PUSH(res); valfree(&a); valfree(&b); *stacktopptr = "
+             "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"contains\") == 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue val = POP(); AKSValue arr = POP();\n");
-  fprintf(f, "        if (valtype(arr) != VALARR) { valfree(&val); valfree(&arr); return -1; }\n");
+  fprintf(f, "        if (valtype(arr) != VALARR) { valfree(&val); "
+             "valfree(&arr); return -1; }\n");
   fprintf(f, "        int found = 0;\n");
   fprintf(f, "        for (int i = 0; i < valtoarr(arr)->count; i++) {\n");
-  fprintf(f, "            AKSValue eq = valeq(valtoarr(arr)->items[i], val);\n");
+  fprintf(f,
+          "            AKSValue eq = valeq(valtoarr(arr)->items[i], val);\n");
   fprintf(f, "            if (valtobool(eq)) { found = 1; break; }\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        PUSH(valbool(found)); valfree(&val); valfree(&arr); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        PUSH(valbool(found)); valfree(&val); valfree(&arr); "
+             "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"slice\") == 0) {\n");
   fprintf(f, "        if (argc != 3) return -1;\n");
-  fprintf(f, "        AKSValue endval = POP(); AKSValue startval = POP(); AKSValue arrval = POP();\n");
-  fprintf(f, "        if (valtype(arrval) != VALARR || valtype(startval) != VALINT || valtype(endval) != VALINT) {\n");
-  fprintf(f, "            valfree(&arrval); valfree(&startval); valfree(&endval); return -1;\n");
+  fprintf(f, "        AKSValue endval = POP(); AKSValue startval = POP(); "
+             "AKSValue arrval = POP();\n");
+  fprintf(f, "        if (valtype(arrval) != VALARR || valtype(startval) != "
+             "VALINT || valtype(endval) != VALINT) {\n");
+  fprintf(f, "            valfree(&arrval); valfree(&startval); "
+             "valfree(&endval); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        AKSArray *parentarr = valtoarr(arrval);\n");
-  fprintf(f, "        int64_t start = valtoint(startval); int64_t end = valtoint(endval);\n");
+  fprintf(f, "        int64_t start = valtoint(startval); int64_t end = "
+             "valtoint(endval);\n");
   fprintf(f, "        if (start < 0) start = 0; if (end < 0) end = 0;\n");
-  fprintf(f, "        if (start > parentarr->count) start = parentarr->count;\n");
+  fprintf(f,
+          "        if (start > parentarr->count) start = parentarr->count;\n");
   fprintf(f, "        if (end > parentarr->count) end = parentarr->count;\n");
   fprintf(f, "        if (start > end) start = end;\n");
   fprintf(f, "        int length = (int)(end - start);\n");
   fprintf(f, "        AKSArray *slicearr = malloc(sizeof(AKSArray));\n");
-  fprintf(f, "        slicearr->refcount = 1; slicearr->invalidated = 0; slicearr->isstack = 0;\n");
-  fprintf(f, "        slicearr->isslice = 1; slicearr->has_slices = 0; slicearr->detached = NULL;\n");
-  fprintf(f, "        parentarr->has_slices = 1; slicearr->parent = valcopy(arrval);\n");
-  fprintf(f, "        slicearr->items = parentarr->items + start; slicearr->count = length; slicearr->capacity = length;\n");
-  fprintf(f, "        PUSH(((uint64_t)0xFFF5 << 48) | ((uintptr_t)slicearr & 0x0000FFFFFFFFFFFFULL));\n");
-  fprintf(f, "        valfree(&arrval); valfree(&startval); valfree(&endval); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        slicearr->refcount = 1; slicearr->invalidated = 0; "
+             "slicearr->isstack = 0;\n");
+  fprintf(f, "        slicearr->isslice = 1; slicearr->has_slices = 0; "
+             "slicearr->detached = NULL;\n");
+  fprintf(f, "        parentarr->has_slices = 1; slicearr->parent = "
+             "valcopy(arrval);\n");
+  fprintf(f, "        slicearr->items = parentarr->items + start; "
+             "slicearr->count = length; slicearr->capacity = length;\n");
+  fprintf(f, "        PUSH(((uint64_t)0xFFF5 << 48) | ((uintptr_t)slicearr & "
+             "0x0000FFFFFFFFFFFFULL));\n");
+  fprintf(f, "        valfree(&arrval); valfree(&startval); valfree(&endval); "
+             "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"ord\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALSTR) { valfree(&arg); return -1; }\n");
-  fprintf(f, "        int code = valtostrptr(arg)->len > 0 ? (unsigned char)valtostrptr(arg)->data[0] : -1;\n");
-  fprintf(f, "        PUSH(valint(code)); valfree(&arg); *stacktopptr = stacktop; return 1;\n");
+  fprintf(
+      f, "        if (valtype(arg) != VALSTR) { valfree(&arg); return -1; }\n");
+  fprintf(f, "        int code = valtostrptr(arg)->len > 0 ? (unsigned "
+             "char)valtostrptr(arg)->data[0] : -1;\n");
+  fprintf(f, "        PUSH(valint(code)); valfree(&arg); *stacktopptr = "
+             "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"chr\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALINT) { valfree(&arg); return -1; }\n");
-  fprintf(f, "        char buf[2]; buf[0] = (char)valtoint(arg); buf[1] = '\\0';\n");
-  fprintf(f, "        PUSH(valstr(buf)); valfree(&arg); *stacktopptr = stacktop; return 1;\n");
+  fprintf(
+      f, "        if (valtype(arg) != VALINT) { valfree(&arg); return -1; }\n");
+  fprintf(
+      f,
+      "        char buf[2]; buf[0] = (char)valtoint(arg); buf[1] = '\\0';\n");
+  fprintf(f, "        PUSH(valstr(buf)); valfree(&arg); *stacktopptr = "
+             "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"substr\") == 0) {\n");
   fprintf(f, "        if (argc != 3) return -1;\n");
-  fprintf(f, "        AKSValue lenval = POP(); AKSValue startval = POP(); AKSValue strval = POP();\n");
-  fprintf(f, "        if (valtype(strval) != VALSTR || valtype(startval) != VALINT || valtype(lenval) != VALINT) {\n");
-  fprintf(f, "            valfree(&lenval); valfree(&startval); valfree(&strval); return -1;\n");
+  fprintf(f, "        AKSValue lenval = POP(); AKSValue startval = POP(); "
+             "AKSValue strval = POP();\n");
+  fprintf(f, "        if (valtype(strval) != VALSTR || valtype(startval) != "
+             "VALINT || valtype(lenval) != VALINT) {\n");
+  fprintf(f, "            valfree(&lenval); valfree(&startval); "
+             "valfree(&strval); return -1;\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        int64_t start = valtoint(startval); int64_t length = valtoint(lenval);\n");
+  fprintf(f, "        int64_t start = valtoint(startval); int64_t length = "
+             "valtoint(lenval);\n");
   fprintf(f, "        int64_t count = valtostrptr(strval)->len;\n");
-  fprintf(f, "        if (start < 0) start += count; if (start < 0) start = 0; if (start > count) start = count;\n");
-  fprintf(f, "        if (length < 0) length = 0; if (start + length > count) length = count - start;\n");
+  fprintf(f, "        if (start < 0) start += count; if (start < 0) start = 0; "
+             "if (start > count) start = count;\n");
+  fprintf(f, "        if (length < 0) length = 0; if (start + length > count) "
+             "length = count - start;\n");
   fprintf(f, "        char *sub = malloc(length + 1);\n");
-  fprintf(f, "        memcpy(sub, valtostrptr(strval)->data + start, length); sub[length] = '\\0';\n");
+  fprintf(f, "        memcpy(sub, valtostrptr(strval)->data + start, length); "
+             "sub[length] = '\\0';\n");
   fprintf(f, "        PUSH(valstr(sub)); free(sub);\n");
-  fprintf(f, "        valfree(&lenval); valfree(&startval); valfree(&strval); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        valfree(&lenval); valfree(&startval); valfree(&strval); "
+             "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"type\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
@@ -1874,7 +2114,8 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    if (strcmp(name, \"eval\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); valfree(&arg);\n");
-  fprintf(f, "        fprintf(stderr, \"RuntimeError: eval() is disabled in AOT-compiled binaries\\\\n\");\n");
+  fprintf(f, "        fprintf(stderr, \"RuntimeError: eval() is disabled in "
+             "AOT-compiled binaries\\\\n\");\n");
   fprintf(f, "        return -1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFILoad\") == 0) {\n");
@@ -1882,20 +2123,26 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        if (argc == 2) cap = POP();\n");
   fprintf(f, "        else if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALSTR) { valfree(&arg); valfree(&cap); return -1; }\n");
+  fprintf(f, "        if (valtype(arg) != VALSTR) { valfree(&arg); "
+             "valfree(&cap); return -1; }\n");
   fprintf(f, "        valfree(&cap);\n");
   fprintf(f, "        int64_t libhandle = 0;\n");
   fprintf(f, "#ifdef _WIN32\n");
-  fprintf(f, "        libhandle = (int64_t)LoadLibraryA(valtostrptr(arg)->data);\n");
+  fprintf(
+      f,
+      "        libhandle = (int64_t)LoadLibraryA(valtostrptr(arg)->data);\n");
   fprintf(f, "#else\n");
-  fprintf(f, "        libhandle = (int64_t)dlopen(valtostrptr(arg)->data, RTLD_LAZY);\n");
+  fprintf(f, "        libhandle = (int64_t)dlopen(valtostrptr(arg)->data, "
+             "RTLD_LAZY);\n");
   fprintf(f, "#endif\n");
-  fprintf(f, "        PUSH(valint(libhandle)); valfree(&arg); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        PUSH(valint(libhandle)); valfree(&arg); *stacktopptr = "
+             "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFIFree\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) != VALINT) { valfree(&arg); return -1; }\n");
+  fprintf(
+      f, "        if (valtype(arg) != VALINT) { valfree(&arg); return -1; }\n");
   fprintf(f, "        int64_t libhandle = valtoint(arg);\n");
   fprintf(f, "        if (libhandle != 0) {\n");
   fprintf(f, "#ifdef _WIN32\n");
@@ -1904,52 +2151,105 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "            dlclose((void *)libhandle);\n");
   fprintf(f, "#endif\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        PUSH(valnull()); valfree(&arg); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        PUSH(valnull()); valfree(&arg); *stacktopptr = stacktop; "
+             "return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFICall\") == 0) {\n");
   fprintf(f, "        if (argc != 4) return -1;\n");
-  fprintf(f, "        AKSValue argsarrval = POP(); AKSValue sigval = POP(); AKSValue symval = POP(); AKSValue handleval = POP();\n");
-  fprintf(f, "        if (valtype(handleval) != VALINT || valtype(sigval) != VALSTR || valtype(symval) != VALSTR || valtype(argsarrval) != VALARR) {\n");
-  fprintf(f, "            valfree(&argsarrval); valfree(&sigval); valfree(&symval); valfree(&handleval); return -1;\n");
+  fprintf(f, "        AKSValue argsarrval = POP(); AKSValue sigval = POP(); "
+             "AKSValue symval = POP(); AKSValue handleval = POP();\n");
+  fprintf(
+      f,
+      "        if (valtype(handleval) != VALINT || valtype(sigval) != VALSTR "
+      "|| valtype(symval) != VALSTR || valtype(argsarrval) != VALARR) {\n");
+  fprintf(f, "            valfree(&argsarrval); valfree(&sigval); "
+             "valfree(&symval); valfree(&handleval); return -1;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        int64_t handle = valtoint(handleval);\n");
-  fprintf(f, "        if (handle == 0) { valfree(&argsarrval); valfree(&sigval); valfree(&symval); valfree(&handleval); return -1; }\n");
-  fprintf(f, "        const char *sym = valtostrptr(symval)->data; const char *sig = valtostrptr(sigval)->data;\n");
-  fprintf(f, "        AKSArray *arr = valtoarr(argsarrval); void *proc = NULL;\n");
+  fprintf(f,
+          "        if (handle == 0) { valfree(&argsarrval); valfree(&sigval); "
+          "valfree(&symval); valfree(&handleval); return -1; }\n");
+  fprintf(f, "        const char *sym = valtostrptr(symval)->data; const char "
+             "*sig = valtostrptr(sigval)->data;\n");
+  fprintf(f,
+          "        AKSArray *arr = valtoarr(argsarrval); void *proc = NULL;\n");
   fprintf(f, "#ifdef _WIN32\n");
   fprintf(f, "        proc = (void *)GetProcAddress((HMODULE)handle, sym);\n");
   fprintf(f, "#else\n");
   fprintf(f, "        proc = dlsym((void *)handle, sym);\n");
   fprintf(f, "#endif\n");
-  fprintf(f, "        if (!proc) { valfree(&argsarrval); valfree(&sigval); valfree(&symval); valfree(&handleval); return -1; }\n");
-  fprintf(f, "        char paramtypes[8]; int paramcount = 0; char rettype = sig[0];\n");
+  fprintf(f, "        if (!proc) { valfree(&argsarrval); valfree(&sigval); "
+             "valfree(&symval); valfree(&handleval); return -1; }\n");
+  fprintf(f, "        char paramtypes[8]; int paramcount = 0; char rettype = "
+             "sig[0];\n");
   fprintf(f, "        const char *psig = strchr(sig, '(');\n");
-  fprintf(f, "        if (psig) { psig++; while (*psig && *psig != ')' && paramcount < 6) {\n");
+  fprintf(f, "        if (psig) { psig++; while (*psig && *psig != ')' && "
+             "paramcount < 6) {\n");
   fprintf(f, "            char t = *psig++;\n");
-  fprintf(f, "            if (t == 'd' || t == 'f') paramtypes[paramcount++] = 'd';\n");
-  fprintf(f, "            else if (t == 'i' || t == 'l' || t == 's' || t == 'p') paramtypes[paramcount++] = 'i';\n");
+  fprintf(f, "            if (t == 'd' || t == 'f') paramtypes[paramcount++] = "
+             "'d';\n");
+  fprintf(f, "            else if (t == 'i' || t == 'l' || t == 's' || t == "
+             "'p') paramtypes[paramcount++] = 'i';\n");
   fprintf(f, "        } }\n");
-  fprintf(f, "        if (paramcount != arr->count) { valfree(&argsarrval); valfree(&sigval); valfree(&symval); valfree(&handleval); return -1; }\n");
+  fprintf(f, "        if (paramcount != arr->count) { valfree(&argsarrval); "
+             "valfree(&sigval); valfree(&symval); valfree(&handleval); return "
+             "-1; }\n");
   fprintf(f, "        union { int64_t i; double d; } fa[6]; int mask = 0;\n");
   fprintf(f, "        for (int i = 0; i < paramcount && i < 6; i++) {\n");
   fprintf(f, "            AKSValue v = arr->items[i];\n");
   fprintf(f, "            if (paramtypes[i] == 'i') {\n");
-  fprintf(f, "                if (valtype(v) == VALSTR) fa[i].i = (int64_t)valtostrptr(v)->data;\n");
-  fprintf(f, "                else if (valtype(v) == VALINT) fa[i].i = valtoint(v);\n");
-  fprintf(f, "                else if (valtype(v) == VALBOOL) fa[i].i = valtobool(v);\n");
+  fprintf(f, "                if (valtype(v) == VALSTR) fa[i].i = "
+             "(int64_t)valtostrptr(v)->data;\n");
+  fprintf(f, "                else if (valtype(v) == VALINT) fa[i].i = "
+             "valtoint(v);\n");
+  fprintf(f, "                else if (valtype(v) == VALBOOL) fa[i].i = "
+             "valtobool(v);\n");
   fprintf(f, "                else fa[i].i = 0;\n");
-  fprintf(f, "            } else { mask |= (1 << i); fa[i].d = (valtype(v) == VALFLOAT) ? valtofloat(v) : (valtype(v) == VALINT ? (double)valtoint(v) : 0.0); }\n");
+  fprintf(f, "            } else { mask |= (1 << i); fa[i].d = (valtype(v) == "
+             "VALFLOAT) ? valtofloat(v) : (valtype(v) == VALINT ? "
+             "(double)valtoint(v) : 0.0); }\n");
   fprintf(f, "        }\n");
   fprintf(f, "        union { int64_t i; double d; } rv; rv.i = 0;\n");
-  fprintf(f, "        if (paramcount == 0) { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(void))proc)(); else rv.i = ((int64_t (*)(void))proc)(); }\n");
-  fprintf(f, "        else if (paramcount == 1) { if (mask == 0) { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(int64_t))proc)(fa[0].i); else rv.i = ((int64_t (*)(int64_t))proc)(fa[0].i); } else { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(double))proc)(fa[0].d); else rv.i = ((int64_t (*)(double))proc)(fa[0].d); } }\n");
-  fprintf(f, "        else if (paramcount == 2) { if (mask == 0) { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(int64_t, int64_t))proc)(fa[0].i, fa[1].i); else rv.i = ((int64_t (*)(int64_t, int64_t))proc)(fa[0].i, fa[1].i); } else { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(double, double))proc)((mask&1)?fa[0].d:(double)fa[0].i, (mask&2)?fa[1].d:(double)fa[1].i); else rv.i = ((int64_t (*)(int64_t, int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, (mask&2)?(int64_t)fa[1].d:fa[1].i); } }\n");
-  fprintf(f, "        else { if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(double, double, double, double))proc)((mask&1)?fa[0].d:(double)fa[0].i, (mask&2)?fa[1].d:(double)fa[1].i, paramcount>2?((mask&4)?fa[2].d:(double)fa[2].i):0.0, paramcount>3?((mask&8)?fa[3].d:(double)fa[3].i):0.0); else rv.i = ((int64_t (*)(int64_t, int64_t, int64_t, int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, (mask&2)?(int64_t)fa[1].d:fa[1].i, paramcount>2?((mask&4)?(int64_t)fa[2].d:fa[2].i):0, paramcount>3?((mask&8)?(int64_t)fa[3].d:fa[3].i):0); }\n");
+  fprintf(f, "        if (paramcount == 0) { if (rettype == 'd' || rettype == "
+             "'f') rv.d = ((double (*)(void))proc)(); else rv.i = ((int64_t "
+             "(*)(void))proc)(); }\n");
+  fprintf(
+      f,
+      "        else if (paramcount == 1) { if (mask == 0) { if (rettype == 'd' "
+      "|| rettype == 'f') rv.d = ((double (*)(int64_t))proc)(fa[0].i); else "
+      "rv.i = ((int64_t (*)(int64_t))proc)(fa[0].i); } else { if (rettype == "
+      "'d' || rettype == 'f') rv.d = ((double (*)(double))proc)(fa[0].d); else "
+      "rv.i = ((int64_t (*)(double))proc)(fa[0].d); } }\n");
+  fprintf(
+      f,
+      "        else if (paramcount == 2) { if (mask == 0) { if (rettype == 'd' "
+      "|| rettype == 'f') rv.d = ((double (*)(int64_t, int64_t))proc)(fa[0].i, "
+      "fa[1].i); else rv.i = ((int64_t (*)(int64_t, int64_t))proc)(fa[0].i, "
+      "fa[1].i); } else { if (rettype == 'd' || rettype == 'f') rv.d = "
+      "((double (*)(double, double))proc)((mask&1)?fa[0].d:(double)fa[0].i, "
+      "(mask&2)?fa[1].d:(double)fa[1].i); else rv.i = ((int64_t (*)(int64_t, "
+      "int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, "
+      "(mask&2)?(int64_t)fa[1].d:fa[1].i); } }\n");
+  fprintf(f, "        else { if (rettype == 'd' || rettype == 'f') rv.d = "
+             "((double (*)(double, double, double, "
+             "double))proc)((mask&1)?fa[0].d:(double)fa[0].i, "
+             "(mask&2)?fa[1].d:(double)fa[1].i, "
+             "paramcount>2?((mask&4)?fa[2].d:(double)fa[2].i):0.0, "
+             "paramcount>3?((mask&8)?fa[3].d:(double)fa[3].i):0.0); else rv.i "
+             "= ((int64_t (*)(int64_t, int64_t, int64_t, "
+             "int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, "
+             "(mask&2)?(int64_t)fa[1].d:fa[1].i, "
+             "paramcount>2?((mask&4)?(int64_t)fa[2].d:fa[2].i):0, "
+             "paramcount>3?((mask&8)?(int64_t)fa[3].d:fa[3].i):0); }\n");
   fprintf(f, "        if (rettype == 'v') PUSH(valnull());\n");
-  fprintf(f, "        else if (rettype == 'd' || rettype == 'f') PUSH(valfloat(rv.d));\n");
-  fprintf(f, "        else if (rettype == 's') PUSH(valstr((const char *)rv.i));\n");
+  fprintf(f, "        else if (rettype == 'd' || rettype == 'f') "
+             "PUSH(valfloat(rv.d));\n");
+  fprintf(
+      f,
+      "        else if (rettype == 's') PUSH(valstr((const char *)rv.i));\n");
   fprintf(f, "        else PUSH(valint(rv.i));\n");
-  fprintf(f, "        valfree(&argsarrval); valfree(&sigval); valfree(&symval); valfree(&handleval);\n");
+  fprintf(f, "        valfree(&argsarrval); valfree(&sigval); "
+             "valfree(&symval); valfree(&handleval);\n");
   fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   AotEmitStdlibBenchmarks(f);
@@ -1957,28 +2257,38 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "#undef PUSH\n");
   fprintf(f, "#undef POP\n");
   fprintf(f, "}\n\n");
-  fprintf(f, "AKSValue callstdlib(const char *name, AKSValue *args, int argc) {\n");
+  fprintf(
+      f, "AKSValue callstdlib(const char *name, AKSValue *args, int argc) {\n");
   fprintf(f, "    VMTask task;\n");
   fprintf(f, "    memset(&task, 0, sizeof(task));\n");
-  fprintf(f, "    for (int i = 0; i < argc; i++) task.stack[i] = valcopy(args[i]);\n");
+  fprintf(
+      f,
+      "    for (int i = 0; i < argc; i++) task.stack[i] = valcopy(args[i]);\n");
   fprintf(f, "    task.stacktop = argc;\n");
   fprintf(f, "    VM vm;\n");
   fprintf(f, "    memset(&vm, 0, sizeof(vm));\n");
   fprintf(f, "    vm.permissions = 0xFFFFFFFF;\n");
   fprintf(f, "    AKSValue *stacktop = task.stack + task.stacktop;\n");
-  fprintf(f, "    int rescode = executestdlib(&vm, &task, name, argc, &stacktop);\n");
+  fprintf(
+      f,
+      "    int rescode = executestdlib(&vm, &task, name, argc, &stacktop);\n");
   fprintf(f, "    if (rescode < 0) {\n");
-  fprintf(f, "        fprintf(stderr, \"AOT Standard Library Call Error: name=%%s, argc=%%d\\n\", name, argc);\n");
+  fprintf(f, "        fprintf(stderr, \"AOT Standard Library Call Error: "
+             "name=%%s, argc=%%d\\n\", name, argc);\n");
   fprintf(f, "        for (int i = 0; i < argc; i++) {\n");
-  fprintf(f, "            fprintf(stderr, \"  arg[%%d]: type=%%d\\n\", i, valtype(args[i]));\n");
+  fprintf(f, "            fprintf(stderr, \"  arg[%%d]: type=%%d\\n\", i, "
+             "valtype(args[i]));\n");
   fprintf(f, "        }\n");
   fprintf(f, "        int topidx = (int)(stacktop - task.stack);\n");
-  fprintf(f, "        for (int i = 0; i < topidx; i++) valfree(&task.stack[i]);\n");
+  fprintf(
+      f, "        for (int i = 0; i < topidx; i++) valfree(&task.stack[i]);\n");
   fprintf(f, "        if (tryhandlercount > 0) {\n");
-  fprintf(f, "            gexception = valstr(\"Standard library call error\");\n");
+  fprintf(
+      f, "            gexception = valstr(\"Standard library call error\");\n");
   fprintf(f, "            longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
   fprintf(f, "        } else {\n");
-  fprintf(f, "            fprintf(stderr, \"Uncaught Runtime Error: Standard library call error\\n\");\n");
+  fprintf(f, "            fprintf(stderr, \"Uncaught Runtime Error: Standard "
+             "library call error\\n\");\n");
   fprintf(f, "            exit(1);\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");

@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
-#include "vm_internal.h"
 #include "effect_replay.h"
+#include "vm_internal.h"
 
-int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr,
-                   CallFrame **frameptr, AKSValue **frameslotsptr) {
+int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr,
+                   AKSValue **stacktopptr, CallFrame **frameptr,
+                   AKSValue **frameslotsptr) {
   uint8_t *ip = *ipptr;
   AKSValue *stacktop = *stacktopptr;
   CallFrame *frame = *frameptr;
@@ -12,248 +13,262 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr
 #define READBYTE() (*ip++)
 #define READU16() (ip += 2, (uint16_t)((ip[-2] << 8) | ip[-1]))
 #define POP() (*--stacktop)
-#define PUSH(val) do { \
-    if (stacktop >= stacklimit) { \
-      ptrdiff_t _so = stacktop - task->stack; \
-      ptrdiff_t _fo = frameslots - task->stack; \
-      VMStackEnsure(task, (int)_so + 1); \
-      stacktop = task->stack + _so; \
-      frameslots = task->stack + _fo; \
-      stacklimit = task->stack + task->stackcap; \
-    } \
-    *stacktop++ = (val); \
+#define PUSH(val)                                                              \
+  do {                                                                         \
+    if (stacktop >= stacklimit) {                                              \
+      ptrdiff_t _so = stacktop - task->stack;                                  \
+      ptrdiff_t _fo = frameslots - task->stack;                                \
+      VMStackEnsure(task, (int)_so + 1);                                       \
+      stacktop = task->stack + _so;                                            \
+      frameslots = task->stack + _fo;                                          \
+      stacklimit = task->stack + task->stackcap;                               \
+    }                                                                          \
+    *stacktop++ = (val);                                                       \
   } while (0)
-#define SYNC_OUT() do { \
-    *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots; \
+#define SYNC_OUT()                                                             \
+  do {                                                                         \
+    *ipptr = ip;                                                               \
+    *stacktopptr = stacktop;                                                   \
+    *frameptr = frame;                                                         \
+    *frameslotsptr = frameslots;                                               \
   } while (0)
-    uint16_t count = READU16();
-    uint8_t has_default = READBYTE();
-    if (count > 32) {
-      fprintf(stderr, "Runtime error: select statement exceeds maximum operations (32)\n");
-      SYNC_OUT(); return -1;
-    }
-    uint8_t *jumps_base = ip;
-    if (task->select_woken_index >= 0) {
-      int chosen = task->select_woken_index;
-      task->select_woken_index = -1;
-      task->select_woken_index = -1;
-      task->is_in_select = 0;
-
-      // Clean up registration on all channels
-      VMLockSelectChannels(task);
-      for (int i = 0; i < count; i++) {
-        VMChannel *c = task->select_ops[i].chan;
-        if (task->select_ops[i].is_send) {
-          for (int k = 0; k < c->writercount; k++) {
-            if (c->blockedwriters[k] == task) {
-              for (int m = k; m < c->writercount - 1; m++) {
-                c->blockedwriters[m] = c->blockedwriters[m + 1];
-              }
-              c->writercount--;
-              break;
-            }
-          }
-        } else {
-          for (int k = 0; k < c->readercount; k++) {
-            if (c->blockedreaders[k] == task) {
-              for (int m = k; m < c->readercount - 1; m++) {
-                c->blockedreaders[m] = c->blockedreaders[m + 1];
-              }
-              c->readercount--;
-              break;
-            }
-          }
-        }
-      }
-      VMUnlockSelectChannels(task);
-
-      int base_stack_idx = (int)(stacktop - task->stack) - 3 * count;
-      AKSValue chosen_chanval = task->stack[base_stack_idx + chosen * 3];
-      AKSValue chosen_sendval = task->stack[base_stack_idx + chosen * 3 + 1];
-      AKSValue chosen_is_sendval = task->stack[base_stack_idx + chosen * 3 + 2];
-
-      VMChannel *c = ValToChan(chosen_chanval);
-      int is_send = (int)ValToInt(chosen_is_sendval);
-
-      AKSValue result_val = ValNull();
-      if (is_send) {
-        MutexLockNative(c->lock);
-        if (c->isclosed) {
-          MutexUnlockNative(c->lock);
-          SYNC_OUT();
-          return -2;
-        }
-        c->buffer[(c->head + c->count) % c->capacity] = ValCopy(chosen_sendval);
-        c->count++;
-        if (c->readercount > 0) {
-          VMTask *reader = c->blockedreaders[0];
-          for (int k = 0; k < c->readercount - 1; k++) {
-            c->blockedreaders[k] = c->blockedreaders[k + 1];
-          }
-          c->readercount--;
-          WakeBlockedTaskOnChannel(vm, reader, c);
-        }
-        MutexUnlockNative(c->lock);
-        result_val = ValNull();
-      } else {
-        MutexLockNative(c->lock);
-        if (c->count > 0) {
-          result_val = c->buffer[c->head];
-          c->head = (c->head + 1) % c->capacity;
-          c->count--;
-          if (c->writercount > 0) {
-            VMTask *writer = c->blockedwriters[0];
-            for (int k = 0; k < c->writercount - 1; k++) {
-              c->blockedwriters[k] = c->blockedwriters[k + 1];
-            }
-            c->writercount--;
-            WakeBlockedTaskOnChannel(vm, writer, c);
-          }
-        } else if (c->isclosed) {
-          result_val = ValNull();
-        }
-        MutexUnlockNative(c->lock);
-      }
-
-      for (int k = 0; k < count * 3; k++) {
-        AKSValue val = POP();
-        ValFree(&val);
-      }
-
-      PUSH(result_val);
-
-      uint8_t *jump_base = jumps_base + chosen * 2;
-      int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
-      ip = jump_base + 2 + offset;
-      SYNC_OUT(); return 1;
-    }
-
-    if (!VMGrowArray((void **)&task->select_ops, &task->select_op_cap, count, sizeof(VMSelectOp), 8)) {
-      fprintf(stderr, "Runtime error: out of memory for select ops\n");
-      SYNC_OUT(); return -1;
-    }
-    task->select_op_count = count;
-    int base_stack_idx = (int)(stacktop - task->stack) - 3 * count;
-    for (int i = 0; i < count; i++) {
-      task->select_ops[i].chan = ValToChan(task->stack[base_stack_idx + i * 3]);
-      task->select_ops[i].send_val = task->stack[base_stack_idx + i * 3 + 1];
-      task->select_ops[i].is_send =
-          (int)ValToInt(task->stack[base_stack_idx + i * 3 + 2]);
-    }
-
-    VMLockSelectChannels(task);
-
-    int chosen_ready = -1;
-    for (int i = 0; i < count; i++) {
-      VMChannel *c = task->select_ops[i].chan;
-      if (task->select_ops[i].is_send) {
-        if (c->isclosed || c->count < c->capacity) {
-          chosen_ready = i;
-          break;
-        }
-      } else {
-        if (c->count > 0 || c->isclosed) {
-          chosen_ready = i;
-          break;
-        }
-      }
-    }
-
-    if (chosen_ready >= 0) {
-      VMChannel *c = task->select_ops[chosen_ready].chan;
-      int is_send = task->select_ops[chosen_ready].is_send;
-      AKSValue sendval = task->select_ops[chosen_ready].send_val;
-
-      AKSValue result_val = ValNull();
-      if (is_send) {
-        if (c->isclosed) {
-          VMUnlockSelectChannels(task);
-          SYNC_OUT();
-          return -2;
-        }
-        c->buffer[(c->head + c->count) % c->capacity] = ValCopy(sendval);
-        c->count++;
-        if (c->readercount > 0) {
-          VMTask *reader = c->blockedreaders[0];
-          for (int k = 0; k < c->readercount - 1; k++) {
-            c->blockedreaders[k] = c->blockedreaders[k + 1];
-          }
-          c->readercount--;
-          WakeBlockedTaskOnChannel(vm, reader, c);
-        }
-        result_val = ValNull();
-      } else {
-        if (c->count > 0) {
-          result_val = c->buffer[c->head];
-          c->head = (c->head + 1) % c->capacity;
-          c->count--;
-          if (c->writercount > 0) {
-            VMTask *writer = c->blockedwriters[0];
-            for (int k = 0; k < c->writercount - 1; k++) {
-              c->blockedwriters[k] = c->blockedwriters[k + 1];
-            }
-            c->writercount--;
-            WakeBlockedTaskOnChannel(vm, writer, c);
-          }
-        } else if (c->isclosed) {
-          result_val = ValNull();
-        }
-      }
-
-      VMUnlockSelectChannels(task);
-
-      for (int k = 0; k < count * 3; k++) {
-        AKSValue val = POP();
-        ValFree(&val);
-      }
-
-      PUSH(result_val);
-
-      uint8_t *jump_base = jumps_base + chosen_ready * 2;
-      int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
-      ip = jump_base + 2 + offset;
-      SYNC_OUT(); return 1;
-    }
-
-    if (has_default) {
-      VMUnlockSelectChannels(task);
-
-      for (int k = 0; k < count * 3; k++) {
-        AKSValue val = POP();
-        ValFree(&val);
-      }
-
-      PUSH(ValNull());
-
-      uint8_t *jump_base = jumps_base + count * 2;
-      int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
-      ip = jump_base + 2 + offset;
-      SYNC_OUT(); return 1;
-    }
-
-    task->is_in_select = 1;
+  uint16_t count = READU16();
+  uint8_t has_default = READBYTE();
+  if (count > 32) {
+    fprintf(
+        stderr,
+        "Runtime error: select statement exceeds maximum operations (32)\n");
+    SYNC_OUT();
+    return -1;
+  }
+  uint8_t *jumps_base = ip;
+  if (task->select_woken_index >= 0) {
+    int chosen = task->select_woken_index;
     task->select_woken_index = -1;
+    task->select_woken_index = -1;
+    task->is_in_select = 0;
+
+    // Clean up registration on all channels
+    VMLockSelectChannels(task);
     for (int i = 0; i < count; i++) {
       VMChannel *c = task->select_ops[i].chan;
       if (task->select_ops[i].is_send) {
-        if (c->writercount < 256) {
-          c->blockedwriters[c->writercount++] = task;
+        for (int k = 0; k < c->writercount; k++) {
+          if (c->blockedwriters[k] == task) {
+            for (int m = k; m < c->writercount - 1; m++) {
+              c->blockedwriters[m] = c->blockedwriters[m + 1];
+            }
+            c->writercount--;
+            break;
+          }
         }
       } else {
-        if (c->readercount < 256) {
-          c->blockedreaders[c->readercount++] = task;
+        for (int k = 0; k < c->readercount; k++) {
+          if (c->blockedreaders[k] == task) {
+            for (int m = k; m < c->readercount - 1; m++) {
+              c->blockedreaders[m] = c->blockedreaders[m + 1];
+            }
+            c->readercount--;
+            break;
+          }
         }
+      }
+    }
+    VMUnlockSelectChannels(task);
+
+    int base_stack_idx = (int)(stacktop - task->stack) - 3 * count;
+    AKSValue chosen_chanval = task->stack[base_stack_idx + chosen * 3];
+    AKSValue chosen_sendval = task->stack[base_stack_idx + chosen * 3 + 1];
+    AKSValue chosen_is_sendval = task->stack[base_stack_idx + chosen * 3 + 2];
+
+    VMChannel *c = ValToChan(chosen_chanval);
+    int is_send = (int)ValToInt(chosen_is_sendval);
+
+    AKSValue result_val = ValNull();
+    if (is_send) {
+      MutexLockNative(c->lock);
+      if (c->isclosed) {
+        MutexUnlockNative(c->lock);
+        SYNC_OUT();
+        return -2;
+      }
+      c->buffer[(c->head + c->count) % c->capacity] = ValCopy(chosen_sendval);
+      c->count++;
+      if (c->readercount > 0) {
+        VMTask *reader = c->blockedreaders[0];
+        for (int k = 0; k < c->readercount - 1; k++) {
+          c->blockedreaders[k] = c->blockedreaders[k + 1];
+        }
+        c->readercount--;
+        WakeBlockedTaskOnChannel(vm, reader, c);
+      }
+      MutexUnlockNative(c->lock);
+      result_val = ValNull();
+    } else {
+      MutexLockNative(c->lock);
+      if (c->count > 0) {
+        result_val = c->buffer[c->head];
+        c->head = (c->head + 1) % c->capacity;
+        c->count--;
+        if (c->writercount > 0) {
+          VMTask *writer = c->blockedwriters[0];
+          for (int k = 0; k < c->writercount - 1; k++) {
+            c->blockedwriters[k] = c->blockedwriters[k + 1];
+          }
+          c->writercount--;
+          WakeBlockedTaskOnChannel(vm, writer, c);
+        }
+      } else if (c->isclosed) {
+        result_val = ValNull();
+      }
+      MutexUnlockNative(c->lock);
+    }
+
+    for (int k = 0; k < count * 3; k++) {
+      AKSValue val = POP();
+      ValFree(&val);
+    }
+
+    PUSH(result_val);
+
+    uint8_t *jump_base = jumps_base + chosen * 2;
+    int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
+    ip = jump_base + 2 + offset;
+    SYNC_OUT();
+    return 1;
+  }
+
+  if (!VMGrowArray((void **)&task->select_ops, &task->select_op_cap, count,
+                   sizeof(VMSelectOp), 8)) {
+    fprintf(stderr, "Runtime error: out of memory for select ops\n");
+    SYNC_OUT();
+    return -1;
+  }
+  task->select_op_count = count;
+  int base_stack_idx = (int)(stacktop - task->stack) - 3 * count;
+  for (int i = 0; i < count; i++) {
+    task->select_ops[i].chan = ValToChan(task->stack[base_stack_idx + i * 3]);
+    task->select_ops[i].send_val = task->stack[base_stack_idx + i * 3 + 1];
+    task->select_ops[i].is_send =
+        (int)ValToInt(task->stack[base_stack_idx + i * 3 + 2]);
+  }
+
+  VMLockSelectChannels(task);
+
+  int chosen_ready = -1;
+  for (int i = 0; i < count; i++) {
+    VMChannel *c = task->select_ops[i].chan;
+    if (task->select_ops[i].is_send) {
+      if (c->isclosed || c->count < c->capacity) {
+        chosen_ready = i;
+        break;
+      }
+    } else {
+      if (c->count > 0 || c->isclosed) {
+        chosen_ready = i;
+        break;
+      }
+    }
+  }
+
+  if (chosen_ready >= 0) {
+    VMChannel *c = task->select_ops[chosen_ready].chan;
+    int is_send = task->select_ops[chosen_ready].is_send;
+    AKSValue sendval = task->select_ops[chosen_ready].send_val;
+
+    AKSValue result_val = ValNull();
+    if (is_send) {
+      if (c->isclosed) {
+        VMUnlockSelectChannels(task);
+        SYNC_OUT();
+        return -2;
+      }
+      c->buffer[(c->head + c->count) % c->capacity] = ValCopy(sendval);
+      c->count++;
+      if (c->readercount > 0) {
+        VMTask *reader = c->blockedreaders[0];
+        for (int k = 0; k < c->readercount - 1; k++) {
+          c->blockedreaders[k] = c->blockedreaders[k + 1];
+        }
+        c->readercount--;
+        WakeBlockedTaskOnChannel(vm, reader, c);
+      }
+      result_val = ValNull();
+    } else {
+      if (c->count > 0) {
+        result_val = c->buffer[c->head];
+        c->head = (c->head + 1) % c->capacity;
+        c->count--;
+        if (c->writercount > 0) {
+          VMTask *writer = c->blockedwriters[0];
+          for (int k = 0; k < c->writercount - 1; k++) {
+            c->blockedwriters[k] = c->blockedwriters[k + 1];
+          }
+          c->writercount--;
+          WakeBlockedTaskOnChannel(vm, writer, c);
+        }
+      } else if (c->isclosed) {
+        result_val = ValNull();
       }
     }
 
     VMUnlockSelectChannels(task);
 
-    frame->ip = ip - 4;
-    task->stacktop = (int)(stacktop - task->stack);
-    task->state = 2; // Blocked
-    task->blockedon = task->select_ops[0].chan;
-    task->blockedontype = 5;
-      SYNC_OUT(); return 2;
+    for (int k = 0; k < count * 3; k++) {
+      AKSValue val = POP();
+      ValFree(&val);
+    }
+
+    PUSH(result_val);
+
+    uint8_t *jump_base = jumps_base + chosen_ready * 2;
+    int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
+    ip = jump_base + 2 + offset;
+    SYNC_OUT();
+    return 1;
+  }
+
+  if (has_default) {
+    VMUnlockSelectChannels(task);
+
+    for (int k = 0; k < count * 3; k++) {
+      AKSValue val = POP();
+      ValFree(&val);
+    }
+
+    PUSH(ValNull());
+
+    uint8_t *jump_base = jumps_base + count * 2;
+    int16_t offset = (int16_t)((jump_base[0] << 8) | jump_base[1]);
+    ip = jump_base + 2 + offset;
+    SYNC_OUT();
+    return 1;
+  }
+
+  task->is_in_select = 1;
+  task->select_woken_index = -1;
+  for (int i = 0; i < count; i++) {
+    VMChannel *c = task->select_ops[i].chan;
+    if (task->select_ops[i].is_send) {
+      if (c->writercount < 256) {
+        c->blockedwriters[c->writercount++] = task;
+      }
+    } else {
+      if (c->readercount < 256) {
+        c->blockedreaders[c->readercount++] = task;
+      }
+    }
+  }
+
+  VMUnlockSelectChannels(task);
+
+  frame->ip = ip - 4;
+  task->stacktop = (int)(stacktop - task->stack);
+  task->state = 2; // Blocked
+  task->blockedon = task->select_ops[0].chan;
+  task->blockedontype = 5;
+  SYNC_OUT();
+  return 2;
   SYNC_OUT();
   return 1;
 #undef SYNC_OUT
@@ -263,8 +278,7 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr, AKSValue **stacktopptr
 #undef READBYTE
 }
 
-void StructSetFieldNative(AKSStruct *s, const char *fieldname,
-                                 AKSValue val) {
+void StructSetFieldNative(AKSStruct *s, const char *fieldname, AKSValue val) {
   int found = -1;
   for (int i = 0; i < s->fieldcount; i++) {
     if (strcmp(s->fieldnames[i], fieldname) == 0) {
@@ -280,8 +294,7 @@ void StructSetFieldNative(AKSStruct *s, const char *fieldname,
   }
 }
 
-void TriggerPanic(VM *vm, VMTask *task, const char *msg,
-                         uint8_t **ipptr) {
+void TriggerPanic(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr) {
   if (vm->panic_hook != 0 && vm->panic_hook != ValNull()) {
     AKSValue backtrace_arr = ValArr(task->framecount);
     ValToArr(backtrace_arr)->count = task->framecount;
@@ -347,16 +360,57 @@ void TriggerPanic(VM *vm, VMTask *task, const char *msg,
   exit(101);
 }
 
+static void VMUnwindDefersForFrame(VM *vm, VMTask *task, int target_frame,
+                                     int min_defer_idx, uint8_t **ipptr,
+                                     AKSValue **stacktopptr,
+                                     CallFrame **frameptr,
+                                     AKSValue **frameslotsptr) {
+  while (task->deferhandlercount > min_defer_idx &&
+         task->deferhandlers[task->deferhandlercount - 1].frameindex ==
+             target_frame) {
+    VMDeferHandler dh = task->deferhandlers[--task->deferhandlercount];
+    if (!dh.handler_ip || task->framecount <= 0)
+      continue;
+    CallFrame *df = &task->frames[task->framecount - 1];
+    uint8_t *saved_ip = df->ip;
+    int saved_dis_reg = vm->disable_reg_vm;
+    int saved_jit = vm->jitmode;
+    df->ip = dh.handler_ip;
+    task->stacktop = (int)(*stacktopptr - task->stack);
+    vm->disable_reg_vm = 1;
+    vm->jitmode = 0;
+    task->defer_unwinding++;
+    int rc = RunTaskSlice(vm, task, 100000);
+    task->defer_unwinding--;
+    vm->disable_reg_vm = saved_dis_reg;
+    vm->jitmode = saved_jit;
+    if (task->framecount > 0) {
+      *frameptr = &task->frames[task->framecount - 1];
+      *frameslotsptr = task->stack + (*frameptr)->slotsbase;
+      *stacktopptr = task->stack + task->stacktop;
+      if (rc == 4) {
+        (*frameptr)->ip = saved_ip;
+      }
+    }
+    (void)ipptr;
+    if (task->state == 3 || task->haserror) {
+      break;
+    }
+  }
+}
+
 void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
-                                uint8_t **ipptr, AKSValue **stacktopptr,
-                                CallFrame **frameptr,
-                                AKSValue **frameslotsptr) {
+                           uint8_t **ipptr, AKSValue **stacktopptr,
+                           CallFrame **frameptr, AKSValue **frameslotsptr) {
   if (task->tryhandlercount > 0) {
     task->tryhandlercount--;
     int targetframeidx = task->tryhandlers[task->tryhandlercount].frameindex;
     int targetstackbase = task->tryhandlers[task->tryhandlercount].stacktopbase;
     uint8_t *catchip = task->tryhandlers[task->tryhandlercount].catchip;
+    int targetdeferbase = task->tryhandlers[task->tryhandlercount].deferbase;
     while (task->framecount > targetframeidx) {
+      VMUnwindDefersForFrame(vm, task, task->framecount, 0, ipptr, stacktopptr,
+                             frameptr, frameslotsptr);
       CallFrame *f = &task->frames[task->framecount - 1];
       AKSValue *base = task->stack + f->slotsbase;
       while (*stacktopptr > base) {
@@ -366,6 +420,8 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
       VMRestoreEffectContOnFramePop(task);
       task->framecount--;
     }
+    VMUnwindDefersForFrame(vm, task, targetframeidx, targetdeferbase, ipptr,
+                           stacktopptr, frameptr, frameslotsptr);
     AKSValue *targettop = task->stack + targetstackbase;
     while (*stacktopptr > targettop) {
       AKSValue val = *--(*stacktopptr);
@@ -439,11 +495,11 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
 }
 
 void VMRaiseEx(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr,
-                    AKSValue **stacktopptr, CallFrame **frameptr,
-                    AKSValue **frameslotsptr) {
+               AKSValue **stacktopptr, CallFrame **frameptr,
+               AKSValue **frameslotsptr) {
   AKSValue exception_val = ValStr(msg);
   VMRaiseExceptionValue(vm, task, exception_val, ipptr, stacktopptr, frameptr,
-                      frameslotsptr);
+                        frameslotsptr);
   ValFree(&exception_val);
 }
 
@@ -457,9 +513,10 @@ void VMFormatUnhandledBuiltin(AKSValue **stacktopptr, int argc, FnProto *callee,
   }
   if (msg && msgcap > 0) {
     const char *nm = (callee && callee->name[0]) ? callee->name : "<unknown>";
-    snprintf(msg, msgcap,
-             "Runtime error: unhandled builtin or empty function '%s' (argc=%d)",
-             nm, argc);
+    snprintf(
+        msg, msgcap,
+        "Runtime error: unhandled builtin or empty function '%s' (argc=%d)", nm,
+        argc);
   }
 }
 
@@ -473,7 +530,8 @@ int VMRepl(VM *vm, int startipoffset) {
   while (!VMAtomicLoadInt(&repltask->worker_done)) {
     SleepMs(1);
   }
-  int success = (repltask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
+  int success =
+      (repltask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
   MutexLockNative(vm->globallock);
   for (int i = 0; i < vm->alltaskscount; i++) {
     if (vm->alltasks[i] == repltask) {
@@ -535,28 +593,39 @@ int VMRun(VM *vm) {
     fprintf(stderr, "Runtime error: no functions loaded in VM\n");
     return 0;
   }
-  if (!vm->is_nested_subvm) GActiveVm = vm;
+  if (!vm->is_nested_subvm)
+    GActiveVm = vm;
   VMLoadPGOProfile(vm);
   vm->maintask = TaskNew(vm, vm->fns[0], 0);
   WorkerPushTail(&vm->workers[0], vm->maintask);
-  while (!VMAtomicLoadInt(&vm->maintask->worker_done) && !VMAtomicLoadInt(&vm->shouldterminate)) {
+  while (!VMAtomicLoadInt(&vm->maintask->worker_done) &&
+         !VMAtomicLoadInt(&vm->shouldterminate)) {
     SleepMs(1);
   }
-  int success = (vm->maintask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
+  int success =
+      (vm->maintask->state == 3 && !VMAtomicLoadInt(&vm->shouldterminate));
   if (vm->sanitize_address) {
     if (vm->san_error_count > 0) {
-      fprintf(stderr, "[AddressSanitizer] SUMMARY: AddressSanitizer: %d error(s) detected.\n", vm->san_error_count);
+      fprintf(stderr,
+              "[AddressSanitizer] SUMMARY: AddressSanitizer: %d error(s) "
+              "detected.\n",
+              vm->san_error_count);
       success = 0;
     } else if (success) {
-      printf("[AddressSanitizer] Execution clean: 0 heap corruptions, 0 buffer overflows detected.\n");
+      printf("[AddressSanitizer] Execution clean: 0 heap corruptions, 0 buffer "
+             "overflows detected.\n");
     }
   }
   if (vm->sanitize_thread) {
     if (vm->san_error_count > 0) {
-      fprintf(stderr, "[ThreadSanitizer] SUMMARY: ThreadSanitizer: %d error(s)/data race(s) detected.\n", vm->san_error_count);
+      fprintf(stderr,
+              "[ThreadSanitizer] SUMMARY: ThreadSanitizer: %d error(s)/data "
+              "race(s) detected.\n",
+              vm->san_error_count);
       success = 0;
     } else if (success) {
-      printf("[ThreadSanitizer] Concurrency clean: 0 data races detected across active tasks.\n");
+      printf("[ThreadSanitizer] Concurrency clean: 0 data races detected "
+             "across active tasks.\n");
     }
   }
   return success;
@@ -584,8 +653,10 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     FnProto *src = c->fns[i];
 
     dest->localcount = src->localcount;
-    if (src->localcount > 0 && src->locals && FnEnsureLocals(dest, src->localcount)) {
-      memcpy(dest->locals, src->locals, (size_t)src->localcount * sizeof(Local));
+    if (src->localcount > 0 && src->locals &&
+        FnEnsureLocals(dest, src->localcount)) {
+      memcpy(dest->locals, src->locals,
+             (size_t)src->localcount * sizeof(Local));
     }
     dest->scopedepth = src->scopedepth;
 
@@ -618,7 +689,8 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     dest->chunk.loopcounters = calloc(src->chunk.count, sizeof(int));
   }
 
-  if (!VMEnsureFnCap(vm, c->fncount)) return;
+  if (!VMEnsureFnCap(vm, c->fncount))
+    return;
   for (int i = vm->fncount; i < c->fncount; i++) {
     FnProto *srcfn = c->fns[i];
     if (!srcfn) {
@@ -627,12 +699,15 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     }
     FnProto *destfn = calloc(1, sizeof(FnProto));
     snprintf(destfn->name, sizeof(destfn->name), "%s", srcfn->name);
-    snprintf(destfn->file_name, sizeof(destfn->file_name), "%s", srcfn->file_name);
+    snprintf(destfn->file_name, sizeof(destfn->file_name), "%s",
+             srcfn->file_name);
     destfn->id = srcfn->id;
     destfn->paramcount = srcfn->paramcount;
     destfn->localcount = srcfn->localcount;
-    if (srcfn->localcount > 0 && srcfn->locals && FnEnsureLocals(destfn, srcfn->localcount)) {
-      memcpy(destfn->locals, srcfn->locals, (size_t)srcfn->localcount * sizeof(Local));
+    if (srcfn->localcount > 0 && srcfn->locals &&
+        FnEnsureLocals(destfn, srcfn->localcount)) {
+      memcpy(destfn->locals, srcfn->locals,
+             (size_t)srcfn->localcount * sizeof(Local));
     }
     destfn->maxregisters = srcfn->maxregisters;
     destfn->scopedepth = srcfn->scopedepth;
@@ -769,6 +844,14 @@ const char *StackOpName(int op) {
     return "OPTRYPUSH";
   case OPTRYPOP:
     return "OPTRYPOP";
+  case OPDEFERPUSH:
+    return "OPDEFERPUSH";
+  case OPERRDEFERPUSH:
+    return "OPERRDEFERPUSH";
+  case OPDEFERPOP:
+    return "OPDEFERPOP";
+  case OPDEFERRET:
+    return "OPDEFERRET";
   case OPTHROW:
     return "OPTHROW";
   case OPCOALESCE:
@@ -858,11 +941,14 @@ int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
       if (ValKind(callee) == VALFN) {
         FnProto *calleefn = vm->fns[ValToFn(callee)];
         task->stacktop = (int)(stacktop - task->stack);
-        int res = VMDispatchFastOrStdlib(vm, task, calleefn, calleefn->name, 2, &stacktop);
+        int res = VMDispatchFastOrStdlib(vm, task, calleefn, calleefn->name, 2,
+                                         &stacktop);
         if (res == 0) {
-          if (task->framecount >= MAXFRAMES || stacktop >= task->stack + MAXSTACK) {
+          if (task->framecount >= MAXFRAMES ||
+              stacktop >= task->stack + MAXSTACK) {
             ValFree(&callee);
-            VMRaiseEx(vm, task, "stack overflow", ipptr, &stacktop, frameptr, frameslotsptr);
+            VMRaiseEx(vm, task, "stack overflow", ipptr, &stacktop, frameptr,
+                      frameslotsptr);
             *stacktopptr = stacktop;
             return 1;
           }
@@ -907,16 +993,17 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
   AKSValue *frameslots = *frameslotsptr;
   AKSValue *stacklimit = task->stack + task->stackcap;
 #define EFF_POP() (*--stacktop)
-#define EFF_PUSH(val) do { \
-    if (stacktop >= stacklimit) { \
-      ptrdiff_t _so = stacktop - task->stack; \
-      ptrdiff_t _fo = frameslots - task->stack; \
-      VMStackEnsure(task, (int)_so + 1); \
-      stacktop = task->stack + _so; \
-      frameslots = task->stack + _fo; \
-      stacklimit = task->stack + task->stackcap; \
-    } \
-    *stacktop++ = (val); \
+#define EFF_PUSH(val)                                                          \
+  do {                                                                         \
+    if (stacktop >= stacklimit) {                                              \
+      ptrdiff_t _so = stacktop - task->stack;                                  \
+      ptrdiff_t _fo = frameslots - task->stack;                                \
+      VMStackEnsure(task, (int)_so + 1);                                       \
+      stacktop = task->stack + _so;                                            \
+      frameslots = task->stack + _fo;                                          \
+      stacklimit = task->stack + task->stackcap;                               \
+    }                                                                          \
+    *stacktop++ = (val);                                                       \
   } while (0)
 
   if (op == OP_EFFECT_PUSH) {
@@ -925,22 +1012,24 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
       int idx = task->effect_handler_count++;
       task->effect_handlers[idx] = hmap;
       task->effect_handler_frames[idx] = task->framecount;
-      if (idx >= 0 && idx < 32) task->effect_handler_mask &= ~(1u << idx);
+      if (idx >= 0 && idx < 32)
+        task->effect_handler_mask &= ~(1u << idx);
     } else {
       ValFree(&hmap);
     }
   } else if (op == OP_EFFECT_POP) {
     if (task->effect_handler_count > 0) {
       int idx = --task->effect_handler_count;
-      if (idx >= 0 && idx < 32) task->effect_handler_mask &= ~(1u << idx);
+      if (idx >= 0 && idx < 32)
+        task->effect_handler_mask &= ~(1u << idx);
       ValFree(&task->effect_handlers[idx]);
     }
   } else if (op == OP_EFFECT_RESUME) {
     if (task->cont_depth > 0) {
       VMContFrame *cf = &task->cont_stack[--task->cont_depth];
       AKSValue rval = (stacktop > task->stack) ? EFF_POP() : ValNull();
-      if (cf->saved_stack && cf->saved_frames &&
-          cf->saved_stack_len >= 0 && cf->saved_frame_len > 0) {
+      if (cf->saved_stack && cf->saved_frames && cf->saved_stack_len >= 0 &&
+          cf->saved_frame_len > 0) {
         if (cf->saved_stack_len + 8 >= task->stackcap) {
           VMStackEnsure(task, cf->saved_stack_len + 8);
           stacklimit = task->stack + task->stackcap;
@@ -954,7 +1043,8 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
         }
         free(cf->saved_stack);
         cf->saved_stack = NULL;
-        memcpy(task->frames, cf->saved_frames, (size_t)cf->saved_frame_len * sizeof(CallFrame));
+        memcpy(task->frames, cf->saved_frames,
+               (size_t)cf->saved_frame_len * sizeof(CallFrame));
         free(cf->saved_frames);
         cf->saved_frames = NULL;
         ValFree(&cf->resume_val);
@@ -972,27 +1062,41 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
 
         if (task->active_capsule && task->capsule_mode == 2) {
           AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
-          if (cap->cursor < cap->count && cap->events[cap->cursor].kind == AKS_EVT_EFFECT_RESUME) {
+          if (cap->cursor < cap->count &&
+              cap->events[cap->cursor].kind == AKS_EVT_EFFECT_RESUME) {
             AksCapsuleValKind vk = cap->events[cap->cursor].val_kind;
             if (vk == AKS_CAP_FLOAT) {
               double fv = 0.0;
-              if (AksCapsuleReplayNextFloat(cap, &fv)) { ValFree(&rval); rval = ValFloat(fv); }
+              if (AksCapsuleReplayNextFloat(cap, &fv)) {
+                ValFree(&rval);
+                rval = ValFloat(fv);
+              }
             } else if (vk == AKS_CAP_STR) {
               const char *sv = NULL;
-              if (AksCapsuleReplayNextStr(cap, &sv) && sv) { ValFree(&rval); rval = ValStr(sv); }
+              if (AksCapsuleReplayNextStr(cap, &sv) && sv) {
+                ValFree(&rval);
+                rval = ValStr(sv);
+              }
             } else if (vk == AKS_CAP_INT) {
               int64_t iv = 0;
-              if (AksCapsuleReplayNextInt(cap, &iv)) { ValFree(&rval); rval = ValInt(iv); }
+              if (AksCapsuleReplayNextInt(cap, &iv)) {
+                ValFree(&rval);
+                rval = ValInt(iv);
+              }
             }
           }
         } else if (task->active_capsule && task->capsule_mode == 1) {
           AksEffectCapsule *cap = (AksEffectCapsule *)task->active_capsule;
           if (ValKind(rval) == VALFLOAT) {
-            AksCapsuleRecordFloat(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToFloat(rval));
+            AksCapsuleRecordFloat(cap, AKS_EVT_EFFECT_RESUME, "resume", 0,
+                                  ValToFloat(rval));
           } else if (ValKind(rval) == VALSTR && ValToStrPtr(rval)) {
-            AksCapsuleRecordStr(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, ValToStrPtr(rval)->data);
+            AksCapsuleRecordStr(cap, AKS_EVT_EFFECT_RESUME, "resume", 0,
+                                ValToStrPtr(rval)->data);
           } else {
-            int64_t iv = (ValKind(rval) == VALINT || ValKind(rval) == VALBOOL) ? ValToInt(rval) : 0;
+            int64_t iv = (ValKind(rval) == VALINT || ValKind(rval) == VALBOOL)
+                             ? ValToInt(rval)
+                             : 0;
             AksCapsuleRecordInt(cap, AKS_EVT_EFFECT_RESUME, "resume", 0, iv);
           }
         }
@@ -1008,42 +1112,55 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
     uint16_t strid = (uint16_t)((ip[0] << 8) | ip[1]);
     ip += 2;
     uint8_t argc = *ip++;
-    const char *opname = (strid < (uint16_t)vm->strcount && vm->strpool[strid]) ? vm->strpool[strid] : "";
+    const char *opname = (strid < (uint16_t)vm->strcount && vm->strpool[strid])
+                             ? vm->strpool[strid]
+                             : "";
     const char *bare_op = strrchr(opname, '.');
     bare_op = bare_op ? (bare_op + 1) : opname;
 
     AKSValue handler_fn = ValNull();
     int found_depth = -1;
     for (int h = task->effect_handler_count - 1; h >= 0; h--) {
-      if (h < 32 && (task->effect_handler_mask & (1u << h))) continue;
+      if (h < 32 && (task->effect_handler_mask & (1u << h)))
+        continue;
       AKSValue hm = task->effect_handlers[h];
       if (ValKind(hm) == VALSTRUCT && ValToObj(hm)) {
         AKSStruct *st = ValToObj(hm);
         for (int f = 0; f < st->fieldcount; f++) {
-          if (st->fieldnames[f] &&
-              (strcmp(st->fieldnames[f], opname) == 0 || strcmp(st->fieldnames[f], bare_op) == 0)) {
+          if (st->fieldnames[f] && (strcmp(st->fieldnames[f], opname) == 0 ||
+                                    strcmp(st->fieldnames[f], bare_op) == 0)) {
             handler_fn = st->fieldvals[f];
             found_depth = h;
             break;
           }
         }
       }
-      if (found_depth >= 0) break;
+      if (found_depth >= 0)
+        break;
     }
     if (found_depth < 0 || ValKind(handler_fn) != VALFN) {
-      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      *ipptr = ip;
+      *stacktopptr = stacktop;
+      *frameptr = frame;
+      *frameslotsptr = frameslots;
       snprintf(err_out, err_cap, "Unhandled algebraic effect operation");
       return 0;
     }
     int hfnid = ValToFn(handler_fn);
     if (hfnid < 0 || hfnid >= vm->fncount || !vm->fns[hfnid]) {
-      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      *ipptr = ip;
+      *stacktopptr = stacktop;
+      *frameptr = frame;
+      *frameslotsptr = frameslots;
       snprintf(err_out, err_cap, "Invalid effect handler function");
       return 0;
     }
     FnProto *hproto = vm->fns[hfnid];
     if (task->framecount >= MAXFRAMES) {
-      *ipptr = ip; *stacktopptr = stacktop; *frameptr = frame; *frameslotsptr = frameslots;
+      *ipptr = ip;
+      *stacktopptr = stacktop;
+      *frameptr = frame;
+      *frameslotsptr = frameslots;
       snprintf(err_out, err_cap, "StackOverflowError: too many effect frames");
       return 0;
     }
@@ -1080,7 +1197,9 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
       cf->resumed = 0;
       cf->resume_val = ValNull();
       cf->saved_stack_len = (snap_st > 0) ? snap_st : 0;
-      cf->saved_stack = (snap_st > 0) ? (AKSValue *)malloc((size_t)snap_st * sizeof(AKSValue)) : NULL;
+      cf->saved_stack =
+          (snap_st > 0) ? (AKSValue *)malloc((size_t)snap_st * sizeof(AKSValue))
+                        : NULL;
       if (cf->saved_stack) {
         for (int s = 0; s < snap_st; s++) {
           cf->saved_stack[s] = ValCopy(task->stack[s]);
@@ -1089,9 +1208,13 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
         cf->saved_stack_len = 0;
       }
       cf->saved_frame_len = (snap_fr > 0) ? snap_fr : 0;
-      cf->saved_frames = (snap_fr > 0) ? (CallFrame *)malloc((size_t)snap_fr * sizeof(CallFrame)) : NULL;
+      cf->saved_frames =
+          (snap_fr > 0)
+              ? (CallFrame *)malloc((size_t)snap_fr * sizeof(CallFrame))
+              : NULL;
       if (cf->saved_frames) {
-        memcpy(cf->saved_frames, task->frames, (size_t)snap_fr * sizeof(CallFrame));
+        memcpy(cf->saved_frames, task->frames,
+               (size_t)snap_fr * sizeof(CallFrame));
       } else {
         cf->saved_frame_len = 0;
       }
@@ -1129,7 +1252,8 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
 }
 
 void VMPrintReplValue(AKSValue val) {
-  if (ValKind(val) == VALNULL) return;
+  if (ValKind(val) == VALNULL)
+    return;
   if (ValKind(val) == VALSTR) {
     printf("\033[32m\"%s\"\033[0m\n", ValToStrPtr(val)->data);
   } else if (ValKind(val) == VALINT) {
@@ -1151,52 +1275,6 @@ void VMPrintReplValue(AKSValue val) {
   }
 }
 
-int VMExecRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
-                      AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
-                      RegInst **regipptr) {
-  const char *actual_msg = msg;
-  if (strcmp(actual_msg, "Standard library call error") == 0 &&
-      task->stdlib_error_message[0]) {
-    actual_msg = task->stdlib_error_message;
-  }
-  VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);
-  if (task->stdlib_error_message[0])
-    task->stdlib_error_message[0] = '\0';
-  if (task->state != 3) {
-    CallFrame *frame = *frptr;
-    if (frame->fn->regcode) {
-      int offset = (int)(*ipptr - frame->fn->chunk.code);
-      int mapidx = (offset >= 0 && offset < frame->fn->chunk.count &&
-                    frame->fn->offsettomap)
-                       ? frame->fn->offsettomap[offset]
-                       : -1;
-      if (mapidx < 0 && frame->fn->offsettomap) {
-        for (int scan = offset; scan < frame->fn->chunk.count; scan++) {
-          if (frame->fn->offsettomap[scan] >= 0) {
-            mapidx = frame->fn->offsettomap[scan];
-            break;
-          }
-        }
-      }
-      if (mapidx < 0)
-        mapidx = 0;
-      RegInst *target_inst = (RegInst *)frame->fn->regcode + mapidx;
-      if (target_inst &&
-          (target_inst->op == regopcopy || target_inst->op == regopstore)) {
-        AKSValue exval = *--(*stptr);
-        ValFree(&(*fsptr)[target_inst->dst]);
-        (*fsptr)[target_inst->dst] = exval;
-        *regipptr = target_inst + 1;
-      } else {
-        *regipptr = target_inst;
-      }
-      return 1;
-    }
-    return 2;
-  }
-  return 0;
-}
-
 #ifndef _WIN32
 #include <termios.h>
 /* Keep <termios.h> baud macros (B0, etc.) isolated at EOF after math code. */
@@ -1205,7 +1283,7 @@ int PosixSetConsoleRawMode(int enable) {
   if (tcgetattr(STDIN_FILENO, &tty) != 0)
     return 0;
   if (enable)
-    tty.c_lflag &= (tcflag_t)~(ECHO | ICANON | ISIG);
+    tty.c_lflag &= (tcflag_t) ~(ECHO | ICANON | ISIG);
   else
     tty.c_lflag |= (tcflag_t)(ECHO | ICANON | ISIG);
   return tcsetattr(STDIN_FILENO, TCSANOW, &tty) == 0 ? 1 : 0;

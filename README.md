@@ -16,6 +16,14 @@
 
 See [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) for the conformance & differential verification suite, [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for explicit trust boundaries and module maturity labels (`Stable` / `Beta` / `Experimental`), [`docs/CRYPTO_SECURITY_ANALYSIS.md`](docs/CRYPTO_SECURITY_ANALYSIS.md) for ZK complexity & FHE parameter-security analysis, and [`benchmarks/README.md`](benchmarks/README.md) for transparent multi-language benchmark reproduction.
 
+### Subsystem Maturity Overview
+
+| Tier | Subsystems | Verification Status |
+| :--- | :--- | :--- |
+| **Stable** | Lexer, parser, typechecker, borrow/ownership checker, stack & register VM, ARC + cycle GC, core stdlib, LSP/DAP, `aksfmt`, `akslint`, `pkg` | Conformance suite, `BorrowCheckerTests`, `TypeSystemTests`, `FuzzTargets`, ASan+UBSan+LSan |
+| **Beta** | Two-tier SSA JIT (x86-64 / ARM64), C99 AOT, LLVM IR, NoStd C, WASM/WASI, MLIR, Vulkan/SPIR-V offload, autodiff, custom crypto/TLS, sandbox | Differential oracle (`DiffOracleTests`), `StaticModeTests` (101 checks), Node WASM / Vulkan `llvmpipe` CI |
+| **Experimental** | ZK-VM prover (`@zkprove`), Ring-LWE BFV FHE, differential privacy (`@dp`), `@ephemeral`, `@realtime` WCET, CEGIS, session choreographies, distributed worker teleportation | Prototype test coverage only; cryptographic & formal claims are **not** independently audited (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)) |
+
 ---
 
 ## Table of Contents

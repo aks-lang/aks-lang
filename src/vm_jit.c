@@ -44,7 +44,7 @@ static int VMOptimizeJitTrace(TraceStep *trace, int stepcount) {
 int DetectHotFunction(VM *vm, FnProto *fn) {
   if (!vm || !fn || fn->id < 0 || fn->id >= vm->fncallcounts_cap) return 0;
   if (!fn->chunk.code || fn->chunk.count == 0) return 0;
-  int thresh = vm->hot_func_threshold > 0 ? vm->hot_func_threshold : 50;
+  int thresh = (vm->jitmode == 1) ? 10 : (vm->hot_func_threshold > 0 ? vm->hot_func_threshold : 50);
   int calls = vm->fncallcounts[fn->id];
   if (calls >= thresh) return 1;
   if (fn->is_adaptive && calls >= 2) return 1;
@@ -60,7 +60,7 @@ int DetectHotFunction(VM *vm, FnProto *fn) {
 
 int DetectHotLoop(VM *vm, FnProto *fn, int offset) {
   if (!vm || !fn || !fn->chunk.loopcounters || offset < 0 || offset >= fn->chunk.count) return 0;
-  int thresh = vm->hot_loop_threshold > 0 ? vm->hot_loop_threshold : 50;
+  int thresh = (vm->jitmode == 1) ? 10 : (vm->hot_loop_threshold > 0 ? vm->hot_loop_threshold : 50);
   return (fn->chunk.loopcounters[offset] >= thresh);
 }
 
@@ -101,7 +101,8 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
       while (ip < limit && stepcount < looplen) {
         uint8_t op = fn->chunk.code[ip];
         if (op == OPCALL || op == OPCALLDYNAMIC || op == OPSPAWN || op == OPAWAIT ||
-            op == OPTRYPUSH || op == OPTRYPOP || op == OPTAILCALL) {
+            op == OPTRYPUSH || op == OPTRYPOP || op == OPTAILCALL ||
+            op == OPDEFERPUSH || op == OPERRDEFERPUSH || op == OPDEFERPOP || op == OPDEFERRET) {
           can_jit = 0;
           break;
         }
@@ -679,7 +680,8 @@ void VMTriggerTracingJIT(VM *vm, VMTask *task, FnProto *fn,
   for (int s = 0; s < stepcount; s++) {
     uint8_t op = trace[s].op;
     if (op == OPCALL || op == OPCALLDYNAMIC || op == OPSPAWN || op == OPAWAIT ||
-        op == OPTRYPUSH || op == OPTRYPOP || op == OPTAILCALL) {
+        op == OPTRYPUSH || op == OPTRYPOP || op == OPTAILCALL ||
+        op == OPDEFERPUSH || op == OPERRDEFERPUSH || op == OPDEFERPOP || op == OPDEFERRET) {
       MutexUnlockNative(vm->globallock);
       return;
     }
@@ -1381,6 +1383,7 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
     uint8_t op = fn->chunk.code[ip];
     if (op == OPCALL || op == OPCALLDYNAMIC || op == OPSPAWN || op == OPAWAIT ||
         op == OPTRYPUSH || op == OPTRYPOP || op == OPTAILCALL ||
+        op == OPDEFERPUSH || op == OPERRDEFERPUSH || op == OPDEFERPOP || op == OPDEFERRET ||
         op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL) {
       free(trace);
       return;

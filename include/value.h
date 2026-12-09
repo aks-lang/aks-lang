@@ -232,6 +232,10 @@ struct AKSStruct {
   int fieldcount;
   char **fieldnames;
   AKSValue *fieldvals;
+  void *native_data;
+  void (*native_free)(void *);
+  int (*native_clone)(const void *native_data, AKSStruct *dst, void *clone_ctx);
+  void (*native_visit)(void *, void (*cb)(AKSValue, void *), void *);
   int refcount;
   int invalidated;
   int isstack;
@@ -417,6 +421,7 @@ void AksGcWorkerEnterSlice(void);
 void AksGcWorkerLeaveSlice(void);
 AKSValue ValCopySlow(AKSValue v);
 AKSValue ValDeepClone(AKSValue v);
+AKSValue AksDeepCloneWithCtx(AKSValue v, void *clone_ctx);
 static inline AKSValue ValCopy(AKSValue v) {
   if (ValIsPrimitive(v))
     return v;
@@ -509,19 +514,24 @@ void *AslrcAlloc(size_t num, size_t size);
 #define calloc(n, sz) AslrcAlloc(n, sz)
 #endif
 
-static inline int AksStructAppendField(AKSStruct *s, const char *fieldname, AKSValue val) {
-  if (!s || !fieldname) return 0;
+static inline int AksStructAppendField(AKSStruct *s, const char *fieldname,
+                                       AKSValue val) {
+  if (!s || !fieldname)
+    return 0;
   int nc = s->fieldcount + 1;
-  if (nc <= 0 || (size_t)nc > (size_t)-1 / sizeof(AKSValue)) return 0;
+  if (nc <= 0 || (size_t)nc > (size_t)-1 / sizeof(AKSValue))
+    return 0;
   char *dup_name = strdup(fieldname);
-  if (!dup_name) return 0;
+  if (!dup_name)
+    return 0;
   char **nn = (char **)realloc(s->fieldnames, (size_t)nc * sizeof(char *));
   if (!nn) {
     free(dup_name);
     return 0;
   }
   s->fieldnames = nn;
-  AKSValue *nv = (AKSValue *)realloc(s->fieldvals, (size_t)nc * sizeof(AKSValue));
+  AKSValue *nv =
+      (AKSValue *)realloc(s->fieldvals, (size_t)nc * sizeof(AKSValue));
   if (!nv) {
     free(dup_name);
     return 0;
@@ -542,7 +552,8 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
       new_cap = needed;
     if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
       return;
-    AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+    AKSValue *new_items =
+        (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
     if (!new_items)
       return;
     if (a->count > 0 && a->items) {
@@ -566,7 +577,8 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
       new_cap = needed;
     if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
       return;
-    AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+    AKSValue *new_items =
+        (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
     if (!new_items)
       return;
     if (a->count > 0 && a->items) {
@@ -595,7 +607,8 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
     if ((size_t)new_cap > (size_t)-1 / sizeof(AKSValue))
       return;
     if (a->isstack == 1) {
-      AKSValue *new_items = (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
+      AKSValue *new_items =
+          (AKSValue *)malloc((size_t)new_cap * sizeof(AKSValue));
       if (!new_items)
         return;
       if (a->count > 0 && a->items) {
@@ -605,7 +618,8 @@ static inline void AksArrayEnsureCapacity(AKSArray *a, int needed) {
       a->capacity = new_cap;
       a->isstack = 2; // header on stack arena, items migrated to CRT heap
     } else {
-      AKSValue *new_items = (AKSValue *)realloc(a->items, (size_t)new_cap * sizeof(AKSValue));
+      AKSValue *new_items =
+          (AKSValue *)realloc(a->items, (size_t)new_cap * sizeof(AKSValue));
       if (!new_items)
         return;
       a->items = new_items;

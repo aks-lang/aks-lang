@@ -83,7 +83,11 @@ typedef enum {
     OP_EFFECT_PUSH,
     OP_EFFECT_POP,
     OP_EFFECT_PERFORM,
-    OP_EFFECT_RESUME
+    OP_EFFECT_RESUME,
+    OPDEFERPUSH,
+    OPERRDEFERPUSH,
+    OPDEFERPOP,
+    OPDEFERRET
 } OpCode;
 
 #endif // Opcodeh

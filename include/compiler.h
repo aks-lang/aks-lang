@@ -406,6 +406,7 @@ typedef struct {
     int parallel_compilation;
     int contract_check;
     int debug_build;
+    int is_prelude_compile;
     /* Const variable tracking for immutability enforcement and constant folding */
     char const_globals[512][128];
     struct {

@@ -1522,6 +1522,15 @@ Compiler *CompNew(void) {
     CompNewFn(c, "Ordinal");
     CompNewFn(c, "ByteAt");
     CompNewFn(c, "HashCode");
+    CompNewFn(c, "_NativeHashMapNew");
+    CompNewFn(c, "_NativeHashMapLen");
+    CompNewFn(c, "_NativeHashMapPut");
+    CompNewFn(c, "_NativeHashMapGet");
+    CompNewFn(c, "_NativeHashMapHas");
+    CompNewFn(c, "_NativeHashMapRemove");
+    CompNewFn(c, "_NativeHashMapResize");
+    CompNewFn(c, "_NativeHashMapKeys");
+    CompNewFn(c, "_NativeHashMapValues");
     CompNewFn(c, "Character");
     CompNewFn(c, "Substring");
     CompNewFn(c, "split");

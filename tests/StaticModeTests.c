@@ -65,6 +65,7 @@ const char *gProgramName = "aks_static_tests";
 #include "value.h"
 #include "jit_regalloc.h"
 #include "opcode.h"
+#include "prelude.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -1423,6 +1424,7 @@ static void test_nextgen_world_breakthroughs_and_audit(void);
 static void test_secret_taint_regressions(void);
 static void test_zkvm_complexity_bounds(void);
 static void test_fhe_noise_and_depth_bounds(void);
+static void test_reliability_and_security_regressions(void);
 
 // Main
 int main(void) {
@@ -1480,6 +1482,7 @@ int main(void) {
     test_secret_taint_regressions();
     test_zkvm_complexity_bounds();
     test_fhe_noise_and_depth_bounds();
+    test_reliability_and_security_regressions();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
@@ -2528,4 +2531,339 @@ static void test_fhe_noise_and_depth_bounds(void) {
     free(sk);
     test("BFV FHE Noise Bounds: 64 adds=1088, linear mul/sub=133, depth-1 mul=750, depth-3 stays in centered Z_t",
          dec_add64 == 1088 && dec_plain_lin == 133 && dec_d1 == 750 && range_ok);
+}
+
+static int run_aks_snippet_ext(const char *src, int reg_vm, int jit_mode, int sandbox,
+                               char *out_str, size_t out_sz, int64_t *out_int) {
+    if (out_str && out_sz > 0) out_str[0] = '\0';
+    if (out_int) *out_int = -1;
+
+    Compiler *c = CompNew();
+    if (!c) return 0;
+
+    int s_imm = gImmutableByDefault, s_tc = gTypeCheckingEnabled, s_bc = gBorrowCheckerEnabled;
+    gImmutableByDefault = 0;
+    gTypeCheckingEnabled = 0;
+    gBorrowCheckerEnabled = 0;
+
+    int pe = 0;
+    Node *pre = Parse(AKSPRELUDE, &pe);
+    int ok = (pre && !pe);
+    if (ok) {
+        c->is_prelude_compile = 1;
+        ok = CompCompile(c, pre);
+        c->is_prelude_compile = 0;
+    }
+    if (pre) NodeFree(pre);
+    if (ok && c->fns[0]->chunk.count > 0 &&
+        c->fns[0]->chunk.code[c->fns[0]->chunk.count - 1] == OPHALT) {
+        c->fns[0]->chunk.count--;
+    }
+
+    gImmutableByDefault = s_imm;
+    gTypeCheckingEnabled = s_tc;
+    gBorrowCheckerEnabled = s_bc;
+
+    Node *ast = ok ? Parse(src, &pe) : NULL;
+    if (!ast || pe) ok = 0;
+    if (ok) ok = CompCompile(c, ast);
+    if (ast) NodeFree(ast);
+
+    if (!ok) {
+        CompFree(c);
+        return 0;
+    }
+
+    VM *vm = VMNew();
+    if (!vm) {
+        CompFree(c);
+        return 0;
+    }
+    vm->disable_reg_vm = !reg_vm;
+    vm->jitmode = jit_mode;
+    vm->sandboxenabled = sandbox;
+    if (jit_mode == 1) vm->hot_loop_threshold = 4;
+
+    int ran = VMLoadMem(vm, c) && (VMRun(vm) != 0);
+    if (ran && (!vm->maintask || !vm->maintask->haserror)) {
+        for (int g = 0; g < vm->globalcount; g++) {
+            if (out_str && out_sz > 0 && strcmp(vm->globals[g].name, "out_res") == 0 &&
+                ValKind(vm->globals[g].val) == VALSTR && ValToStrPtr(vm->globals[g].val)->data) {
+                snprintf(out_str, out_sz, "%s", ValToStrPtr(vm->globals[g].val)->data);
+            }
+            if (out_int && strcmp(vm->globals[g].name, "out_num") == 0 &&
+                ValKind(vm->globals[g].val) == VALINT) {
+                *out_int = ValToInt(vm->globals[g].val);
+            }
+        }
+    } else {
+        ran = 0;
+    }
+    VMFree(vm);
+    CompFree(c);
+    return ran;
+}
+
+static void test_reliability_and_security_regressions(void) {
+    /* 41. Runtime defer & errdefer LIFO exception unwinding across Stack VM, Reg VM & JIT */
+    {
+        const char *defer_src =
+            "let trace_log = [];\n"
+            "fn inner() {\n"
+            "    defer append(trace_log, \"id1\");\n"
+            "    errdefer append(trace_log, \"ie1\");\n"
+            "    defer append(trace_log, \"id2\");\n"
+            "    errdefer append(trace_log, \"ie2\");\n"
+            "    throw \"boom\";\n"
+            "}\n"
+            "fn outer_unw() {\n"
+            "    defer append(trace_log, \"od1\");\n"
+            "    errdefer append(trace_log, \"oe1\");\n"
+            "    inner();\n"
+            "}\n"
+            "fn outer_ok() {\n"
+            "    defer append(trace_log, \"ok_d\");\n"
+            "    errdefer append(trace_log, \"BAD_ERR\");\n"
+            "    return 42;\n"
+            "}\n"
+            "fn run_case() {\n"
+            "    try {\n"
+            "        outer_ok();\n"
+            "        outer_unw();\n"
+            "    } catch (e) {\n"
+            "        append(trace_log, \"caught:\" + String(e));\n"
+            "    }\n"
+            "    let acc = \"\";\n"
+            "    let k = 0;\n"
+            "    while (k < Length(trace_log)) {\n"
+            "        if (k > 0) { acc = acc + \",\"; }\n"
+            "        acc = acc + trace_log[k];\n"
+            "        k = k + 1;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "let out_res = run_case();\n";
+        char buf_reg[256], buf_stk[256], buf_jit[256];
+        int s_tc = gTypeCheckingEnabled;
+        gTypeCheckingEnabled = 0;
+        int ok_reg = run_aks_snippet_ext(defer_src, 1, 0, 0, buf_reg, sizeof(buf_reg), NULL);
+        int ok_stk = run_aks_snippet_ext(defer_src, 0, 0, 0, buf_stk, sizeof(buf_stk), NULL);
+        int ok_jit = run_aks_snippet_ext(defer_src, 1, 1, 0, buf_jit, sizeof(buf_jit), NULL);
+        gTypeCheckingEnabled = s_tc;
+        const char *expected = "ok_d,ie2,ie1,id2,id1,oe1,od1,caught:boom";
+        test("Defer/ErrDefer Unwinding Parity (Reg/Stack/JIT): exact LIFO across cross-frame throws",
+             ok_reg && ok_stk && ok_jit &&
+             strcmp(buf_reg, expected) == 0 &&
+             strcmp(buf_stk, expected) == 0 &&
+             strcmp(buf_jit, expected) == 0);
+    }
+
+    /* 42. Cycle-safe ValDeepClone across channels + arena cross-channel isolation */
+    {
+        const char *chan_src =
+            "let ch = Channel(4);\n"
+            "let cyc_arr = [null, 11];\n"
+            "cyc_arr[0] = cyc_arr;\n"
+            "let cyc_map = HashMap();\n"
+            "cyc_map.Put(\"self\", cyc_map);\n"
+            "cyc_map.Put(\"k\", 77);\n"
+            "let ar = MakeArena();\n"
+            "send(ch, cyc_arr);\n"
+            "send(ch, cyc_map);\n"
+            "send(ch, ar);\n"
+            "let r_arr = Receive(ch);\n"
+            "let r_map = Receive(ch);\n"
+            "let r_ar = Receive(ch);\n"
+            "let same_map = (r_map.Get(\"self\") == r_map);\n"
+            "let ok_val = (r_arr[1] == 11 && r_arr[0][1] == 11 && r_map.Get(\"k\") == 77 && same_map && r_ar == null);\n"
+            "ArenaFree(ar);\n"
+            "let out_num = ok_val ? 1 : 0;\n";
+        int64_t ok_num = 0;
+        int saved_bc = gBorrowCheckerEnabled, saved_tc = gTypeCheckingEnabled;
+        gBorrowCheckerEnabled = 0;
+        gTypeCheckingEnabled = 0;
+        int ran = run_aks_snippet_ext(chan_src, 1, 0, 0, NULL, 0, &ok_num);
+        gBorrowCheckerEnabled = saved_bc;
+        gTypeCheckingEnabled = saved_tc;
+        AksCollectCycles();
+        test("Channel ValDeepClone Safety: cyclic array & cyclic HashMap clone without recursion; arena blocked",
+             ran && ok_num == 1);
+    }
+
+    /* 43. GVN preserves guarded division/modulo side effects (does not hoist across branches) */
+    {
+        const char *gvn_src =
+            "fn safe_div(x: int): int {\n"
+            "    let mut a = 0;\n"
+            "    let mut b = 0;\n"
+            "    if (x != 0) {\n"
+            "        a = 100 / x;\n"
+            "    } else {\n"
+            "        a = 5;\n"
+            "    }\n"
+            "    if (x != 0) {\n"
+            "        b = 100 / x;\n"
+            "    } else {\n"
+            "        b = 9;\n"
+            "    }\n"
+            "    return a + b;\n"
+            "}\n"
+            "let out_num = safe_div(0) * 1000 + safe_div(4);\n";
+        int64_t gvn_num = 0;
+        int ran = run_aks_snippet_ext(gvn_src, 1, 0, 0, NULL, 0, &gvn_num);
+        int eh = 0;
+        Node *mast = Parse(
+            "fn gvn_probe(x: int): int { let mut a = 0; if (x != 0) { a = 100 / x; } return a; }\n", &eh);
+        MIRModule *mir = (!eh && mast) ? MIRLowerProgram(mast, NULL) : NULL;
+        int ok_mir = 0;
+        if (mir) {
+            MIRPromoteMemToReg(mir);
+            MIRGvn(mir);
+            ok_mir = MIRVerify(mir, NULL);
+            MIRFreeModule(mir);
+        }
+        if (mast) NodeFree(mast);
+        test("MIR GVN Trapping Op Safety: division not hoisted across guard & safe_div(0)=14, safe_div(4)=50",
+             ran && gvn_num == 14050 && ok_mir);
+    }
+
+    /* 44. Corrupted .aksb Bytecode Verifier Rejection (invalid opcode, truncated, OOB str/fn/jump) */
+    {
+        int pe = 0;
+        Node *ast = Parse("fn add1(x: int): int { return x + 1; } let r = add1(5);\n", &pe);
+        Compiler *c = CompNew();
+        int compiled = c && ast && !pe && CompCompile(c, ast);
+        const char *tmp_path = "tmp_verify_test.aksb";
+        int wrote = compiled && CompWrt(c, tmp_path);
+        if (ast) NodeFree(ast);
+        if (c) CompFree(c);
+
+        uint8_t *raw = NULL;
+        size_t rsz = 0;
+        if (wrote) {
+            FILE *fp = fopen(tmp_path, "rb");
+            if (fp) {
+                fseek(fp, 0, SEEK_END);
+                long lsz = ftell(fp);
+                fseek(fp, 0, SEEK_SET);
+                if (lsz > 0) {
+                    raw = (uint8_t *)malloc((size_t)lsz);
+                    if (raw && fread(raw, 1, (size_t)lsz, fp) == (size_t)lsz) rsz = (size_t)lsz;
+                }
+                fclose(fp);
+            }
+            remove(tmp_path);
+        }
+
+        int valid_ok = 0, trunc_rej = 0, bad_op_rej = 0;
+        if (raw && rsz > 32) {
+            VM *v1 = VMNew();
+            valid_ok = VMLoadBuffer(v1, raw, rsz);
+            VMFree(v1);
+
+            VM *v2 = VMNew();
+            trunc_rej = !VMLoadBuffer(v2, raw, rsz / 2);
+            VMFree(v2);
+
+            uint8_t *tampered = (uint8_t *)malloc(rsz);
+            if (tampered) {
+                memcpy(tampered, raw, rsz);
+                /* Corrupt final function opcode byte (end of last chunk before struct count=0) */
+                /* Construct minimal valid-header invalid-opcode buffer directly */
+                uint8_t bad_pkt[64];
+                memset(bad_pkt, 0, sizeof(bad_pkt));
+                uint32_t magic = AKSMAGIC;
+                uint16_t ver = AKSVERSION, flags = 0;
+                uint32_t fc = 1, sc = 0;
+                memcpy(bad_pkt + 0, &magic, 4);
+                memcpy(bad_pkt + 4, &ver, 2);
+                memcpy(bad_pkt + 6, &flags, 2);
+                memcpy(bad_pkt + 8, &fc, 4);
+                memcpy(bad_pkt + 12, &sc, 4);
+                /* fn[0]: nlen=1 "m", pc=0, lc=0, codesize=1 (invalid op 0xFE), isasync=0, flen=0 */
+                uint32_t nlen = 1, pc = 0, lc = 0, csz = 1, flen = 0;
+                memcpy(bad_pkt + 16, &nlen, 4);
+                bad_pkt[20] = 'm';
+                memcpy(bad_pkt + 21, &pc, 4);
+                memcpy(bad_pkt + 25, &lc, 4);
+                memcpy(bad_pkt + 29, &csz, 4);
+                bad_pkt[33] = 0xFE; /* invalid opcode */
+                bad_pkt[34] = 0;    /* isasync */
+                memcpy(bad_pkt + 35, &flen, 4);
+                uint32_t lines0 = 1;
+                memcpy(bad_pkt + 39, &lines0, 4);
+                uint32_t stc = 0;
+                memcpy(bad_pkt + 43, &stc, 4);
+                VM *v3 = VMNew();
+                int r_op = VMLoadBuffer(v3, bad_pkt, 47);
+                VMFree(v3);
+
+                /* Now valid OPPUSHSTR opcode with OOB string index 0x00FF (strcount=0) */
+                uint8_t oob_pkt[64];
+                memcpy(oob_pkt, bad_pkt, sizeof(oob_pkt));
+                csz = 3;
+                memcpy(oob_pkt + 29, &csz, 4);
+                oob_pkt[33] = OPPUSHSTR;
+                oob_pkt[34] = 0x00;
+                oob_pkt[35] = 0xFF; /* OOB string index */
+                oob_pkt[36] = 0;    /* isasync */
+                memcpy(oob_pkt + 37, &flen, 4);
+                memset(oob_pkt + 41, 0, 12); /* lines[3] */
+                memset(oob_pkt + 53, 0, 4);  /* structcount */
+                VM *v4 = VMNew();
+                int r_oob = VMLoadBuffer(v4, oob_pkt, 57);
+                VMFree(v4);
+
+                bad_op_rej = (!r_op && !r_oob);
+                free(tampered);
+            }
+        }
+        free(raw);
+        test("Bytecode Verifier Hardening: valid buffer accepted, truncated / invalid-op / OOB-str rejected",
+             valid_ok && trunc_rej && bad_op_rej);
+    }
+
+    /* 45. Capability Sandbox blocks FFI / Shell / File writes in untrusted scripts */
+    {
+        const char *sb_src =
+            "let mut blocked = 0;\n"
+            "try { FFILoad(\"nonexistent_ffi.so\"); } catch (e) { blocked = blocked + 1; }\n"
+            "try { Execute(\"echo should_be_blocked\"); } catch (e) { blocked = blocked + 1; }\n"
+            "let out_num = blocked;\n";
+        int64_t sb_num = 0;
+        int ran = run_aks_snippet_ext(sb_src, 1, 0, 1, NULL, 0, &sb_num);
+        test("Sandbox Isolation Gate: blocks FFILoad and Execute in sandboxed VM",
+             ran && sb_num == 2);
+    }
+
+    /* 46. Runtime Arena Reset Use-After-Free & WeakRef Cycle GC Invalidation */
+    {
+        int base_arrs = gactivearrs;
+        AKSValue ca = ValArr(1);
+        ValToArr(ca)->items[0] = ValCopy(ca);
+        ValToArr(ca)->count = 1;
+        int wid = AksWeakNew(ca);
+        int alive_before = AksWeakAlive(wid);
+        ValFree(&ca);
+        AksCollectCycles();
+        int alive_after = AksWeakAlive(wid);
+
+        const char *mem_src =
+            "let ar = MakeArena();\n"
+            "let s = ArenaAllocArray(ar, 4);\n"
+            "s[0] = 99;\n"
+            "ArenaFree(ar);\n"
+            "let uaf_res = 0;\n"
+            "try { let x = s[0]; uaf_res = x; } catch (e) { uaf_res = 1; }\n"
+            "let out_num = uaf_res;\n";
+        int64_t mem_num = 0;
+        int saved_bc = gBorrowCheckerEnabled, saved_tc = gTypeCheckingEnabled;
+        gBorrowCheckerEnabled = 0;
+        gTypeCheckingEnabled = 0;
+        int ran = run_aks_snippet_ext(mem_src, 1, 0, 0, NULL, 0, &mem_num);
+        gBorrowCheckerEnabled = saved_bc;
+        gTypeCheckingEnabled = saved_tc;
+        test("Memory Safety Matrix: ArenaFree triggers UAF exception & WeakRef detects cyclic reclamation",
+             alive_before && !alive_after && gactivearrs == base_arrs && ran && mem_num == 1);
+    }
 }

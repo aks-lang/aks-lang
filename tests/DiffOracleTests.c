@@ -6,9 +6,9 @@
 #include "aksmir.h"
 #include "ast.h"
 #include "compiler.h"
+#include "opcode.h"
 #include "parser.h"
 #include "prelude.h"
-#include "opcode.h"
 #include "value.h"
 #include "vm.h"
 #include "wasmcodegen.h"
@@ -40,73 +40,84 @@ typedef enum {
   BACKEND_AKSB = 3
 } DiffBackend;
 
-static int RunWithBackend(const char *src, DiffBackend backend, int64_t *out_val) {
-    int had_err = 0, pre_err = 0;
-    Node *pre_ast = Parse(AKSPRELUDE, &pre_err);
-    Node *ast = Parse(src, &had_err);
-    if (pre_err || had_err || !pre_ast || !ast) {
-        if (pre_ast) NodeFree(pre_ast);
-        if (ast) NodeFree(ast);
-        return 0;
-    }
-    int saved_imm = gImmutableByDefault, saved_ty = gTypeCheckingEnabled, saved_br = gBorrowCheckerEnabled;
-    gImmutableByDefault = 0; gTypeCheckingEnabled = 0; gBorrowCheckerEnabled = 0;
-    Compiler *comp = CompNew();
-    if (!comp || !CompCompile(comp, pre_ast)) {
-        if (comp) CompFree(comp);
-        NodeFree(pre_ast);
-        NodeFree(ast);
-        gImmutableByDefault = saved_imm; gTypeCheckingEnabled = saved_ty; gBorrowCheckerEnabled = saved_br;
-        return 0;
-    }
-    if (comp->fns[0]->chunk.count > 0 &&
-        comp->fns[0]->chunk.code[comp->fns[0]->chunk.count - 1] == OPHALT) {
-        comp->fns[0]->chunk.count--;
-    }
-    gImmutableByDefault = saved_imm; gTypeCheckingEnabled = saved_ty; gBorrowCheckerEnabled = saved_br;
-    if (!CompCompile(comp, ast)) {
-        CompFree(comp);
-        NodeFree(pre_ast);
-        NodeFree(ast);
-        return 0;
-    }
-
-    int ok = 0;
-    VM *vm = VMNew();
-    if (vm) {
-        vm->is_nested_subvm = 1;
-        if (backend == BACKEND_STACK_VM) {
-            vm->disable_reg_vm = 1;
-            vm->jitmode = 0;
-            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
-        } else if (backend == BACKEND_REG_VM) {
-            vm->disable_reg_vm = 0;
-            vm->jitmode = 0;
-            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
-        } else if (backend == BACKEND_JIT) {
-            vm->disable_reg_vm = 0;
-            vm->jitmode = 1;
-            vm->hot_loop_threshold = 4;
-            vm->hot_func_threshold = 4;
-            ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
-        } else if (backend == BACKEND_AKSB) {
-            const char *bin_path = "diff_oracle_tmp.aksb";
-            if (CompWrt(comp, bin_path)) {
-                ok = VMLoad(vm, bin_path) && (VMRun(vm) != 0);
-            }
-            remove(bin_path);
-        }
-        if (ok) {
-            ok = (!vm->maintask || !vm->maintask->haserror) &&
-                 ExtractGlobalInt(vm, "diff_out", out_val);
-        }
-        VMFree(vm);
-    }
-
+static int RunWithBackend(const char *src, DiffBackend backend,
+                          int64_t *out_val) {
+  int had_err = 0, pre_err = 0;
+  Node *pre_ast = Parse(AKSPRELUDE, &pre_err);
+  Node *ast = Parse(src, &had_err);
+  if (pre_err || had_err || !pre_ast || !ast) {
+    if (pre_ast)
+      NodeFree(pre_ast);
+    if (ast)
+      NodeFree(ast);
+    return 0;
+  }
+  int saved_imm = gImmutableByDefault, saved_ty = gTypeCheckingEnabled,
+      saved_br = gBorrowCheckerEnabled;
+  gImmutableByDefault = 0;
+  gTypeCheckingEnabled = 0;
+  gBorrowCheckerEnabled = 0;
+  Compiler *comp = CompNew();
+  if (!comp || !CompCompile(comp, pre_ast)) {
+    if (comp)
+      CompFree(comp);
+    NodeFree(pre_ast);
+    NodeFree(ast);
+    gImmutableByDefault = saved_imm;
+    gTypeCheckingEnabled = saved_ty;
+    gBorrowCheckerEnabled = saved_br;
+    return 0;
+  }
+  if (comp->fns[0]->chunk.count > 0 &&
+      comp->fns[0]->chunk.code[comp->fns[0]->chunk.count - 1] == OPHALT) {
+    comp->fns[0]->chunk.count--;
+  }
+  gImmutableByDefault = saved_imm;
+  gTypeCheckingEnabled = saved_ty;
+  gBorrowCheckerEnabled = saved_br;
+  if (!CompCompile(comp, ast)) {
     CompFree(comp);
     NodeFree(pre_ast);
     NodeFree(ast);
-    return ok;
+    return 0;
+  }
+
+  int ok = 0;
+  VM *vm = VMNew();
+  if (vm) {
+    vm->is_nested_subvm = 1;
+    if (backend == BACKEND_STACK_VM) {
+      vm->disable_reg_vm = 1;
+      vm->jitmode = 0;
+      ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+    } else if (backend == BACKEND_REG_VM) {
+      vm->disable_reg_vm = 0;
+      vm->jitmode = 0;
+      ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+    } else if (backend == BACKEND_JIT) {
+      vm->disable_reg_vm = 0;
+      vm->jitmode = 1;
+      vm->hot_loop_threshold = 4;
+      vm->hot_func_threshold = 4;
+      ok = VMLoadMem(vm, comp) && (VMRun(vm) != 0);
+    } else if (backend == BACKEND_AKSB) {
+      const char *bin_path = "diff_oracle_tmp.aksb";
+      if (CompWrt(comp, bin_path)) {
+        ok = VMLoad(vm, bin_path) && (VMRun(vm) != 0);
+      }
+      remove(bin_path);
+    }
+    if (ok) {
+      ok = (!vm->maintask || !vm->maintask->haserror) &&
+           ExtractGlobalInt(vm, "diff_out", out_val);
+    }
+    VMFree(vm);
+  }
+
+  CompFree(comp);
+  NodeFree(pre_ast);
+  NodeFree(ast);
+  return ok;
 }
 
 static int VerifyStaticLowerings(const char *src) {
@@ -194,7 +205,21 @@ int main(void) {
        "    return v;\n"
        "}\n"
        "let diff_out = driver();\n",
-       118}};
+       118},
+      {"Conditional Division & Modulo Guard Equivalence",
+       "fn safe_ratio(n: int): int {\n"
+       "    let mut acc = 0;\n"
+       "    for (i in 0..n) {\n"
+       "        if (i != 0) {\n"
+       "            acc = acc + (120 / i) + (i % 5);\n"
+       "        } else {\n"
+       "            acc = acc + 7;\n"
+       "        }\n"
+       "    }\n"
+       "    return acc;\n"
+       "}\n"
+       "let diff_out = safe_ratio(25);\n",
+       505}};
 
   int passed = 0, failed = 0;
   int count = (int)(sizeof(cases) / sizeof(cases[0]));
@@ -206,25 +231,26 @@ int main(void) {
     int ok_b = RunWithBackend(cases[i].src, BACKEND_AKSB, &r_bin);
     int ok_st = VerifyStaticLowerings(cases[i].src);
 
-        int parity = ok_s && ok_r && ok_j && ok_b && ok_st &&
-                     r_stack == r_reg && r_reg == r_jit && r_jit == r_bin &&
-                     r_stack == cases[i].expected;
-        if (parity) {
-            printf("PASS: [DiffOracle %s] stack=%lld reg=%lld jit=%lld aksb=%lld mir+aot+wat=ok\n",
-                   cases[i].name, (long long)r_stack, (long long)r_reg,
-                   (long long)r_jit, (long long)r_bin);
-            fflush(stdout);
-            passed++;
-        } else {
-            fprintf(stderr,
-                    "FAIL: [DiffOracle %s] ok=(s:%d r:%d j:%d b:%d st:%d) vals=(%lld, %lld, %lld, %lld) expected=%lld\n",
-                    cases[i].name, ok_s, ok_r, ok_j, ok_b, ok_st,
-                    (long long)r_stack, (long long)r_reg,
-                    (long long)r_jit, (long long)r_bin,
-                    (long long)cases[i].expected);
-            failed++;
-        }
+    int parity = ok_s && ok_r && ok_j && ok_b && ok_st && r_stack == r_reg &&
+                 r_reg == r_jit && r_jit == r_bin &&
+                 r_stack == cases[i].expected;
+    if (parity) {
+      printf("PASS: [DiffOracle %s] stack=%lld reg=%lld jit=%lld aksb=%lld "
+             "mir+aot+wat=ok\n",
+             cases[i].name, (long long)r_stack, (long long)r_reg,
+             (long long)r_jit, (long long)r_bin);
+      fflush(stdout);
+      passed++;
+    } else {
+      fprintf(stderr,
+              "FAIL: [DiffOracle %s] ok=(s:%d r:%d j:%d b:%d st:%d) "
+              "vals=(%lld, %lld, %lld, %lld) expected=%lld\n",
+              cases[i].name, ok_s, ok_r, ok_j, ok_b, ok_st, (long long)r_stack,
+              (long long)r_reg, (long long)r_jit, (long long)r_bin,
+              (long long)cases[i].expected);
+      failed++;
     }
+  }
 
   printf("\nDifferential Oracle Summary: %d Passed, %d Failed\n", passed,
          failed);

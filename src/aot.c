@@ -242,6 +242,8 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    int invalidated;\n");
   fprintf(f, "    int isstack;\n");
   fprintf(f, "    void *arena;\n");
+  fprintf(f, "    void *native_data;\n");
+  fprintf(f, "    void (*native_free)(void *);\n");
   fprintf(f, "};\n\n");
 
   fprintf(f, "typedef struct {\n");
@@ -378,6 +380,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "= NULL;\n");
   fprintf(f, "    obj->refcount = 1; obj->invalidated = 0;\n");
   fprintf(f, "    obj->arena = NULL;\n");
+  fprintf(f, "    obj->native_data = NULL; obj->native_free = NULL;\n");
   fprintf(f, "    InterlockedIncrement(&gactivestructs);\n");
   fprintf(f, "    return ((uint64_t)0xFFF6 << 48) | ((uintptr_t)obj & "
              "0x0000FFFFFFFFFFFFULL);\n");
@@ -834,6 +837,10 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "                    free(valtoobj(*v)->fieldnames[i]);\n");
   fprintf(f, "                    valfree(&valtoobj(*v)->fieldvals[i]);\n");
   fprintf(f, "                }\n");
+  fprintf(f, "                if (valtoobj(*v)->native_data && valtoobj(*v)->native_free) {\n");
+  fprintf(f, "                    valtoobj(*v)->native_free(valtoobj(*v)->native_data);\n");
+  fprintf(f, "                    valtoobj(*v)->native_data = NULL;\n");
+  fprintf(f, "                }\n");
   fprintf(f, "                free(valtoobj(*v)->fieldnames); "
              "free(valtoobj(*v)->fieldvals); free(valtoobj(*v)->typename); "
              "free(valtoobj(*v)); InterlockedDecrement(&gactivestructs);\n");
@@ -1112,11 +1119,14 @@ int CompAot(Compiler *c, const char *outputpath) {
           "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n");
   fprintf(f, "        int64_t ia = ((int64_t)(a << 16)) >> 16;\n");
   fprintf(f, "        int64_t ib = ((int64_t)(b << 16)) >> 16;\n");
-  fprintf(f, "        int64_t res = ia * ib;\n");
-  fprintf(f, "        if (ia == 0 || (res / ia == ib && res >= "
-             "-140737488355328LL && res <= 140737488355327LL)) {\n");
-  fprintf(f, "            return (0xFFF1ULL << 48) | ((uint64_t)res & "
-             "0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "        int64_t res = 0;\n");
+  fprintf(f, "#if defined(__GNUC__) || defined(__clang__)\n");
+  fprintf(f, "        if (!__builtin_mul_overflow(ia, ib, &res) && res >= -140737488355328LL && res <= 140737488355327LL) {\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "        res = ia * ib;\n");
+  fprintf(f, "        if (ia == 0 || (res / ia == ib && res >= -140737488355328LL && res <= 140737488355327LL)) {\n");
+  fprintf(f, "#endif\n");
+  fprintf(f, "            return (0xFFF1ULL << 48) | ((uint64_t)res & 0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n");
@@ -1342,7 +1352,7 @@ int CompAot(Compiler *c, const char *outputpath) {
           "void valprintln(AKSValue v) { valprint(v); printf(\"\\n\"); }\n\n");
 
   // array & Struct setters/getters
-  fprintf(f, "AKSValue valarrget(AKSValue arr, AKSValue idx) {\n");
+  fprintf(f, "static AKSValue valarrget_slow(AKSValue arr, AKSValue idx) {\n");
   fprintf(f, "    if (valtype(arr) == VALNULL) {\n");
   fprintf(f, "        valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        fprintf(stderr, \"NullPointerException: attempt to "
@@ -1485,9 +1495,21 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    valfree(&arr); valfree(&idx);\n");
   fprintf(f, "    return valnull();\n");
   fprintf(f, "}\n\n");
+  fprintf(f, "ALWAYS_INLINE AKSValue valarrget(AKSValue arr, AKSValue idx) {\n");
+  fprintf(f, "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n");
+  fprintf(f, "            AKSValue ret = a->items[i];\n");
+  fprintf(f, "            if (ret >= 0xFFF4000000000000ULL) valcopy_heap(ret);\n");
+  fprintf(f, "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n");
+  fprintf(f, "            return ret;\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    return valarrget_slow(arr, idx);\n");
+  fprintf(f, "}\n\n");
 
-  fprintf(f,
-          "AKSValue valarrset(AKSValue val, AKSValue arr, AKSValue idx) {\n");
+  fprintf(f, "static AKSValue valarrset_slow(AKSValue val, AKSValue arr, AKSValue idx) {\n");
   fprintf(f, "    if (valtype(arr) == VALNULL) {\n");
   fprintf(f, "        valfree(&val); valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        fprintf(stderr, \"NullPointerException: attempt to "
@@ -1543,6 +1565,21 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    }\n");
   fprintf(f, "    valfree(&val); valfree(&arr); valfree(&idx);\n");
   fprintf(f, "    return valnull();\n");
+  fprintf(f, "}\n\n");
+  fprintf(f, "ALWAYS_INLINE AKSValue valarrset(AKSValue val, AKSValue arr, AKSValue idx) {\n");
+  fprintf(f, "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n");
+  fprintf(f, "            AKSValue old = a->items[i];\n");
+  fprintf(f, "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n");
+  fprintf(f, "            a->items[i] = val;\n");
+  fprintf(f, "            if (val >= 0xFFF4000000000000ULL) valcopy_heap(val);\n");
+  fprintf(f, "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n");
+  fprintf(f, "            return val;\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    return valarrset_slow(val, arr, idx);\n");
   fprintf(f, "}\n\n");
 
   // dynamic global variable array
@@ -2597,7 +2634,8 @@ int CompAot(Compiler *c, const char *outputpath) {
             currentdepth + AotGetStackEffect(op, &fn->chunk.code[ip]);
 
         if (op != OPJUMP && op != OPRETURN && op != OPRETURNVAL &&
-            op != OPHALT && op != OPTHROW && op != OPTAILCALL) {
+            op != OPDEFERRET && op != OPHALT && op != OPTHROW &&
+            op != OPTAILCALL) {
           if (ip + len < fn->chunk.count && depths[ip + len] != nextdepth) {
             depths[ip + len] = nextdepth;
             changed = 1;
@@ -3078,6 +3116,11 @@ int CompAot(Compiler *c, const char *outputpath) {
       }
       case OPTRYPOP:
         fprintf(f, "    if (tryhandlercount > 0) tryhandlercount--;\n");
+        break;
+      case OPDEFERPUSH:
+      case OPERRDEFERPUSH:
+      case OPDEFERPOP:
+      case OPDEFERRET:
         break;
       case OPTHROW:
         fprintf(f, "    if (tryhandlercount > 0) {\n");

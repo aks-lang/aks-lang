@@ -145,7 +145,7 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
 #define PEEK() (*(stacktop - 1))
 
   RegInst *regip = NULL;
-  if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+  if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
     goto enter_register_interpreter;
   }
 
@@ -182,7 +182,7 @@ enter_stack_interpreter:
         task->stackarenatop = task->arenatops[lastframecount];
       }
     }
-    if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+    if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
       goto enter_register_interpreter;
     }
     if (task->state == 3) {
@@ -2110,6 +2110,7 @@ enter_stack_interpreter:
       }
       if (task->framecount > 1) {
         VMRestoreEffectContOnFramePop(task);
+        VMPopDefersAboveFrame(task, task->framecount);
         task->framecount--;
         VM_EXIT_FRAME();
         frame = &task->frames[task->framecount - 1];
@@ -2124,7 +2125,7 @@ enter_stack_interpreter:
           exit(1);
         }
 
-        if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+        if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
           uint8_t *call_ip = NULL;
           uint8_t *ip_val = frame->ip;
           if (ip_val >= frame->fn->chunk.code &&
@@ -2159,7 +2160,7 @@ enter_stack_interpreter:
             ValFree(&frameslots[callinst->dst]);
             frameslots[callinst->dst] = ValNull();
           }
-          if (vm->jitmode == 0) {
+          if (vm->jitmode == 0 || vm->jitmode == 1) {
             int maxreg = frame->fn->maxregisters;
             if (maxreg == 0)
               maxreg = frame->fn->localcount;
@@ -2203,6 +2204,7 @@ enter_stack_interpreter:
       }
       if (task->framecount > 1) {
         VMRestoreEffectContOnFramePop(task);
+        VMPopDefersAboveFrame(task, task->framecount);
         task->framecount--;
         VM_EXIT_FRAME();
         frame = &task->frames[task->framecount - 1];
@@ -2217,7 +2219,7 @@ enter_stack_interpreter:
           exit(1);
         }
 
-        if (frame->fn->regcode && vm->jitmode == 0 && !vm->disable_reg_vm) {
+        if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
           uint8_t *call_ip = NULL;
           uint8_t *ip_val = frame->ip;
           if (ip_val >= frame->fn->chunk.code &&
@@ -2252,7 +2254,7 @@ enter_stack_interpreter:
             ValFree(&frameslots[callinst->dst]);
             frameslots[callinst->dst] = ret;
           }
-          if (vm->jitmode == 0) {
+          if (vm->jitmode == 0 || vm->jitmode == 1) {
             int maxreg = frame->fn->maxregisters;
             if (maxreg == 0)
               maxreg = frame->fn->localcount;
@@ -3071,21 +3073,39 @@ enter_stack_interpreter:
 
     case OPTRYPUSH: {
       int32_t offset = READI32();
-      if (!TaskEnsureTryHandlerCap(task)) {
+      if (!VMTryPushHandler(task, stacktop, ip + offset)) {
         fprintf(stderr, "Runtime error: out of memory for try-catch handler\n");
         return 0;
       }
-      task->tryhandlers[task->tryhandlercount].frameindex = task->framecount;
-      task->tryhandlers[task->tryhandlercount].stacktopbase =
-          (int)(stacktop - task->stack);
-      task->tryhandlers[task->tryhandlercount].catchip = ip + offset;
-      task->tryhandlercount++;
       break;
     }
 
     case OPTRYPOP: {
-      if (task->tryhandlercount > 0) {
-        task->tryhandlercount--;
+      if (task->tryhandlercount > 0) task->tryhandlercount--;
+      break;
+    }
+
+    case OPDEFERPUSH:
+    case OPERRDEFERPUSH: {
+      int32_t offset = READI32();
+      int dr = VMDeferPushHandler(task, frame->fn, ip + offset, (uint8_t)(op == OPERRDEFERPUSH ? 1 : 0));
+      if (dr < 0) {
+        RaiseX(vm, dr == -1 ? "Out of memory for defer handler" : "CFIError: Defer target out of function bounds",
+               &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      break;
+    }
+
+    case OPDEFERPOP: {
+      VMDeferPopHandler(task);
+      break;
+    }
+
+    case OPDEFERRET: {
+      if (task->defer_unwinding > 0) {
+        task->stacktop = (int)(stacktop - task->stack);
+        return 4;
       }
       break;
     }

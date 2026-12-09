@@ -2344,8 +2344,9 @@ void MIRLoopInvariantHoist(MIRModule *m) {
 }
 
 static int MIRIsPureValueOp(MIROp op) {
-  return (op >= MIR_ADD && op <= MIR_LOG_OR && op != MIR_NEG && op != MIR_NOT &&
-          op != MIR_BITNOT) ||
+  return (op >= MIR_ADD && op <= MIR_LOG_OR &&
+          op != MIR_DIV && op != MIR_MOD &&
+          op != MIR_NEG && op != MIR_NOT && op != MIR_BITNOT) ||
          op == MIR_NEG || op == MIR_NOT || op == MIR_BITNOT;
 }
 

@@ -83,7 +83,14 @@ typedef struct {
     int frameindex;
     int stacktopbase;
     uint8_t *catchip;
+    int deferbase;
 } VMTryHandler;
+
+typedef struct {
+    int frameindex;
+    uint8_t is_errdefer;
+    uint8_t *handler_ip;
+} VMDeferHandler;
 
 typedef struct {
     VMChannel *chan;
@@ -119,6 +126,10 @@ struct VMTask {
     VMTryHandler *tryhandlers;
     int tryhandlercount;
     int tryhandlercap;
+    VMDeferHandler *deferhandlers;
+    int deferhandlercount;
+    int deferhandlercap;
+    int defer_unwinding;
     AKSValue result;
     
     VMTask **awaiters;
@@ -499,7 +510,11 @@ typedef enum {
     regopcastint,
     regopcastfloat,
     regopcastbool,
-    regopcaststr
+    regopcaststr,
+    regopdeferpush,
+    regoperrdeferpush,
+    regopdeferpop,
+    regopdeferret
 } RegOpCode;
 
 typedef struct {

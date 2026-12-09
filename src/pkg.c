@@ -2325,6 +2325,10 @@ extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 extern int gImmutableByDefault;
 extern int gStrictTypes;
+extern int gNoBoundsCheck;
+extern int gStaticMode;
+extern int gContractCheck;
+extern int gDebugBuild;
 
 static void PkgHashSourceRecursive(PKGSHA256CTX *sha, const char *path,
                                    char visited[64][256], int *vcount) {
@@ -2375,7 +2379,7 @@ static int PkgComputeCacheDigest(const char *sourcepath, uint8_t digest[32]) {
     PKGSHA256CTX sha;
     PkgSha256Init(&sha);
     PkgSha256Update(&sha, (const uint8_t *)AKS_VERSION_STRING, strlen(AKS_VERSION_STRING) + 1);
-    int flags[5] = { gStrictOvf, gTypeCheckingEnabled, gBorrowCheckerEnabled, gImmutableByDefault, gStrictTypes };
+    int flags[9] = { gStrictOvf, gTypeCheckingEnabled, gBorrowCheckerEnabled, gImmutableByDefault, gStrictTypes, gNoBoundsCheck, gStaticMode, gContractCheck, gDebugBuild };
     PkgSha256Update(&sha, (const uint8_t *)flags, sizeof(flags));
 
     char visited[64][256];

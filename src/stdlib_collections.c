@@ -1,5 +1,205 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include <math.h>
+
+typedef struct {
+  AKSValue key;
+  AKSValue val;
+  uint64_t hash;
+  uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+} AKSMapSlot;
+
+typedef struct {
+  AKSMapSlot *slots;
+  int cap;
+  int count;
+  int tombed;
+} AKSNativeHashMap;
+
+static inline uint64_t NativeMapMix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xBF58476D1CE4E5B9ULL;
+  x ^= x >> 27;
+  x *= 0x94D049BB133111EBULL;
+  x ^= x >> 31;
+  return x;
+}
+
+static uint64_t NativeMapHashVal(AKSValue v, int depth) {
+  if (depth > 8) return 0x9E3779B97F4A7C15ULL;
+  switch (ValKind(v)) {
+  case VALINT:
+    return NativeMapMix64((uint64_t)ValToInt(v));
+  case VALFLOAT: {
+    double d = ValToFloat(v);
+    if (d == 0.0) return NativeMapMix64(0);
+    if (d >= -4503599627370496.0 && d <= 4503599627370496.0) {
+      int64_t iv = (int64_t)d;
+      if ((double)iv == d) return NativeMapMix64((uint64_t)iv);
+    }
+    uint64_t bits = 0;
+    memcpy(&bits, &d, sizeof(bits));
+    return NativeMapMix64(bits);
+  }
+  case VALBOOL:
+    return ValToBool(v) ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;
+  case VALNULL:
+    return 0x243F6A8885A308D3ULL;
+  case VALSTR: {
+    AKSString *s = ValToStrPtr(v);
+    if (!s || !s->data) return 0x811C9DC5ULL;
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t *p = (const uint8_t *)s->data;
+    for (int i = 0; i < s->len; i++) {
+      h ^= p[i];
+      h *= 1099511628211ULL;
+    }
+    return NativeMapMix64(h);
+  }
+  case VALARR:
+  case VALTUPLE: {
+    AKSArray *a = ValToArr(v);
+    if (!a || a->invalidated) return 0x12345ULL;
+    uint64_t h = NativeMapMix64((uint64_t)a->count ^ 0xA5A5A5A5ULL);
+    int lim = a->count < 16 ? a->count : 16;
+    for (int i = 0; i < lim; i++) {
+      h = NativeMapMix64(h ^ NativeMapHashVal(a->items[i], depth + 1));
+    }
+    return h;
+  }
+  case VALSTRUCT: {
+    AKSStruct *o = ValToObj(v);
+    if (!o || o->invalidated) return 0x67890ULL;
+    uint64_t h = 0x517CC1B727220A95ULL;
+    if (o->typename) {
+      for (const char *p = o->typename; *p; p++) {
+        h = (h * 131ULL) + (uint8_t)*p;
+      }
+    }
+    h = NativeMapMix64(h ^ (uint64_t)o->fieldcount);
+    int lim = o->fieldcount < 8 ? o->fieldcount : 8;
+    for (int i = 0; i < lim; i++) {
+      h = NativeMapMix64(h ^ NativeMapHashVal(o->fieldvals[i], depth + 1));
+    }
+    return h;
+  }
+  default:
+    return NativeMapMix64((uint64_t)v);
+  }
+}
+
+static AKSNativeHashMap *NativeMapCreate(int init_cap) {
+  int cap = 16;
+  while (cap < init_cap && cap < (1 << 28)) cap <<= 1;
+  AKSNativeHashMap *m = (AKSNativeHashMap *)calloc(1, sizeof(AKSNativeHashMap));
+  if (!m) return NULL;
+  m->slots = (AKSMapSlot *)calloc((size_t)cap, sizeof(AKSMapSlot));
+  if (!m->slots) {
+    free(m);
+    return NULL;
+  }
+  m->cap = cap;
+  return m;
+}
+
+static void NativeMapFree(void *raw) {
+  AKSNativeHashMap *m = (AKSNativeHashMap *)raw;
+  if (!m) return;
+  if (m->slots) {
+    for (int i = 0; i < m->cap; i++) {
+      if (m->slots[i].state == 1) {
+        ValFree(&m->slots[i].key);
+        ValFree(&m->slots[i].val);
+      }
+    }
+    free(m->slots);
+  }
+  free(m);
+}
+
+static void NativeMapVisit(void *raw, void (*cb)(AKSValue, void *), void *ctx) {
+  AKSNativeHashMap *m = (AKSNativeHashMap *)raw;
+  if (!m || !m->slots || !cb) return;
+  for (int i = 0; i < m->cap; i++) {
+    if (m->slots[i].state == 1) {
+      cb(m->slots[i].key, ctx);
+      cb(m->slots[i].val, ctx);
+    }
+  }
+}
+
+static int NativeMapRehash(AKSNativeHashMap *m, int new_cap) {
+  int cap = 16;
+  while (cap < new_cap && cap < (1 << 28)) cap <<= 1;
+  AKSMapSlot *ns = (AKSMapSlot *)calloc((size_t)cap, sizeof(AKSMapSlot));
+  if (!ns) return 0;
+  uint32_t mask = (uint32_t)(cap - 1);
+  for (int i = 0; i < m->cap; i++) {
+    if (m->slots[i].state == 1) {
+      uint32_t idx = (uint32_t)m->slots[i].hash & mask;
+      while (ns[idx].state == 1) {
+        idx = (idx + 1) & mask;
+      }
+      ns[idx] = m->slots[i];
+    }
+  }
+  free(m->slots);
+  m->slots = ns;
+  m->cap = cap;
+  m->tombed = m->count;
+  return 1;
+}
+
+static int NativeMapClone(const void *src_raw, AKSStruct *dst, void *clone_ctx) {
+  const AKSNativeHashMap *src = (const AKSNativeHashMap *)src_raw;
+  if (!src || !dst) return 0;
+  AKSNativeHashMap *nm = NativeMapCreate(src->cap);
+  if (!nm) return 0;
+  dst->native_data = nm;
+  dst->native_free = NativeMapFree;
+  dst->native_clone = NativeMapClone;
+  dst->native_visit = NativeMapVisit;
+  uint32_t mask = (uint32_t)(nm->cap - 1);
+  for (int i = 0; i < src->cap; i++) {
+    if (src->slots[i].state == 1) {
+      AKSValue ck = AksDeepCloneWithCtx(src->slots[i].key, clone_ctx);
+      AKSValue cv = AksDeepCloneWithCtx(src->slots[i].val, clone_ctx);
+      uint64_t h = NativeMapHashVal(ck, 0);
+      uint32_t idx = (uint32_t)h & mask;
+      while (nm->slots[idx].state == 1) {
+        idx = (idx + 1) & mask;
+      }
+      nm->slots[idx].key = ck;
+      nm->slots[idx].val = cv;
+      nm->slots[idx].hash = h;
+      nm->slots[idx].state = 1;
+      nm->count++;
+      nm->tombed++;
+    }
+  }
+  return 1;
+}
+
+static int NativeMapFindSlot(AKSNativeHashMap *m, AKSValue key, uint64_t h, int *first_tomb) {
+  uint32_t mask = (uint32_t)(m->cap - 1);
+  uint32_t idx = (uint32_t)h & mask;
+  int tomb = -1;
+  for (;;) {
+    AKSMapSlot *s = &m->slots[idx];
+    if (s->state == 0) {
+      if (first_tomb) *first_tomb = (tomb >= 0) ? tomb : (int)idx;
+      return -1;
+    }
+    if (s->state == 1) {
+      if (s->hash == h && (s->key == key || ValEq(s->key, key))) {
+        return (int)idx;
+      }
+    } else if (tomb < 0) {
+      tomb = (int)idx;
+    }
+    idx = (idx + 1) & mask;
+  }
+}
 
 int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
                              AKSValue **stacktopptr) {
@@ -8,6 +208,187 @@ int ExecuteStdlibCollections(VM *vm, VMTask *task, const char *name, int argc,
       task->stack + (task->stackcap > 0 ? task->stackcap : MAXSTACK);
 #define PUSH(val) AKS_STDLIB_PUSH(val)
 #define POP() AKS_STDLIB_POP()
+
+  if (strcmp(name, "_NativeHashMapNew") == 0) {
+    if (argc != 0) {
+      for (int i = 0; i < argc; i++) { AKSValue d = POP(); ValFree(&d); }
+      return -1;
+    }
+    AKSValue obj = ValStruct("HashMap");
+    AKSStruct *st = ValToObj(obj);
+    AKSNativeHashMap *nm = NativeMapCreate(16);
+    if (!st || !nm) {
+      if (nm) NativeMapFree(nm);
+      ValFree(&obj);
+      return -1;
+    }
+    st->native_data = nm;
+    st->native_free = NativeMapFree;
+    st->native_clone = NativeMapClone;
+    st->native_visit = NativeMapVisit;
+    PUSH(obj);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapLen") == 0) {
+    if (argc != 1) return -1;
+    AKSValue mv = POP();
+    int64_t len = 0;
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      len = nm->count;
+    }
+    ValFree(&mv);
+    PUSH(ValInt(len));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapPut") == 0) {
+    if (argc != 3) return -1;
+    AKSValue val = POP(), key = POP(), mv = POP();
+    if (ValKind(mv) != VALSTRUCT || !ValToObj(mv) || !ValToObj(mv)->native_data) {
+      ValFree(&val); ValFree(&key); ValFree(&mv);
+      return -1;
+    }
+    AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+    if ((nm->tombed + 1) * 10 >= nm->cap * 7) {
+      int next_cap = (nm->count * 2 >= nm->cap) ? (nm->cap * 2) : nm->cap;
+      if (!NativeMapRehash(nm, next_cap)) {
+        ValFree(&val); ValFree(&key); ValFree(&mv);
+        return -1;
+      }
+    }
+    uint64_t h = NativeMapHashVal(key, 0);
+    int ins_idx = -1;
+    int found = NativeMapFindSlot(nm, key, h, &ins_idx);
+    if (found >= 0) {
+      ValFree(&nm->slots[found].val);
+      nm->slots[found].val = val;
+      ValFree(&key);
+    } else {
+      if (nm->slots[ins_idx].state == 0) nm->tombed++;
+      nm->slots[ins_idx].key = key;
+      nm->slots[ins_idx].val = val;
+      nm->slots[ins_idx].hash = h;
+      nm->slots[ins_idx].state = 1;
+      nm->count++;
+    }
+    ValFree(&mv);
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapGet") == 0) {
+    if (argc != 2) return -1;
+    AKSValue key = POP(), mv = POP();
+    AKSValue res = ValNull();
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      uint64_t h = NativeMapHashVal(key, 0);
+      int idx = NativeMapFindSlot(nm, key, h, NULL);
+      if (idx >= 0) res = ValCopy(nm->slots[idx].val);
+    }
+    ValFree(&key);
+    ValFree(&mv);
+    PUSH(res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapHas") == 0) {
+    if (argc != 2) return -1;
+    AKSValue key = POP(), mv = POP();
+    int found = 0;
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      uint64_t h = NativeMapHashVal(key, 0);
+      found = (NativeMapFindSlot(nm, key, h, NULL) >= 0) ? 1 : 0;
+    }
+    ValFree(&key);
+    ValFree(&mv);
+    PUSH(ValBool(found));
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapRemove") == 0) {
+    if (argc != 2) return -1;
+    AKSValue key = POP(), mv = POP();
+    AKSValue res = ValNull();
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      uint64_t h = NativeMapHashVal(key, 0);
+      int idx = NativeMapFindSlot(nm, key, h, NULL);
+      if (idx >= 0) {
+        ValFree(&nm->slots[idx].key);
+        res = nm->slots[idx].val;
+        nm->slots[idx].key = ValNull();
+        nm->slots[idx].val = ValNull();
+        nm->slots[idx].state = 2;
+        nm->count--;
+      }
+    }
+    ValFree(&key);
+    ValFree(&mv);
+    PUSH(res);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapResize") == 0) {
+    if (argc != 2) return -1;
+    AKSValue capv = POP(), mv = POP();
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data && ValKind(capv) == VALINT) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      int nc = (int)ValToInt(capv);
+      if (nc < nm->count * 2) nc = nm->count * 2;
+      NativeMapRehash(nm, nc);
+    }
+    ValFree(&capv);
+    ValFree(&mv);
+    PUSH(ValNull());
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapKeys") == 0) {
+    if (argc != 1) return -1;
+    AKSValue mv = POP();
+    AKSValue arr = ValNull();
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      arr = ValArr(nm->count);
+      AKSArray *a = ValToArr(arr);
+      for (int i = 0; i < nm->cap; i++) {
+        if (nm->slots[i].state == 1) {
+          a->items[a->count++] = ValCopy(nm->slots[i].key);
+        }
+      }
+    } else {
+      arr = ValArr(0);
+    }
+    ValFree(&mv);
+    PUSH(arr);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+  if (strcmp(name, "_NativeHashMapValues") == 0) {
+    if (argc != 1) return -1;
+    AKSValue mv = POP();
+    AKSValue arr = ValNull();
+    if (ValKind(mv) == VALSTRUCT && ValToObj(mv) && ValToObj(mv)->native_data) {
+      AKSNativeHashMap *nm = (AKSNativeHashMap *)ValToObj(mv)->native_data;
+      arr = ValArr(nm->count);
+      AKSArray *a = ValToArr(arr);
+      for (int i = 0; i < nm->cap; i++) {
+        if (nm->slots[i].state == 1) {
+          a->items[a->count++] = ValCopy(nm->slots[i].val);
+        }
+      }
+    } else {
+      arr = ValArr(0);
+    }
+    ValFree(&mv);
+    PUSH(arr);
+    *stacktopptr = stacktop;
+    return 1;
+  }
 
   if (strcmp(name, "StealingDequeNewC") == 0) {
     AKSValue root = ValStruct("StealingDeque");

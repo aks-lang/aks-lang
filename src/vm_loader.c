@@ -171,308 +171,43 @@ void VMInjectNatives(VM *vm) {
 }
 
 int VMLoad(VM *vm, const char *path) {
+  if (!vm || !path)
+    return 0;
   FILE *file = fopen(path, "rb");
   if (!file) {
     perror("Error opening bytecode file");
     return 0;
   }
-
-  // read bytecode header
-  uint32_t magic;
-  uint16_t version;
-  uint16_t flags;
-  uint32_t fncount;
-  uint32_t strcount;
-
-  if (fread(&magic, 4, 1, file) != 1 || fread(&version, 2, 1, file) != 1 ||
-      fread(&flags, 2, 1, file) != 1 || fread(&fncount, 4, 1, file) != 1 ||
-      fread(&strcount, 4, 1, file) != 1) {
-    fprintf(stderr, "Error: failed to read bytecode header in file %s\n", path);
+  if (fseek(file, 0, SEEK_END) != 0) {
     fclose(file);
     return 0;
   }
-
-  if (magic == 0x42534B41) {
-    /* File has AKSBCA01 cache header; seek past it to read bytecode payload */
-    fseek(file, sizeof(BcaHeader), SEEK_SET);
-    if (fread(&magic, 4, 1, file) != 1 || fread(&version, 2, 1, file) != 1 ||
-        fread(&flags, 2, 1, file) != 1 || fread(&fncount, 4, 1, file) != 1 ||
-        fread(&strcount, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read bytecode header in cached file %s\n", path);
-      fclose(file);
-      return 0;
-    }
-  }
-
-  if (magic != AKSMAGIC) {
-    fprintf(stderr,
-            "Error: invalid magic number: expected 0x%08X, got 0x%08X\n",
-            AKSMAGIC, magic);
+  long fsize = ftell(file);
+  if (fsize < 16 || fsize > 256L * 1024L * 1024L) {
+    fprintf(stderr, "Error: invalid bytecode file size in %s\n", path);
     fclose(file);
     return 0;
   }
-
-  if (version != AKSVERSION) {
-    fprintf(stderr, "Error: version mismatch: expected %d, got %d\n",
-            AKSVERSION, version);
+  if (fseek(file, 0, SEEK_SET) != 0) {
     fclose(file);
     return 0;
   }
-
-  // load string pool
-  vm->strcount = (int)strcount;
-  vm->strpool = calloc(strcount, sizeof(char *));
-  for (uint32_t i = 0; i < strcount; i++) {
-    uint32_t len;
-    if (fread(&len, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read string length\n");
-      fclose(file);
-      return 0;
-    }
-    char *str = malloc(len + 1);
-    if (fread(str, 1, len, file) != len) {
-      fprintf(stderr, "Error: failed to read string content\n");
-      free(str);
-      fclose(file);
-      return 0;
-    }
-    str[len] = '\0';
-    vm->strpool[i] = str;
+  size_t sz = (size_t)fsize;
+  uint8_t *buf = malloc(sz);
+  if (!buf) {
+    fclose(file);
+    return 0;
   }
-
-  // load function chunks
-  vm->fncount = (int)fncount;
-  for (uint32_t i = 0; i < fncount; i++) {
-    uint32_t namelen;
-    if (fread(&namelen, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read function name length\n");
-      fclose(file);
-      return 0;
-    }
-    char *fnname = malloc(namelen + 1);
-    if (fread(fnname, 1, namelen, file) != namelen) {
-      fprintf(stderr, "Error: failed to read function name\n");
-      free(fnname);
-      fclose(file);
-      return 0;
-    }
-    fnname[namelen] = '\0';
-
-    uint32_t paramcount;
-    if (fread(&paramcount, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read parameter count\n");
-      free(fnname);
-      fclose(file);
-      return 0;
-    }
-
-    uint32_t localcount;
-    if (fread(&localcount, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read local count\n");
-      free(fnname);
-      fclose(file);
-      return 0;
-    }
-
-    uint32_t codesize;
-    if (fread(&codesize, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read code size\n");
-      free(fnname);
-      fclose(file);
-      return 0;
-    }
-
-    uint8_t *code = malloc(codesize);
-    if (fread(code, 1, codesize, file) != codesize) {
-      fprintf(stderr, "Error: failed to read code bytecode\n");
-      free(fnname);
-      free(code);
-      fclose(file);
-      return 0;
-    }
-
-    FnProto *fn = calloc(1, sizeof(FnProto));
-    strncpy(fn->name, fnname, 127);
-    free(fnname);
-    fn->id = (int)i;
-    fn->paramcount = (int)paramcount;
-    fn->localcount = (int)localcount;
-    FnEnsureLocals(fn, (int)(localcount > paramcount ? localcount : paramcount));
-    fn->chunk.code = code;
-    fn->chunk.count = (int)codesize;
-    fn->chunk.cap = (int)codesize;
-    fn->chunk.lines =
-        calloc(codesize, sizeof(int)); // zero-fill line metadata for now
-    fn->chunk.globalcache = malloc(codesize * sizeof(int));
-    for (int k = 0; k < (int)codesize; k++)
-      fn->chunk.globalcache[k] = -1;
-    fn->chunk.fieldcache = malloc(codesize * sizeof(int));
-    for (int k = 0; k < (int)codesize; k++)
-      fn->chunk.fieldcache[k] = -1;
-    fn->chunk.loopcounters = calloc(codesize, sizeof(int));
-
-    uint8_t isasync = 0;
-    if (fread(&isasync, 1, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read isasync\n");
-      free(code);
-      fclose(file);
-      return 0;
-    }
-    fn->isasync = (int)isasync;
-
-    for (int p = 0; p < (int)paramcount; p++) {
-      uint32_t plen = 0;
-      if (fread(&plen, 4, 1, file) != 1) {
-        fprintf(stderr, "Error: failed to read parameter name length\n");
-        free(code);
-        fclose(file);
-        return 0;
-      }
-      char *pname = malloc(plen + 1);
-      if (fread(pname, 1, plen, file) != plen) {
-        fprintf(stderr, "Error: failed to read parameter name\n");
-        free(pname);
-        free(code);
-        fclose(file);
-        return 0;
-      }
-      pname[plen] = '\0';
-      if (fn->locals) {
-        strncpy(fn->locals[p].name, pname, 127);
-        fn->locals[p].slot = p;
-      }
-      free(pname);
-    }
-
-    uint32_t flen = 0;
-    if (fread(&flen, 4, 1, file) != 1) {
-      fprintf(stderr, "Error: failed to read file_name length\n");
-      free(code);
-      free(fn->locals); free(fn);
-      fclose(file);
-      return 0;
-    }
-    if (flen > 0) {
-      char *fname = malloc(flen + 1);
-      if (fread(fname, 1, flen, file) != flen) {
-        fprintf(stderr, "Error: failed to read file_name\n");
-        free(fname);
-        free(code);
-        free(fn->locals); free(fn);
-        fclose(file);
-        return 0;
-      }
-      fname[flen] = '\0';
-      strncpy(fn->file_name, fname, sizeof(fn->file_name) - 1);
-      fn->file_name[sizeof(fn->file_name) - 1] = '\0';
-      free(fname);
-    } else {
-      fn->file_name[0] = '\0';
-    }
-
-    if (codesize > 0) {
-      free(fn->chunk.lines); // free the calloced dummy lines array
-      fn->chunk.lines = malloc(codesize * sizeof(int));
-      if (fread(fn->chunk.lines, sizeof(int), codesize, file) != codesize) {
-        fprintf(stderr, "Error: failed to read lines array\n");
-        free(code);
-        free(fn->locals); free(fn);
-        fclose(file);
-        return 0;
-      }
-    }
-
-    VMEnsureFnCap(vm, (int)i + 1);
-    vm->fns[i] = fn;
-    TranslateToRegister(vm, fn);
+  if (fread(buf, 1, sz, file) != sz) {
+    fprintf(stderr, "Error: failed to read bytecode file %s\n", path);
+    free(buf);
+    fclose(file);
+    return 0;
   }
-
-  uint32_t structcount = 0;
-  if (fread(&structcount, 4, 1, file) == 1) {
-    for (uint32_t i = 0; i < structcount; i++) {
-      uint32_t namelen = 0;
-      if (fread(&namelen, 4, 1, file) != 1)
-        break;
-      char *sname = malloc(namelen + 1);
-      if (fread(sname, 1, namelen, file) != namelen) {
-        free(sname);
-        break;
-      }
-      sname[namelen] = '\0';
-
-      uint32_t fc = 0;
-      if (fread(&fc, 4, 1, file) != 1) {
-        free(sname);
-        break;
-      }
-
-      char **fnames = malloc(fc * sizeof(char *));
-      char **ftypes = malloc(fc * sizeof(char *));
-      int success = 1;
-      for (uint32_t j = 0; j < fc; j++) {
-        uint32_t fnlen = 0;
-        if (fread(&fnlen, 4, 1, file) != 1) {
-          success = 0;
-          break;
-        }
-        fnames[j] = malloc(fnlen + 1);
-        if (fread(fnames[j], 1, fnlen, file) != fnlen) {
-          free(fnames[j]);
-          success = 0;
-          break;
-        }
-        fnames[j][fnlen] = '\0';
-
-        uint32_t ftlen = 0;
-        if (fread(&ftlen, 4, 1, file) != 1) {
-          success = 0;
-          break;
-        }
-        ftypes[j] = malloc(ftlen + 1);
-        if (fread(ftypes[j], 1, ftlen, file) != ftlen) {
-          free(ftypes[j]);
-          success = 0;
-          break;
-        }
-        ftypes[j][ftlen] = '\0';
-      }
-
-      uint32_t ic = 0;
-      if (fread(&ic, 4, 1, file) != 1) {
-        success = 0;
-      }
-      for (uint32_t j = 0; j < ic; j++) {
-        uint32_t inlen = 0;
-        if (fread(&inlen, 4, 1, file) != 1) {
-          success = 0;
-          break;
-        }
-        char *iname = malloc(inlen + 1);
-        if (fread(iname, 1, inlen, file) != inlen) {
-          free(iname);
-          success = 0;
-          break;
-        }
-        free(iname);
-      }
-
-      if (success) {
-        VMRegisterStruct(vm, sname, (int)fc, fnames, ftypes);
-      }
-
-      for (uint32_t j = 0; j < fc; j++) {
-        free(fnames[j]);
-        free(ftypes[j]);
-      }
-      free(fnames);
-      free(ftypes);
-      free(sname);
-    }
-  }
-
   fclose(file);
-  VMInjectNatives(vm);
-  return 1;
+  int ok = VMLoadBuffer(vm, buf, sz);
+  free(buf);
+  return ok;
 }
 
 typedef struct {
@@ -486,6 +221,121 @@ static int BufRead(buf_reader_t *r, void *dest, size_t size) {
     return 0;
   memcpy(dest, r->data + r->offset, size);
   r->offset += size;
+  return 1;
+}
+
+int VMVerifyBytecode(const VM *vm) {
+  if (!vm || vm->fncount < 0)
+    return 0;
+  for (int i = 0; i < vm->fncount; i++) {
+    const FnProto *fn = vm->fns[i];
+    if (!fn)
+      continue;
+    int count = fn->chunk.count;
+    if (count < 0)
+      return 0;
+    if (count == 0)
+      continue;
+    if (!fn->chunk.code)
+      return 0;
+    uint8_t *valid_start = (uint8_t *)calloc((size_t)count, 1);
+    if (!valid_start)
+      return 0;
+
+    int ok = 1;
+    int ip = 0;
+    while (ip < count) {
+      uint8_t op = fn->chunk.code[ip];
+      if (op > OPDEFERRET) {
+        fprintf(stderr, "BytecodeVerifyError: invalid opcode %u in '%s' at %d\n",
+                (unsigned)op, fn->name, ip);
+        ok = 0;
+        break;
+      }
+      valid_start[ip] = 1;
+      int len = VMGetInstrLen(op, &fn->chunk.code[ip]);
+      if (len <= 0 || ip + len > count) {
+        fprintf(stderr, "BytecodeVerifyError: truncated opcode %u in '%s' at %d\n",
+                (unsigned)op, fn->name, ip);
+        ok = 0;
+        break;
+      }
+      if ((op == OPPUSHSTR || op == OPLOADGLOBAL || op == OPSTOREGLOBAL ||
+           op == OPNEWSTRUCT || op == OPGETFIELD || op == OPSETFIELD ||
+           op == OPASM) &&
+          len >= 3) {
+        uint16_t sid = (uint16_t)((fn->chunk.code[ip + 1] << 8) |
+                                  fn->chunk.code[ip + 2]);
+        if (op == OPNEWSTRUCT)
+          sid &= 0x7FFFu;
+        if ((int)sid >= vm->strcount) {
+          fprintf(stderr, "BytecodeVerifyError: string index %u OOB in '%s'\n",
+                  (unsigned)sid, fn->name);
+          ok = 0;
+          break;
+        }
+      }
+      if (op == OPPUSHFN && len >= 3) {
+        uint16_t fid = (uint16_t)((fn->chunk.code[ip + 1] << 8) |
+                                  fn->chunk.code[ip + 2]);
+        if ((int)fid >= vm->fncount) {
+          fprintf(stderr, "BytecodeVerifyError: fn index %u OOB in '%s'\n",
+                  (unsigned)fid, fn->name);
+          ok = 0;
+          break;
+        }
+      }
+      ip += len;
+    }
+
+    if (ok) {
+      ip = 0;
+      while (ip < count) {
+        uint8_t op = fn->chunk.code[ip];
+        int len = VMGetInstrLen(op, &fn->chunk.code[ip]);
+        if (op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL ||
+            op == OPTRYPUSH || op == OPCOALESCE || op == OPDEFERPUSH ||
+            op == OPERRDEFERPUSH) {
+          int32_t offset = (int32_t)(((uint32_t)fn->chunk.code[ip + 1] << 24) |
+                                     ((uint32_t)fn->chunk.code[ip + 2] << 16) |
+                                     ((uint32_t)fn->chunk.code[ip + 3] << 8) |
+                                     (uint32_t)fn->chunk.code[ip + 4]);
+          int64_t target = (int64_t)ip + len + (int64_t)offset;
+          if (target < 0 || target >= (int64_t)count || !valid_start[target]) {
+            fprintf(stderr,
+                    "BytecodeVerifyError: invalid jump target %lld in '%s' at %d\n",
+                    (long long)target, fn->name, ip);
+            ok = 0;
+            break;
+          }
+        } else if (op == OPSELECT && len >= 4) {
+          uint16_t sc = (uint16_t)((fn->chunk.code[ip + 1] << 8) |
+                                   fn->chunk.code[ip + 2]);
+          uint8_t has_def = fn->chunk.code[ip + 3];
+          int total_targets = (int)sc + (has_def ? 1 : 0);
+          for (int t = 0; t < total_targets; t++) {
+            int pos = ip + 4 + t * 2;
+            int16_t rel = (int16_t)((fn->chunk.code[pos] << 8) |
+                                    fn->chunk.code[pos + 1]);
+            int64_t target = (int64_t)pos + 2 + (int64_t)rel;
+            if (target < 0 || target >= (int64_t)count || !valid_start[target]) {
+              fprintf(stderr,
+                      "BytecodeVerifyError: invalid select target %lld in '%s'\n",
+                      (long long)target, fn->name);
+              ok = 0;
+              break;
+            }
+          }
+          if (!ok)
+            break;
+        }
+        ip += len;
+      }
+    }
+    free(valid_start);
+    if (!ok)
+      return 0;
+  }
   return 1;
 }
 
@@ -528,17 +378,32 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     return 0;
   }
 
+  size_t remaining = r.size - r.offset;
+  if (strcount > 1048576u || fncount > 1048576u ||
+      (size_t)strcount > remaining / 4u || (size_t)fncount > remaining / 16u) {
+    fprintf(stderr, "Error: bytecode pool counts exceed safe limits\n");
+    return 0;
+  }
+
   // load string pool
+  vm->strpool = strcount > 0 ? calloc(strcount, sizeof(char *)) : NULL;
+  if (strcount > 0 && !vm->strpool) {
+    vm->strcount = 0;
+    return 0;
+  }
   vm->strcount = (int)strcount;
-  vm->strpool = calloc(strcount, sizeof(char *));
   for (uint32_t i = 0; i < strcount; i++) {
     uint32_t len;
     if (!BufRead(&r, &len, 4)) {
       fprintf(stderr, "Error: failed to read string length from buffer\n");
       return 0;
     }
-    char *str = malloc(len + 1);
-    if (!BufRead(&r, str, len)) {
+    if ((size_t)len > r.size - r.offset) {
+      fprintf(stderr, "Error: string length exceeds remaining bytecode buffer\n");
+      return 0;
+    }
+    char *str = malloc((size_t)len + 1);
+    if (!str || !BufRead(&r, str, len)) {
       fprintf(stderr, "Error: failed to read string content from buffer\n");
       free(str);
       return 0;
@@ -548,16 +413,23 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
   }
 
   // load function chunks
+  if (!VMEnsureFnCap(vm, (int)fncount)) {
+    fprintf(stderr, "Error: failed to allocate function table\n");
+    return 0;
+  }
+  for (uint32_t k = 0; k < fncount; k++) {
+    vm->fns[k] = NULL;
+  }
   vm->fncount = (int)fncount;
   for (uint32_t i = 0; i < fncount; i++) {
     uint32_t namelen;
-    if (!BufRead(&r, &namelen, 4)) {
+    if (!BufRead(&r, &namelen, 4) || (size_t)namelen > r.size - r.offset) {
       fprintf(stderr,
               "Error: failed to read function name length from buffer\n");
       return 0;
     }
-    char *fnname = malloc(namelen + 1);
-    if (!BufRead(&r, fnname, namelen)) {
+    char *fnname = malloc((size_t)namelen + 1);
+    if (!fnname || !BufRead(&r, fnname, namelen)) {
       fprintf(stderr, "Error: failed to read function name from buffer\n");
       free(fnname);
       return 0;
@@ -565,28 +437,28 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     fnname[namelen] = '\0';
 
     uint32_t paramcount;
-    if (!BufRead(&r, &paramcount, 4)) {
+    if (!BufRead(&r, &paramcount, 4) || paramcount > 65536u) {
       fprintf(stderr, "Error: failed to read parameter count from buffer\n");
       free(fnname);
       return 0;
     }
 
     uint32_t localcount;
-    if (!BufRead(&r, &localcount, 4)) {
+    if (!BufRead(&r, &localcount, 4) || localcount > 1048576u) {
       fprintf(stderr, "Error: failed to read local count from buffer\n");
       free(fnname);
       return 0;
     }
 
     uint32_t codesize;
-    if (!BufRead(&r, &codesize, 4)) {
+    if (!BufRead(&r, &codesize, 4) || (size_t)codesize > r.size - r.offset) {
       fprintf(stderr, "Error: failed to read code size from buffer\n");
       free(fnname);
       return 0;
     }
 
-    uint8_t *code = malloc(codesize);
-    if (!BufRead(&r, code, codesize)) {
+    uint8_t *code = codesize > 0 ? malloc(codesize) : NULL;
+    if ((codesize > 0 && !code) || (codesize > 0 && !BufRead(&r, code, codesize))) {
       fprintf(stderr, "Error: failed to read code bytecode from buffer\n");
       free(fnname);
       free(code);
@@ -594,6 +466,11 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     }
 
     FnProto *fn = calloc(1, sizeof(FnProto));
+    if (!fn) {
+      free(fnname);
+      free(code);
+      return 0;
+    }
     strncpy(fn->name, fnname, 127);
     free(fnname);
     fn->id = (int)i;
@@ -603,19 +480,27 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     fn->chunk.code = code;
     fn->chunk.count = (int)codesize;
     fn->chunk.cap = (int)codesize;
-    fn->chunk.lines = calloc(codesize, sizeof(int));
-    fn->chunk.globalcache = malloc(codesize * sizeof(int));
-    for (int k = 0; k < (int)codesize; k++)
-      fn->chunk.globalcache[k] = -1;
-    fn->chunk.fieldcache = malloc(codesize * sizeof(int));
-    for (int k = 0; k < (int)codesize; k++)
-      fn->chunk.fieldcache[k] = -1;
-    fn->chunk.loopcounters = calloc(codesize, sizeof(int));
+    if (codesize > 0) {
+      fn->chunk.lines = calloc(codesize, sizeof(int));
+      fn->chunk.globalcache = malloc(codesize * sizeof(int));
+      if (fn->chunk.globalcache) {
+        for (int k = 0; k < (int)codesize; k++)
+          fn->chunk.globalcache[k] = -1;
+      }
+      fn->chunk.fieldcache = malloc(codesize * sizeof(int));
+      if (fn->chunk.fieldcache) {
+        for (int k = 0; k < (int)codesize; k++)
+          fn->chunk.fieldcache[k] = -1;
+      }
+      fn->chunk.loopcounters = calloc(codesize, sizeof(int));
+    }
 
     uint8_t isasync = 0;
     if (!BufRead(&r, &isasync, 1)) {
       fprintf(stderr, "Error: failed to read isasync from buffer\n");
       free(code);
+      free(fn->chunk.lines); free(fn->chunk.globalcache);
+      free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
       free(fn->locals); free(fn);
       return 0;
     }
@@ -623,23 +508,27 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
 
     for (int p = 0; p < (int)paramcount; p++) {
       uint32_t plen = 0;
-      if (!BufRead(&r, &plen, 4)) {
+      if (!BufRead(&r, &plen, 4) || (size_t)plen > r.size - r.offset) {
         fprintf(stderr,
                 "Error: failed to read parameter name length from buffer\n");
         free(code);
+        free(fn->chunk.lines); free(fn->chunk.globalcache);
+        free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
         free(fn->locals); free(fn);
         return 0;
       }
-      char *pname = malloc(plen + 1);
-      if (!BufRead(&r, pname, plen)) {
+      char *pname = malloc((size_t)plen + 1);
+      if (!pname || !BufRead(&r, pname, plen)) {
         fprintf(stderr, "Error: failed to read parameter name from buffer\n");
         free(pname);
         free(code);
+        free(fn->chunk.lines); free(fn->chunk.globalcache);
+        free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
         free(fn->locals); free(fn);
         return 0;
       }
       pname[plen] = '\0';
-      if (fn->locals) {
+      if (fn->locals && p < fn->localcount) {
         strncpy(fn->locals[p].name, pname, 127);
         fn->locals[p].slot = p;
       }
@@ -647,18 +536,22 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     }
 
     uint32_t flen = 0;
-    if (!BufRead(&r, &flen, 4)) {
+    if (!BufRead(&r, &flen, 4) || (size_t)flen > r.size - r.offset) {
       fprintf(stderr, "Error: failed to read file_name length from buffer\n");
       free(code);
+      free(fn->chunk.lines); free(fn->chunk.globalcache);
+      free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
       free(fn->locals); free(fn);
       return 0;
     }
     if (flen > 0) {
-      char *fname = malloc(flen + 1);
-      if (!BufRead(&r, fname, flen)) {
+      char *fname = malloc((size_t)flen + 1);
+      if (!fname || !BufRead(&r, fname, flen)) {
         fprintf(stderr, "Error: failed to read file_name from buffer\n");
         free(fname);
         free(code);
+        free(fn->chunk.lines); free(fn->chunk.globalcache);
+        free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
         free(fn->locals); free(fn);
         return 0;
       }
@@ -671,11 +564,13 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     }
 
     if (codesize > 0) {
-      free(fn->chunk.lines); // free the calloced dummy lines array
-      fn->chunk.lines = malloc(codesize * sizeof(int));
-      if (!BufRead(&r, fn->chunk.lines, codesize * sizeof(int))) {
+      if ((size_t)codesize * sizeof(int) > r.size - r.offset ||
+          !fn->chunk.lines ||
+          !BufRead(&r, fn->chunk.lines, (size_t)codesize * sizeof(int))) {
         fprintf(stderr, "Error: failed to read lines array from buffer\n");
         free(code);
+        free(fn->chunk.lines); free(fn->chunk.globalcache);
+        free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
         free(fn->locals); free(fn);
         return 0;
       }
@@ -683,53 +578,68 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
 
     VMEnsureFnCap(vm, (int)i + 1);
     vm->fns[i] = fn;
-    TranslateToRegister(vm, fn);
+  }
+
+  if (!VMVerifyBytecode(vm)) {
+    return 0;
+  }
+
+  for (uint32_t i = 0; i < fncount; i++) {
+    if (vm->fns[i]) {
+      TranslateToRegister(vm, vm->fns[i]);
+    }
   }
 
   uint32_t structcount = 0;
   if (BufRead(&r, &structcount, 4)) {
+    if (structcount > 65536u) {
+      fprintf(stderr, "Error: structcount exceeds safe limits\n");
+      return 0;
+    }
     for (uint32_t i = 0; i < structcount; i++) {
       uint32_t namelen = 0;
-      if (!BufRead(&r, &namelen, 4))
+      if (!BufRead(&r, &namelen, 4) || (size_t)namelen > r.size - r.offset)
         break;
-      char *sname = malloc(namelen + 1);
-      if (!BufRead(&r, sname, namelen)) {
+      char *sname = malloc((size_t)namelen + 1);
+      if (!sname || !BufRead(&r, sname, namelen)) {
         free(sname);
         break;
       }
       sname[namelen] = '\0';
 
       uint32_t fc = 0;
-      if (!BufRead(&r, &fc, 4)) {
+      if (!BufRead(&r, &fc, 4) || fc > 4096u) {
         free(sname);
         break;
       }
 
-      char **fnames = malloc(fc * sizeof(char *));
-      char **ftypes = malloc(fc * sizeof(char *));
-      int success = 1;
-      for (uint32_t j = 0; j < fc; j++) {
+      char **fnames = fc > 0 ? calloc(fc, sizeof(char *)) : NULL;
+      char **ftypes = fc > 0 ? calloc(fc, sizeof(char *)) : NULL;
+      int success = (fc == 0 || (fnames && ftypes)) ? 1 : 0;
+      for (uint32_t j = 0; j < fc && success; j++) {
         uint32_t fnlen = 0;
-        if (!BufRead(&r, &fnlen, 4)) {
+        if (!BufRead(&r, &fnlen, 4) || (size_t)fnlen > r.size - r.offset) {
           success = 0;
           break;
         }
-        fnames[j] = malloc(fnlen + 1);
-        if (!BufRead(&r, fnames[j], fnlen)) {
+        fnames[j] = malloc((size_t)fnlen + 1);
+        if (!fnames[j] || !BufRead(&r, fnames[j], fnlen)) {
           free(fnames[j]);
+          fnames[j] = NULL;
           success = 0;
           break;
         }
         fnames[j][fnlen] = '\0';
 
         uint32_t ftlen = 0;
-        if (!BufRead(&r, &ftlen, 4)) {
+        if (!BufRead(&r, &ftlen, 4) || (size_t)ftlen > r.size - r.offset) {
           success = 0;
           break;
         }
-        ftypes[j] = malloc(ftlen + 1);
-        if (!BufRead(&r, ftypes[j], ftlen)) {
+        ftypes[j] = malloc((size_t)ftlen + 1);
+        if (!ftypes[j] || !BufRead(&r, ftypes[j], ftlen)) {
           free(ftypes[j]);
+          ftypes[j] = NULL;
           success = 0;
           break;
         }
@@ -737,17 +647,17 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       }
 
       uint32_t ic = 0;
-      if (!BufRead(&r, &ic, 4)) {
+      if (!BufRead(&r, &ic, 4) || ic > 4096u) {
         success = 0;
       }
-      for (uint32_t j = 0; j < ic; j++) {
+      for (uint32_t j = 0; j < ic && success; j++) {
         uint32_t inlen = 0;
-        if (!BufRead(&r, &inlen, 4)) {
+        if (!BufRead(&r, &inlen, 4) || (size_t)inlen > r.size - r.offset) {
           success = 0;
           break;
         }
-        char *iname = malloc(inlen + 1);
-        if (!BufRead(&r, iname, inlen)) {
+        char *iname = malloc((size_t)inlen + 1);
+        if (!iname || !BufRead(&r, iname, inlen)) {
           free(iname);
           success = 0;
           break;
@@ -760,8 +670,8 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       }
 
       for (uint32_t j = 0; j < fc; j++) {
-        free(fnames[j]);
-        free(ftypes[j]);
+        if (fnames) free(fnames[j]);
+        if (ftypes) free(ftypes[j]);
       }
       free(fnames);
       free(ftypes);

@@ -216,6 +216,29 @@ int main(void) {
         }
     }
 
+    /* Nested branch & aliasing & escaping ref tests */
+    {
+        int pe1 = 0, pe2 = 0, pe3 = 0;
+        Node *a_branch = Parse("fn bm(c: int) { let x = \"moved\"; if (c > 0) { let y = x; } print(x); } bm(1);\n", &pe1);
+        Node *a_alias = Parse("fn al() { let mut x = 10; let r1 = &x; let r2 = &mut x; print(str(r1)); print(str(r2)); } al();\n", &pe2);
+        Node *a_esc = Parse("fn esc() -> &int { let x = 42; return &x; } esc();\n", &pe3);
+        Compiler *c1 = CompNew(), *c2 = CompNew(), *c3 = CompNew();
+        int ok1 = a_branch && !pe1 ? CompCompile(c1, a_branch) : 1;
+        int ok2 = a_alias && !pe2 ? CompCompile(c2, a_alias) : 1;
+        int ok3 = a_esc && !pe3 ? CompCompile(c3, a_esc) : 1;
+        if (a_branch) NodeFree(a_branch);
+        if (a_alias) NodeFree(a_alias);
+        if (a_esc) NodeFree(a_esc);
+        CompFree(c1); CompFree(c2); CompFree(c3);
+        if (!ok1 && !ok2 && !ok3) {
+            printf("PASS: [Branch move, &/&mut aliasing, and escaping local ref rejected cleanly]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Branch/Alias/Escape borrow rule missed: ok1=%d ok2=%d ok3=%d]\n", ok1, ok2, ok3);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }
