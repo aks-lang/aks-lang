@@ -2868,17 +2868,18 @@ int main(int argc, char **argv) {
           gDebugBuild = 1;
         }
       }
-      char ll_file[512], bin_file[512];
+      char ll_file[1024], bin_file[512];
       if (!outfile) {
         /* Derive output name from source */
         strncpy(bin_file, srcfile, sizeof(bin_file) - 1);
+        bin_file[sizeof(bin_file) - 1] = '\0';
         char *dot = strrchr(bin_file, '.');
         if (dot)
           *dot = '\0';
         strncat(bin_file, ".exe", sizeof(bin_file) - strlen(bin_file) - 1);
         outfile = bin_file;
       }
-      snprintf(ll_file, sizeof(ll_file), "%s.ll", outfile);
+      snprintf(ll_file, sizeof(ll_file), "%.1019s.ll", outfile);
       /* Load source */
       char *rawsource = ReadFileToStr(srcfile);
       if (!rawsource) {
@@ -2931,10 +2932,10 @@ int main(int argc, char **argv) {
       if (strcmp(subcmd, "build") == 0) {
         /* Shell out to clang for native compilation
            -O3 in release, -O0 -g in debug */
-        char clang_cmd[1024];
+        char clang_cmd[2048];
         const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
-        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
-                 outfile, ll_file);
+        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %.511s %.1023s 2>&1",
+                 opt, outfile, ll_file);
         printf("[static] Compiling: %s\n", clang_cmd);
         int r = system(clang_cmd);
         if (r != 0) {
@@ -2944,10 +2945,10 @@ int main(int argc, char **argv) {
         printf("[static] Native binary: %s\n", outfile);
       } else if (strcmp(subcmd, "run") == 0) {
         /* Build then run */
-        char clang_cmd[1024];
+        char clang_cmd[2048];
         const char *opt = (gDebugBuild == 0) ? "-O3 -flto" : "-O0 -g";
-        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %s %s 2>&1", opt,
-                 outfile, ll_file);
+        snprintf(clang_cmd, sizeof(clang_cmd), "clang %s -o %.511s %.1023s 2>&1",
+                 opt, outfile, ll_file);
         int r = system(clang_cmd);
         if (r != 0) {
           fprintf(stderr, "[static] clang compilation failed\n");
