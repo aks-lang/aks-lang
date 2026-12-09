@@ -1420,6 +1420,9 @@ static void test_io_replay_capsule_hooks(void) {
 
 static void test_mir_runtime_advanced_passes(void);
 static void test_nextgen_world_breakthroughs_and_audit(void);
+static void test_secret_taint_regressions(void);
+static void test_zkvm_complexity_bounds(void);
+static void test_fhe_noise_and_depth_bounds(void);
 
 // Main
 int main(void) {
@@ -1474,6 +1477,9 @@ int main(void) {
     test_io_replay_capsule_hooks();
     test_mir_runtime_advanced_passes();
     test_nextgen_world_breakthroughs_and_audit();
+    test_secret_taint_regressions();
+    test_zkvm_complexity_bounds();
+    test_fhe_noise_and_depth_bounds();
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return g_fail > 0 ? 1 : 0;
@@ -1810,20 +1816,29 @@ static void test_mir_runtime_advanced_passes(void) {
 
     /* 17. BFV Ring-LWE Homomorphic Encrypted Compute */
     {
-        FheSecretKey sk; FheEvalKey ek;
-        AksFheKeygen(&sk, &ek);
-        FheCiphertext c1, c2, c3, csum, cprod, va[2], vb[2], cdot;
-        AksFheEncrypt(&ek, 12, &c1);
-        AksFheEncrypt(&ek, 7, &c2);
-        AksFheEncrypt(&ek, 5, &c3);
-        AksFheAdd(&c1, &c2, &csum);
-        AksFheMul(&ek, &csum, &c3, &cprod); /* (12 + 7) * 5 = 95 encrypted */
-        int64_t dec_prod = AksFheDecrypt(&sk, &cprod);
+        FheSecretKey *sk = (FheSecretKey *)calloc(1, sizeof(FheSecretKey));
+        FheEvalKey *ek = (FheEvalKey *)calloc(1, sizeof(FheEvalKey));
+        FheCiphertext *cts = (FheCiphertext *)calloc(10, sizeof(FheCiphertext));
+        int64_t dec_prod = -1, dec_dot = -1;
+        if (sk && ek && cts) {
+            AksFheKeygen(sk, ek);
+            FheCiphertext *c1 = &cts[0], *c2 = &cts[1], *c3 = &cts[2], *csum = &cts[3], *cprod = &cts[4];
+            FheCiphertext *va = &cts[5], *vb = &cts[7], *cdot = &cts[9];
+            AksFheEncrypt(ek, 12, c1);
+            AksFheEncrypt(ek, 7, c2);
+            AksFheEncrypt(ek, 5, c3);
+            AksFheAdd(c1, c2, csum);
+            AksFheMul(ek, csum, c3, cprod); /* (12 + 7) * 5 = 95 encrypted */
+            dec_prod = AksFheDecrypt(sk, cprod);
 
-        AksFheEncrypt(&ek, 3, &va[0]); AksFheEncrypt(&ek, 4, &va[1]);
-        AksFheEncrypt(&ek, 10, &vb[0]); AksFheEncrypt(&ek, 20, &vb[1]);
-        AksFheDotProduct(&ek, va, vb, 2, &cdot); /* 3*10 + 4*20 = 110 */
-        int64_t dec_dot = AksFheDecrypt(&sk, &cdot);
+            AksFheEncrypt(ek, 3, &va[0]); AksFheEncrypt(ek, 4, &va[1]);
+            AksFheEncrypt(ek, 10, &vb[0]); AksFheEncrypt(ek, 20, &vb[1]);
+            AksFheDotProduct(ek, va, vb, 2, cdot); /* 3*10 + 4*20 = 110 */
+            dec_dot = AksFheDecrypt(sk, cdot);
+        }
+        free(cts);
+        free(ek);
+        free(sk);
         test("BFV RLWE Homomorphic Encryption: encrypted add/mul (12+7)*5=95 & dot_prod=110",
              dec_prod == 95 && dec_dot == 110);
     }
@@ -2372,4 +2387,145 @@ static void test_nextgen_world_breakthroughs_and_audit(void) {
              zk_ok && !zk_bad && dp_ok && !dp_bad && eph_ok && !eph_bad &&
              rt_ok && !rt_bad && ch_ok && !ch_bad);
     }
+}
+
+/* 38. Secret Taint Regression: >256 Aliases, >64-char Identifiers, Fail-Closed OOM & Vault >128 Slots */
+static void test_secret_taint_regressions(void) {
+    /* (a) >256 chained aliases ending at print() must be caught (not silently dropped at 256) */
+    size_t cap = 32768;
+    char *src_leak = (char *)malloc(cap);
+    char *src_clean = (char *)malloc(cap);
+    size_t pos_l = (size_t)snprintf(src_leak, cap, "fn big_leak(secret_seed: int): int {\n  let v0 = secret_seed;\n");
+    size_t pos_c = (size_t)snprintf(src_clean, cap, "fn big_clean(pub_seed: int): int {\n  let p0 = pub_seed;\n");
+    for (int i = 1; i <= 350; i++) {
+        pos_l += (size_t)snprintf(src_leak + pos_l, cap - pos_l, "  let v%d = v%d;\n", i, i - 1);
+        pos_c += (size_t)snprintf(src_clean + pos_c, cap - pos_c, "  let p%d = p%d;\n", i, i - 1);
+    }
+    snprintf(src_leak + pos_l, cap - pos_l, "  print(v350);\n  return 0;\n}\n");
+    snprintf(src_clean + pos_c, cap - pos_c, "  return p350;\n}\n");
+
+    AksSecretVerifyReport r_big_leak = {0}, r_big_clean = {0};
+    int res_big_leak = AksSecretVerifyProgram(src_leak, &r_big_leak);
+    int res_big_clean = AksSecretVerifyProgram(src_clean, &r_big_clean);
+    free(src_leak);
+    free(src_clean);
+
+    /* (b) Long identifiers (>100 chars sharing an 84-char identical prefix) must not collide */
+    const char *pfx = "very_long_organization_cryptographic_namespace_identifier_prefix_0123456789abcdef_";
+    char long_pub[160], long_sec[160], long_src_ok[1024], long_src_bad[1024];
+    snprintf(long_pub, sizeof(long_pub), "%s_public_telemetry_counter_value", pfx);
+    snprintf(long_sec, sizeof(long_sec), "%s_private_signing_key_material", pfx);
+    snprintf(long_src_ok, sizeof(long_src_ok),
+             "fn id_ok(secret_k: int): int {\n"
+             "  let %s = 42;\n"
+             "  let %s = secret_k;\n"
+             "  print(%s);\n"
+             "  return 0;\n}\n",
+             long_pub, long_sec, long_pub);
+    snprintf(long_src_bad, sizeof(long_src_bad),
+             "fn id_bad(secret_k: int): int {\n"
+             "  let %s = 42;\n"
+             "  let %s = secret_k;\n"
+             "  print(%s);\n"
+             "  return 0;\n}\n",
+             long_pub, long_sec, long_sec);
+    AksSecretVerifyReport r_id_ok = {0}, r_id_bad = {0};
+    int ok_long = AksSecretVerifyProgram(long_src_ok, &r_id_ok);
+    int bad_long = AksSecretVerifyProgram(long_src_bad, &r_id_bad);
+
+    /* (c) Allocation failure must fail closed (never treat untracked variables as safe) */
+    AksSecretVerifyReport r_oom = {0};
+    AksSecretVerifySetFailAllocForTest(1);
+    int oom_res = AksSecretVerifyProgram("fn oom_check(): int { let a = 1; print(a); return 0; }\n", &r_oom);
+    AksSecretVerifySetFailAllocForTest(0);
+
+    /* (d) Blinded secret vault expands past legacy 128-slot cap & cleans up cleanly */
+    uint32_t handles[160];
+    int vault_ok = 1;
+    for (int i = 0; i < 160; i++) {
+        uint8_t msg[32];
+        snprintf((char *)msg, sizeof(msg), "k_%04d", i);
+        handles[i] = AksSecretBind(msg, 6);
+        if (handles[i] == 0) vault_ok = 0;
+    }
+    vault_ok = vault_ok && AksSecretVerifyEqual(handles[159], (const uint8_t *)"k_0159", 6);
+    for (int i = 0; i < 160; i++) {
+        if (handles[i] && !AksSecretDestroy(handles[i])) vault_ok = 0;
+    }
+
+    test("Secret Taint Regression: >256 aliases, >100-char idents, fail-closed OOM & >128 vault slots",
+         !res_big_leak && !r_big_leak.clean && r_big_leak.leak_count >= 1 &&
+         res_big_clean && r_big_clean.clean && r_big_clean.leak_count == 0 &&
+         ok_long && r_id_ok.clean && !bad_long && !r_id_bad.clean &&
+         !oom_res && !r_oom.clean && r_oom.leak_count >= 1 &&
+         vault_ok && AksSecretActiveSlotCount() == 0);
+}
+
+/* 39. ZK-VM Proof Structure & Verifier O(Q log N) Query Accounting */
+static void test_zkvm_complexity_bounds(void) {
+    const char *zk_prog =
+        "let mut s = 0;\n"
+        "let mut i = 1;\n"
+        "while (i <= 5) { s = s + i; i = i + 1; }\n"
+        "let __aks_zk_ret = s;\n";
+    AksZkExecProof *pf = (AksZkExecProof *)calloc(1, sizeof(AksZkExecProof));
+    AksZkReport zrep = {0};
+    int proved = pf && AksZkProveProgram(zk_prog, pf, &zrep);
+    int verified = proved && AksZkVerifyExecProof(pf, pf->program_digest, &zrep);
+    uint32_t saved_q = pf ? pf->num_queries : 0;
+    if (pf) pf->num_queries = 4; /* tampered query budget must fail proof digest */
+    int bad_q = pf ? AksZkVerifyExecProof(pf, pf->program_digest, NULL) : 1;
+    free(pf);
+    test("ZK-VM Complexity & Size Invariants: sizeof(AksZkExecProof)>40KB, 18 queries checked, query tampering blocked",
+         proved && verified && sizeof(AksZkExecProof) > 40000 &&
+         saved_q == AKS_ZK_NUM_QUERIES && zrep.queries_verified == saved_q + 2 &&
+         zrep.padded_steps >= zrep.trace_steps && !bad_q);
+}
+
+/* 40. BFV FHE Additive Noise Growth & Multiplication Depth Bounds */
+static void test_fhe_noise_and_depth_bounds(void) {
+    FheSecretKey *sk = (FheSecretKey *)calloc(1, sizeof(FheSecretKey));
+    FheEvalKey *ek = (FheEvalKey *)calloc(1, sizeof(FheEvalKey));
+    FheCiphertext *cts = (FheCiphertext *)calloc(13, sizeof(FheCiphertext));
+    int64_t dec_add64 = -1, dec_plain_lin = -1, dec_d1 = -1;
+    int range_ok = 0;
+    if (sk && ek && cts) {
+        AksFheKeygen(sk, ek);
+        FheCiphertext *c_step = &cts[0], *c_acc = &cts[1];
+        AksFheEncrypt(ek, 17, c_step);
+        AksFheEncrypt(ek, 0, c_acc);
+        for (int i = 0; i < 64; i++) {
+            AksFheAdd(c_acc, c_step, c_acc);
+        }
+        dec_add64 = AksFheDecrypt(sk, c_acc);
+
+        FheCiphertext *c19 = &cts[2], *cm10 = &cts[3], *cm3 = &cts[4], *csub = &cts[5];
+        AksFheEncrypt(ek, 19, c19);
+        AksFheMulPlain(c19, 10, cm10);
+        AksFheMulPlain(c19, 3, cm3);
+        AksFheSub(cm10, cm3, csub);
+        dec_plain_lin = AksFheDecrypt(sk, csub);
+
+        FheCiphertext *c25 = &cts[6], *c30 = &cts[7], *cd1 = &cts[8];
+        AksFheEncrypt(ek, 25, c25);
+        AksFheEncrypt(ek, 30, c30);
+        AksFheMul(ek, c25, c30, cd1);
+        dec_d1 = AksFheDecrypt(sk, cd1);
+
+        FheCiphertext *ca = &cts[9], *cb = &cts[10], *cc = &cts[11], *cd = &cts[12];
+        AksFheEncrypt(ek, 13, ca);
+        AksFheEncrypt(ek, 17, cb);
+        AksFheEncrypt(ek, 19, cc);
+        AksFheEncrypt(ek, 23, cd);
+        AksFheMul(ek, ca, cb, c_acc);
+        AksFheMul(ek, c_acc, cc, csub);
+        AksFheMul(ek, csub, cd, cd1);
+        int64_t dec_d3 = AksFheDecrypt(sk, cd1);
+        range_ok = (dec_d3 >= -32768 && dec_d3 <= 32768);
+    }
+    free(cts);
+    free(ek);
+    free(sk);
+    test("BFV FHE Noise Bounds: 64 adds=1088, linear mul/sub=133, depth-1 mul=750, depth-3 stays in centered Z_t",
+         dec_add64 == 1088 && dec_plain_lin == 133 && dec_d1 == 750 && range_ok);
 }

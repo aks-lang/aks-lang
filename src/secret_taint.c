@@ -11,40 +11,101 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <limits.h>
+
 /* ------------------------------------------------------------------------- */
 /* 1. Static AST Taint & Side-Channel Verifier                                */
 /* ------------------------------------------------------------------------- */
 
-#define MAX_TAINT_VARS 256
+static int g_force_taint_alloc_fail = 0;
+
+void AksSecretVerifySetFailAllocForTest(int enable) {
+    g_force_taint_alloc_fail = enable ? 1 : 0;
+}
 
 typedef struct {
-    char names[MAX_TAINT_VARS][64];
-    uint8_t tainted[MAX_TAINT_VARS];
+    char **names;
+    uint8_t *tainted;
     int count;
+    int capacity;
+    int alloc_failed;
     int is_secret_fn;
     AksSecretVerifyReport *rep;
 } TaintScope;
 
-static void TaintSet(TaintScope *sc, const char *name, int is_tainted, char *first_name_out) {
-    if (!sc || !name || !name[0]) return;
+static void RecordLeak(TaintScope *sc, int line, const char *sink, const char *var);
+
+static void TaintScopeFree(TaintScope *sc) {
+    if (!sc) return;
+    if (sc->names) {
+        for (int i = 0; i < sc->count; i++) {
+            free(sc->names[i]);
+        }
+        free(sc->names);
+    }
+    free(sc->tainted);
+    sc->names = NULL;
+    sc->tainted = NULL;
+    sc->count = 0;
+    sc->capacity = 0;
+}
+
+static int TaintSet(TaintScope *sc, const char *name, int is_tainted, char *first_name_out, int line) {
+    if (!sc || !name || !name[0]) return 1;
     if (first_name_out && is_tainted) snprintf(first_name_out, 64, "%.63s", name);
     for (int i = 0; i < sc->count; i++) {
         if (strcmp(sc->names[i], name) == 0) {
-            if (is_tainted && !sc->tainted[i]) sc->rep->secret_vars_tracked++;
+            if (is_tainted && !sc->tainted[i] && sc->rep) sc->rep->secret_vars_tracked++;
             sc->tainted[i] = (uint8_t)(is_tainted ? 1 : 0);
-            return;
+            return 1;
         }
     }
-    if (sc->count < MAX_TAINT_VARS) {
-        snprintf(sc->names[sc->count], 64, "%.63s", name);
-        sc->tainted[sc->count] = (uint8_t)(is_tainted ? 1 : 0);
-        sc->count++;
-        if (is_tainted) sc->rep->secret_vars_tracked++;
+    if (g_force_taint_alloc_fail) {
+        sc->alloc_failed = 1;
+        RecordLeak(sc, line, "taint_tracker_oom", name);
+        return 0;
     }
+    if (sc->count >= sc->capacity) {
+        int new_cap = (sc->capacity == 0) ? 64 : (sc->capacity <= INT_MAX / 2 ? sc->capacity * 2 : 0);
+        if (new_cap <= sc->count) {
+            sc->alloc_failed = 1;
+            RecordLeak(sc, line, "taint_tracker_oom", name);
+            return 0;
+        }
+        char **new_names = (char **)realloc(sc->names, (size_t)new_cap * sizeof(char *));
+        if (!new_names) {
+            sc->alloc_failed = 1;
+            RecordLeak(sc, line, "taint_tracker_oom", name);
+            return 0;
+        }
+        sc->names = new_names;
+        uint8_t *new_tainted = (uint8_t *)realloc(sc->tainted, (size_t)new_cap * sizeof(uint8_t));
+        if (!new_tainted) {
+            sc->alloc_failed = 1;
+            RecordLeak(sc, line, "taint_tracker_oom", name);
+            return 0;
+        }
+        sc->tainted = new_tainted;
+        sc->capacity = new_cap;
+    }
+    size_t nlen = strlen(name);
+    char *copy = (char *)malloc(nlen + 1);
+    if (!copy) {
+        sc->alloc_failed = 1;
+        RecordLeak(sc, line, "taint_tracker_oom", name);
+        return 0;
+    }
+    memcpy(copy, name, nlen + 1);
+    sc->names[sc->count] = copy;
+    sc->tainted[sc->count] = (uint8_t)(is_tainted ? 1 : 0);
+    sc->count++;
+    if (is_tainted && sc->rep) sc->rep->secret_vars_tracked++;
+    return 1;
 }
 
 static int TaintLookup(const TaintScope *sc, const char *name) {
-    if (!sc || !name) return 0;
+    if (!name) return 0;
+    if (!sc || sc->alloc_failed) return 1; /* Fail closed: never treat untracked identifiers as safe on failure */
     for (int i = sc->count - 1; i >= 0; i--) {
         if (strcmp(sc->names[i], name) == 0) return sc->tainted[i] != 0;
     }
@@ -198,14 +259,14 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
             (strcmp(n->decl.tname, "secret") == 0 || strstr(n->decl.tname, "Secret") != NULL)) {
             t = 1;
         }
-        TaintSet(sc, n->decl.name, t, NULL);
+        TaintSet(sc, n->decl.name, t, NULL, n->line);
         break;
     }
     case NASSIGN: {
         char c[64] = {0};
         int t = CheckExprTaint(n->assign.value, sc, c, sizeof(c));
         if (n->assign.target && n->assign.target->type == NIDENT) {
-            TaintSet(sc, n->assign.target->sval, t, NULL);
+            TaintSet(sc, n->assign.target->sval, t, NULL, n->line);
         }
         break;
     }
@@ -255,9 +316,15 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         CheckStmtTaint(n->forn.body, sc);
         break;
     }
-    case NFORIN:
+    case NFORIN: {
+        char c[64] = {0};
+        int col_t = CheckExprTaint(n->forin.iter, sc, c, sizeof(c));
+        if (n->forin.var) {
+            TaintSet(sc, n->forin.var, col_t, NULL, n->line);
+        }
         CheckStmtTaint(n->forin.body, sc);
         break;
+    }
     case NMATCH: {
         char c[64] = {0};
         if (CheckExprTaint(n->match.expr, sc, c, sizeof(c))) {
@@ -286,10 +353,12 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
                 p_tainted = 1;
             }
             if (n->fn.pnames && n->fn.pnames[i]) {
-                TaintSet(&fn_sc, n->fn.pnames[i], p_tainted, NULL);
+                TaintSet(&fn_sc, n->fn.pnames[i], p_tainted, NULL, n->line);
             }
         }
         CheckStmtTaint(n->fn.body, &fn_sc);
+        sc->alloc_failed |= fn_sc.alloc_failed;
+        TaintScopeFree(&fn_sc);
         break;
     }
     default:
@@ -318,10 +387,19 @@ int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
     memset(&root, 0, sizeof(root));
     root.rep = &rep;
     CheckStmtTaint(ast, &root);
+    int alloc_failed = root.alloc_failed;
+    TaintScopeFree(&root);
     NodeFree(ast);
 
-    rep.clean = (rep.leak_count == 0) ? 1 : 0;
-    if (rep.clean) {
+    if (alloc_failed && rep.leak_count == 0) {
+        rep.leak_count = 1;
+    }
+    rep.clean = (!alloc_failed && rep.leak_count == 0) ? 1 : 0;
+    if (alloc_failed) {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Aborted: taint tracker allocation failure (fail-closed; blocked %d check(s))",
+                 rep.leak_count);
+    } else if (rep.clean) {
         snprintf(rep.summary, sizeof(rep.summary),
                  "Verified: %d secret slot(s), %d flow checks, 0 leaks",
                  rep.secret_vars_tracked, rep.flows_checked);
@@ -338,8 +416,6 @@ int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
 /* 2. Blinded Encrypted-RAM Secret Vault                                     */
 /* ------------------------------------------------------------------------- */
 
-#define MAX_SECRET_SLOTS 128
-
 typedef struct {
     uint32_t handle;
     uint8_t *masked;
@@ -348,7 +424,8 @@ typedef struct {
     int active;
 } BlindedSecretSlot;
 
-static BlindedSecretSlot g_vault[MAX_SECRET_SLOTS];
+static BlindedSecretSlot *g_vault = NULL;
+static int g_vault_cap = 0;
 static uint32_t g_next_secret_handle = 1;
 static CRITICAL_SECTION g_vault_lock;
 static int g_vault_lock_init = 0;
@@ -377,7 +454,7 @@ static void ReblindSlotLocked(BlindedSecretSlot *sl) {
 }
 
 static BlindedSecretSlot *FindSlotLocked(uint32_t h) {
-    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+    for (int i = 0; i < g_vault_cap; i++) {
         if (g_vault[i].active && g_vault[i].handle == h) return &g_vault[i];
     }
     return NULL;
@@ -388,12 +465,25 @@ uint32_t AksSecretBind(const uint8_t *plaintext, size_t len) {
     VaultEnsureInit();
     MutexLockNative(&g_vault_lock);
     int idx = -1;
-    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+    for (int i = 0; i < g_vault_cap; i++) {
         if (!g_vault[i].active) { idx = i; break; }
     }
     if (idx < 0) {
-        MutexUnlockNative(&g_vault_lock);
-        return 0;
+        int new_cap = (g_vault_cap == 0) ? 16 : (g_vault_cap <= INT_MAX / 2 ? g_vault_cap * 2 : 0);
+        if (new_cap <= g_vault_cap) {
+            MutexUnlockNative(&g_vault_lock);
+            return 0;
+        }
+        BlindedSecretSlot *grown = (BlindedSecretSlot *)realloc(
+            g_vault, (size_t)new_cap * sizeof(BlindedSecretSlot));
+        if (!grown) {
+            MutexUnlockNative(&g_vault_lock);
+            return 0;
+        }
+        memset(grown + g_vault_cap, 0, (size_t)(new_cap - g_vault_cap) * sizeof(BlindedSecretSlot));
+        idx = g_vault_cap;
+        g_vault = grown;
+        g_vault_cap = new_cap;
     }
     size_t alloc_len = len > 0 ? len : 1;
     uint8_t *masked = (uint8_t *)malloc(alloc_len);
@@ -512,6 +602,15 @@ int AksSecretDestroy(uint32_t handle) {
         free(sl->pad);
     }
     memset(sl, 0, sizeof(*sl));
+    int remaining = 0;
+    for (int i = 0; i < g_vault_cap; i++) {
+        if (g_vault[i].active) { remaining = 1; break; }
+    }
+    if (!remaining && g_vault) {
+        free(g_vault);
+        g_vault = NULL;
+        g_vault_cap = 0;
+    }
     MutexUnlockNative(&g_vault_lock);
     return 1;
 }
@@ -520,7 +619,7 @@ size_t AksSecretActiveSlotCount(void) {
     VaultEnsureInit();
     MutexLockNative(&g_vault_lock);
     size_t c = 0;
-    for (int i = 0; i < MAX_SECRET_SLOTS; i++) {
+    for (int i = 0; i < g_vault_cap; i++) {
         if (g_vault[i].active) c++;
     }
     MutexUnlockNative(&g_vault_lock);

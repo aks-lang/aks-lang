@@ -467,12 +467,14 @@ static uint32_t DeriveQueryIndex(const uint8_t constraint_root[32],
 }
 
 static void ComputeProofDigest(const AksZkExecProof *p, uint8_t out[32]) {
-  uint8_t buf[32 + 32 + 32 + 8 + 4];
+  uint8_t buf[32 + 32 + 32 + 8 + 4 + 4 + 4];
   memcpy(buf, p->program_digest, 32);
   memcpy(buf + 32, p->trace_root, 32);
   memcpy(buf + 64, p->constraint_root, 32);
   memcpy(buf + 96, &p->claimed_output, 8);
   memcpy(buf + 104, &p->raw_steps, 4);
+  memcpy(buf + 108, &p->padded_steps, 4);
+  memcpy(buf + 112, &p->num_queries, 4);
   Blake2b(buf, sizeof(buf), out, 32);
 }
 
@@ -619,49 +621,59 @@ static int ZkBuildAndVerifyFromTrace(const VM *vm, AksZkTraceRecorder *rec,
   }
   uint32_t depth = ComputeMerkleTree(trace_tree, pad_n);
 
-  AksZkExecProof proof;
-  memset(&proof, 0, sizeof(proof));
-  memcpy(proof.magic, "AKSZK01", 8);
-  proof.version = 1;
-  proof.raw_steps = raw_n;
-  proof.padded_steps = pad_n;
-  proof.claimed_output = final_res;
-  ComputeProgramDigest(vm, proof.program_digest);
-  memcpy(proof.trace_root, trace_tree + 32, 32);
+  AksZkExecProof *proof = (AksZkExecProof *)calloc(1, sizeof(AksZkExecProof));
+  if (!proof) {
+    free(trace_tree);
+    free(cons_tree);
+    free(padded);
+    snprintf(rep.failure_reason, sizeof(rep.failure_reason),
+             "Out of memory allocating proof struct");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
+  memcpy(proof->magic, "AKSZK01", 8);
+  proof->version = 1;
+  proof->raw_steps = raw_n;
+  proof->padded_steps = pad_n;
+  proof->claimed_output = final_res;
+  ComputeProgramDigest(vm, proof->program_digest);
+  memcpy(proof->trace_root, trace_tree + 32, 32);
 
-  proof.challenge_alpha = DeriveChallengeAlpha(&proof);
+  proof->challenge_alpha = DeriveChallengeAlpha(proof);
 
   for (uint32_t i = 0; i < pad_n; i++) {
     uint64_t ce =
         EvalAirConstraint(&padded[i], (i + 1 < raw_n) ? &padded[i + 1] : NULL,
-                          proof.challenge_alpha);
+                          proof->challenge_alpha);
     HashU64Leaf(i, ce, cons_tree + (size_t)(pad_n + i) * 32);
   }
   ComputeMerkleTree(cons_tree, pad_n);
-  memcpy(proof.constraint_root, cons_tree + 32, 32);
+  memcpy(proof->constraint_root, cons_tree + 32, 32);
 
-  PopulateQuery(&proof.boundary_first, padded, raw_n, trace_tree, cons_tree,
-                pad_n, depth, 0, proof.challenge_alpha);
-  PopulateQuery(&proof.boundary_last, padded, raw_n, trace_tree, cons_tree,
-                pad_n, depth, raw_n - 1, proof.challenge_alpha);
-  proof.num_queries = AKS_ZK_NUM_QUERIES;
-  for (uint32_t q = 0; q < proof.num_queries; q++) {
-    uint32_t qidx = DeriveQueryIndex(proof.constraint_root,
-                                     proof.challenge_alpha, q, raw_n);
-    PopulateQuery(&proof.queries[q], padded, raw_n, trace_tree, cons_tree,
-                  pad_n, depth, qidx, proof.challenge_alpha);
+  PopulateQuery(&proof->boundary_first, padded, raw_n, trace_tree, cons_tree,
+                pad_n, depth, 0, proof->challenge_alpha);
+  PopulateQuery(&proof->boundary_last, padded, raw_n, trace_tree, cons_tree,
+                pad_n, depth, raw_n - 1, proof->challenge_alpha);
+  proof->num_queries = AKS_ZK_NUM_QUERIES;
+  for (uint32_t q = 0; q < proof->num_queries; q++) {
+    uint32_t qidx = DeriveQueryIndex(proof->constraint_root,
+                                     proof->challenge_alpha, q, raw_n);
+    PopulateQuery(&proof->queries[q], padded, raw_n, trace_tree, cons_tree,
+                  pad_n, depth, qidx, proof->challenge_alpha);
   }
-  ComputeProofDigest(&proof, proof.proof_digest);
+  ComputeProofDigest(proof, proof->proof_digest);
 
   free(trace_tree);
   free(cons_tree);
   free(padded);
 
-  int ver_ok = AksZkVerifyExecProof(&proof, proof.program_digest, &rep);
+  int ver_ok = AksZkVerifyExecProof(proof, proof->program_digest, &rep);
   if (proof_out)
-    *proof_out = proof;
+    *proof_out = *proof;
   if (report_out)
     *report_out = rep;
+  free(proof);
   return ver_ok;
 }
 
@@ -1025,16 +1037,20 @@ int AksZkTamperAndVerifyFail(const AksZkExecProof *orig, int tamper_mode,
                              AksZkReport *report_out) {
   if (!orig)
     return 0;
-  AksZkExecProof copy = *orig;
+  AksZkExecProof *copy = (AksZkExecProof *)malloc(sizeof(AksZkExecProof));
+  if (!copy)
+    return 0;
+  *copy = *orig;
   if (tamper_mode == 0) {
-    copy.claimed_output += 1;
+    copy->claimed_output += 1;
   } else if (tamper_mode == 1) {
-    copy.queries[0].row.res ^= 1ULL;
+    copy->queries[0].row.res ^= 1ULL;
   } else {
-    copy.trace_root[0] ^= 0x80;
+    copy->trace_root[0] ^= 0x80;
   }
   AksZkReport tmp = {0};
-  int ok = AksZkVerifyExecProof(&copy, orig->program_digest, &tmp);
+  int ok = AksZkVerifyExecProof(copy, orig->program_digest, &tmp);
+  free(copy);
   if (report_out)
     *report_out = tmp;
   return !ok; /* returns 1 if tampering was properly caught/rejected */

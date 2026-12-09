@@ -94,6 +94,45 @@ jobs:
           ./build/aks run my_aks_app/src/main.aks
           ./build/aks test my_aks_app/tests/main_test.aks
 
+  cmake-parity-and-test-linux:
+    name: Linux Ubuntu x64 (CMake + Manifest Parity + CTest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build essentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make cmake liburing-dev
+
+      - name: Verify Build Manifest Parity Across All Build Systems
+        run: |
+          manifest_list=$(grep -v '^#' build_sources.manifest | grep -v '^[[:space:]]*$' | tr -d '\r' | sort)
+          count=$(printf '%s\n' "$manifest_list" | wc -l)
+          echo "Authoritative build_sources.manifest count: $count"
+          for src in $manifest_list; do
+            test -f "$src" || { echo "Missing manifest file: $src"; exit 1; }
+          done
+          grep -q 'build_sources.manifest' build.sh build.bat builddebug.bat Makefile CMakeLists.txt
+
+      - name: Configure and Build with CMake
+        run: |
+          cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cmake --parallel
+
+      - name: Run CTest Suite
+        run: |
+          export AKS_ALLOW_UNSAFE_FFI=1
+          ctest --test-dir build-cmake --output-on-failure
+
+      - name: Verify Make Parity Build
+        run: |
+          make -j2 all
+          test -x build/aks && test -x build/aksls && test -x build/aksfmt && test -x build/akslint
+          make clean && rm -rf build-cmake
+
   sanitizers-and-fuzz-linux:
     name: Linux Ubuntu x64 (ASan + UBSan + Fuzz)
     runs-on: ubuntu-latest

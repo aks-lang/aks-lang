@@ -41,120 +41,14 @@ fi
 JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 mkdir -p build/obj build/tests
 
-COMMON_SRCS=(
-    src/prelude.c
-    src/prelude_core.c
-    src/prelude_collections.c
-    src/prelude_math.c
-    src/prelude_os.c
-    src/bind.c
-    src/dap.c
-    src/aot.c
-    src/aot_mir.c
-    src/ast.c
-    src/ast_opt.c
-    src/aksmir.c
-    src/compiler.c
-    src/compiler_stmt.c
-    src/compiler_expr.c
-    src/compiler_driver.c
-    src/ctfe.c
-    src/module_loader.c
-    src/inferexpr.c
-    src/bytecode_opt.c
-    src/borrowcheck.c
-    src/typecheck.c
-    src/shapes.c
-    src/effects.c
-    src/verifier.c
-    src/reflect.c
-    src/spirvcodegen.c
-    src/mlircodegen.c
-    src/cross.c
-    src/crypto_custom.c
-    src/crypto_custom_ext.c
-    src/jitllvm.c
-    src/jitqbe.c
-    src/jitx64.c
-    src/jitx64_method.c
-    src/jitarm64.c
-    src/jit_regalloc.c
-    src/learning.c
-    src/lexer.c
-    src/parser.c
-    src/parser_expr.c
-    src/pkg.c
-    src/value.c
-    src/vm.c
-    src/vm_ops.c
-    src/vm_reg.c
-    src/vm_runtime.c
-    src/vm_formats.c
-    src/vm_loader.c
-    src/vm_tasks.c
-    src/vm_jit.c
-    src/vm_sanitizer.c
-    src/stdlib_core.c
-    src/stdlib_collections.c
-    src/stdlib_strings_json.c
-    src/stdlib_math_simd.c
-    src/stdlib_linalg_ode.c
-    src/stdlib_crypto_db.c
-    src/stdlib_db.c
-    src/stdlib_autodiff.c
-    src/stdlib_os.c
-    src/stdlib_os_sys.c
-    src/stdlib_os_ipc.c
-    src/stdlib_os_ext.c
-    src/stdlib_os_ext2.c
-    src/stdlib_net.c
-    src/stdlib_dispatch.c
-    src/typer.c
-    src/staticcodegen.c
-    src/wasmcodegen.c
-    src/nostdcodegen.c
-    src/bench.c
-    src/direct_linker.c
-    src/diagnostic.c
-    src/mir_verify_opt.c
-    src/mir_egraph.c
-    src/mir_autodiff.c
-    src/mir_offload.c
-    src/effect_replay.c
-    src/mir_autopar.c
-    src/mir_telescope.c
-    src/mir_pcc_ct.c
-    src/mir_hybrid_inv.c
-    src/mir_liquid.c
-    src/mir_multiverse.c
-    src/mir_swarm_net.c
-    src/policy_capsule.c
-    src/media_provenance.c
-    src/cap_sandbox.c
-    src/fhe_compute.c
-    src/zk_pq_auth.c
-    src/linear_ledger.c
-    src/crdt_fabric.c
-    src/semantic_bridge.c
-    src/causal_repair.c
-    src/dst_sim.c
-    src/task_teleport.c
-    src/secret_taint.c
-    src/cegis_synth.c
-    src/wcet_verify.c
-    src/stdlib_frontier.c
-    src/stdlib_frontier_ext.c
-    src/zkvm_prover.c
-    src/time_travel.c
-    src/choreo.c
-    src/dbsp_zset.c
-    src/dp_privacy.c
-    src/ephemeral_epoch.c
-    src/hot_upgrade.c
-    src/stdlib_frontier_next.c
-    src/simd_dispatch.c
-    src/simd_avx2.c
-)
+COMMON_SRCS=()
+while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+        ""|\#*) continue ;;
+    esac
+    COMMON_SRCS+=("$line")
+done < build_sources.manifest
 
 COMMON_OBJS=()
 PIDS=()

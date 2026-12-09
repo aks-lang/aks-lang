@@ -22,123 +22,22 @@ if(NOT MSVC)
   # Baseline minimum CPU build (x86-64 / ARM64); AVX2 kernels are isolated in src/simd_avx2.c
   add_compile_options(-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function)
 else()
-  add_compile_options(/O2 /W3 /WX)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+  add_compile_options(/O2 /W3 /WX /utf-8 /fp:precise)
+  add_link_options(/STACK:16777216)
 endif()
 
-set(AKS_COMMON_SRCS
-  src/prelude.c
-  src/prelude_core.c
-  src/prelude_collections.c
-  src/prelude_math.c
-  src/prelude_os.c
-  src/bind.c
-  src/dap.c
-  src/aot.c
-  src/aot_mir.c
-  src/ast.c
-  src/ast_opt.c
-  src/aksmir.c
-  src/compiler.c
-  src/compiler_stmt.c
-  src/compiler_expr.c
-  src/compiler_driver.c
-  src/ctfe.c
-  src/module_loader.c
-  src/inferexpr.c
-  src/bytecode_opt.c
-  src/borrowcheck.c
-  src/typecheck.c
-  src/shapes.c
-  src/effects.c
-  src/verifier.c
-  src/reflect.c
-  src/spirvcodegen.c
-  src/mlircodegen.c
-  src/cross.c
-  src/crypto_custom.c
-  src/crypto_custom_ext.c
-  src/jitllvm.c
-  src/jitqbe.c
-  src/jitx64.c
-  src/jitx64_method.c
-  src/jitarm64.c
-  src/jit_regalloc.c
-  src/learning.c
-  src/lexer.c
-  src/parser.c
-  src/parser_expr.c
-  src/pkg.c
-  src/value.c
-  src/vm.c
-  src/vm_ops.c
-  src/vm_reg.c
-  src/vm_runtime.c
-  src/vm_formats.c
-  src/vm_loader.c
-  src/vm_tasks.c
-  src/vm_jit.c
-  src/vm_sanitizer.c
-  src/stdlib_core.c
-  src/stdlib_collections.c
-  src/stdlib_strings_json.c
-  src/stdlib_math_simd.c
-  src/stdlib_linalg_ode.c
-  src/stdlib_crypto_db.c
-  src/stdlib_db.c
-  src/stdlib_autodiff.c
-  src/stdlib_os.c
-  src/stdlib_os_sys.c
-  src/stdlib_os_ipc.c
-  src/stdlib_os_ext.c
-  src/stdlib_os_ext2.c
-  src/stdlib_net.c
-  src/stdlib_dispatch.c
-  src/typer.c
-  src/staticcodegen.c
-  src/wasmcodegen.c
-  src/nostdcodegen.c
-  src/bench.c
-  src/direct_linker.c
-  src/diagnostic.c
-  src/mir_verify_opt.c
-  src/mir_egraph.c
-  src/mir_autodiff.c
-  src/mir_offload.c
-  src/effect_replay.c
-  src/mir_autopar.c
-  src/mir_telescope.c
-  src/mir_pcc_ct.c
-  src/mir_hybrid_inv.c
-  src/mir_liquid.c
-  src/mir_multiverse.c
-  src/mir_swarm_net.c
-  src/policy_capsule.c
-  src/media_provenance.c
-  src/cap_sandbox.c
-  src/fhe_compute.c
-  src/zk_pq_auth.c
-  src/linear_ledger.c
-  src/crdt_fabric.c
-  src/semantic_bridge.c
-  src/causal_repair.c
-  src/dst_sim.c
-  src/task_teleport.c
-  src/secret_taint.c
-  src/cegis_synth.c
-  src/wcet_verify.c
-  src/stdlib_frontier.c
-  src/stdlib_frontier_ext.c
-  src/zkvm_prover.c
-  src/time_travel.c
-  src/choreo.c
-  src/dbsp_zset.c
-  src/dp_privacy.c
-  src/ephemeral_epoch.c
-  src/hot_upgrade.c
-  src/stdlib_frontier_next.c
-  src/simd_dispatch.c
-  src/simd_avx2.c
-)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/build_sources.manifest" AKS_MANIFEST_LINES ENCODING UTF-8)
+set(AKS_COMMON_SRCS "")
+foreach(LINE ${AKS_MANIFEST_LINES})
+  string(STRIP "${LINE}" CLEAN_LINE)
+  if(CLEAN_LINE AND NOT CLEAN_LINE MATCHES "^#")
+    list(APPEND AKS_COMMON_SRCS "${CLEAN_LINE}")
+  endif()
+endforeach()
+if(NOT AKS_COMMON_SRCS)
+  message(FATAL_ERROR "build_sources.manifest produced an empty AKS_COMMON_SRCS list")
+endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
@@ -210,7 +109,7 @@ set_target_properties(TestProtocols PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AKS_BUILD_DIR}/tests"
 )
 
-foreach(TEST_SUITE BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests DiffOracleTests FuzzTargets)
+foreach(TEST_SUITE BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests UniqueFeaturesTests StaticModeTests PerformanceTests DiffOracleTests FuzzTargets)
   add_executable(${TEST_SUITE} tests/${TEST_SUITE}.c $<TARGET_OBJECTS:aks_common>)
   target_include_directories(${TEST_SUITE} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(${TEST_SUITE} PRIVATE ${AKS_SYS_LIBS})
@@ -221,15 +120,34 @@ foreach(TEST_SUITE BorrowCheckerTests TypeSystemTests StdlibTests EcosystemTests
   )
 endforeach()
 
+add_executable(TestEmbed tests/TestEmbed.c)
+target_include_directories(TestEmbed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(TestEmbed PRIVATE aks_shared ${AKS_SYS_LIBS})
+set_target_properties(TestEmbed PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${AKS_BUILD_DIR}/tests"
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${AKS_BUILD_DIR}/tests"
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AKS_BUILD_DIR}/tests"
+)
+if(WIN32)
+  add_custom_command(TARGET TestEmbed POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:aks_shared> $<TARGET_FILE_DIR:TestEmbed>
+  )
+endif()
+
 enable_testing()
 add_test(NAME TestGenerics COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestGenerics.aks")
 add_test(NAME TestDynTraits COMMAND aks test "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDynTraits.aks")
-add_test(NAME TestCrypto COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/testCrypto.aks")
+add_test(NAME TestCrypto COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/testCrypto.aks" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME ConformanceSuite COMMAND aks run "${CMAKE_CURRENT_SOURCE_DIR}/tests/ConformanceSuite.aks" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME TestProtocols COMMAND TestProtocols WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME BorrowCheckerTests COMMAND BorrowCheckerTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME TypeSystemTests COMMAND TypeSystemTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME StdlibTests COMMAND StdlibTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME EcosystemTests COMMAND EcosystemTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME UniqueFeaturesTests COMMAND UniqueFeaturesTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME StaticModeTests COMMAND StaticModeTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME PerformanceTests COMMAND PerformanceTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME DiffOracleTests COMMAND DiffOracleTests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME FuzzTargets COMMAND FuzzTargets WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME TestEmbed COMMAND TestEmbed WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 

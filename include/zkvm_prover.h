@@ -44,9 +44,15 @@ typedef struct {
     uint64_t constraint_eval;
 } AksZkQuery;
 
-/* Audited Goldilocks F_p AIR Trace & Fiat-Shamir Merkle Commitment Prover.
+/* Experimental Goldilocks F_p AIR Trace & Fiat-Shamir Merkle Commitment Prover.
  * Provides salted/program-bound succinct Merkle trace + constraint commitments
- * and deterministic verification (non-hiding trace openings, not SNARK/FRI ZK). */
+ * and deterministic verification (non-hiding trace openings, not SNARK/FRI ZK).
+ *
+ * Complexity & Size Bounds (unreviewed research prototype):
+ *   - Verifier runtime: O(num_queries * log2(padded_steps)) Blake2b Merkle checks
+ *     plus O(1) header, digest, and boundary checks (NOT constant-time O(1)).
+ *   - Query budget: proof->num_queries <= AKS_ZK_NUM_QUERIES (16) + 2 boundaries.
+ *   - Fixed struct footprint: sizeof(AksZkExecProof) bytes (3 depth-24 paths/query). */
 
 typedef struct {
     char     magic[8];          /* "AKSZK01\0" */

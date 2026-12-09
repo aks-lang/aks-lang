@@ -22,6 +22,9 @@ typedef struct {
  * or non-sanitized public returns (must pass SecretHash/SecretVerifyEqual/PolicySeal). */
 int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out);
 
+/* Fault-injection hook for regression testing fail-closed behavior on OOM. */
+void AksSecretVerifySetFailAllocForTest(int enable);
+
 /* Blinded Encrypted-RAM Secret Vault:
  * stores secret bytes split across (masked ^ CSPRNG_pad) with re-blinding rotation
  * on every constant-time compare or hash, and secure zeroization on destruction. */
