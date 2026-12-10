@@ -12,21 +12,35 @@ typedef struct {
     LexBindEntry *entries;
     size_t count;
     size_t cap;
+    int failed;
 } LexBindStack;
 
-static int LexPush(Compiler *c, LexBindStack *st, const char *name, Node *decl_node) {
-    if (!c || !st || !name || !name[0]) return 0;
+static int LexPush(Compiler *c, LexBindStack *st, const char *name, Node *decl_node, int line) {
+    if (!c || !st || st->failed || !name || !name[0]) return 0;
+    if (st->count >= st->cap) {
+        if (st->cap > SIZE_MAX / 2 || (st->cap ? (st->cap * 2) : 64) > SIZE_MAX / sizeof(LexBindEntry)) {
+            st->failed = 1;
+            c->ownership.binding_failed = 1;
+            c->ownership.suppress_diagnostics = 0;
+            CompError(c, line, "CompilerError: symbol binding stack overflow in ownership analysis");
+            return 0;
+        }
+        size_t ncap = st->cap ? (st->cap * 2) : 64;
+        LexBindEntry *ne = (LexBindEntry *)realloc(st->entries, ncap * sizeof(LexBindEntry));
+        if (!ne) {
+            st->failed = 1;
+            c->ownership.binding_failed = 1;
+            c->ownership.suppress_diagnostics = 0;
+            CompError(c, line, "CompilerError: out of memory allocating borrow symbol binding");
+            return 0;
+        }
+        st->entries = ne;
+        st->cap = ncap;
+    }
     int id = (decl_node && decl_node->borrow_sym_id > 0)
                  ? decl_node->borrow_sym_id
                  : ++c->ownership.next_sym_id;
     if (decl_node) decl_node->borrow_sym_id = id;
-    if (st->count >= st->cap) {
-        size_t ncap = st->cap ? (st->cap * 2) : 64;
-        LexBindEntry *ne = (LexBindEntry *)realloc(st->entries, ncap * sizeof(LexBindEntry));
-        if (!ne) return id;
-        st->entries = ne;
-        st->cap = ncap;
-    }
     LexBindEntry *e = &st->entries[st->count++];
     memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
@@ -34,12 +48,25 @@ static int LexPush(Compiler *c, LexBindStack *st, const char *name, Node *decl_n
     return id;
 }
 
-static void LexPushFixed(LexBindStack *st, const char *name, int sym_id) {
-    if (!st || !name || !name[0] || sym_id <= 0) return;
+static int LexPushFixed(Compiler *c, LexBindStack *st, const char *name, int sym_id, int line) {
+    if (!c || !st || st->failed || !name || !name[0] || sym_id <= 0) return 0;
     if (st->count >= st->cap) {
+        if (st->cap > SIZE_MAX / 2 || (st->cap ? (st->cap * 2) : 64) > SIZE_MAX / sizeof(LexBindEntry)) {
+            st->failed = 1;
+            c->ownership.binding_failed = 1;
+            c->ownership.suppress_diagnostics = 0;
+            CompError(c, line, "CompilerError: symbol binding stack overflow in ownership analysis");
+            return 0;
+        }
         size_t ncap = st->cap ? (st->cap * 2) : 64;
         LexBindEntry *ne = (LexBindEntry *)realloc(st->entries, ncap * sizeof(LexBindEntry));
-        if (!ne) return;
+        if (!ne) {
+            st->failed = 1;
+            c->ownership.binding_failed = 1;
+            c->ownership.suppress_diagnostics = 0;
+            CompError(c, line, "CompilerError: out of memory allocating borrow symbol binding");
+            return 0;
+        }
         st->entries = ne;
         st->cap = ncap;
     }
@@ -47,6 +74,7 @@ static void LexPushFixed(LexBindStack *st, const char *name, int sym_id) {
     memset(e, 0, sizeof(*e));
     snprintf(e->name, sizeof(e->name), "%s", name);
     e->sym_id = sym_id;
+    return 1;
 }
 
 static int LexResolve(const LexBindStack *st, const char *name) {
@@ -60,7 +88,7 @@ static int LexResolve(const LexBindStack *st, const char *name) {
 }
 
 static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
-    if (!c || !st || !n) return;
+    if (!c || !st || st->failed || !n) return;
     switch (n->type) {
         case NIDENT:
             if (n->sval) {
@@ -82,34 +110,36 @@ static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
         case NVARDECL:
         case NCONSTDECL:
             if (n->decl.init) BindAstBorrowSyms(c, st, n->decl.init);
-            if (n->decl.name) LexPush(c, st, n->decl.name, n);
+            if (!st->failed && n->decl.name) {
+                (void)LexPush(c, st, n->decl.name, n, n->line);
+            }
             break;
         case NFNDECL: {
             size_t saved = st->count;
-            for (int i = 0; i < n->fn.pc; i++) {
+            for (int i = 0; i < n->fn.pc && !st->failed; i++) {
                 if (n->fn.pdefaults && n->fn.pdefaults[i]) {
                     BindAstBorrowSyms(c, st, n->fn.pdefaults[i]);
                 }
             }
-            for (int i = 0; i < n->fn.pc; i++) {
+            for (int i = 0; i < n->fn.pc && !st->failed; i++) {
                 if (n->fn.pnames && n->fn.pnames[i]) {
-                    LexPush(c, st, n->fn.pnames[i], NULL);
+                    (void)LexPush(c, st, n->fn.pnames[i], NULL, n->line);
                 }
             }
-            for (int i = 0; i < n->fn.req_count; i++) {
+            for (int i = 0; i < n->fn.req_count && !st->failed; i++) {
                 if (n->fn.requires && n->fn.requires[i]) BindAstBorrowSyms(c, st, n->fn.requires[i]);
             }
-            for (int i = 0; i < n->fn.ens_count; i++) {
+            for (int i = 0; i < n->fn.ens_count && !st->failed; i++) {
                 if (n->fn.ensures && n->fn.ensures[i]) BindAstBorrowSyms(c, st, n->fn.ensures[i]);
             }
-            if (n->fn.body) BindAstBorrowSyms(c, st, n->fn.body);
+            if (!st->failed && n->fn.body) BindAstBorrowSyms(c, st, n->fn.body);
             st->count = saved;
             break;
         }
         case NBLOCK:
         case NPROGRAM: {
             size_t saved = st->count;
-            for (int i = 0; i < n->block.count; i++) {
+            for (int i = 0; i < n->block.count && !st->failed; i++) {
                 BindAstBorrowSyms(c, st, n->block.stmts[i]);
             }
             st->count = saved;
@@ -141,18 +171,18 @@ static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
         case NFORIN: {
             BindAstBorrowSyms(c, st, n->forin.iter);
             size_t saved = st->count;
-            if (n->forin.var) LexPush(c, st, n->forin.var, n);
-            BindAstBorrowSyms(c, st, n->forin.body);
+            if (!st->failed && n->forin.var) (void)LexPush(c, st, n->forin.var, n, n->line);
+            if (!st->failed) BindAstBorrowSyms(c, st, n->forin.body);
             st->count = saved;
             break;
         }
         case NTRYCATCH: {
             BindAstBorrowSyms(c, st, n->trycatch.tryblock);
             size_t saved = st->count;
-            if (n->trycatch.errvar) LexPush(c, st, n->trycatch.errvar, n);
-            BindAstBorrowSyms(c, st, n->trycatch.catchblock);
+            if (!st->failed && n->trycatch.errvar) (void)LexPush(c, st, n->trycatch.errvar, n, n->line);
+            if (!st->failed) BindAstBorrowSyms(c, st, n->trycatch.catchblock);
             st->count = saved;
-            BindAstBorrowSyms(c, st, n->trycatch.finallyblock);
+            if (!st->failed) BindAstBorrowSyms(c, st, n->trycatch.finallyblock);
             break;
         }
         case NRETURN:
@@ -246,19 +276,19 @@ static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
             break;
         case NDESTRUCTARR:
             BindAstBorrowSyms(c, st, n->destructarr.value);
-            for (int i = 0; i < n->destructarr.count; i++) {
+            for (int i = 0; i < n->destructarr.count && !st->failed; i++) {
                 if (n->destructarr.names && n->destructarr.names[i]) {
-                    LexPush(c, st, n->destructarr.names[i], NULL);
+                    (void)LexPush(c, st, n->destructarr.names[i], NULL, n->line);
                 }
             }
             break;
         case NDESTRUCTOBJ:
             BindAstBorrowSyms(c, st, n->destructobj.value);
-            for (int i = 0; i < n->destructobj.count; i++) {
+            for (int i = 0; i < n->destructobj.count && !st->failed; i++) {
                 const char *bn = (n->destructobj.aliases && n->destructobj.aliases[i])
                                      ? n->destructobj.aliases[i]
                                      : (n->destructobj.keys ? n->destructobj.keys[i] : NULL);
-                if (bn) LexPush(c, st, bn, NULL);
+                if (bn) (void)LexPush(c, st, bn, NULL, n->line);
             }
             break;
         case NSTRUCTINIT:
@@ -291,22 +321,27 @@ static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
     }
 }
 
-static void EnsureAstBorrowSyms(Compiler *c, Node *root) {
-    if (!c || !root) return;
+static int EnsureAstBorrowSyms(Compiler *c, Node *root) {
+    if (!c || !root) return 1;
+    if (c->ownership.binding_failed) return 0;
     LexBindStack st;
     memset(&st, 0, sizeof(st));
-    for (size_t i = 0; i < c->ownership.sym_count; i++) {
-        LexPushFixed(&st, c->ownership.syms[i].name, c->ownership.syms[i].sym_id);
+    for (size_t i = 0; i < c->ownership.sym_count && !st.failed; i++) {
+        (void)LexPushFixed(c, &st, c->ownership.syms[i].name, c->ownership.syms[i].sym_id, root->line);
     }
-    if (c->ownership.sym_count == 0 && c->current && c->current->locals && root->type != NPROGRAM) {
-        for (int i = 0; i < c->current->localcount; i++) {
+    if (!st.failed && c->ownership.sym_count == 0 && c->current && c->current->locals &&
+        root->type != NPROGRAM) {
+        for (int i = 0; i < c->current->localcount && !st.failed; i++) {
             Local *loc = &c->current->locals[i];
             if (loc->sym_id <= 0) loc->sym_id = ++c->ownership.next_sym_id;
-            LexPushFixed(&st, loc->name, loc->sym_id);
+            (void)LexPushFixed(c, &st, loc->name, loc->sym_id, root->line);
         }
     }
-    BindAstBorrowSyms(c, &st, root);
+    if (!st.failed) {
+        BindAstBorrowSyms(c, &st, root);
+    }
     free(st.entries);
+    return !st.failed;
 }
 
 static int FindLastUse(Node *n, int borrow_sym_id, int startline) {
@@ -1136,9 +1171,9 @@ static void RunLoopFixedPoint(Compiler *c, Node *cond, Node *body, Node *post, N
 }
 
 void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
-    if (!n || !c) return;
+    if (!n || !c || c->ownership.binding_failed) return;
     if (n == root && c->ownership.scope_depth == 0) {
-        EnsureAstBorrowSyms(c, root);
+        if (!EnsureAstBorrowSyms(c, root)) return;
     }
     if (n->type == NIDENT && n->sval) {
         BorrowSym *sym = (n->borrow_sym_id > 0)
@@ -1362,8 +1397,9 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                     PushBorrowSymWithId(c, 0, n->fn.pnames[i], pt, n->line);
                 }
             }
-            EnsureAstBorrowSyms(c, n->fn.body);
-            CompCheckBorrows(c, n->fn.body, n->fn.body);
+            if (EnsureAstBorrowSyms(c, n->fn.body)) {
+                CompCheckBorrows(c, n->fn.body, n->fn.body);
+            }
             PopScopeSyms(c, saved_syms);
             c->ownership.borrow_count = saved_borrows;
             c->ownership.scope_depth = saved_depth;
@@ -1570,6 +1606,7 @@ void CompResetBorrowState(Compiler *c) {
     c->ownership.sym_count = 0;
     c->ownership.scope_depth = 0;
     c->ownership.suppress_diagnostics = 0;
+    c->ownership.binding_failed = 0;
 }
 
 void CompFreeOwnershipState(Compiler *c) {

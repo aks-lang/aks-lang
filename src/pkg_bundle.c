@@ -34,6 +34,7 @@ static int PkgIsSafeRelPath(const char *rel) {
         return 0;
     }
     size_t seg_start = 0;
+    int seg_count = 0;
     for (size_t i = 0; i <= len; i++) {
         char ch = rel[i];
         if (ch != '\0' && (unsigned char)ch < 32) return 0;
@@ -42,6 +43,7 @@ static int PkgIsSafeRelPath(const char *rel) {
             if (seg_len == 0) return 0;
             if (seg_len == 1 && rel[seg_start] == '.') return 0;
             if (seg_len == 2 && rel[seg_start] == '.' && rel[seg_start + 1] == '.') return 0;
+            if (++seg_count > 64) return 0;
             seg_start = i + 1;
         }
     }
@@ -49,18 +51,24 @@ static int PkgIsSafeRelPath(const char *rel) {
 }
 
 static int PkgSplitRelSegs(const char *rel, char *rel_copy, size_t copy_cap, char *segs[64]) {
-    snprintf(rel_copy, copy_cap, "%s", rel);
+    if (!rel || !rel[0] || !rel_copy || copy_cap == 0) return 0;
+    size_t rlen = strlen(rel);
+    if (rlen >= copy_cap) return 0;
+    memcpy(rel_copy, rel, rlen + 1);
     for (char *q = rel_copy; *q; q++) {
         if (*q == '\\') *q = '/';
     }
     int seg_count = 0;
     char *tok = rel_copy;
-    while (tok && *tok && seg_count < 64) {
+    while (tok && *tok) {
+        if (seg_count >= 64) return 0;
         char *slash = strchr(tok, '/');
         if (slash) {
             *slash = '\0';
+            if (tok[0] == '\0') return 0;
             segs[seg_count++] = tok;
             tok = slash + 1;
+            if (*tok == '\0') return 0;
         } else {
             segs[seg_count++] = tok;
             break;

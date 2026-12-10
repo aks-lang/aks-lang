@@ -7,6 +7,7 @@
 #include "compiler.h"
 #include "parser.h"
 #include "pkg.h"
+#include "pkg_internal.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
@@ -327,6 +328,43 @@ int main(void) {
         unlink("pkg_pack_sec/src/esc.aks");
 #endif
         int trav_rejected = !PkgCreateBundle(bdir, "../pkg_pack_outside/secret.aks", missing_pkg, NULL);
+        char deep_entry[512];
+        size_t dp = 0;
+        for (int s = 0; s < 65 && dp + 3 < sizeof(deep_entry); s++) {
+            deep_entry[dp++] = 'a';
+            deep_entry[dp++] = '/';
+        }
+        snprintf(deep_entry + dp, sizeof(deep_entry) - dp, "f.aks");
+        int deep_pack_rejected = !PkgCreateBundle(bdir, deep_entry, missing_pkg, NULL);
+        /* Forged SHA-256-valid bundle with 66 segments (>64 limit) must fail extraction without truncation */
+        const char *deep_bundle = "pkg_pack_deep65.akspkg";
+        const char *deep_dest = "pkg_pack_deep_dest";
+        int deep_ext_rejected = 0;
+        {
+            char body[1024];
+            int blen = snprintf(body, sizeof(body), "AKSPKG1\nFILE %s\n2\nhi\n", deep_entry);
+            FILE *df = (blen > 0) ? fopen(deep_bundle, "wb") : NULL;
+            if (df) {
+                PKGSHA256CTX dsha;
+                PkgSha256Init(&dsha);
+                PkgSha256Update(&dsha, (const uint8_t *)body, (size_t)blen);
+                uint8_t ddig[32];
+                PkgSha256Final(&dsha, ddig);
+                char dhex[65];
+                for (int hi = 0; hi < 32; hi++) sprintf(dhex + hi * 2, "%02x", ddig[hi]);
+                dhex[64] = '\0';
+                fwrite(body, 1, (size_t)blen, df);
+                fprintf(df, "SHA256 %s\n", dhex);
+                fclose(df);
+                deep_ext_rejected = !PkgExtractBundle(deep_bundle, deep_dest, NULL);
+                remove(deep_bundle);
+#ifdef _WIN32
+                _rmdir(deep_dest);
+#else
+                rmdir(deep_dest);
+#endif
+            }
+        }
         int miss_rejected = !PkgCreateBundle(bdir, "nonexistent_entry.aks", missing_pkg, NULL);
         FILE *chk_miss = fopen(missing_pkg, "rb");
         int cleaned_miss_pkg = (chk_miss == NULL);
@@ -347,12 +385,12 @@ int main(void) {
         rmdir(out_dir);
 #endif
         if (link_ok && sym_rejected && cleaned_sym_pkg &&
-            trav_rejected && miss_rejected && cleaned_miss_pkg) {
+            trav_rejected && deep_pack_rejected && deep_ext_rejected && miss_rejected && cleaned_miss_pkg) {
             printf("PASS: [PkgCreateBundle rejects symlinks/reparse points & missing entries with cleanup]\n");
             g_pass_count++;
         } else {
-            printf("FAIL: [PkgCreateBundle hardening: link=%d sym_rej=%d clean_sym=%d trav=%d miss=%d clean_miss=%d]\n",
-                   link_ok, sym_rejected, cleaned_sym_pkg, trav_rejected, miss_rejected, cleaned_miss_pkg);
+            printf("FAIL: [PkgCreateBundle hardening: link=%d sym_rej=%d clean_sym=%d trav=%d deep=%d deep_ext=%d miss=%d clean_miss=%d]\n",
+                   link_ok, sym_rejected, cleaned_sym_pkg, trav_rejected, deep_pack_rejected, deep_ext_rejected, miss_rejected, cleaned_miss_pkg);
             g_fail_count++;
         }
     }

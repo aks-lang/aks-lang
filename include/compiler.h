@@ -147,6 +147,7 @@ typedef struct {
     int scope_depth;
     int next_sym_id;
     int suppress_diagnostics;
+    int binding_failed;
 } OwnershipState;
 
 typedef enum {
