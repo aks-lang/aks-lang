@@ -45,6 +45,7 @@ src/lexer.c
 src/parser.c
 src/parser_expr.c
 src/pkg.c
+src/pkg_bundle.c
 src/value.c
 src/vm.c
 src/vm_ops.c

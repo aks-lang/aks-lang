@@ -226,6 +226,137 @@ int main(void) {
         }
     }
 
+    /* Rollback must preserve pre-existing overwritten files instead of deleting them */
+    {
+        const char *bdir = "pkg_keep_src";
+        const char *bpkg = "pkg_keep.akspkg";
+        const char *dest_keep = "pkg_keep_dest";
+#ifdef _WIN32
+        _mkdir(bdir);
+        _mkdir("pkg_keep_src\\src");
+        _mkdir(dest_keep);
+#else
+        mkdir(bdir, 0755);
+        mkdir("pkg_keep_src/src", 0755);
+        mkdir(dest_keep, 0755);
+#endif
+        FILE *s1 = fopen("pkg_keep_src/aks.json", "wb");
+        if (s1) { fputs("{\"name\":\"new\",\"version\":\"2.0.0\"}\n", s1); fclose(s1); }
+        FILE *s2 = fopen("pkg_keep_src/src/app.aks", "wb");
+        if (s2) { fputs("print(1);\n", s2); fclose(s2); }
+
+        FILE *k1 = fopen("pkg_keep_dest/aks.json", "wb");
+        if (k1) { fputs("PRE_EXISTING_MANIFEST", k1); fclose(k1); }
+        FILE *k2 = fopen("pkg_keep_dest/extra.txt", "wb");
+        if (k2) { fputs("UNRELATED_DATA", k2); fclose(k2); }
+        FILE *blk = fopen("pkg_keep_dest/src", "wb");
+        if (blk) { fputs("blocker_file", blk); fclose(blk); }
+
+        int bundled = PkgCreateBundle(bdir, "src/app.aks", bpkg, NULL);
+        int failed_ext = bundled && !PkgExtractBundle(bpkg, dest_keep, NULL);
+
+        char buf1[64] = {0}, buf2[64] = {0};
+        FILE *r1 = fopen("pkg_keep_dest/aks.json", "rb");
+        if (r1) { size_t n = fread(buf1, 1, sizeof(buf1) - 1, r1); buf1[n] = '\0'; fclose(r1); }
+        FILE *r2 = fopen("pkg_keep_dest/extra.txt", "rb");
+        if (r2) { size_t n = fread(buf2, 1, sizeof(buf2) - 1, r2); buf2[n] = '\0'; fclose(r2); }
+
+        remove("pkg_keep_dest/aks.json");
+        remove("pkg_keep_dest/extra.txt");
+        remove("pkg_keep_dest/src");
+        remove("pkg_keep_src/src/app.aks");
+        remove("pkg_keep_src/aks.json");
+        remove(bpkg);
+#ifdef _WIN32
+        _rmdir(dest_keep);
+        _rmdir("pkg_keep_src\\src");
+        _rmdir(bdir);
+#else
+        rmdir(dest_keep);
+        rmdir("pkg_keep_src/src");
+        rmdir(bdir);
+#endif
+        if (failed_ext &&
+            strcmp(buf1, "PRE_EXISTING_MANIFEST") == 0 &&
+            strcmp(buf2, "UNRELATED_DATA") == 0) {
+            printf("PASS: [PkgExtractBundle rollback restores pre-existing overwritten files safely]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [PkgExtractBundle rollback lost pre-existing data: failed_ext=%d buf1='%s' buf2='%s']\n",
+                   failed_ext, buf1, buf2);
+            g_fail_count++;
+        }
+    }
+
+    /* PkgCreateBundle rejects symlinks/reparse points, escaping entrypoints & cleans failed outputs */
+    {
+        const char *bdir = "pkg_pack_sec";
+        const char *out_dir = "pkg_pack_outside";
+        const char *out_pkg = "pkg_pack_bad.akspkg";
+        const char *missing_pkg = "pkg_pack_missing.akspkg";
+#ifdef _WIN32
+        _mkdir(bdir);
+        _mkdir("pkg_pack_sec\\src");
+        _mkdir(out_dir);
+#else
+        mkdir(bdir, 0755);
+        mkdir("pkg_pack_sec/src", 0755);
+        mkdir(out_dir, 0755);
+#endif
+        FILE *f_ext = fopen("pkg_pack_outside/secret.aks", "wb");
+        if (f_ext) { fputs("let secret = 1;\n", f_ext); fclose(f_ext); }
+        FILE *f_m = fopen("pkg_pack_sec/aks.json", "wb");
+        if (f_m) { fputs("{\"name\":\"packsec\",\"version\":\"1.0.0\"}\n", f_m); fclose(f_m); }
+        FILE *f_s = fopen("pkg_pack_sec/src/main.aks", "wb");
+        if (f_s) { fputs("print(1);\n", f_s); fclose(f_s); }
+
+#ifdef _WIN32
+        int link_ok = (system("cmd /c mklink /J pkg_pack_sec\\src\\esc pkg_pack_outside >nul 2>nul") == 0);
+#else
+        int link_ok = (symlink("../../pkg_pack_outside/secret.aks", "pkg_pack_sec/src/esc.aks") == 0);
+#endif
+        int sym_rejected = link_ok && !PkgCreateBundle(bdir, "src/main.aks", out_pkg, NULL);
+        FILE *chk_bad = fopen(out_pkg, "rb");
+        int cleaned_sym_pkg = (chk_bad == NULL);
+        if (chk_bad) fclose(chk_bad);
+
+        /* Remove symlink/junction so directory itself is clean, test missing entrypoint failure cleanup */
+#ifdef _WIN32
+        _rmdir("pkg_pack_sec\\src\\esc");
+#else
+        unlink("pkg_pack_sec/src/esc.aks");
+#endif
+        int trav_rejected = !PkgCreateBundle(bdir, "../pkg_pack_outside/secret.aks", missing_pkg, NULL);
+        int miss_rejected = !PkgCreateBundle(bdir, "nonexistent_entry.aks", missing_pkg, NULL);
+        FILE *chk_miss = fopen(missing_pkg, "rb");
+        int cleaned_miss_pkg = (chk_miss == NULL);
+        if (chk_miss) fclose(chk_miss);
+
+        remove("pkg_pack_sec/src/main.aks");
+        remove("pkg_pack_sec/aks.json");
+        remove("pkg_pack_outside/secret.aks");
+        remove(out_pkg);
+        remove(missing_pkg);
+#ifdef _WIN32
+        _rmdir("pkg_pack_sec\\src");
+        _rmdir(bdir);
+        _rmdir(out_dir);
+#else
+        rmdir("pkg_pack_sec/src");
+        rmdir(bdir);
+        rmdir(out_dir);
+#endif
+        if (link_ok && sym_rejected && cleaned_sym_pkg &&
+            trav_rejected && miss_rejected && cleaned_miss_pkg) {
+            printf("PASS: [PkgCreateBundle rejects symlinks/reparse points & missing entries with cleanup]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [PkgCreateBundle hardening: link=%d sym_rej=%d clean_sym=%d trav=%d miss=%d clean_miss=%d]\n",
+                   link_ok, sym_rejected, cleaned_sym_pkg, trav_rejected, miss_rejected, cleaned_miss_pkg);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }
