@@ -10,6 +10,7 @@
 #include "pkg_internal.h"
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #include <windows.h>
 #else
 #include <sys/stat.h>
@@ -20,6 +21,46 @@ char *gProgramName = "ecosystem_tests";
 
 static int g_pass_count = 0;
 static int g_fail_count = 0;
+
+static int FileContainsText(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static int RunPublishCapturedExpectFail(const char *log_path, int *no_success_msg) {
+    *no_success_msg = 0;
+    fflush(stdout);
+#ifdef _WIN32
+    int saved_fd = _dup(_fileno(stdout));
+#else
+    int saved_fd = dup(STDOUT_FILENO);
+#endif
+    FILE *redir = freopen(log_path, "wb", stdout);
+    int rc = PkgPublishTo(NULL);
+    fflush(stdout);
+    if (saved_fd >= 0) {
+#ifdef _WIN32
+        _dup2(saved_fd, _fileno(stdout));
+        _close(saved_fd);
+#else
+        dup2(saved_fd, STDOUT_FILENO);
+        close(saved_fd);
+#endif
+        clearerr(stdout);
+    }
+    if (redir) {
+        int has_ok = FileContainsText(log_path, "Package published successfully.");
+        int has_reg = FileContainsText(log_path, "Local registry:");
+        *no_success_msg = (!has_ok && !has_reg);
+        remove(log_path);
+    }
+    return rc != 0;
+}
 
 static void assert_compile_success(const char *test_name, const char *source) {
     int parseError = 0;
@@ -565,6 +606,226 @@ int main(void) {
                    cd_missing, cd_child_fail, cd_ok,
                    pub_bad_entry_fail, pub_bad_entry_clean, pub_bad_src_fail,
                    pub_bad_name_fail, pub_ok, pub_bundle_ok);
+            g_fail_count++;
+        }
+    }
+
+    /* Transactional staging + real failure conditions matrix */
+    {
+        PkgRemoveDirRecursive("pkg_tx_src");
+        PkgRemoveDirRecursive("pkg_tx_reg");
+
+        char orig_cwd[1024] = "";
+        char abs_reg[1280] = "";
+#ifdef _WIN32
+        int cwd_ok = (_getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+#else
+        int cwd_ok = (getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+#endif
+        int tx_v1_ok = 0;
+        int disk_full_copy_fail = 0;
+        int disk_full_pub_fail = 0;
+        int disk_full_no_msg = 0;
+        int disk_full_kept_v1 = 0;
+        int dev_full_ok = 1;
+        int vanish_pub_fail = 0;
+        int vanish_kept_v1 = 0;
+        int ro_pub_fail = 0;
+        int ro_kept_v1 = 0;
+        int bundle_pub_fail = 0;
+        int bundle_no_msg = 0;
+        int bundle_kept_v1 = 0;
+        int intr_over_fail = 0;
+        int intr_kept_v1 = 0;
+        int intr_fresh_fail = 0;
+        int intr_fresh_clean = 0;
+        int tx_v2_commit_ok = 0;
+
+        if (cwd_ok) {
+            PkgMkDirp("pkg_tx_reg");
+            PkgMkDirp("pkg_tx_src/src/sub");
+            snprintf(abs_reg, sizeof(abs_reg), "%s/pkg_tx_reg", orig_cwd);
+#ifdef _WIN32
+            _putenv_s("AKS_REGISTRY_DIR", abs_reg);
+#else
+            setenv("AKS_REGISTRY_DIR", abs_reg, 1);
+#endif
+            FILE *mf = fopen("pkg_tx_src/src/main.aks", "wb");
+            if (mf) {
+                fputs("// V1_ORIGINAL\nprint(1);\n", mf);
+                fclose(mf);
+            }
+            FILE *bf = fopen("pkg_tx_src/src/sub/big.aks", "wb");
+            if (bf) {
+                for (int k = 0; k < 256; k++) fputs("// chunked payload line 0123456789abcdef\n", bf);
+                fclose(bf);
+            }
+            FILE *jm = fopen("pkg_tx_src/aks.json", "wb");
+            if (jm) {
+                fputs("{\n  \"name\": \"pubtx\",\n  \"version\": \"1.0.0\",\n  \"entrypoint\": \"src/main.aks\"\n}\n", jm);
+                fclose(jm);
+            }
+
+#ifdef _WIN32
+            int ch_ok = (_chdir("pkg_tx_src") == 0);
+#else
+            int ch_ok = (chdir("pkg_tx_src") == 0);
+#endif
+            if (ch_ok) {
+                char reg_main[2048], reg_sent[2048], reg_ver[1536];
+                snprintf(reg_ver, sizeof(reg_ver), "%s/pubtx/1.0.0", abs_reg);
+                snprintf(reg_main, sizeof(reg_main), "%s/src/main.aks", reg_ver);
+                snprintf(reg_sent, sizeof(reg_sent), "%s/sentinel.txt", reg_ver);
+
+                /* Seed intact v1.0.0 in registry with sentinel file */
+                tx_v1_ok = (PkgPublishTo(NULL) == 0);
+                FILE *sf = fopen(reg_sent, "wb");
+                if (sf) {
+                    fputs("KEEP_V1", sf);
+                    fclose(sf);
+                }
+
+                /* Mutate working copy to V2 before running failure matrix */
+                FILE *m2 = fopen("src/main.aks", "wb");
+                if (m2) {
+                    fputs("// V2_MUTATED\nprint(2);\n", m2);
+                    fclose(m2);
+                }
+
+                /* 1) Disk full during copying */
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_DISK_FULL_AFTER_BYTES, 4096);
+                disk_full_copy_fail = !PkgCopyFile("src/sub/big.aks", "partial_out.aks");
+                FILE *pfchk = fopen("partial_out.aks", "rb");
+                if (pfchk) {
+                    fclose(pfchk);
+                    remove("partial_out.aks");
+                    disk_full_copy_fail = 0;
+                }
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+
+#ifndef _WIN32
+                if (access("/dev/full", W_OK) == 0) {
+                    dev_full_ok = !PkgCopyFile("src/sub/big.aks", "/dev/full");
+                }
+#endif
+
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_DISK_FULL_AFTER_BYTES, 4096);
+                disk_full_pub_fail = RunPublishCapturedExpectFail("tx_log1.tmp", &disk_full_no_msg);
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+                disk_full_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                                    !FileContainsText(reg_main, "V2_MUTATED") &&
+                                    FileContainsText(reg_sent, "KEEP_V1");
+
+                /* 2) Source file disappears mid-publish */
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_SRC_DISAPPEARS, 3);
+                vanish_pub_fail = (PkgPublishTo(NULL) != 0);
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+                vanish_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                                 FileContainsText(reg_sent, "KEEP_V1");
+
+                /* 3) Destination is read-only / locked */
+#ifdef _WIN32
+                HANDLE hLock = CreateFileA(
+                    reg_sent, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hLock != INVALID_HANDLE_VALUE) {
+                    ro_pub_fail = (PkgPublishTo(NULL) != 0);
+                    CloseHandle(hLock);
+                }
+                ro_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                             FileContainsText(reg_sent, "KEEP_V1");
+#else
+                if (geteuid() != 0) {
+                    chmod(reg_ver, 0555);
+                    if (access(reg_ver, W_OK) != 0) {
+                        ro_pub_fail = (PkgPublishTo(NULL) != 0);
+                        chmod(reg_ver, 0755);
+                    } else {
+                        chmod(reg_ver, 0755);
+                        /* Native POSIX tmpfs/ext4 check when cwd is WSL DrvFs */
+                        const char *ro_root = "/tmp/aks_pub_ro_reg";
+                        PkgRemoveDirRecursive(ro_root);
+                        PkgMkDirp("/tmp/aks_pub_ro_reg/pubtx");
+                        chmod("/tmp/aks_pub_ro_reg/pubtx", 0555);
+                        setenv("AKS_REGISTRY_DIR", ro_root, 1);
+                        ro_pub_fail = (PkgPublishTo(NULL) != 0);
+                        setenv("AKS_REGISTRY_DIR", abs_reg, 1);
+                        chmod("/tmp/aks_pub_ro_reg/pubtx", 0755);
+                        PkgRemoveDirRecursive(ro_root);
+                    }
+                } else {
+                    ro_pub_fail = 1;
+                }
+                ro_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                             FileContainsText(reg_sent, "KEEP_V1");
+#endif
+
+                /* 4) Bundle creation fails -> no success message + intact v1 */
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_BUNDLE_FAIL, 1);
+                bundle_pub_fail = RunPublishCapturedExpectFail("tx_log2.tmp", &bundle_no_msg);
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+                bundle_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                                 FileContainsText(reg_sent, "KEEP_V1");
+
+                /* 5) Publishing interrupted mid-commit -> backup restored (overwrite) & no partial dir (fresh) */
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_COMMIT_INTERRUPTED, 1);
+                intr_over_fail = (PkgPublishTo(NULL) != 0);
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+                intr_kept_v1 = FileContainsText(reg_main, "V1_ORIGINAL") &&
+                               FileContainsText(reg_sent, "KEEP_V1");
+
+                FILE *j2 = fopen("aks.json", "wb");
+                if (j2) {
+                    fputs("{\n  \"name\": \"pubtx\",\n  \"version\": \"2.0.0\",\n  \"entrypoint\": \"src/main.aks\"\n}\n", j2);
+                    fclose(j2);
+                }
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_COMMIT_INTERRUPTED, 1);
+                intr_fresh_fail = (PkgPublishTo(NULL) != 0);
+                PkgSetTestFaultForTest(PKG_TEST_FAULT_NONE, 0);
+                char fresh_manifest[1536];
+                snprintf(fresh_manifest, sizeof(fresh_manifest), "%s/pubtx/2.0.0/aks.json", abs_reg);
+                FILE *fchk = fopen(fresh_manifest, "rb");
+                intr_fresh_clean = (fchk == NULL);
+                if (fchk) fclose(fchk);
+
+                /* 6) Clean transactional overwrite commits V2 atomically */
+                FILE *j1 = fopen("aks.json", "wb");
+                if (j1) {
+                    fputs("{\n  \"name\": \"pubtx\",\n  \"version\": \"1.0.0\",\n  \"entrypoint\": \"src/main.aks\"\n}\n", j1);
+                    fclose(j1);
+                }
+                tx_v2_commit_ok = (PkgPublishTo(NULL) == 0) &&
+                                  FileContainsText(reg_main, "V2_MUTATED") &&
+                                  !FileContainsText(reg_main, "V1_ORIGINAL");
+
+#ifdef _WIN32
+                if (_chdir(orig_cwd) != 0) g_fail_count++;
+#else
+                if (chdir(orig_cwd) != 0) g_fail_count++;
+#endif
+            }
+#ifdef _WIN32
+            _putenv_s("AKS_REGISTRY_DIR", "");
+#else
+            unsetenv("AKS_REGISTRY_DIR");
+#endif
+        }
+
+        PkgRemoveDirRecursive("pkg_tx_src");
+        PkgRemoveDirRecursive("pkg_tx_reg");
+
+        if (tx_v1_ok && disk_full_copy_fail && disk_full_pub_fail && disk_full_no_msg &&
+            disk_full_kept_v1 && dev_full_ok && vanish_pub_fail && vanish_kept_v1 &&
+            ro_pub_fail && ro_kept_v1 && bundle_pub_fail && bundle_no_msg && bundle_kept_v1 &&
+            intr_over_fail && intr_kept_v1 && intr_fresh_fail && intr_fresh_clean && tx_v2_commit_ok) {
+            printf("PASS: [Transactional staging & failure matrix: disk-full/vanish/RO/bundle/interrupt preserve V1]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Transactional matrix: v1=%d df=(%d,%d,%d,%d,%d) van=(%d,%d) ro=(%d,%d) bun=(%d,%d,%d) intr=(%d,%d,%d,%d) v2=%d]\n",
+                   tx_v1_ok, disk_full_copy_fail, disk_full_pub_fail, disk_full_no_msg, disk_full_kept_v1, dev_full_ok,
+                   vanish_pub_fail, vanish_kept_v1, ro_pub_fail, ro_kept_v1,
+                   bundle_pub_fail, bundle_no_msg, bundle_kept_v1,
+                   intr_over_fail, intr_kept_v1, intr_fresh_fail, intr_fresh_clean, tx_v2_commit_ok);
             g_fail_count++;
         }
     }

@@ -569,6 +569,10 @@ int PkgCreateBundle(const char *base_dir, const char *entrypoint, const char *ou
 
     if (ok) ok = PkgPackSrcDirRel(out, &sha, root_h);
 
+    if (ok && PkgGetTestFaultKindForTest() == PKG_TEST_FAULT_BUNDLE_FAIL) {
+        ok = 0;
+    }
+
 #ifdef _WIN32
     CloseHandle(root_h);
 #else

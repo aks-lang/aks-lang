@@ -20,4 +20,15 @@ int PkgMkDirp(const char *path);
 int PkgCopyDirRecursive(const char *src, const char *dst);
 void PkgRemoveDirRecursive(const char *path);
 
+typedef enum {
+    PKG_TEST_FAULT_NONE = 0,
+    PKG_TEST_FAULT_DISK_FULL_AFTER_BYTES = 1,
+    PKG_TEST_FAULT_SRC_DISAPPEARS = 2,
+    PKG_TEST_FAULT_BUNDLE_FAIL = 3,
+    PKG_TEST_FAULT_COMMIT_INTERRUPTED = 4
+} PkgTestFaultKind;
+
+void PkgSetTestFaultForTest(int kind, size_t arg);
+int PkgGetTestFaultKindForTest(void);
+
 #endif // AKS_PKG_INTERNAL_H

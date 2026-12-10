@@ -446,6 +446,30 @@ int PkgMkDirp(const char *path) {
 
 static inline int MkDirp(const char *path) { return PkgMkDirp(path); }
 
+static int g_pkg_test_fault_kind = PKG_TEST_FAULT_NONE;
+static size_t g_pkg_test_fault_arg = 0;
+static size_t g_pkg_test_bytes_written = 0;
+static size_t g_pkg_test_file_seq = 0;
+
+void PkgSetTestFaultForTest(int kind, size_t arg) {
+    g_pkg_test_fault_kind = kind;
+    g_pkg_test_fault_arg = arg;
+    g_pkg_test_bytes_written = 0;
+    g_pkg_test_file_seq = 0;
+}
+
+int PkgGetTestFaultKindForTest(void) {
+    return g_pkg_test_fault_kind;
+}
+
+static int PkgMoveDirNative(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return rename(src, dst) == 0;
+#endif
+}
+
 // helper to copy file
 int PkgCopyFile(const char *src, const char *dst) {
     if (!src || !dst || !src[0] || !dst[0]) return 0;
@@ -471,6 +495,13 @@ int PkgCopyFile(const char *src, const char *dst) {
         }
     }
 
+    g_pkg_test_file_seq++;
+    if (g_pkg_test_fault_kind == PKG_TEST_FAULT_SRC_DISAPPEARS &&
+        g_pkg_test_file_seq >= g_pkg_test_fault_arg) {
+        errno = ENOENT;
+        return 0;
+    }
+
     FILE *in = fopen(src, "rb");
     if (!in) return 0;
 
@@ -484,10 +515,23 @@ int PkgCopyFile(const char *src, const char *dst) {
     char buf[4096];
     size_t bytes;
     while ((bytes = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (g_pkg_test_fault_kind == PKG_TEST_FAULT_DISK_FULL_AFTER_BYTES &&
+            g_pkg_test_bytes_written + bytes > g_pkg_test_fault_arg) {
+            size_t allowed = (g_pkg_test_fault_arg > g_pkg_test_bytes_written)
+                                 ? (g_pkg_test_fault_arg - g_pkg_test_bytes_written)
+                                 : 0;
+            if (allowed > 0) {
+                (void)fwrite(buf, 1, allowed, out);
+            }
+            errno = ENOSPC;
+            copy_ok = 0;
+            break;
+        }
         if (fwrite(buf, 1, bytes, out) != bytes) {
             copy_ok = 0;
             break;
         }
+        g_pkg_test_bytes_written += bytes;
     }
     if (ferror(in) || ferror(out)) {
         copy_ok = 0;
@@ -502,7 +546,14 @@ int PkgCopyFile(const char *src, const char *dst) {
         copy_ok = 0;
     }
     if (!copy_ok) {
+#ifndef _WIN32
+        struct stat rm_st;
+        if (lstat(dst, &rm_st) == 0 && S_ISREG(rm_st.st_mode)) {
+            remove(dst);
+        }
+#else
         remove(dst);
+#endif
         return 0;
     }
     return 1;
@@ -1311,57 +1362,118 @@ int PkgPublishTo(const char *registry_url) {
 
     printf("Publishing package '%s@%s' to local registry\n", name, version);
 
+    static int g_pkg_stage_seq = 0;
+    const char *reg_root = GetRegIsTryDir();
+    char name_dir[896];
+    int ndn = snprintf(name_dir, sizeof(name_dir), "%s/%s", reg_root, name);
+    if (ndn <= 0 || (size_t)ndn >= sizeof(name_dir)) {
+        fprintf(stderr, "Error: Registry package path too long\n");
+        return 1;
+    }
+    if (!MkDirp(name_dir)) {
+        fprintf(stderr, "Error: Failed to create registry package root '%s'\n", name_dir);
+        return 1;
+    }
+
     char destdir[1024];
-    int dn = snprintf(destdir, sizeof(destdir), "%s/%s/%s", GetRegIsTryDir(), name, version);
+    int dn = snprintf(destdir, sizeof(destdir), "%s/%s", name_dir, version);
     if (dn <= 0 || (size_t)dn >= sizeof(destdir)) {
         fprintf(stderr, "Error: Registry destination path too long\n");
         return 1;
     }
-    int destdir_existed = PkgIsExistingDir(destdir);
-    if (!MkDirp(destdir)) {
-        fprintf(stderr, "Error: Failed to create local registry directory '%s'\n", destdir);
+
+    int seq = ++g_pkg_stage_seq;
+    char stage_dir[1152], backup_dir[1152];
+    int stn = snprintf(stage_dir, sizeof(stage_dir), "%s/.staging-%s-%d", name_dir, version, seq);
+    int bkn = snprintf(backup_dir, sizeof(backup_dir), "%s/.backup-%s-%d", name_dir, version, seq);
+    if (stn <= 0 || (size_t)stn >= sizeof(stage_dir) ||
+        bkn <= 0 || (size_t)bkn >= sizeof(backup_dir)) {
+        fprintf(stderr, "Error: Registry staging path too long\n");
+        return 1;
+    }
+    PkgRemoveDirRecursive(stage_dir);
+    PkgRemoveDirRecursive(backup_dir);
+    if (!MkDirp(stage_dir)) {
+        fprintf(stderr, "Error: Failed to create staging directory '%s'\n", stage_dir);
         return 1;
     }
 
-    // copy manifest
-    char dstmanifest[1536];
-    int mn = snprintf(dstmanifest, sizeof(dstmanifest), "%s/aks.json", destdir);
+    // stage manifest
+    char dstmanifest[1536] = "";
+    int mn = snprintf(dstmanifest, sizeof(dstmanifest), "%s/aks.json", stage_dir);
     if (mn <= 0 || (size_t)mn >= sizeof(dstmanifest) || !PkgCopyFile("aks.json", dstmanifest)) {
         fprintf(stderr, "Error: Failed to copy manifest to '%s'\n", dstmanifest);
-        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+        PkgRemoveDirRecursive(stage_dir);
         return 1;
     }
 
-    // copy entrypoint and src/ recursively
-    char dstentry[1536];
-    int en = snprintf(dstentry, sizeof(dstentry), "%s/%s", destdir, entrypoint);
+    // stage entrypoint and src/ recursively
+    char dstentry[1536] = "";
+    int en = snprintf(dstentry, sizeof(dstentry), "%s/%s", stage_dir, entrypoint);
     if (en <= 0 || (size_t)en >= sizeof(dstentry) || !PkgCopyFile(entrypoint, dstentry)) {
         fprintf(stderr, "Error: Failed to copy entrypoint '%s' to '%s'\n", entrypoint, dstentry);
-        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+        PkgRemoveDirRecursive(stage_dir);
         return 1;
     }
 
     int src_is_dir = 0;
     if (PkgPathLstatExists("src", &src_is_dir)) {
-        char dstsrc[1536];
-        int sn = snprintf(dstsrc, sizeof(dstsrc), "%s/src", destdir);
+        char dstsrc[1536] = "";
+        int sn = snprintf(dstsrc, sizeof(dstsrc), "%s/src", stage_dir);
         if (sn <= 0 || (size_t)sn >= sizeof(dstsrc) ||
             !src_is_dir || !PkgCopyDirRecursive("src", dstsrc)) {
             fprintf(stderr, "Error: Failed to copy 'src' directory to '%s'\n", dstsrc);
-            if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+            PkgRemoveDirRecursive(stage_dir);
             return 1;
         }
     }
 
-    char reg_bundle[1536];
+    char stage_bundle[1536] = "";
     char sha_hex[65] = "";
-    int bn = snprintf(reg_bundle, sizeof(reg_bundle), "%s/%s-%s.akspkg", destdir, name, version);
-    if (bn <= 0 || (size_t)bn >= sizeof(reg_bundle) ||
-        !PkgCreateBundle(".", entrypoint, reg_bundle, sha_hex)) {
-        fprintf(stderr, "Error: Failed to create registry package bundle '%s'\n", reg_bundle);
-        remove(reg_bundle);
-        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+    int bn = snprintf(stage_bundle, sizeof(stage_bundle), "%s/%s-%s.akspkg", stage_dir, name, version);
+    if (bn <= 0 || (size_t)bn >= sizeof(stage_bundle) ||
+        !PkgCreateBundle(".", entrypoint, stage_bundle, sha_hex)) {
+        fprintf(stderr, "Error: Failed to create registry package bundle '%s'\n", stage_bundle);
+        PkgRemoveDirRecursive(stage_dir);
         return 1;
+    }
+
+    // Transactionally replace destdir only after complete staging succeeds
+    int prev_is_dir = 0;
+    int had_prev = PkgPathLstatExists(destdir, &prev_is_dir);
+    if (had_prev) {
+        if (!prev_is_dir) {
+            fprintf(stderr, "Error: Destination '%s' is not a directory\n", destdir);
+            PkgRemoveDirRecursive(stage_dir);
+            return 1;
+        }
+#ifndef _WIN32
+        if (AccessNative(destdir, W_OK) != 0) {
+            fprintf(stderr, "Error: Destination registry directory '%s' is read-only\n", destdir);
+            PkgRemoveDirRecursive(stage_dir);
+            return 1;
+        }
+#endif
+        if (!PkgMoveDirNative(destdir, backup_dir)) {
+            fprintf(stderr, "Error: Failed to backup existing package '%s'\n", destdir);
+            PkgRemoveDirRecursive(stage_dir);
+            return 1;
+        }
+    }
+
+    if (g_pkg_test_fault_kind == PKG_TEST_FAULT_COMMIT_INTERRUPTED ||
+        !PkgMoveDirNative(stage_dir, destdir)) {
+        fprintf(stderr, "Error: Failed to commit staged package to '%s'\n", destdir);
+        if (had_prev) {
+            if (!PkgMoveDirNative(backup_dir, destdir)) {
+                fprintf(stderr, "Error: Failed to restore backup package '%s'\n", destdir);
+            }
+        }
+        PkgRemoveDirRecursive(stage_dir);
+        return 1;
+    }
+    if (had_prev) {
+        PkgRemoveDirRecursive(backup_dir);
     }
 
     printf("Local registry: %s (SHA-256: %s)\n", destdir, sha_hex);
