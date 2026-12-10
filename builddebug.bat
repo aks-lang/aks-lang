@@ -34,16 +34,16 @@ for /f "usebackq eol=# tokens=*" %%F in ("build_sources.manifest") do (
 )
 endlocal
 
-cl.exe /Zi /W3 /WX /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /c /Fobuild\obj\simd_avx2.obj src\simd_avx2.c
+cl.exe /Od /Zi /W3 /WX /arch:AVX2 /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /c /Fobuild\obj\simd_avx2.obj src\simd_avx2.c
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /c /Fobuild\obj\ /MP /utf-8 @build\common_srcs_dbg.rsp
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /c /Fobuild\obj\ /MP /utf-8 @build\common_srcs_dbg.rsp
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\aksdebug.exe src\main.c src\cli_commands.c @build\common_objs_dbg.rsp %LIBS% /link /DEBUG /PDB:build\aksdebug.pdb /STACK:16777216
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\aksdebug.exe src\main.c src\cli_commands.c @build\common_objs_dbg.rsp %LIBS% /link /DEBUG /PDB:build\aksdebug.pdb /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslsdebug.exe src\lsp.c @build\common_objs_dbg.rsp %LIBS% /link /STACK:16777216
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslsdebug.exe src\lsp.c @build\common_objs_dbg.rsp %LIBS% /link /STACK:16777216
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\aksfmtdebug.exe src\aksfmt.c
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\aksfmtdebug.exe src\aksfmt.c
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslintdebug.exe src\akslint.c
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /utf-8 /Fe:build\akslintdebug.exe src\akslint.c
 if errorlevel 1 exit /b 1
-cl.exe /Zi /W3 /WX /DAKS_BUILD_DLL /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /LD /utf-8 /Fe:build\aksdebug.dll src\aks.c @build\common_objs_dbg.rsp %LIBS% /link /DEBUG /PDB:build\aksdebug_dll.pdb /IMPLIB:build\aksdebug.lib /STACK:16777216
+cl.exe /Od /Zi /W3 /WX /DAKS_DEBUG_BUILD /DAKS_BUILD_DLL /D_CRT_SECURE_NO_WARNINGS /D_CRT_NONSTDC_NO_DEPRECATE /Iinclude /Fdbuild\aksdebug.pdb /Fobuild\obj\ /LD /utf-8 /Fe:build\aksdebug.dll src\aks.c @build\common_objs_dbg.rsp %LIBS% /link /DEBUG /PDB:build\aksdebug_dll.pdb /IMPLIB:build\aksdebug.lib /STACK:16777216

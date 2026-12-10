@@ -239,6 +239,47 @@ int main(void) {
         }
     }
 
+    /* Shadowing symbol identity regressions (Case A: outer str / inner int; Case B: outer int / inner str) */
+    assert_compile_success("Shadowing Case A: outer string shadowed by inner copy int compiles",
+        "let x = \"outer\";\n"
+        "{\n"
+        "    let x = 42;\n"
+        "    let y = x;\n"
+        "    print(x);\n"
+        "}\n");
+
+    assert_compile_failure("Shadowing Case B: outer int shadowed by moved inner string fails E0382",
+        "let x = 42;\n"
+        "{\n"
+        "    let x = \"inner\";\n"
+        "    let y = x;\n"
+        "    print(x);\n"
+        "}\n",
+        "E0382");
+
+    assert_compile_success("Shadowed inner string move does not taint outer string",
+        "fn shadow_fn() {\n"
+        "    let x = \"outer\";\n"
+        "    {\n"
+        "        let x = \"inner\";\n"
+        "        let y = x;\n"
+        "    }\n"
+        "    print(x);\n"
+        "}\n"
+        "shadow_fn();\n");
+
+    assert_compile_success("Outer borrow unaffected by inner shadowed mutable variable",
+        "fn shadow_borrow() {\n"
+        "    let mut x = 10;\n"
+        "    let r = &x;\n"
+        "    {\n"
+        "        let mut x = 20;\n"
+        "        x = 30;\n"
+        "    }\n"
+        "    print(str(r));\n"
+        "}\n"
+        "shadow_borrow();\n");
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

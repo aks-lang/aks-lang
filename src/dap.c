@@ -568,7 +568,7 @@ void DAPCheckDebugger(VM *Vm, VMTask *Task, CallFrame *Frame, int Offset) {
     
     // Check Breakpoints
     int BpHit = 0;
-    char StopReason[64] = "breakpoint";
+    char StopReason[256] = "breakpoint";
     if (Line > 0) {
         for (int I = 0; I < GBreakpointCount; I++) {
             if (GBreakpoints[I].Line == Line) {
@@ -636,7 +636,7 @@ void DAPCheckDebugger(VM *Vm, VMTask *Task, CallFrame *Frame, int Offset) {
                 GWatchpoints[I].LastVal = CurrentVal;
                 WpHit = 1;
                 BpHit = 1;
-                snprintf(StopReason, sizeof(StopReason), "data breakpoint on variable %s", GWatchpoints[I].name);
+                snprintf(StopReason, sizeof(StopReason), "data breakpoint on variable %.200s", GWatchpoints[I].name);
                 break;
             }
         }
@@ -661,7 +661,7 @@ void DAPCheckDebugger(VM *Vm, VMTask *Task, CallFrame *Frame, int Offset) {
         GDapPaused = 1;
         
         // Notify stop event
-        char StopEventJson[256];
+        char StopEventJson[512];
         snprintf(StopEventJson, sizeof(StopEventJson),
                  "{\"reason\":\"%s\",\"threadId\":1,\"allThreadsStopped\":true}",
                  WpHit ? StopReason : (StepHit ? "step" : "breakpoint"));

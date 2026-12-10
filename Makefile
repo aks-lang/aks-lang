@@ -14,7 +14,12 @@ ifeq ($(filter x86_64 amd64,$(UNAME_M)),$(UNAME_M))
   endif
 endif
 
-CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC
+DEBUG ?= 0
+ifeq ($(DEBUG),1)
+  CFLAGS ?= -O0 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_DEBUG_BUILD -Iinclude -fPIC
+else
+  CFLAGS ?= -O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC
+endif
 DEPFLAGS = -MMD -MP
 LIBS = -lm -lpthread -ldl
 ifeq ($(UNAME_S),Linux)
@@ -44,7 +49,10 @@ PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 LIBDIR = $(PREFIX)/lib
 
-.PHONY: all clean test install
+.PHONY: all clean test install debug
+
+debug:
+	$(MAKE) DEBUG=1 all
 
 TEST_BINS := $(TEST_BIN_DIR)/TestProtocols $(TEST_BIN_DIR)/BorrowCheckerTests $(TEST_BIN_DIR)/TypeSystemTests $(TEST_BIN_DIR)/StdlibTests $(TEST_BIN_DIR)/EcosystemTests $(TEST_BIN_DIR)/UniqueFeaturesTests $(TEST_BIN_DIR)/StaticModeTests $(TEST_BIN_DIR)/PerformanceTests $(TEST_BIN_DIR)/DiffOracleTests $(TEST_BIN_DIR)/FuzzTargets
 ifneq ($(strip $(SIMD_AVX2_FLAGS)),)

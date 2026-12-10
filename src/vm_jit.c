@@ -1446,14 +1446,17 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
 static double BenchMethodJitKernel(VM *vm, VMJitLoopFn jitfn, int nlocals,
                                    const AKSValue *sample_args, int argc) {
   AKSValue stack[128];
-  AKSValue locals[64];
+  memset(stack, 0, sizeof(stack));
+  AKSValue *locals = &stack[1];
   int max_loc = (nlocals < 64) ? nlocals : 64;
+  if (max_loc < 0) max_loc = 0;
   const int iters = 1024;
   BenchStart("jit_evolve");
   for (int it = 0; it < iters; it++) {
     memset(locals, 0, (size_t)max_loc * sizeof(AKSValue));
+    stack[0] = 0;
     for (int a = 0; a < argc && a < max_loc; a++) locals[a] = ValCopy(sample_args[a]);
-    int top = 0;
+    int top = 1 + max_loc;
     jitfn(stack, &top, locals, (void *)vm, ValCopy, ValFreeFunc);
     while (top > 0) ValFree(&stack[--top]);
     for (int l = 0; l < max_loc; l++) ValFree(&locals[l]);

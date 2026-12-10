@@ -21,7 +21,7 @@ See [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) for the conformance & different
 | Tier | Subsystems | Verification Status |
 | :--- | :--- | :--- |
 | **Stable** | Lexer, parser, typechecker, borrow/ownership checker, stack & register VM, ARC + cycle GC, core stdlib, LSP/DAP, `aksfmt`, `akslint`, `pkg` | Conformance suite, `BorrowCheckerTests`, `TypeSystemTests`, `FuzzTargets`, ASan+UBSan+LSan |
-| **Beta** | Two-tier SSA JIT (x86-64 / ARM64), C99 AOT, LLVM IR, NoStd C, WASM/WASI, MLIR, Vulkan/SPIR-V offload, autodiff, custom crypto/TLS, sandbox | Differential oracle (`DiffOracleTests`), `StaticModeTests` (101 checks), Node WASM / Vulkan `llvmpipe` CI |
+| **Beta** | Two-tier SSA JIT (x86-64 / ARM64), C99 AOT, LLVM IR, NoStd C, WASM/WASI, MLIR, Vulkan/SPIR-V offload, autodiff, custom crypto/TLS, sandbox | Differential oracle (`DiffOracleTests`), `StaticModeTests` (103 checks), Node WASM / Vulkan `llvmpipe` CI |
 | **Experimental** | ZK-VM prover (`@zkprove`), Ring-LWE BFV FHE, differential privacy (`@dp`), `@ephemeral`, `@realtime` WCET, CEGIS, session choreographies, distributed worker teleportation | Prototype test coverage only; cryptographic & formal claims are **not** independently audited (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)) |
 
 ---
@@ -602,8 +602,8 @@ Generated artifacts in `build/`:
 | Path | Description |
 | :--- | :--- |
 | [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, verification/crypto engines, stdlib, and CLI toolchain (`122` files) |
-| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`74` files) |
-| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `92` checks, `BorrowCheckerTests.c`: `18` checks, `TestProtocols.c`) and AKS runtime suites |
+| [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`75` files) |
+| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `103` checks, `BorrowCheckerTests.c`: `23` checks, `EcosystemTests.c`: `7` checks, `TestProtocols.c`) and AKS runtime suites |
 | [`book/`](book/) | Complete 20-chapter technical reference book and appendices ([Master Index](book/README.md)) |
 | [`editors/`](editors/) | Official VS Code extension (`LSP` + `DAP`) and Neovim Lua plugin |
 | [`tree-sitter-aks/`](tree-sitter-aks/) | Tree-sitter grammar and syntax highlighting queries |

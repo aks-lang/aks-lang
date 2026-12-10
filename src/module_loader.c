@@ -75,9 +75,9 @@ void CompCheckSymbolVisibility(Compiler *c, const char *name, int line) {
         if (sym->visibility == VIS_INTERNAL) {
             /* Internal: caller must be in the same file */
             if (strcmp(c->currentfilepath, sym->source_file) != 0) {
-                char errbuf[512];
+                char errbuf[768];
                 snprintf(errbuf, sizeof(errbuf),
-                         "VisibilityError: '%s' is internal to file '%s'",
+                         "VisibilityError: '%.128s' is internal to file '%.511s'",
                          name, sym->source_file);
                 CompError(c, line, errbuf);
             }

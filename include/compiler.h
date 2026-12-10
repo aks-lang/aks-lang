@@ -107,6 +107,8 @@ typedef struct {
 } TypeInfo;
 
 typedef struct {
+    int borrower_sym_id;
+    int target_sym_id;
     char borrower[128];
     char target[128];
     int scope_depth;
@@ -115,10 +117,19 @@ typedef struct {
 } BorrowTracker;
 
 typedef struct {
+    int sym_id;
     char name[128];
     int move_line;
     char target[128];
 } MovedVarEntry;
+
+typedef struct {
+    int sym_id;
+    int decl_line;
+    int scope_depth;
+    char name[128];
+    char typename[128];
+} BorrowSym;
 
 typedef struct {
     BorrowTracker *borrows;
@@ -129,6 +140,12 @@ typedef struct {
     size_t move_count;
     size_t move_capacity;
 
+    BorrowSym *syms;
+    size_t sym_count;
+    size_t sym_capacity;
+
+    int scope_depth;
+    int next_sym_id;
     int suppress_diagnostics;
 } OwnershipState;
 

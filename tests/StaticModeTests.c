@@ -318,7 +318,6 @@ static void test_staticcodegen_emit(void) {
 // Test 16: Monomorphization cache - no duplicate for same instantiation
 static void test_mono_cache_dedup(void) {
     Compiler *c = make_compiler();
-    /* Simulate two calls to typer_mono with same concrete type  -  result should be same fnid */
     Node *fn = NodeNew(NFNDECL, 1);
     fn->fn.name = strdup("identity");
     fn->fn.pc = 1;
@@ -329,11 +328,16 @@ static void test_mono_cache_dedup(void) {
     fn->fn.tparams = malloc(sizeof(char*)); fn->fn.tparams[0] = strdup("T"); fn->fn.tpc = 1;
 
     SType *int_t = StypeInternGet(c, STYPE_INT, "int");
+    SType *str_t = StypeInternGet(c, STYPE_STR, "str");
     int id1 = TyperMono(c, fn, &int_t, 1, 1);
     int id2 = TyperMono(c, fn, &int_t, 1, 1);
+    int id_str = TyperMono(c, fn, &str_t, 1, 1);
+    test("Monomorphization: specialized int instantiation creates distinct FnProto",
+         id1 > 0 && strcmp(c->fns[id1]->name, "identity_int") == 0);
     test("Monomorphization cache: duplicate instantiation returns same fnid", id1 == id2);
-    test("Monomorphization cache: cache count is 1 for deduped entry",
-         c->mono_cache_count <= 1 || (id1 == id2));
+    test("Monomorphization: distinct concrete types create separate FnProtos",
+         id_str > 0 && id_str != id1 && strcmp(c->fns[id_str]->name, "identity_str") == 0 &&
+         c->mono_cache_count == 2);
 
     NodeFree(fn);
     CompFree(c);
@@ -2865,5 +2869,24 @@ static void test_reliability_and_security_regressions(void) {
         gTypeCheckingEnabled = saved_tc;
         test("Memory Safety Matrix: ArenaFree triggers UAF exception & WeakRef detects cyclic reclamation",
              alive_before && !alive_after && gactivearrs == base_arrs && ran && mem_num == 1);
+    }
+
+    /* 47. Generic AST Monomorphization substitutes parameter & return types into executable FnProto */
+    {
+        Node *prog = parse_src("fn box_ret<T>(x: T) -> T { return x; }\n");
+        Compiler *c = make_compiler();
+        SType *int_t = StypeInternGet(c, STYPE_INT, "int");
+        SType *flt_t = StypeInternGet(c, STYPE_FLOAT, "float");
+        int i_fn = (prog && prog->block.count > 0) ? TyperMono(c, prog->block.stmts[0], &int_t, 1, 1) : -1;
+        int f_fn = (prog && prog->block.count > 0) ? TyperMono(c, prog->block.stmts[0], &flt_t, 1, 1) : -1;
+        int distinct_ok = (i_fn > 0 && f_fn > 0 && i_fn != f_fn &&
+                           strcmp(c->fns[i_fn]->name, "box_ret_int") == 0 &&
+                           strcmp(c->fns[f_fn]->name, "box_ret_float") == 0 &&
+                           c->fns[i_fn]->paramcount == 1 && c->fns[f_fn]->paramcount == 1 &&
+                           c->fns[i_fn]->chunk.count > 0 && c->fns[f_fn]->chunk.count > 0);
+        if (prog) NodeFree(prog);
+        CompFree(c);
+        test("True Monomorphization: compiles distinct specialized FnProtos for <int> and <float>",
+             distinct_ok);
     }
 }

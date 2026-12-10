@@ -17,13 +17,30 @@ endforeach()
 
 include(CheckCCompilerFlag)
 
-add_compile_definitions(AKS_RELEASE_BUILD NDEBUG)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build (Debug Release RelWithDebInfo MinSizeRel)" FORCE)
+endif()
+
+add_compile_definitions(
+  $<$<CONFIG:Debug>:AKS_DEBUG_BUILD>
+  $<$<NOT:$<CONFIG:Debug>>:AKS_RELEASE_BUILD>
+  $<$<NOT:$<CONFIG:Debug>>:NDEBUG>
+)
 if(NOT MSVC)
   # Baseline minimum CPU build (x86-64 / ARM64); AVX2 kernels are isolated in src/simd_avx2.c
-  add_compile_options(-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function)
+  add_compile_options(
+    $<$<CONFIG:Debug>:-O0>
+    $<$<CONFIG:Debug>:-g>
+    $<$<NOT:$<CONFIG:Debug>>:-O2>
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function
+  )
 else()
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
-  add_compile_options(/O2 /W3 /WX /utf-8 /fp:precise)
+  add_compile_options(
+    $<$<CONFIG:Debug>:/Od>
+    $<$<NOT:$<CONFIG:Debug>>:/O2>
+    /W3 /WX /utf-8 /fp:precise
+  )
   add_link_options(/STACK:16777216)
 endif()
 

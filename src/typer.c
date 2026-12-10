@@ -3219,37 +3219,182 @@ SType *TyperLookupVar(Compiler *c, const char *name) {
     return StypeInternGet(c, STYPE_UNKNOWN, "");
 }
 
-/* Monomorphization stub  -  instantiates a copy of a generic function
-   with concrete type arguments. The full implementation duplicates the
-   fn AST node, substitutes type parameters, then re-invokes the compiler
-   on the specialized body. */
-int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_line) {
-    if (!fn_node || fn_node->type != NFNDECL) return -1;
-    /* Build cache key: "fn_name<T1,T2,...>" */
-    char key[256];
-    strncpy(key, fn_node->fn.name ? fn_node->fn.name : "__anon", sizeof(key)-1);
-    strncat(key, "<", sizeof(key)-strlen(key)-1);
-    for (int i = 0; i < argc; i++) {
-        char tname[64]; StypeName(arg_types[i], tname, sizeof(tname));
-        strncat(key, tname, sizeof(key)-strlen(key)-1);
-        if (i+1 < argc) strncat(key, ",", sizeof(key)-strlen(key)-1);
+static void MonoSanitizeIdent(const char *src, char *dst, size_t cap) {
+    size_t out = 0;
+    if (!src || !src[0]) {
+        snprintf(dst, cap, "any");
+        return;
     }
-    strncat(key, ">", sizeof(key)-strlen(key)-1);
+    for (size_t i = 0; src[i] && out + 1 < cap; i++) {
+        unsigned char ch = (unsigned char)src[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_') {
+            dst[out++] = (char)ch;
+        } else {
+            if (out == 0 || dst[out - 1] != '_') dst[out++] = '_';
+        }
+    }
+    while (out > 1 && dst[out - 1] == '_') out--;
+    dst[out] = '\0';
+    if (out == 0) snprintf(dst, cap, "any");
+}
+
+/* Instantiate a specialized copy of a generic function AST with concrete
+   type arguments, substitute type parameters across signature and body, and
+   compile the specialized FnProto (cached in Compiler.mono_cache). */
+int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_line) {
+    if (!c || !fn_node || fn_node->type != NFNDECL) return -1;
+    const char *base_name = (fn_node->fn.name && fn_node->fn.name[0]) ? fn_node->fn.name : "__anon";
+
+    /* Build cache key ("fn_name<T1,T2,...>") and mangled symbol name ("fn_name_T1_T2...") */
+    char key[256];
+    char mangled[256];
+    size_t klen = (size_t)snprintf(key, sizeof(key), "%.120s<", base_name);
+    if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+    size_t mlen = (size_t)snprintf(mangled, sizeof(mangled), "%.120s", base_name);
+    if (mlen >= sizeof(mangled)) mlen = sizeof(mangled) - 1;
+
+    char arg_tstrs[16][64];
+    int use_argc = (argc > 16) ? 16 : (argc < 0 ? 0 : argc);
+    for (int i = 0; i < use_argc; i++) {
+        if (arg_types && arg_types[i]) {
+            StypeName(arg_types[i], arg_tstrs[i], sizeof(arg_tstrs[i]));
+        } else {
+            snprintf(arg_tstrs[i], sizeof(arg_tstrs[i]), "any");
+        }
+        if (klen + 1 < sizeof(key)) {
+            int n = snprintf(key + klen, sizeof(key) - klen, "%s%.63s",
+                             (i > 0) ? "," : "", arg_tstrs[i]);
+            if (n > 0) {
+                klen += (size_t)n;
+                if (klen >= sizeof(key)) klen = sizeof(key) - 1;
+            }
+        }
+
+        char clean[64];
+        MonoSanitizeIdent(arg_tstrs[i], clean, sizeof(clean));
+        if (mlen + 1 < sizeof(mangled)) {
+            int n = snprintf(mangled + mlen, sizeof(mangled) - mlen, "_%.63s", clean);
+            if (n > 0) {
+                mlen += (size_t)n;
+                if (mlen >= sizeof(mangled)) mlen = sizeof(mangled) - 1;
+            }
+        }
+    }
+    if (klen + 1 < sizeof(key)) {
+        key[klen++] = '>';
+        key[klen] = '\0';
+    } else if (sizeof(key) >= 2) {
+        key[sizeof(key) - 2] = '>';
+        key[sizeof(key) - 1] = '\0';
+    }
+
     /* Check cache */
     for (int i = 0; i < c->mono_cache_count; i++) {
         if (strcmp(c->mono_cache[i].key, key) == 0) return c->mono_cache[i].fnid;
     }
-    /* Full monomorphization: clone AST, substitute type params, recompile.
-       For now, return the original fn id and record it so subsequent calls
-       don't re-instantiate. The emitter uses SType annotations for native-type
-       selection without actually needing a distinct FnProto per instantiation
-       when the body is identical. */
+
+    char *scoped = CompMangleName(c, mangled);
+    const char *lookup_name = (scoped && scoped[0]) ? scoped : mangled;
     int fnid = -1;
-    for (int i = 0; i < c->fncount; i++) {
-        if (c->fns[i]->name[0] && strcmp(c->fns[i]->name, fn_node->fn.name ? fn_node->fn.name : "") == 0) {
-            fnid = i; break;
+    for (int i = c->fncount - 1; i >= 0; i--) {
+        if (c->fns[i] && c->fns[i]->name[0] &&
+            (strcmp(c->fns[i]->name, lookup_name) == 0 ||
+             strcmp(c->fns[i]->name, mangled) == 0)) {
+            fnid = i;
+            break;
         }
     }
+
+    if (fnid < 0) {
+        char tp_buf[16][64];
+        char ta_buf[16][64];
+        char *tp_ptrs[16];
+        char *ta_ptrs[16];
+        int tc = 0;
+
+        if (fn_node->fn.tpc > 0 && fn_node->fn.tparams) {
+            int max_tp = fn_node->fn.tpc > 16 ? 16 : fn_node->fn.tpc;
+            for (int j = 0; j < max_tp; j++) {
+                if (!fn_node->fn.tparams[j]) continue;
+                snprintf(tp_buf[tc], sizeof(tp_buf[tc]), "%.63s", fn_node->fn.tparams[j]);
+                const char *resolved = NULL;
+                for (int p = 0; p < fn_node->fn.pc && p < use_argc; p++) {
+                    if (fn_node->fn.ptypes && fn_node->fn.ptypes[p] &&
+                        strcmp(fn_node->fn.ptypes[p], tp_buf[tc]) == 0) {
+                        resolved = arg_tstrs[p];
+                        break;
+                    }
+                }
+                if (!resolved) {
+                    resolved = (j < use_argc) ? arg_tstrs[j] : "any";
+                }
+                snprintf(ta_buf[tc], sizeof(ta_buf[tc]), "%.63s", resolved);
+                tp_ptrs[tc] = tp_buf[tc];
+                ta_ptrs[tc] = ta_buf[tc];
+                tc++;
+            }
+        } else {
+            for (int p = 0; p < fn_node->fn.pc && p < use_argc && tc < 16; p++) {
+                if (fn_node->fn.ptypes && fn_node->fn.ptypes[p] && fn_node->fn.ptypes[p][0]) {
+                    const char *pt = fn_node->fn.ptypes[p];
+                    int dup = 0;
+                    for (int k = 0; k < tc; k++) {
+                        if (strcmp(tp_buf[k], pt) == 0) { dup = 1; break; }
+                    }
+                    if (!dup && (pt[0] == '$' || (strlen(pt) == 1 && pt[0] >= 'A' && pt[0] <= 'Z'))) {
+                        snprintf(tp_buf[tc], sizeof(tp_buf[tc]), "%.63s", pt);
+                        snprintf(ta_buf[tc], sizeof(ta_buf[tc]), "%.63s", arg_tstrs[p]);
+                        tp_ptrs[tc] = tp_buf[tc];
+                        ta_ptrs[tc] = ta_buf[tc];
+                        tc++;
+                    }
+                }
+            }
+        }
+
+        Node *inst = NodeCopy(fn_node);
+        if (inst) {
+            free(inst->fn.name);
+            inst->fn.name = strdup(mangled);
+            if (tc > 0) {
+                TypeSubstitute(inst, tp_ptrs, ta_ptrs, tc);
+                if (inst->fn.ret) SubstituteTypes(&inst->fn.ret, tp_ptrs, tc, ta_ptrs, tc);
+                for (int p = 0; p < inst->fn.pc; p++) {
+                    if (inst->fn.ptypes && inst->fn.ptypes[p]) {
+                        SubstituteTypes(&inst->fn.ptypes[p], tp_ptrs, tc, ta_ptrs, tc);
+                    }
+                }
+            }
+            for (int p = 0; p < inst->fn.pc && p < use_argc; p++) {
+                if (inst->fn.ptypes && (!inst->fn.ptypes[p] || !inst->fn.ptypes[p][0])) {
+                    free(inst->fn.ptypes[p]);
+                    inst->fn.ptypes[p] = strdup(arg_tstrs[p]);
+                }
+            }
+            if (inst->fn.tparams) {
+                for (int i = 0; i < inst->fn.tpc; i++) free(inst->fn.tparams[i]);
+                free(inst->fn.tparams);
+                inst->fn.tparams = NULL;
+            }
+            inst->fn.tpc = 0;
+
+            CompPreregisterFns(c, inst);
+            CompEmitNode(c, inst);
+
+            for (int i = c->fncount - 1; i >= 0; i--) {
+                if (c->fns[i] && c->fns[i]->name[0] &&
+                    (strcmp(c->fns[i]->name, lookup_name) == 0 ||
+                     strcmp(c->fns[i]->name, mangled) == 0)) {
+                    fnid = i;
+                    break;
+                }
+            }
+            NodeFree(inst);
+        }
+    }
+    if (scoped) free(scoped);
+
     if (fnid >= 0 && c->mono_cache_count < 1024) {
         snprintf(c->mono_cache[c->mono_cache_count].key,
                  sizeof(c->mono_cache[c->mono_cache_count].key), "%s", key);

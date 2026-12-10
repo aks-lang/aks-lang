@@ -397,34 +397,34 @@ void CompEmitExpr(Compiler *c, Node *n) {
     ChunkWrite(ch, OPUNWRAP, n->line);
     int successjump = ChunkEmitJump(ch, OPJUMP, n->line);
 
-            // Error branch (Result.Err, Option.None, or null):
-            ChunkPatchJump(ch, errjump);
-            for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
-                ChunkWrite(ch, OPDEFERPOP, n->line);
-                CompEmitNode(c, c->current->errdefers[i]);
-            }
-            for (int i = c->current->defer_count - 1; i >= 0; i--) {
-                ChunkWrite(ch, OPDEFERPOP, n->line);
-                CompEmitNode(c, c->current->defers[i]);
-            }
-            for (int d = c->current->scopedepth; d >= 0; d--) {
-                for (int i = c->current->localcount - 1; i >= 0; i--) {
-                    Local *l = &c->current->locals[i];
-                    if (l->depth == d && !l->ismoved) {
-                        int fnid = ResolveDropFn(c, l->typename);
-                        if (fnid >= 0) {
-                            ChunkWrite(ch, OPLOAD, n->line);
-                            ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
-                            ChunkWrite(ch, OPCALL, n->line);
-                            ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-                            ChunkWrite(ch, 1, n->line);
-                            ChunkWrite(ch, OPPOP, n->line);
-                        }
-                    }
-                }
-            }
-            ChunkWrite(ch, OPRETURNVAL, n->line);
-            ChunkWrite(ch, OPPUSHNULL, n->line);
+    // Error branch (Result.Err, Option.None, or null):
+    ChunkPatchJump(ch, errjump);
+    for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+      ChunkWrite(ch, OPDEFERPOP, n->line);
+      CompEmitNode(c, c->current->errdefers[i]);
+    }
+    for (int i = c->current->defer_count - 1; i >= 0; i--) {
+      ChunkWrite(ch, OPDEFERPOP, n->line);
+      CompEmitNode(c, c->current->defers[i]);
+    }
+    for (int d = c->current->scopedepth; d >= 0; d--) {
+      for (int i = c->current->localcount - 1; i >= 0; i--) {
+        Local *l = &c->current->locals[i];
+        if (l->depth == d && !l->ismoved) {
+          int fnid = ResolveDropFn(c, l->typename);
+          if (fnid >= 0) {
+            ChunkWrite(ch, OPLOAD, n->line);
+            ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
+            ChunkWrite(ch, OPCALL, n->line);
+            ChunkWriteU16(ch, (uint16_t)fnid, n->line);
+            ChunkWrite(ch, 1, n->line);
+            ChunkWrite(ch, OPPOP, n->line);
+          }
+        }
+      }
+    }
+    ChunkWrite(ch, OPRETURNVAL, n->line);
+    ChunkWrite(ch, OPPUSHNULL, n->line);
 
     ChunkPatchJump(ch, successjump);
     break;
@@ -685,10 +685,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
             const char *expected = fn->paramtypes[i];
             const char *actual = CompInferExprType(c, n->call.args[i]);
             if (!CompTypesCompatible(c, expected, actual)) {
-              char buf[256];
+              char buf[512];
               snprintf(buf, sizeof(buf),
-                       "TypeError: argument %d of call to '%s' expects type "
-                       "'%s', got '%s'",
+                       "TypeError: argument %d of call to '%.64s' expects type "
+                       "'%.64s', got '%.64s'",
                        i + 1, fn->name, expected, actual);
               CompAppendUnionDetails(buf, sizeof(buf), expected);
               CompError(c, n->line, buf);

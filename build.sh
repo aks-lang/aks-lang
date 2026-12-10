@@ -25,6 +25,9 @@ if [ "$UNAME_M" = "x86_64" ] || [ "$UNAME_M" = "amd64" ]; then
 fi
 
 CFLAGS="-O2 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_RELEASE_BUILD -DNDEBUG -Iinclude -fPIC"
+if [ "${DEBUG:-0}" = "1" ]; then
+    CFLAGS="-O0 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -DAKS_DEBUG_BUILD -Iinclude -fPIC"
+fi
 LIBS="-lm -lpthread -ldl"
 if [ "$UNAME_S" = "Linux" ]; then
     if $CC -x c -E - -include liburing.h </dev/null >/dev/null 2>&1; then

@@ -20,6 +20,7 @@
 #define PATHSEP '\\'
 #else
 #include <unistd.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -823,9 +824,275 @@ int PkgCreateBundle(const char *base_dir, const char *entrypoint, const char *ou
 
 static int PkgIsSafeRelPath(const char *rel) {
     if (!rel || !rel[0]) return 0;
-    if (rel[0] == '/' || rel[0] == '\\' || (rel[1] == ':')) return 0;
-    if (strstr(rel, "..") != NULL) return 0;
+    size_t len = strlen(rel);
+    if (len == 0 || len >= 512) return 0;
+    if (rel[0] == '/' || rel[0] == '\\') return 0;
+    if (((rel[0] >= 'A' && rel[0] <= 'Z') || (rel[0] >= 'a' && rel[0] <= 'z')) && rel[1] == ':') return 0;
+    size_t seg_start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        char ch = rel[i];
+        if (ch != '\0' && (unsigned char)ch < 32) return 0;
+        if (ch == '/' || ch == '\\' || ch == '\0') {
+            size_t seg_len = i - seg_start;
+            if (seg_len == 0) return 0;
+            if (seg_len == 1 && rel[seg_start] == '.') return 0;
+            if (seg_len == 2 && rel[seg_start] == '.' && rel[seg_start + 1] == '.') return 0;
+            seg_start = i + 1;
+        }
+    }
     return 1;
+}
+
+typedef struct {
+    char **files;
+    size_t file_count;
+    size_t file_cap;
+    char **dirs;
+    size_t dir_count;
+    size_t dir_cap;
+} PkgExtractTrack;
+
+static void PkgTrackPush(char ***arr, size_t *cnt, size_t *cap, const char *path) {
+    if (!path || !path[0]) return;
+    if (*cnt >= *cap) {
+        size_t ncap = *cap ? (*cap * 2) : 16;
+        char **na = (char **)realloc(*arr, ncap * sizeof(char *));
+        if (!na) return;
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[(*cnt)++] = strdup(path);
+}
+
+static void PkgRollbackExtract(PkgExtractTrack *tr) {
+    if (!tr) return;
+    for (size_t i = tr->file_count; i > 0; i--) {
+        if (tr->files[i - 1]) {
+            remove(tr->files[i - 1]);
+            free(tr->files[i - 1]);
+        }
+    }
+    free(tr->files);
+    for (size_t i = tr->dir_count; i > 0; i--) {
+        if (tr->dirs[i - 1]) {
+#ifdef _WIN32
+            _rmdir(tr->dirs[i - 1]);
+#else
+            rmdir(tr->dirs[i - 1]);
+#endif
+            free(tr->dirs[i - 1]);
+        }
+    }
+    free(tr->dirs);
+    memset(tr, 0, sizeof(*tr));
+}
+
+static void PkgFreeTrack(PkgExtractTrack *tr) {
+    if (!tr) return;
+    for (size_t i = 0; i < tr->file_count; i++) free(tr->files[i]);
+    free(tr->files);
+    for (size_t i = 0; i < tr->dir_count; i++) free(tr->dirs[i]);
+    free(tr->dirs);
+    memset(tr, 0, sizeof(*tr));
+}
+
+static int PkgEnsureSafeDestRoot(const char *dest_dir, char *clean_out, size_t clean_cap,
+                                   PkgExtractTrack *tr, int *out_root_fd) {
+    if (!dest_dir || !dest_dir[0] || !clean_out || clean_cap < 4) return 0;
+    snprintf(clean_out, clean_cap, "%s", dest_dir);
+    size_t clen = strlen(clean_out);
+    while (clen > 1 && (clean_out[clen - 1] == '/' || clean_out[clen - 1] == '\\')) {
+#ifdef _WIN32
+        if (clen == 3 && clean_out[1] == ':') break;
+#endif
+        clean_out[--clen] = '\0';
+    }
+    int root_existed = 0;
+#ifdef _WIN32
+    DWORD pre_attr = GetFileAttributesA(clean_out);
+    if (pre_attr != INVALID_FILE_ATTRIBUTES) {
+        if ((pre_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (pre_attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return 0;
+        }
+        root_existed = 1;
+    } else {
+        if (!MkDirp(clean_out)) return 0;
+        DWORD post_attr = GetFileAttributesA(clean_out);
+        if (post_attr == INVALID_FILE_ATTRIBUTES ||
+            (post_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (post_attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return 0;
+        }
+        PkgTrackPush(&tr->dirs, &tr->dir_count, &tr->dir_cap, clean_out);
+    }
+    (void)root_existed;
+    if (out_root_fd) *out_root_fd = -1;
+    return 1;
+#else
+    struct stat st;
+    if (lstat(clean_out, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return 0;
+        root_existed = 1;
+    } else {
+        if (!MkDirp(clean_out)) return 0;
+        if (lstat(clean_out, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+            return 0;
+        }
+        PkgTrackPush(&tr->dirs, &tr->dir_count, &tr->dir_cap, clean_out);
+    }
+    (void)root_existed;
+    int rfd = open(clean_out, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (rfd < 0) return 0;
+    *out_root_fd = rfd;
+    return 1;
+#endif
+}
+
+static int PkgExtractWriteConfined(const char *dest_clean, int root_fd, const char *rel,
+                                   const uint8_t *buf, size_t flen, PkgExtractTrack *tr) {
+    char rel_copy[512];
+    snprintf(rel_copy, sizeof(rel_copy), "%s", rel);
+    for (char *q = rel_copy; *q; q++) {
+        if (*q == '\\') *q = '/';
+    }
+
+    char *segs[64];
+    int seg_count = 0;
+    char *tok = rel_copy;
+    while (tok && *tok && seg_count < 64) {
+        char *slash = strchr(tok, '/');
+        if (slash) {
+            *slash = '\0';
+            segs[seg_count++] = tok;
+            tok = slash + 1;
+        } else {
+            segs[seg_count++] = tok;
+            break;
+        }
+    }
+    if (seg_count <= 0) return 0;
+
+    char cur_path[1024];
+    snprintf(cur_path, sizeof(cur_path), "%s", dest_clean);
+
+#ifdef _WIN32
+    (void)root_fd;
+    for (int s = 0; s < seg_count - 1; s++) {
+        size_t clen = strlen(cur_path);
+        if (clen + 1 + strlen(segs[s]) + 1 >= sizeof(cur_path)) return 0;
+        snprintf(cur_path + clen, sizeof(cur_path) - clen, "\\%s", segs[s]);
+        DWORD a = GetFileAttributesA(cur_path);
+        if (a == INVALID_FILE_ATTRIBUTES) {
+            if (_mkdir(cur_path) != 0 && errno != EEXIST) return 0;
+            PkgTrackPush(&tr->dirs, &tr->dir_count, &tr->dir_cap, cur_path);
+            a = GetFileAttributesA(cur_path);
+        }
+        if (a == INVALID_FILE_ATTRIBUTES ||
+            (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return 0;
+        }
+    }
+    size_t flen_path = strlen(cur_path);
+    if (flen_path + 1 + strlen(segs[seg_count - 1]) + 1 >= sizeof(cur_path)) return 0;
+    snprintf(cur_path + flen_path, sizeof(cur_path) - flen_path, "\\%s", segs[seg_count - 1]);
+    DWORD leaf_attr = GetFileAttributesA(cur_path);
+    if (leaf_attr != INVALID_FILE_ATTRIBUTES) {
+        if ((leaf_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (leaf_attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return 0;
+        }
+    }
+    HANDLE hf = CreateFileA(cur_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION bfi;
+    if (GetFileInformationByHandle(hf, &bfi) &&
+        (bfi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        CloseHandle(hf);
+        return 0;
+    }
+    PkgTrackPush(&tr->files, &tr->file_count, &tr->file_cap, cur_path);
+    size_t written = 0;
+    while (written < flen) {
+        DWORD chunk = (flen - written > 0x10000000UL) ? (DWORD)0x10000000UL : (DWORD)(flen - written);
+        DWORD dw = 0;
+        if (!WriteFile(hf, buf + written, chunk, &dw, NULL) || dw != chunk) {
+            CloseHandle(hf);
+            return 0;
+        }
+        written += (size_t)dw;
+    }
+    if (!CloseHandle(hf)) return 0;
+    return 1;
+#else
+    int cur_fd = dup(root_fd);
+    if (cur_fd < 0) return 0;
+    for (int s = 0; s < seg_count - 1; s++) {
+        size_t clen = strlen(cur_path);
+        if (clen + 1 + strlen(segs[s]) + 1 >= sizeof(cur_path)) {
+            close(cur_fd);
+            return 0;
+        }
+        snprintf(cur_path + clen, sizeof(cur_path) - clen, "/%s", segs[s]);
+        struct stat st;
+        if (fstatat(cur_fd, segs[s], &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+                close(cur_fd);
+                return 0;
+            }
+        } else {
+            if (mkdirat(cur_fd, segs[s], 0755) != 0 && errno != EEXIST) {
+                close(cur_fd);
+                return 0;
+            }
+            PkgTrackPush(&tr->dirs, &tr->dir_count, &tr->dir_cap, cur_path);
+        }
+        int next_fd = openat(cur_fd, segs[s], O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        close(cur_fd);
+        if (next_fd < 0) return 0;
+        cur_fd = next_fd;
+    }
+    const char *leaf = segs[seg_count - 1];
+    size_t plen = strlen(cur_path);
+    if (plen + 1 + strlen(leaf) + 1 >= sizeof(cur_path)) {
+        close(cur_fd);
+        return 0;
+    }
+    snprintf(cur_path + plen, sizeof(cur_path) - plen, "/%s", leaf);
+    struct stat lst;
+    if (fstatat(cur_fd, leaf, &lst, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(lst.st_mode) || S_ISDIR(lst.st_mode)) {
+            close(cur_fd);
+            return 0;
+        }
+    }
+    int out_fd = openat(cur_fd, leaf, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    close(cur_fd);
+    if (out_fd < 0) return 0;
+    if (fstat(out_fd, &lst) != 0 || !S_ISREG(lst.st_mode)) {
+        close(out_fd);
+        return 0;
+    }
+    PkgTrackPush(&tr->files, &tr->file_count, &tr->file_cap, cur_path);
+    size_t written = 0;
+    while (written < flen) {
+        ssize_t w = write(out_fd, buf + written, flen - written);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(out_fd);
+            return 0;
+        }
+        if (w == 0) {
+            close(out_fd);
+            return 0;
+        }
+        written += (size_t)w;
+    }
+    if (close(out_fd) != 0) return 0;
+    return 1;
+#endif
 }
 
 int PkgExtractBundle(const char *bundle_path, const char *dest_dir, char *out_sha256) {
@@ -857,7 +1124,7 @@ int PkgExtractBundle(const char *bundle_path, const char *dest_dir, char *out_sh
         if (!nl2) { free(data); return 0; }
         size_t flen = (size_t)strtoull((const char *)(data + next_pos), NULL, 10);
         size_t data_start = (size_t)(nl2 - (const char *)data) + 1;
-        if (data_start + flen + 1 > nr) { free(data); return 0; }
+        if (flen > nr - data_start || data_start + flen + 1 > nr) { free(data); return 0; }
         pos = data_start + flen + 1;
     }
     if (pos + 7 + 64 > nr || memcmp(data + pos, "SHA256 ", 7) != 0) {
@@ -881,36 +1148,50 @@ int PkgExtractBundle(const char *bundle_path, const char *dest_dir, char *out_sh
         return 1;
     }
 
-    MkDirp(dest_dir);
+    PkgExtractTrack tr;
+    memset(&tr, 0, sizeof(tr));
+    char dest_clean[1024];
+    int root_fd = -1;
+    if (!PkgEnsureSafeDestRoot(dest_dir, dest_clean, sizeof(dest_clean), &tr, &root_fd)) {
+        PkgRollbackExtract(&tr);
+        free(data);
+        return 0;
+    }
+
+    int extract_ok = 1;
     pos = 8;
     while (pos < nr) {
         if (pos + 7 <= nr && memcmp(data + pos, "SHA256 ", 7) == 0) break;
         const char *nl1 = (const char *)memchr(data + pos + 5, '\n', nr - (pos + 5));
         size_t rlen = (size_t)(nl1 - (const char *)(data + pos + 5));
-        char rel[512];
-        if (rlen >= sizeof(rel)) rlen = sizeof(rel) - 1;
-        memcpy(rel, data + pos + 5, rlen);
-        rel[rlen] = '\0';
         size_t next_pos = (size_t)(nl1 - (const char *)data) + 1;
         const char *nl2 = (const char *)memchr(data + next_pos, '\n', nr - next_pos);
         size_t flen = (size_t)strtoull((const char *)(data + next_pos), NULL, 10);
         size_t data_start = (size_t)(nl2 - (const char *)data) + 1;
-        if (PkgIsSafeRelPath(rel)) {
-            char outpath[1024];
-            snprintf(outpath, sizeof(outpath), "%s/%s", dest_dir, rel);
-            char pdir[1024];
-            snprintf(pdir, sizeof(pdir), "%s", outpath);
-            char *sep = strrchr(pdir, '/');
-            if (sep) { *sep = '\0'; MkDirp(pdir); }
-            FILE *wf = fopen(outpath, "wb");
-            if (wf) {
-                if (flen > 0) fwrite(data + data_start, 1, flen, wf);
-                fclose(wf);
-            }
+
+        if (rlen == 0 || rlen >= 512) {
+            extract_ok = 0;
+            break;
+        }
+        char rel[512];
+        memcpy(rel, data + pos + 5, rlen);
+        rel[rlen] = '\0';
+        if (!PkgIsSafeRelPath(rel) ||
+            !PkgExtractWriteConfined(dest_clean, root_fd, rel, data + data_start, flen, &tr)) {
+            extract_ok = 0;
+            break;
         }
         pos = data_start + flen + 1;
     }
+#ifndef _WIN32
+    if (root_fd >= 0) close(root_fd);
+#endif
     free(data);
+    if (!extract_ok) {
+        PkgRollbackExtract(&tr);
+        return 0;
+    }
+    PkgFreeTrack(&tr);
     return 1;
 }
 
