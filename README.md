@@ -603,7 +603,7 @@ Generated artifacts in `build/`:
 | :--- | :--- |
 | [`src/`](src/) | Modular C11 compiler, `aksmir` optimizer, VM/JIT, verification/crypto engines, stdlib, and CLI toolchain (`122` files) |
 | [`include/`](include/) | Public and internal runtime, AST, MIR, JIT, verification, and platform abstraction headers (`75` files) |
-| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `103` checks, `BorrowCheckerTests.c`: `23` checks, `EcosystemTests.c`: `7` checks, `TestProtocols.c`) and AKS runtime suites |
+| [`tests/`](tests/) | Native C unit/verification/protocol tests (`StaticModeTests.c`: `103` checks, `BorrowCheckerTests.c`: `26` checks, `EcosystemTests.c`: `7` checks, `TestProtocols.c`) and AKS runtime suites |
 | [`book/`](book/) | Complete 20-chapter technical reference book and appendices ([Master Index](book/README.md)) |
 | [`editors/`](editors/) | Official VS Code extension (`LSP` + `DAP`) and Neovim Lua plugin |
 | [`tree-sitter-aks/`](tree-sitter-aks/) | Tree-sitter grammar and syntax highlighting queries |

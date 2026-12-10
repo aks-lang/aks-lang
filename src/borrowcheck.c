@@ -3,139 +3,463 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int FindLastUse(Node *n, const char *varname, int startline) {
-    if (!n || !varname) return 0;
+typedef struct {
+    char name[128];
+    int sym_id;
+} LexBindEntry;
+
+typedef struct {
+    LexBindEntry *entries;
+    size_t count;
+    size_t cap;
+} LexBindStack;
+
+static int LexPush(Compiler *c, LexBindStack *st, const char *name, Node *decl_node) {
+    if (!c || !st || !name || !name[0]) return 0;
+    int id = (decl_node && decl_node->borrow_sym_id > 0)
+                 ? decl_node->borrow_sym_id
+                 : ++c->ownership.next_sym_id;
+    if (decl_node) decl_node->borrow_sym_id = id;
+    if (st->count >= st->cap) {
+        size_t ncap = st->cap ? (st->cap * 2) : 64;
+        LexBindEntry *ne = (LexBindEntry *)realloc(st->entries, ncap * sizeof(LexBindEntry));
+        if (!ne) return id;
+        st->entries = ne;
+        st->cap = ncap;
+    }
+    LexBindEntry *e = &st->entries[st->count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->sym_id = id;
+    return id;
+}
+
+static void LexPushFixed(LexBindStack *st, const char *name, int sym_id) {
+    if (!st || !name || !name[0] || sym_id <= 0) return;
+    if (st->count >= st->cap) {
+        size_t ncap = st->cap ? (st->cap * 2) : 64;
+        LexBindEntry *ne = (LexBindEntry *)realloc(st->entries, ncap * sizeof(LexBindEntry));
+        if (!ne) return;
+        st->entries = ne;
+        st->cap = ncap;
+    }
+    LexBindEntry *e = &st->entries[st->count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    e->sym_id = sym_id;
+}
+
+static int LexResolve(const LexBindStack *st, const char *name) {
+    if (!st || !name || !name[0]) return 0;
+    for (size_t i = st->count; i > 0; i--) {
+        if (strcmp(st->entries[i - 1].name, name) == 0) {
+            return st->entries[i - 1].sym_id;
+        }
+    }
+    return 0;
+}
+
+static void BindAstBorrowSyms(Compiler *c, LexBindStack *st, Node *n) {
+    if (!c || !st || !n) return;
+    switch (n->type) {
+        case NIDENT:
+            if (n->sval) {
+                int resolved = LexResolve(st, n->sval);
+                if (resolved > 0) n->borrow_sym_id = resolved;
+            }
+            break;
+        case NBINOP:
+            BindAstBorrowSyms(c, st, n->binop.left);
+            BindAstBorrowSyms(c, st, n->binop.right);
+            break;
+        case NUNOP:
+            BindAstBorrowSyms(c, st, n->unop.operand);
+            break;
+        case NREF:
+        case NMUTREF:
+            BindAstBorrowSyms(c, st, n->refnode.expr);
+            break;
+        case NVARDECL:
+        case NCONSTDECL:
+            if (n->decl.init) BindAstBorrowSyms(c, st, n->decl.init);
+            if (n->decl.name) LexPush(c, st, n->decl.name, n);
+            break;
+        case NFNDECL: {
+            size_t saved = st->count;
+            for (int i = 0; i < n->fn.pc; i++) {
+                if (n->fn.pdefaults && n->fn.pdefaults[i]) {
+                    BindAstBorrowSyms(c, st, n->fn.pdefaults[i]);
+                }
+            }
+            for (int i = 0; i < n->fn.pc; i++) {
+                if (n->fn.pnames && n->fn.pnames[i]) {
+                    LexPush(c, st, n->fn.pnames[i], NULL);
+                }
+            }
+            for (int i = 0; i < n->fn.req_count; i++) {
+                if (n->fn.requires && n->fn.requires[i]) BindAstBorrowSyms(c, st, n->fn.requires[i]);
+            }
+            for (int i = 0; i < n->fn.ens_count; i++) {
+                if (n->fn.ensures && n->fn.ensures[i]) BindAstBorrowSyms(c, st, n->fn.ensures[i]);
+            }
+            if (n->fn.body) BindAstBorrowSyms(c, st, n->fn.body);
+            st->count = saved;
+            break;
+        }
+        case NBLOCK:
+        case NPROGRAM: {
+            size_t saved = st->count;
+            for (int i = 0; i < n->block.count; i++) {
+                BindAstBorrowSyms(c, st, n->block.stmts[i]);
+            }
+            st->count = saved;
+            break;
+        }
+        case NIF:
+            BindAstBorrowSyms(c, st, n->ifn.cond);
+            BindAstBorrowSyms(c, st, n->ifn.then);
+            if (n->ifn.els) BindAstBorrowSyms(c, st, n->ifn.els);
+            break;
+        case NTERNARY:
+            BindAstBorrowSyms(c, st, n->ternary.cond);
+            BindAstBorrowSyms(c, st, n->ternary.tval);
+            BindAstBorrowSyms(c, st, n->ternary.fval);
+            break;
+        case NWHILE:
+            BindAstBorrowSyms(c, st, n->whilen.cond);
+            BindAstBorrowSyms(c, st, n->whilen.body);
+            break;
+        case NFOR: {
+            size_t saved = st->count;
+            if (n->forn.init) BindAstBorrowSyms(c, st, n->forn.init);
+            if (n->forn.cond) BindAstBorrowSyms(c, st, n->forn.cond);
+            if (n->forn.post) BindAstBorrowSyms(c, st, n->forn.post);
+            if (n->forn.body) BindAstBorrowSyms(c, st, n->forn.body);
+            st->count = saved;
+            break;
+        }
+        case NFORIN: {
+            BindAstBorrowSyms(c, st, n->forin.iter);
+            size_t saved = st->count;
+            if (n->forin.var) LexPush(c, st, n->forin.var, n);
+            BindAstBorrowSyms(c, st, n->forin.body);
+            st->count = saved;
+            break;
+        }
+        case NTRYCATCH: {
+            BindAstBorrowSyms(c, st, n->trycatch.tryblock);
+            size_t saved = st->count;
+            if (n->trycatch.errvar) LexPush(c, st, n->trycatch.errvar, n);
+            BindAstBorrowSyms(c, st, n->trycatch.catchblock);
+            st->count = saved;
+            BindAstBorrowSyms(c, st, n->trycatch.finallyblock);
+            break;
+        }
+        case NRETURN:
+        case NPRINT:
+        case NEXPRSTMT:
+        case NTHROW:
+        case NTRYPROPAGATE:
+        case NUNSAFE:
+        case NDEFER:
+        case NERRDEFER:
+        case NSPREAD:
+            if (n->single.expr) BindAstBorrowSyms(c, st, n->single.expr);
+            break;
+        case NASSIGN:
+            BindAstBorrowSyms(c, st, n->assign.value);
+            BindAstBorrowSyms(c, st, n->assign.target);
+            break;
+        case NCALL:
+            BindAstBorrowSyms(c, st, n->call.callee);
+            for (int i = 0; i < n->call.argc; i++) BindAstBorrowSyms(c, st, n->call.args[i]);
+            break;
+        case NINDEX:
+            BindAstBorrowSyms(c, st, n->index.arr);
+            BindAstBorrowSyms(c, st, n->index.idx);
+            break;
+        case NMEMBER:
+            BindAstBorrowSyms(c, st, n->member.obj);
+            break;
+        case NARRLIT:
+            for (int i = 0; i < n->arrlit.count; i++) BindAstBorrowSyms(c, st, n->arrlit.elems[i]);
+            break;
+        case NMAPLIT:
+            for (int i = 0; i < n->maplit.count; i++) BindAstBorrowSyms(c, st, n->maplit.vals[i]);
+            break;
+        case NTUPLE:
+            for (int i = 0; i < n->tuple.count; i++) BindAstBorrowSyms(c, st, n->tuple.elems[i]);
+            break;
+        case NMATCH:
+            BindAstBorrowSyms(c, st, n->match.expr);
+            for (int i = 0; i < n->match.count; i++) {
+                size_t saved = st->count;
+                if (n->match.patterns && n->match.patterns[i]) BindAstBorrowSyms(c, st, n->match.patterns[i]);
+                if (n->match.guards && n->match.guards[i]) BindAstBorrowSyms(c, st, n->match.guards[i]);
+                if (n->match.bodies && n->match.bodies[i]) BindAstBorrowSyms(c, st, n->match.bodies[i]);
+                st->count = saved;
+            }
+            break;
+        case NAWAIT:
+            BindAstBorrowSyms(c, st, n->awaitn.expr);
+            if (n->awaitn.timeout) BindAstBorrowSyms(c, st, n->awaitn.timeout);
+            break;
+        case NSPAWN:
+            BindAstBorrowSyms(c, st, n->spawnn.expr);
+            break;
+        case NYIELD:
+            BindAstBorrowSyms(c, st, n->yieldstmt.expr);
+            break;
+        case NINC:
+        case NDEC:
+            BindAstBorrowSyms(c, st, n->incdec.expr);
+            break;
+        case NCOALESCE:
+            BindAstBorrowSyms(c, st, n->coalesce.left);
+            BindAstBorrowSyms(c, st, n->coalesce.right);
+            break;
+        case NOPTCHAIN:
+            BindAstBorrowSyms(c, st, n->optchain.obj);
+            if (n->optchain.idx) BindAstBorrowSyms(c, st, n->optchain.idx);
+            break;
+        case NRANGE:
+            BindAstBorrowSyms(c, st, n->range.start);
+            BindAstBorrowSyms(c, st, n->range.end);
+            break;
+        case NCAST:
+            BindAstBorrowSyms(c, st, n->cast.expr);
+            break;
+        case NNURSERY: {
+            size_t saved = st->count;
+            BindAstBorrowSyms(c, st, n->nursery.body);
+            st->count = saved;
+            break;
+        }
+        case NREGION: {
+            size_t saved = st->count;
+            BindAstBorrowSyms(c, st, n->region.body);
+            st->count = saved;
+            break;
+        }
+        case NATOMIC:
+            BindAstBorrowSyms(c, st, n->atomicn.body);
+            break;
+        case NDESTRUCTARR:
+            BindAstBorrowSyms(c, st, n->destructarr.value);
+            for (int i = 0; i < n->destructarr.count; i++) {
+                if (n->destructarr.names && n->destructarr.names[i]) {
+                    LexPush(c, st, n->destructarr.names[i], NULL);
+                }
+            }
+            break;
+        case NDESTRUCTOBJ:
+            BindAstBorrowSyms(c, st, n->destructobj.value);
+            for (int i = 0; i < n->destructobj.count; i++) {
+                const char *bn = (n->destructobj.aliases && n->destructobj.aliases[i])
+                                     ? n->destructobj.aliases[i]
+                                     : (n->destructobj.keys ? n->destructobj.keys[i] : NULL);
+                if (bn) LexPush(c, st, bn, NULL);
+            }
+            break;
+        case NSTRUCTINIT:
+            if (n->structinit.spread) BindAstBorrowSyms(c, st, n->structinit.spread);
+            for (int i = 0; i < n->structinit.fc; i++) {
+                BindAstBorrowSyms(c, st, n->structinit.fvals[i]);
+            }
+            break;
+        case NCHAINEDCMP:
+            for (int i = 0; i < n->chainedcmp.count; i++) {
+                BindAstBorrowSyms(c, st, n->chainedcmp.exprs[i]);
+            }
+            break;
+        case NPERFORM:
+            for (int i = 0; i < n->performn.argcount; i++) {
+                BindAstBorrowSyms(c, st, n->performn.args[i]);
+            }
+            break;
+        case NHANDLE:
+            BindAstBorrowSyms(c, st, n->handlen.body);
+            for (int i = 0; i < n->handlen.count; i++) {
+                BindAstBorrowSyms(c, st, n->handlen.handlers[i]);
+            }
+            break;
+        case NRESUME:
+            BindAstBorrowSyms(c, st, n->resumen.expr);
+            break;
+        default:
+            break;
+    }
+}
+
+static void EnsureAstBorrowSyms(Compiler *c, Node *root) {
+    if (!c || !root) return;
+    LexBindStack st;
+    memset(&st, 0, sizeof(st));
+    for (size_t i = 0; i < c->ownership.sym_count; i++) {
+        LexPushFixed(&st, c->ownership.syms[i].name, c->ownership.syms[i].sym_id);
+    }
+    if (c->ownership.sym_count == 0 && c->current && c->current->locals && root->type != NPROGRAM) {
+        for (int i = 0; i < c->current->localcount; i++) {
+            Local *loc = &c->current->locals[i];
+            if (loc->sym_id <= 0) loc->sym_id = ++c->ownership.next_sym_id;
+            LexPushFixed(&st, loc->name, loc->sym_id);
+        }
+    }
+    BindAstBorrowSyms(c, &st, root);
+    free(st.entries);
+}
+
+static int FindLastUse(Node *n, int borrow_sym_id, int startline) {
+    if (!n || borrow_sym_id <= 0) return 0;
     int maxline = 0;
-    if (n->type == NIDENT && strcmp(n->sval, varname) == 0 && n->line >= startline) {
+    if (n->type == NIDENT && n->borrow_sym_id == borrow_sym_id && n->line >= startline) {
         maxline = n->line;
     }
     switch (n->type) {
         case NBINOP: {
-            int l = FindLastUse(n->binop.left, varname, startline);
-            int r = FindLastUse(n->binop.right, varname, startline);
+            int l = FindLastUse(n->binop.left, borrow_sym_id, startline);
+            int r = FindLastUse(n->binop.right, borrow_sym_id, startline);
             if (l > maxline) maxline = l;
             if (r > maxline) maxline = r;
             break;
         }
         case NUNOP: {
-            int l = FindLastUse(n->unop.operand, varname, startline);
+            int l = FindLastUse(n->unop.operand, borrow_sym_id, startline);
+            if (l > maxline) maxline = l;
+            break;
+        }
+        case NREF:
+        case NMUTREF: {
+            int l = FindLastUse(n->refnode.expr, borrow_sym_id, startline);
             if (l > maxline) maxline = l;
             break;
         }
         case NVARDECL:
         case NCONSTDECL: {
             if (n->decl.init) {
-                int l = FindLastUse(n->decl.init, varname, startline);
+                int l = FindLastUse(n->decl.init, borrow_sym_id, startline);
                 if (l > maxline) maxline = l;
             }
             break;
         }
         case NFNDECL: {
-            int l = FindLastUse(n->fn.body, varname, startline);
+            int l = FindLastUse(n->fn.body, borrow_sym_id, startline);
             if (l > maxline) maxline = l;
             break;
         }
         case NBLOCK:
         case NPROGRAM: {
             for (int i = 0; i < n->block.count; i++) {
-                Node *st = n->block.stmts[i];
-                if (st && (st->type == NVARDECL || st->type == NCONSTDECL) &&
-                    st->decl.name && strcmp(st->decl.name, varname) == 0 &&
-                    st->line > startline) {
-                    int init_l = st->decl.init ? FindLastUse(st->decl.init, varname, startline) : 0;
-                    if (init_l > maxline) maxline = init_l;
-                    break; /* Inner declaration shadows varname for remainder of this block */
-                }
-                int l = FindLastUse(st, varname, startline);
+                int l = FindLastUse(n->block.stmts[i], borrow_sym_id, startline);
                 if (l > maxline) maxline = l;
             }
             break;
         }
         case NIF: {
-            int c = FindLastUse(n->ifn.cond, varname, startline);
-            int t = FindLastUse(n->ifn.then, varname, startline);
-            int e = FindLastUse(n->ifn.els, varname, startline);
+            int c = FindLastUse(n->ifn.cond, borrow_sym_id, startline);
+            int t = FindLastUse(n->ifn.then, borrow_sym_id, startline);
+            int e = FindLastUse(n->ifn.els, borrow_sym_id, startline);
             if (c > maxline) maxline = c;
             if (t > maxline) maxline = t;
             if (e > maxline) maxline = e;
             break;
         }
         case NTERNARY: {
-            int c = FindLastUse(n->ternary.cond, varname, startline);
-            int t = FindLastUse(n->ternary.tval, varname, startline);
-            int e = FindLastUse(n->ternary.fval, varname, startline);
+            int c = FindLastUse(n->ternary.cond, borrow_sym_id, startline);
+            int t = FindLastUse(n->ternary.tval, borrow_sym_id, startline);
+            int e = FindLastUse(n->ternary.fval, borrow_sym_id, startline);
             if (c > maxline) maxline = c;
             if (t > maxline) maxline = t;
             if (e > maxline) maxline = e;
             break;
         }
         case NWHILE: {
-            int c = FindLastUse(n->whilen.cond, varname, startline);
-            int b = FindLastUse(n->whilen.body, varname, startline);
+            int c = FindLastUse(n->whilen.cond, borrow_sym_id, startline);
+            int b = FindLastUse(n->whilen.body, borrow_sym_id, startline);
             if (c > maxline) maxline = c;
             if (b > maxline) maxline = b;
             break;
         }
         case NFOR: {
-            int i = FindLastUse(n->forn.init, varname, startline);
-            int c = FindLastUse(n->forn.cond, varname, startline);
-            int p = FindLastUse(n->forn.post, varname, startline);
-            int b = FindLastUse(n->forn.body, varname, startline);
+            int i = FindLastUse(n->forn.init, borrow_sym_id, startline);
+            int c = FindLastUse(n->forn.cond, borrow_sym_id, startline);
+            int p = FindLastUse(n->forn.post, borrow_sym_id, startline);
+            int b = FindLastUse(n->forn.body, borrow_sym_id, startline);
             if (i > maxline) maxline = i;
             if (c > maxline) maxline = c;
             if (p > maxline) maxline = p;
             if (b > maxline) maxline = b;
             break;
         }
+        case NFORIN: {
+            int it = FindLastUse(n->forin.iter, borrow_sym_id, startline);
+            int b = FindLastUse(n->forin.body, borrow_sym_id, startline);
+            if (it > maxline) maxline = it;
+            if (b > maxline) maxline = b;
+            break;
+        }
         case NRETURN:
         case NPRINT:
         case NEXPRSTMT:
-        case NTHROW: {
+        case NTHROW:
+        case NTRYPROPAGATE: {
             if (n->single.expr) {
-                int l = FindLastUse(n->single.expr, varname, startline);
+                int l = FindLastUse(n->single.expr, borrow_sym_id, startline);
                 if (l > maxline) maxline = l;
             }
             break;
         }
         case NASSIGN: {
-            int t = FindLastUse(n->assign.target, varname, startline);
-            int v = FindLastUse(n->assign.value, varname, startline);
+            int t = FindLastUse(n->assign.target, borrow_sym_id, startline);
+            int v = FindLastUse(n->assign.value, borrow_sym_id, startline);
             if (t > maxline) maxline = t;
             if (v > maxline) maxline = v;
             break;
         }
         case NCALL: {
-            int c = FindLastUse(n->call.callee, varname, startline);
+            int c = FindLastUse(n->call.callee, borrow_sym_id, startline);
             if (c > maxline) maxline = c;
             for (int i = 0; i < n->call.argc; i++) {
-                int a = FindLastUse(n->call.args[i], varname, startline);
+                int a = FindLastUse(n->call.args[i], borrow_sym_id, startline);
                 if (a > maxline) maxline = a;
             }
             break;
         }
         case NINDEX: {
-            int a = FindLastUse(n->index.arr, varname, startline);
-            int idx = FindLastUse(n->index.idx, varname, startline);
+            int a = FindLastUse(n->index.arr, borrow_sym_id, startline);
+            int idx = FindLastUse(n->index.idx, borrow_sym_id, startline);
             if (a > maxline) maxline = a;
             if (idx > maxline) maxline = idx;
             break;
         }
         case NMEMBER: {
-            int o = FindLastUse(n->member.obj, varname, startline);
+            int o = FindLastUse(n->member.obj, borrow_sym_id, startline);
             if (o > maxline) maxline = o;
             break;
         }
         case NARRLIT: {
             for (int i = 0; i < n->arrlit.count; i++) {
-                int e = FindLastUse(n->arrlit.elems[i], varname, startline);
+                int e = FindLastUse(n->arrlit.elems[i], borrow_sym_id, startline);
                 if (e > maxline) maxline = e;
             }
             break;
         }
         case NMAPLIT: {
             for (int i = 0; i < n->maplit.count; i++) {
-                int v = FindLastUse(n->maplit.vals[i], varname, startline);
+                int v = FindLastUse(n->maplit.vals[i], borrow_sym_id, startline);
                 if (v > maxline) maxline = v;
+            }
+            break;
+        }
+        case NMATCH: {
+            int m = FindLastUse(n->match.expr, borrow_sym_id, startline);
+            if (m > maxline) maxline = m;
+            for (int i = 0; i < n->match.count; i++) {
+                int g = (n->match.guards && n->match.guards[i])
+                            ? FindLastUse(n->match.guards[i], borrow_sym_id, startline) : 0;
+                int b = FindLastUse(n->match.bodies[i], borrow_sym_id, startline);
+                if (g > maxline) maxline = g;
+                if (b > maxline) maxline = b;
             }
             break;
         }
@@ -234,19 +558,14 @@ static int EnsureSymCapacity(Compiler *c, size_t needed, int line) {
     return 1;
 }
 
-static int PushBorrowSym(Compiler *c, const char *name, const char *typename, int line) {
-    if (!c || !name || !name[0]) return 0;
-    if (!EnsureSymCapacity(c, c->ownership.sym_count + 1, line)) return 0;
-    BorrowSym *sym = &c->ownership.syms[c->ownership.sym_count++];
-    memset(sym, 0, sizeof(*sym));
-    sym->sym_id = ++c->ownership.next_sym_id;
-    sym->decl_line = line;
-    sym->scope_depth = c->ownership.scope_depth;
-    strncpy(sym->name, name, sizeof(sym->name) - 1);
-    if (typename && typename[0]) {
-        strncpy(sym->typename, typename, sizeof(sym->typename) - 1);
+static BorrowSym *ResolveBorrowSymById(Compiler *c, int sym_id) {
+    if (!c || sym_id <= 0) return NULL;
+    for (size_t i = c->ownership.sym_count; i > 0; i--) {
+        if (c->ownership.syms[i - 1].sym_id == sym_id) {
+            return &c->ownership.syms[i - 1];
+        }
     }
-    return sym->sym_id;
+    return NULL;
 }
 
 static BorrowSym *ResolveBorrowSym(Compiler *c, const char *name) {
@@ -260,13 +579,29 @@ static BorrowSym *ResolveBorrowSym(Compiler *c, const char *name) {
     return NULL;
 }
 
-static void RemoveMoveSym(Compiler *c, int sym_id, const char *varname);
+static int PushBorrowSymWithId(Compiler *c, int sym_id, const char *name, const char *typename, int line) {
+    if (!c || !name || !name[0]) return 0;
+    if (!EnsureSymCapacity(c, c->ownership.sym_count + 1, line)) return 0;
+    BorrowSym *sym = &c->ownership.syms[c->ownership.sym_count++];
+    memset(sym, 0, sizeof(*sym));
+    sym->sym_id = (sym_id > 0) ? sym_id : ++c->ownership.next_sym_id;
+    if (sym->sym_id > c->ownership.next_sym_id) c->ownership.next_sym_id = sym->sym_id;
+    sym->decl_line = line;
+    sym->scope_depth = c->ownership.scope_depth;
+    strncpy(sym->name, name, sizeof(sym->name) - 1);
+    if (typename && typename[0]) {
+        strncpy(sym->typename, typename, sizeof(sym->typename) - 1);
+    }
+    return sym->sym_id;
+}
+
+static void RemoveMoveSym(Compiler *c, int sym_id);
 
 static void PopScopeSyms(Compiler *c, size_t saved_count) {
     if (!c) return;
     while (c->ownership.sym_count > saved_count) {
         BorrowSym *popped = &c->ownership.syms[c->ownership.sym_count - 1];
-        RemoveMoveSym(c, popped->sym_id, popped->name);
+        RemoveMoveSym(c, popped->sym_id);
         c->ownership.sym_count--;
     }
 }
@@ -288,12 +623,22 @@ TypeInfo InferReferenceType(const char *type_name) {
     return ti;
 }
 
+static int ResolveLocalSymId(Compiler *c, int local_id) {
+    if (!c || !c->current || local_id < 0 || local_id >= c->current->localcount) return 0;
+    Local *loc = &c->current->locals[local_id];
+    if (loc->sym_id <= 0) {
+        BorrowSym *sym = ResolveBorrowSym(c, loc->name);
+        loc->sym_id = (sym && sym->sym_id > 0) ? sym->sym_id : ++c->ownership.next_sym_id;
+    }
+    return loc->sym_id;
+}
+
 int CanBorrowMutable(Compiler *c, int local_id, int depth) {
     (void)depth;
-    if (!c || !c->current || local_id < 0 || local_id >= c->current->localcount) return 0;
-    const char *varname = c->current->locals[local_id].name;
+    int target_sym_id = ResolveLocalSymId(c, local_id);
+    if (target_sym_id <= 0) return 0;
     for (size_t i = 0; i < c->ownership.borrow_count; i++) {
-        if (strcmp(c->ownership.borrows[i].target, varname) == 0) {
+        if (c->ownership.borrows[i].target_sym_id == target_sym_id) {
             return 0;
         }
     }
@@ -302,10 +647,11 @@ int CanBorrowMutable(Compiler *c, int local_id, int depth) {
 
 int CanBorrowImmutable(Compiler *c, int local_id, int depth) {
     (void)depth;
-    if (!c || !c->current || local_id < 0 || local_id >= c->current->localcount) return 0;
-    const char *varname = c->current->locals[local_id].name;
+    int target_sym_id = ResolveLocalSymId(c, local_id);
+    if (target_sym_id <= 0) return 0;
     for (size_t i = 0; i < c->ownership.borrow_count; i++) {
-        if (strcmp(c->ownership.borrows[i].target, varname) == 0 && c->ownership.borrows[i].is_mutable) {
+        if (c->ownership.borrows[i].target_sym_id == target_sym_id &&
+            c->ownership.borrows[i].is_mutable) {
             return 0;
         }
     }
@@ -330,7 +676,22 @@ static void RecordBorrowSym(Compiler *c, int borrower_sym_id, int target_sym_id,
 }
 
 void RecordBorrow(Compiler *c, const char *borrower, const char *target, int depth, int is_mut, int line) {
-    RecordBorrowSym(c, 0, 0, borrower, target, depth, is_mut, line);
+    if (!c) return;
+    BorrowSym *bsym = ResolveBorrowSym(c, borrower);
+    BorrowSym *tsym = ResolveBorrowSym(c, target);
+    int b_id = bsym ? bsym->sym_id : 0;
+    int t_id = tsym ? tsym->sym_id : 0;
+    if (t_id == 0 && target && c->current) {
+        int slot = CompResolveLocal(c, target);
+        if (slot >= 0) t_id = ResolveLocalSymId(c, slot);
+    }
+    if (b_id == 0 && borrower && c->current) {
+        int slot = CompResolveLocal(c, borrower);
+        if (slot >= 0) b_id = ResolveLocalSymId(c, slot);
+    }
+    if (t_id == 0 && target) t_id = PushBorrowSymWithId(c, 0, target, "", line);
+    if (b_id == 0 && borrower) b_id = PushBorrowSymWithId(c, 0, borrower, "", line);
+    RecordBorrowSym(c, b_id, t_id, borrower, target, depth, is_mut, line);
 }
 
 void ExitScopeBorrows(Compiler *c, int depth) {
@@ -345,47 +706,30 @@ void ExitScopeBorrows(Compiler *c, int depth) {
     c->ownership.borrow_count = write;
 }
 
-static int GetDeclaredLine(Node *n, const char *varname) {
-    if (!n || !varname) return 0;
-    if ((n->type == NVARDECL || n->type == NCONSTDECL) && strcmp(n->decl.name, varname) == 0) {
-        return n->line;
-    }
-    if (n->type == NFNDECL) {
-        for (int i = 0; i < n->fn.pc; i++) {
-            if (n->fn.pnames[i] && strcmp(n->fn.pnames[i], varname) == 0) {
-                return n->line;
-            }
-        }
-    }
-    if (n->type == NBLOCK || n->type == NPROGRAM) {
-        for (int i = 0; i < n->block.count; i++) {
-            int line = GetDeclaredLine(n->block.stmts[i], varname);
-            if (line > 0) return line;
-        }
-    }
-    return 0;
-}
+static void CheckConflicts(Compiler *c, Node *n, int target_sym_id, const char *borrowedvar,
+                           int startline, int endline, int ismutborrow,
+                           int borrower_sym_id, const char *borrowvar) {
+    if (!n || !c || target_sym_id <= 0 || c->ownership.suppress_diagnostics) return;
+    const char *diag_target = (borrowedvar && borrowedvar[0]) ? borrowedvar : "value";
+    const char *diag_borrow = (borrowvar && borrowvar[0]) ? borrowvar : "ref";
 
-static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar,
-                           int startline, int endline, int ismutborrow, const char *borrowvar) {
-    if (!n || !c || c->ownership.suppress_diagnostics) return;
     if (n->line >= startline && n->line <= endline) {
         if (n->type == NASSIGN) {
             Node *target = n->assign.target;
             while (target->type == NMEMBER) target = target->member.obj;
             while (target->type == NINDEX) target = target->index.arr;
-            if (target->type == NIDENT && strcmp(target->sval, borrowedvar) == 0) {
+            if (target->type == NIDENT && target->borrow_sym_id == target_sym_id) {
                 Diagnostic diag;
                 char dmsg[256];
-                snprintf(dmsg, sizeof(dmsg), "cannot mutate `%s` while it is immutably borrowed", borrowedvar);
+                snprintf(dmsg, sizeof(dmsg), "cannot mutate `%s` while it is immutably borrowed", diag_target);
                 DiagnosticInit(&diag, DIAG_ERROR, "E0596", dmsg);
                 const char *srcfile = (c->currentfilepath[0]) ? c->currentfilepath : "";
                 if (startline > 0 && startline != n->line) {
-                    DiagnosticAddSpan(&diag, srcfile, startline, 1, (int)strlen(borrowvar), "immutable borrow occurs here", 0);
+                    DiagnosticAddSpan(&diag, srcfile, startline, 1, (int)strlen(diag_borrow), "immutable borrow occurs here", 0);
                 }
-                DiagnosticAddSpan(&diag, srcfile, n->line, 1, (int)strlen(borrowedvar), "assignment to borrowed variable occurs here", 1);
+                DiagnosticAddSpan(&diag, srcfile, n->line, 1, (int)strlen(diag_target), "assignment to borrowed variable occurs here", 1);
                 char dnote[256];
-                snprintf(dnote, sizeof(dnote), "consider releasing borrow of `%s` before mutating it", borrowedvar);
+                snprintf(dnote, sizeof(dnote), "consider releasing borrow of `%s` before mutating it", diag_target);
                 DiagnosticSetNote(&diag, dnote);
                 DiagnosticEmit(&diag);
 
@@ -400,7 +744,7 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar,
                     "   | ^^^^^^ assignment to borrowed variable occurs here\n"
                     "   |\n"
                     "note: Consider releasing borrow of `%s` before mutating it.",
-                    borrowedvar, n->line, startline, borrowvar, borrowedvar, n->line, borrowedvar, borrowedvar);
+                    diag_target, n->line, startline, diag_borrow, diag_target, n->line, diag_target, diag_target);
                 BorrowEmitError(c, n->line, buf);
             }
         }
@@ -411,27 +755,28 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar,
                 Node *operand = (init->type == NREF || init->type == NMUTREF) ? init->refnode.expr : init->unop.operand;
                 while (operand && operand->type == NMEMBER) operand = operand->member.obj;
                 while (operand && operand->type == NINDEX) operand = operand->index.arr;
-                if (operand && operand->type == NIDENT && strcmp(operand->sval, borrowedvar) == 0) {
+                if (operand && operand->type == NIDENT && operand->borrow_sym_id == target_sym_id) {
                     int otherismut = (init->type == NMUTREF) || (init->type == NUNOP && !strcmp(init->unop.op, "&mut"));
-                    if ((ismutborrow || otherismut) && strcmp(n->decl.name, borrowvar) != 0) {
-                        const char *code_code = otherismut ? "E0499" : "E0502";
+                    if ((ismutborrow || otherismut) && n->borrow_sym_id != borrower_sym_id) {
+                        const char *code_code = (ismutborrow && otherismut) ? "E0499" : "E0502";
+                        const char *decl_name = (n->decl.name && n->decl.name[0]) ? n->decl.name : "ref";
                         Diagnostic diag;
                         char dmsg[256];
                         if (ismutborrow && otherismut) {
-                            snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` as mutable more than once at a time", borrowedvar);
+                            snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` as mutable more than once at a time", diag_target);
                         } else {
-                            snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` mutably while it's immutably borrowed", borrowedvar);
+                            snprintf(dmsg, sizeof(dmsg), "cannot borrow `%s` mutably while it's immutably borrowed", diag_target);
                         }
                         DiagnosticInit(&diag, DIAG_ERROR, code_code, dmsg);
                         const char *srcfile = (c->currentfilepath[0]) ? c->currentfilepath : "";
                         if (startline > 0 && startline != n->line) {
                             char lbuf[128];
                             snprintf(lbuf, sizeof(lbuf), "%s borrow occurs here", ismutborrow ? "mutable" : "immutable");
-                            DiagnosticAddSpan(&diag, srcfile, startline, 1, (int)strlen(borrowvar), lbuf, 0);
+                            DiagnosticAddSpan(&diag, srcfile, startline, 1, (int)strlen(diag_borrow), lbuf, 0);
                         }
                         char lbuf2[128];
                         snprintf(lbuf2, sizeof(lbuf2), "%s borrow occurs here", otherismut ? "mutable" : "immutable");
-                        DiagnosticAddSpan(&diag, srcfile, n->line, 1, (int)strlen(n->decl.name), lbuf2, 1);
+                        DiagnosticAddSpan(&diag, srcfile, n->line, 1, (int)strlen(decl_name), lbuf2, 1);
                         DiagnosticSetHelp(&diag, "restructure code to use borrows in separate scopes");
                         DiagnosticEmit(&diag);
 
@@ -451,12 +796,12 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar,
                             " 3. Restructure code to use borrows in separate scopes\n"
                             "suggestion: Move the print statement inside a scope block",
                             code_code, dmsg, n->line,
-                            startline, borrowvar, ismutborrow ? "&mut " : "&", borrowedvar,
+                            startline, diag_borrow, ismutborrow ? "&mut " : "&", diag_target,
                             ismutborrow ? "mutable" : "immutable",
-                            n->line, n->decl.name, otherismut ? "&mut " : "&", borrowedvar,
+                            n->line, decl_name, otherismut ? "&mut " : "&", diag_target,
                             otherismut ? "mutable" : "immutable",
-                            borrowvar, n->line, borrowvar,
-                            borrowedvar, borrowedvar);
+                            diag_borrow, n->line, diag_borrow,
+                            diag_target, diag_target);
                         BorrowEmitError(c, n->line, buf);
                     }
                 }
@@ -465,113 +810,105 @@ static void CheckConflicts(Compiler *c, Node *n, const char *borrowedvar,
     }
     switch (n->type) {
         case NBINOP:
-            CheckConflicts(c, n->binop.left, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->binop.right, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->binop.left, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->binop.right, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NUNOP:
-            CheckConflicts(c, n->unop.operand, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->unop.operand, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NVARDECL:
         case NCONSTDECL:
-            if (n->decl.init) CheckConflicts(c, n->decl.init, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            if (n->decl.init) CheckConflicts(c, n->decl.init, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NFNDECL:
-            CheckConflicts(c, n->fn.body, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->fn.body, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NBLOCK:
-        case NPROGRAM: {
+        case NPROGRAM:
             for (int i = 0; i < n->block.count; i++) {
-                Node *st = n->block.stmts[i];
-                if (st && (st->type == NVARDECL || st->type == NCONSTDECL) &&
-                    st->decl.name && strcmp(st->decl.name, borrowedvar) == 0 &&
-                    st->line > startline) {
-                    if (st->decl.init) {
-                        CheckConflicts(c, st->decl.init, borrowedvar, startline, endline, ismutborrow, borrowvar);
-                    }
-                    break; /* Inner declaration shadows borrowedvar for remainder of this block */
-                }
-                CheckConflicts(c, st, borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->block.stmts[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             }
             break;
-        }
         case NIF:
-            CheckConflicts(c, n->ifn.cond, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->ifn.then, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            if (n->ifn.els) CheckConflicts(c, n->ifn.els, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->ifn.cond, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->ifn.then, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            if (n->ifn.els) CheckConflicts(c, n->ifn.els, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NTERNARY:
-            CheckConflicts(c, n->ternary.cond, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->ternary.tval, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->ternary.fval, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->ternary.cond, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->ternary.tval, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->ternary.fval, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NWHILE:
-            CheckConflicts(c, n->whilen.cond, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->whilen.body, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->whilen.cond, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->whilen.body, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NFOR:
-            if (n->forn.init) CheckConflicts(c, n->forn.init, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            if (n->forn.cond) CheckConflicts(c, n->forn.cond, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            if (n->forn.post) CheckConflicts(c, n->forn.post, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->forn.body, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            if (n->forn.init) CheckConflicts(c, n->forn.init, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            if (n->forn.cond) CheckConflicts(c, n->forn.cond, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            if (n->forn.post) CheckConflicts(c, n->forn.post, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->forn.body, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            break;
+        case NFORIN:
+            CheckConflicts(c, n->forin.iter, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->forin.body, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NRETURN:
         case NPRINT:
         case NEXPRSTMT:
         case NTHROW:
-            if (n->single.expr) CheckConflicts(c, n->single.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
+        case NTRYPROPAGATE:
+            if (n->single.expr) CheckConflicts(c, n->single.expr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NASSIGN:
-            CheckConflicts(c, n->assign.target, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->assign.value, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->assign.target, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->assign.value, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NCALL:
-            CheckConflicts(c, n->call.callee, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->call.callee, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             for (int i = 0; i < n->call.argc; i++) {
-                CheckConflicts(c, n->call.args[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->call.args[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             }
             break;
         case NINDEX:
-            CheckConflicts(c, n->index.arr, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            CheckConflicts(c, n->index.idx, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->index.arr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+            CheckConflicts(c, n->index.idx, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NMEMBER:
-            CheckConflicts(c, n->member.obj, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->member.obj, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NARRLIT:
             for (int i = 0; i < n->arrlit.count; i++) {
-                CheckConflicts(c, n->arrlit.elems[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->arrlit.elems[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             }
             break;
         case NMAPLIT:
             for (int i = 0; i < n->maplit.count; i++) {
-                CheckConflicts(c, n->maplit.vals[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->maplit.vals[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             }
             break;
         case NMATCH:
-            CheckConflicts(c, n->match.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->match.expr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             for (int i = 0; i < n->match.count; i++) {
-                CheckConflicts(c, n->match.patterns[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
-                CheckConflicts(c, n->match.bodies[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->match.patterns[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
+                CheckConflicts(c, n->match.bodies[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
                 if (n->match.guards && n->match.guards[i]) {
-                    CheckConflicts(c, n->match.guards[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                    CheckConflicts(c, n->match.guards[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
                 }
             }
             break;
         case NAWAIT:
-            CheckConflicts(c, n->awaitn.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->awaitn.expr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NSPAWN:
-            CheckConflicts(c, n->spawnn.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->spawnn.expr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NYIELD:
-            CheckConflicts(c, n->yieldstmt.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
-            break;
-        case NTRYPROPAGATE:
-            CheckConflicts(c, n->single.expr, borrowedvar, startline, endline, ismutborrow, borrowvar);
+            CheckConflicts(c, n->yieldstmt.expr, target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             break;
         case NTUPLE:
             for (int i = 0; i < n->tuple.count; i++) {
-                CheckConflicts(c, n->tuple.elems[i], borrowedvar, startline, endline, ismutborrow, borrowvar);
+                CheckConflicts(c, n->tuple.elems[i], target_sym_id, diag_target, startline, endline, ismutborrow, borrower_sym_id, diag_borrow);
             }
             break;
         case NUNSAFE:
@@ -596,7 +933,9 @@ static const char *InferExprTypeName(Compiler *c, Node *expr, Node *root) {
         return expr->unop.op;
     }
     if (expr->type == NIDENT && expr->sval) {
-        BorrowSym *sym = ResolveBorrowSym(c, expr->sval);
+        BorrowSym *sym = (expr->borrow_sym_id > 0)
+                             ? ResolveBorrowSymById(c, expr->borrow_sym_id)
+                             : ResolveBorrowSym(c, expr->sval);
         if (sym && sym->typename[0]) return sym->typename;
         if (c && c->current) {
             int slot = CompResolveLocal(c, expr->sval);
@@ -617,18 +956,16 @@ static const char *InferExprTypeName(Compiler *c, Node *expr, Node *root) {
     return NULL;
 }
 
-static const char *GetDeclaredType(Compiler *c, Node *n, const char *varname) {
-    BorrowSym *sym = ResolveBorrowSym(c, varname);
+static const char *GetIdentTypeSym(Compiler *c, Node *ident) {
+    if (!c || !ident || ident->type != NIDENT) return NULL;
+    BorrowSym *sym = (ident->borrow_sym_id > 0)
+                         ? ResolveBorrowSymById(c, ident->borrow_sym_id)
+                         : ResolveBorrowSym(c, ident->sval);
     if (sym && sym->typename[0]) return sym->typename;
-    if (!n) return NULL;
-    if ((n->type == NVARDECL || n->type == NCONSTDECL) && strcmp(n->decl.name, varname) == 0) {
-        if (n->decl.tname && strlen(n->decl.tname) > 0) return n->decl.tname;
-        return InferExprTypeName(c, n->decl.init, n);
-    }
-    if (n->type == NBLOCK || n->type == NPROGRAM) {
-        for (int i = n->block.count - 1; i >= 0; i--) {
-            const char *res = GetDeclaredType(c, n->block.stmts[i], varname);
-            if (res) return res;
+    if (c->current && ident->sval) {
+        int slot = CompResolveLocal(c, ident->sval);
+        if (slot >= 0 && c->current->locals[slot].typename[0]) {
+            return c->current->locals[slot].typename;
         }
     }
     return NULL;
@@ -666,19 +1003,6 @@ static int IsPinNedType(Compiler *c, const char *typename) {
     return 0;
 }
 
-static int IsDeclaredLocal(Node *n, const char *varname) {
-    if (!n) return 0;
-    if (n->type == NVARDECL || n->type == NCONSTDECL) {
-        if (n->decl.name && strcmp(n->decl.name, varname) == 0) return 1;
-    }
-    if (n->type == NBLOCK || n->type == NPROGRAM) {
-        for (int i = 0; i < n->block.count; i++) {
-            if (IsDeclaredLocal(n->block.stmts[i], varname)) return 1;
-        }
-    }
-    return 0;
-}
-
 static int IsMovableTypeName(Compiler *c, const char *srctype) {
     if (!srctype || !srctype[0]) return 0;
     if (CompIsCopyTypeName(srctype)) return 0;
@@ -686,44 +1010,33 @@ static int IsMovableTypeName(Compiler *c, const char *srctype) {
 }
 
 static void RecordMoveSym(Compiler *c, int sym_id, const char *varname, int line, const char *target) {
-    if (!c || !varname) return;
+    if (!c || sym_id <= 0) return;
     for (size_t i = 0; i < c->ownership.move_count; i++) {
-        if (sym_id > 0) {
-            if (c->ownership.moves[i].sym_id == sym_id) return;
-        } else {
-            if (c->ownership.moves[i].sym_id == 0 && !strcmp(c->ownership.moves[i].name, varname)) return;
-        }
+        if (c->ownership.moves[i].sym_id == sym_id) return;
     }
     if (!EnsureMoveCapacity(c, c->ownership.move_count + 1, line)) return;
     MovedVarEntry *mv = &c->ownership.moves[c->ownership.move_count++];
     mv->sym_id = sym_id;
-    strncpy(mv->name, varname, 127);
+    strncpy(mv->name, varname ? varname : "", 127);
     mv->name[127] = '\0';
     mv->move_line = line;
     strncpy(mv->target, target ? target : "", 127);
     mv->target[127] = '\0';
 }
 
-static MovedVarEntry *GetMovedEntrySym(Compiler *c, int sym_id, const char *varname) {
-    if (!c || !varname) return NULL;
+static MovedVarEntry *GetMovedEntrySym(Compiler *c, int sym_id) {
+    if (!c || sym_id <= 0) return NULL;
     for (size_t i = 0; i < c->ownership.move_count; i++) {
-        if (sym_id > 0) {
-            if (c->ownership.moves[i].sym_id == sym_id) return &c->ownership.moves[i];
-        } else {
-            if (c->ownership.moves[i].sym_id == 0 && !strcmp(c->ownership.moves[i].name, varname)) return &c->ownership.moves[i];
-        }
+        if (c->ownership.moves[i].sym_id == sym_id) return &c->ownership.moves[i];
     }
     return NULL;
 }
 
-static void RemoveMoveSym(Compiler *c, int sym_id, const char *varname) {
-    if (!c || !varname) return;
+static void RemoveMoveSym(Compiler *c, int sym_id) {
+    if (!c || sym_id <= 0) return;
     size_t write_idx = 0;
     for (size_t i = 0; i < c->ownership.move_count; i++) {
-        int match = (sym_id > 0)
-            ? (c->ownership.moves[i].sym_id == sym_id)
-            : (c->ownership.moves[i].sym_id == 0 && strcmp(c->ownership.moves[i].name, varname) == 0);
-        if (!match) {
+        if (c->ownership.moves[i].sym_id != sym_id) {
             if (write_idx != i) c->ownership.moves[write_idx] = c->ownership.moves[i];
             write_idx++;
         }
@@ -731,8 +1044,8 @@ static void RemoveMoveSym(Compiler *c, int sym_id, const char *varname) {
     c->ownership.move_count = write_idx;
 }
 
-static int IsMovedSym(Compiler *c, int sym_id, const char *varname) {
-    return GetMovedEntrySym(c, sym_id, varname) != NULL;
+static int IsMovedSym(Compiler *c, int sym_id) {
+    return GetMovedEntrySym(c, sym_id) != NULL;
 }
 
 static MovedVarEntry *SnapshotMoves(Compiler *c, size_t start_idx, size_t *out_count, int line) {
@@ -766,7 +1079,7 @@ static int RestoreMoves(Compiler *c, const MovedVarEntry *snap, size_t cnt, int 
 static int MergeUniqueMoves(Compiler *c, const MovedVarEntry *extra, size_t extra_cnt) {
     int added = 0;
     for (size_t i = 0; i < extra_cnt; i++) {
-        if (!IsMovedSym(c, extra[i].sym_id, extra[i].name)) {
+        if (!IsMovedSym(c, extra[i].sym_id)) {
             RecordMoveSym(c, extra[i].sym_id, extra[i].name, extra[i].move_line, extra[i].target);
             added++;
         }
@@ -824,12 +1137,17 @@ static void RunLoopFixedPoint(Compiler *c, Node *cond, Node *body, Node *post, N
 
 void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
     if (!n || !c) return;
+    if (n == root && c->ownership.scope_depth == 0) {
+        EnsureAstBorrowSyms(c, root);
+    }
     if (n->type == NIDENT && n->sval) {
-        BorrowSym *sym = ResolveBorrowSym(c, n->sval);
-        int sym_id = sym ? sym->sym_id : 0;
-        if (IsMovedSym(c, sym_id, n->sval) && !c->ownership.suppress_diagnostics) {
-            MovedVarEntry *entry = GetMovedEntrySym(c, sym_id, n->sval);
-            int decl_line = sym ? sym->decl_line : GetDeclaredLine(root, n->sval);
+        BorrowSym *sym = (n->borrow_sym_id > 0)
+                             ? ResolveBorrowSymById(c, n->borrow_sym_id)
+                             : ResolveBorrowSym(c, n->sval);
+        int sym_id = (n->borrow_sym_id > 0) ? n->borrow_sym_id : (sym ? sym->sym_id : 0);
+        if (sym_id > 0 && IsMovedSym(c, sym_id) && !c->ownership.suppress_diagnostics) {
+            MovedVarEntry *entry = GetMovedEntrySym(c, sym_id);
+            int decl_line = sym ? sym->decl_line : 0;
             int move_line = (entry && entry->move_line > 0) ? entry->move_line : (n->line > 1 ? n->line - 1 : 1);
             const char *target = (entry && entry->target[0]) ? entry->target : "y";
 
@@ -871,7 +1189,7 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
     if (n->type == NASSIGN) {
         Node *val = n->assign.value;
         if (val && val->type == NIDENT) {
-            const char *srcname = GetDeclaredType(c, root, val->sval);
+            const char *srcname = GetIdentTypeSym(c, val);
             if (srcname && IsPinNedType(c, srcname)) {
                 char buf[256];
                 snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", val->sval);
@@ -883,7 +1201,7 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
         for (int i = 0; i < n->call.argc; i++) {
             Node *arg = n->call.args[i];
             if (arg->type == NIDENT) {
-                const char *srcname = GetDeclaredType(c, root, arg->sval);
+                const char *srcname = GetIdentTypeSym(c, arg);
                 if (srcname && IsPinNedType(c, srcname)) {
                     char buf[256];
                     snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", arg->sval);
@@ -896,13 +1214,11 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
         Node *expr = n->single.expr;
         if (expr) {
             if (expr->type == NIDENT) {
-                BorrowSym *sym = ResolveBorrowSym(c, expr->sval);
-                const char *typename = sym && sym->typename[0] ? sym->typename : NULL;
-                int decl_line = sym ? sym->decl_line : GetDeclaredLine(root, expr->sval);
-                if (!typename && c->current) {
-                    int slot = CompResolveLocal(c, expr->sval);
-                    if (slot >= 0) typename = c->current->locals[slot].typename;
-                }
+                BorrowSym *sym = (expr->borrow_sym_id > 0)
+                                     ? ResolveBorrowSymById(c, expr->borrow_sym_id)
+                                     : ResolveBorrowSym(c, expr->sval);
+                const char *typename = GetIdentTypeSym(c, expr);
+                int decl_line = sym ? sym->decl_line : 0;
                 if (typename && strchr(typename, '&') != NULL) {
                     Diagnostic diag;
                     char dmsg[256];
@@ -924,9 +1240,11 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                        (expr->type == NUNOP && (!strcmp(expr->unop.op, "&") || !strcmp(expr->unop.op, "&mut")))) {
                 Node *operand = (expr->type == NREF || expr->type == NMUTREF) ? expr->refnode.expr : expr->unop.operand;
                 if (operand && operand->type == NIDENT) {
-                    BorrowSym *sym = ResolveBorrowSym(c, operand->sval);
-                    if (sym || IsDeclaredLocal(root, operand->sval) || CompResolveLocal(c, operand->sval) >= 0) {
-                        int decl_line = sym ? sym->decl_line : GetDeclaredLine(root, operand->sval);
+                    BorrowSym *sym = (operand->borrow_sym_id > 0)
+                                         ? ResolveBorrowSymById(c, operand->borrow_sym_id)
+                                         : ResolveBorrowSym(c, operand->sval);
+                    if (sym || CompResolveLocal(c, operand->sval) >= 0) {
+                        int decl_line = sym ? sym->decl_line : 0;
                         Diagnostic diag;
                         char dmsg[256];
                         snprintf(dmsg, sizeof(dmsg), "cannot return reference to local variable `%s`", operand->sval);
@@ -950,7 +1268,7 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
     if (n->type == NRETURN) {
         Node *expr = n->single.expr;
         if (expr && expr->type == NIDENT) {
-            const char *srcname = GetDeclaredType(c, root, expr->sval);
+            const char *srcname = GetIdentTypeSym(c, expr);
             if (srcname && IsPinNedType(c, srcname)) {
                 char buf[256];
                 snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", expr->sval);
@@ -982,22 +1300,23 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             if (init) {
                 CompCheckBorrows(c, init, root);
                 if (init->type == NIDENT && init->sval) {
-                    BorrowSym *src_sym = ResolveBorrowSym(c, init->sval);
-                    const char *srctype = (src_sym && src_sym->typename[0])
-                                              ? src_sym->typename
-                                              : GetDeclaredType(c, root, init->sval);
+                    int src_id = init->borrow_sym_id;
+                    BorrowSym *src_sym = (src_id > 0) ? ResolveBorrowSymById(c, src_id) : ResolveBorrowSym(c, init->sval);
+                    if (src_id <= 0 && src_sym) src_id = src_sym->sym_id;
+                    const char *srctype = GetIdentTypeSym(c, init);
                     if (srctype && IsPinNedType(c, srctype)) {
                         char buf[256];
                         snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", init->sval);
                         BorrowEmitError(c, n->line, buf);
                     }
-                    int is_fn = !src_sym && (CompResolveGlobal(c, init->sval, 0) >= 0);
-                    if (!is_fn && IsMovableTypeName(c, srctype)) {
-                        RecordMoveSym(c, src_sym ? src_sym->sym_id : 0, init->sval, n->line, n->decl.name);
+                    int is_fn = (src_id <= 0) && (CompResolveGlobal(c, init->sval, 0) >= 0);
+                    if (!is_fn && src_id > 0 && IsMovableTypeName(c, srctype)) {
+                        RecordMoveSym(c, src_id, init->sval, n->line, n->decl.name);
                     }
                 }
             }
-            int borrower_sym_id = PushBorrowSym(c, n->decl.name, decl_tname, n->line);
+            int borrower_sym_id = PushBorrowSymWithId(c, n->borrow_sym_id, n->decl.name, decl_tname, n->line);
+            if (n->borrow_sym_id <= 0 && borrower_sym_id > 0) n->borrow_sym_id = borrower_sym_id;
             if (init && (init->type == NREF || init->type == NMUTREF ||
                          (init->type == NUNOP && (!strcmp(init->unop.op, "&") || !strcmp(init->unop.op, "&mut"))))) {
                 Node *operand = (init->type == NREF || init->type == NMUTREF) ? init->refnode.expr : init->unop.operand;
@@ -1006,14 +1325,17 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                 if (operand && operand->type == NIDENT && operand->sval) {
                     const char *borrowedvar = operand->sval;
                     const char *borrowvar = n->decl.name;
-                    BorrowSym *target_sym = ResolveBorrowSym(c, borrowedvar);
+                    int target_id = operand->borrow_sym_id;
+                    BorrowSym *target_sym = (target_id > 0) ? ResolveBorrowSymById(c, target_id) : ResolveBorrowSym(c, borrowedvar);
+                    if (target_id <= 0 && target_sym) target_id = target_sym->sym_id;
                     int ismutborrow = (init->type == NMUTREF) || (init->type == NUNOP && !strcmp(init->unop.op, "&mut"));
-                    RecordBorrowSym(c, borrower_sym_id, target_sym ? target_sym->sym_id : 0,
+                    RecordBorrowSym(c, borrower_sym_id, target_id,
                                     borrowvar, borrowedvar, c->ownership.scope_depth, ismutborrow, n->line);
-                    if (!c->ownership.suppress_diagnostics) {
-                        int lastuse = FindLastUse(root, borrowvar, n->line);
+                    if (!c->ownership.suppress_diagnostics && target_id > 0 && borrower_sym_id > 0) {
+                        int lastuse = FindLastUse(root, borrower_sym_id, n->line);
                         if (lastuse < n->line) lastuse = n->line;
-                        CheckConflicts(c, root, borrowedvar, n->line, lastuse, ismutborrow, borrowvar);
+                        CheckConflicts(c, root, target_id, borrowedvar, n->line, lastuse,
+                                       ismutborrow, borrower_sym_id, borrowvar);
                     }
                 }
             }
@@ -1037,9 +1359,10 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             for (int i = 0; i < n->fn.pc; i++) {
                 if (n->fn.pnames && n->fn.pnames[i]) {
                     const char *pt = (n->fn.ptypes && n->fn.ptypes[i]) ? n->fn.ptypes[i] : "";
-                    PushBorrowSym(c, n->fn.pnames[i], pt, n->line);
+                    PushBorrowSymWithId(c, 0, n->fn.pnames[i], pt, n->line);
                 }
             }
+            EnsureAstBorrowSyms(c, n->fn.body);
             CompCheckBorrows(c, n->fn.body, n->fn.body);
             PopScopeSyms(c, saved_syms);
             c->ownership.borrow_count = saved_borrows;
@@ -1113,6 +1436,20 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             c->ownership.scope_depth--;
             break;
         }
+        case NFORIN: {
+            CompCheckBorrows(c, n->forin.iter, root);
+            size_t saved_syms = c->ownership.sym_count;
+            c->ownership.scope_depth++;
+            if (n->forin.var) {
+                int vid = PushBorrowSymWithId(c, n->borrow_sym_id, n->forin.var, "", n->line);
+                if (n->borrow_sym_id <= 0 && vid > 0) n->borrow_sym_id = vid;
+            }
+            if (n->forin.body) RunLoopFixedPoint(c, NULL, n->forin.body, NULL, root, n->line);
+            ExitScopeBorrows(c, c->ownership.scope_depth);
+            PopScopeSyms(c, saved_syms);
+            c->ownership.scope_depth--;
+            break;
+        }
         case NRETURN:
         case NPRINT:
         case NEXPRSTMT:
@@ -1122,23 +1459,31 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
         case NASSIGN:
             CompCheckBorrows(c, n->assign.value, root);
             if (n->assign.target && n->assign.target->type == NIDENT) {
-                BorrowSym *tsym = ResolveBorrowSym(c, n->assign.target->sval);
-                RemoveMoveSym(c, tsym ? tsym->sym_id : 0, n->assign.target->sval);
+                int tid = n->assign.target->borrow_sym_id;
+                if (tid <= 0) {
+                    BorrowSym *tsym = ResolveBorrowSym(c, n->assign.target->sval);
+                    if (tsym) tid = tsym->sym_id;
+                }
+                RemoveMoveSym(c, tid);
             } else {
                 CompCheckBorrows(c, n->assign.target, root);
             }
-            if (n->assign.value && n->assign.value->type == NIDENT &&
-                !(n->assign.target && n->assign.target->type == NIDENT &&
-                  strcmp(n->assign.target->sval, n->assign.value->sval) == 0)) {
-                BorrowSym *vsym = ResolveBorrowSym(c, n->assign.value->sval);
-                const char *srctype = (vsym && vsym->typename[0])
-                                          ? vsym->typename
-                                          : GetDeclaredType(c, root, n->assign.value->sval);
-                int is_fn = !vsym && (CompResolveGlobal(c, n->assign.value->sval, 0) >= 0);
-                if (!is_fn && IsMovableTypeName(c, srctype)) {
-                    const char *tname = (n->assign.target && n->assign.target->type == NIDENT)
-                                        ? n->assign.target->sval : "target";
-                    RecordMoveSym(c, vsym ? vsym->sym_id : 0, n->assign.value->sval, n->line, tname);
+            if (n->assign.value && n->assign.value->type == NIDENT) {
+                int vid = n->assign.value->borrow_sym_id;
+                int tid = (n->assign.target && n->assign.target->type == NIDENT) ? n->assign.target->borrow_sym_id : 0;
+                int self_assign = (n->assign.target && n->assign.target->type == NIDENT &&
+                                   ((vid > 0 && tid > 0) ? (vid == tid)
+                                                         : (strcmp(n->assign.target->sval, n->assign.value->sval) == 0)));
+                if (!self_assign) {
+                    BorrowSym *vsym = (vid > 0) ? ResolveBorrowSymById(c, vid) : ResolveBorrowSym(c, n->assign.value->sval);
+                    if (vid <= 0 && vsym) vid = vsym->sym_id;
+                    const char *srctype = GetIdentTypeSym(c, n->assign.value);
+                    int is_fn = (vid <= 0) && (CompResolveGlobal(c, n->assign.value->sval, 0) >= 0);
+                    if (!is_fn && vid > 0 && IsMovableTypeName(c, srctype)) {
+                        const char *tname = (n->assign.target && n->assign.target->type == NIDENT)
+                                            ? n->assign.target->sval : "target";
+                        RecordMoveSym(c, vid, n->assign.value->sval, n->line, tname);
+                    }
                 }
             }
             break;
@@ -1158,13 +1503,13 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                                         callee_fp->ast->fn.ptypes[i] &&
                                         callee_fp->ast->fn.ptypes[i][0] == '&');
                     if (!is_ref_param) {
-                        BorrowSym *asym = ResolveBorrowSym(c, arg->sval);
-                        const char *srctype = (asym && asym->typename[0])
-                                                  ? asym->typename
-                                                  : GetDeclaredType(c, root, arg->sval);
-                        int is_fn = !asym && (CompResolveGlobal(c, arg->sval, 0) >= 0);
-                        if (!is_fn && IsMovableTypeName(c, srctype)) {
-                            RecordMoveSym(c, asym ? asym->sym_id : 0, arg->sval, n->line, callee_fp->name);
+                        int aid = arg->borrow_sym_id;
+                        BorrowSym *asym = (aid > 0) ? ResolveBorrowSymById(c, aid) : ResolveBorrowSym(c, arg->sval);
+                        if (aid <= 0 && asym) aid = asym->sym_id;
+                        const char *srctype = GetIdentTypeSym(c, arg);
+                        int is_fn = (aid <= 0) && (CompResolveGlobal(c, arg->sval, 0) >= 0);
+                        if (!is_fn && aid > 0 && IsMovableTypeName(c, srctype)) {
+                            RecordMoveSym(c, aid, arg->sval, n->line, callee_fp->name);
                         }
                     }
                 }
@@ -1224,7 +1569,6 @@ void CompResetBorrowState(Compiler *c) {
     c->ownership.move_count = 0;
     c->ownership.sym_count = 0;
     c->ownership.scope_depth = 0;
-    c->ownership.next_sym_id = 0;
     c->ownership.suppress_diagnostics = 0;
 }
 

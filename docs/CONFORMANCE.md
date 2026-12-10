@@ -28,7 +28,7 @@ aks run tests/ConformanceSuite.aks
 
 | Category | Test Suite / File | Expected Diagnostic / Rejection |
 | :--- | :--- | :--- |
-| **Affine Moves & Borrow Checker** | [`tests/BorrowCheckerTests.c`](../tests/BorrowCheckerTests.c) (23 cases) | `E0382` use-after-move (including loops, branches & shadowing), `E0499` double mutable borrow, `E0502` mutable + immutable conflict, `E0515` return of local ref, `E0596` mutate via `&T`. |
+| **Affine Moves & Borrow Checker** | [`tests/BorrowCheckerTests.c`](../tests/BorrowCheckerTests.c) (26 cases) | `E0382` use-after-move (including loops, branches & shadowing), `E0499` double mutable borrow, `E0502` mutable + immutable conflict, `E0515` return of local ref, `E0596` mutate via `&T`. |
 | **Type System & Exhaustiveness** | [`tests/TypeSystemTests.c`](../tests/TypeSystemTests.c) (7 cases) | Type mismatch (`int` vs `bool`), non-exhaustive `match` missing variant rejection, dependent array shape checking. |
 | **Runtime Memory & Race Sanitizers** | `tests/TestFailSanitizerOob.aks`, `TestFailSanitizerUaf.aks`, `TestFailSanitizerRace.aks` | ASan OOB, ASan UAF quarantine trap, TSan unsynchronized race abort. |
 | **Capabilities & Strict Overflow** | `tests/TestSecurity.aks`, `tests/testOverflow.aks`, `tests/TestStrictFail*.aks` | Denied `GetEnv`/`ENV` capability trap, `--strict-overflow` trap, strict typing failures. |

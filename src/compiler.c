@@ -1030,6 +1030,7 @@ int CompAddLocal(Compiler *c, const char *name, int isconst) {
     strncpy(l->name,name,127);
     l->slot=fn->localcount;
     l->depth=fn->scopedepth;
+    l->sym_id=++c->ownership.next_sym_id;
     l->isconst=isconst;
     return fn->localcount++;
 }

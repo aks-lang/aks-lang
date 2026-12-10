@@ -162,6 +162,7 @@ typedef struct {
     char name[128];
     int slot;
     int depth;
+    int sym_id;
     int isconst;
     char typename[64];
     int ismoved;
@@ -467,6 +468,10 @@ extern int gStaticMode;
 extern int gDebugBuild;
 
 void NodeFlowTypeCheck(Compiler *c, struct Node *program);
+int CanBorrowMutable(Compiler *c, int local_id, int depth);
+int CanBorrowImmutable(Compiler *c, int local_id, int depth);
+void RecordBorrow(Compiler *c, const char *borrower, const char *target, int depth, int is_mut, int line);
+void ExitScopeBorrows(Compiler *c, int depth);
 
 /* SType API */
 SType *StypeInternGet(Compiler *c, STypeKind kind, const char *name);

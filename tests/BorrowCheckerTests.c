@@ -5,6 +5,8 @@
 
 #include "ast.h"
 #include "compiler.h"
+#include "compiler_internal.h"
+#include "diagnostic.h"
 #include "parser.h"
 
 char *gProgramName = "borrow_checker_tests";
@@ -34,27 +36,64 @@ static void assert_compile_success(const char *test_name, const char *source) {
     }
 }
 
+typedef struct {
+    char codes[64][16];
+    char messages[64][256];
+    int count;
+} DiagCapture;
+
+static void capture_diag(const Diagnostic *d, void *userdata) {
+    DiagCapture *cap = (DiagCapture *)userdata;
+    if (!d || !cap || cap->count >= 64) return;
+    snprintf(cap->codes[cap->count], sizeof(cap->codes[cap->count]), "%s", d->code);
+    snprintf(cap->messages[cap->count], sizeof(cap->messages[cap->count]), "%s", d->message);
+    cap->count++;
+}
+
 static void assert_compile_failure(const char *test_name, const char *source, const char *expected_substr) {
     int parseError = 0;
     Node *ast = Parse(source, &parseError);
     if (parseError || !ast) {
-        // If syntax error, it's also a compile failure, but let's check
         if (ast) NodeFree(ast);
-        printf("PASS: [%s] (Compilation failed as expected)\n", test_name);
-        g_pass_count++;
+        printf("FAIL: [%s] Unexpected parse/syntax error instead of diagnostic '%s'\n",
+               test_name, expected_substr ? expected_substr : "");
+        g_fail_count++;
         return;
     }
+    DiagCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    DiagnosticSetHandler(capture_diag, &cap);
     Compiler *c = CompNew();
     int ok = CompCompile(c, ast);
+    DiagnosticSetHandler(NULL, NULL);
     NodeFree(ast);
     CompFree(c);
-    if (!ok) {
-        printf("PASS: [%s] (Compilation failed as expected)\n", test_name);
-        g_pass_count++;
-    } else {
+    if (ok) {
         printf("FAIL: [%s] Expected compilation failure, but code compiled successfully\n", test_name);
         g_fail_count++;
+        return;
     }
+    if (expected_substr && expected_substr[0]) {
+        int matched = 0;
+        for (int i = 0; i < cap.count; i++) {
+            if (strstr(cap.codes[i], expected_substr) != NULL ||
+                strstr(cap.messages[i], expected_substr) != NULL) {
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            printf("FAIL: [%s] Expected diagnostic matching '%s', captured %d diagnostics (first='%s': '%s')\n",
+                   test_name, expected_substr, cap.count,
+                   cap.count > 0 ? cap.codes[0] : "",
+                   cap.count > 0 ? cap.messages[0] : "");
+            g_fail_count++;
+            return;
+        }
+    }
+    printf("PASS: [%s] (Diagnostic '%s' verified)\n",
+           test_name, expected_substr ? expected_substr : "error");
+    g_pass_count++;
 }
 
 int main(void) {
@@ -279,6 +318,67 @@ int main(void) {
         "    print(str(r));\n"
         "}\n"
         "shadow_borrow();\n");
+
+    assert_compile_success("Shadowed borrower identifier in for/nested block does not extend outer borrow",
+        "fn shadow_ref_lifetime() {\n"
+        "    let mut x = 10;\n"
+        "    let r = &x;\n"
+        "    print(str(r));\n"
+        "    for (let mut r = 0; r < 2; r = r + 1) {\n"
+        "        print(str(r));\n"
+        "    }\n"
+        "    x = 25;\n"
+        "}\n"
+        "shadow_ref_lifetime();\n");
+
+    assert_compile_failure("Same-scope borrow conflict E0502 rejected with diagnostic code",
+        "fn conflict_after_shadow() {\n"
+        "    let mut x = 1;\n"
+        "    let r1 = &x;\n"
+        "    {\n"
+        "        let mut x = 2;\n"
+        "        let ok_mut = &mut x;\n"
+        "        print(str(ok_mut));\n"
+        "    }\n"
+        "    let bad_mut = &mut x;\n"
+        "    print(str(r1));\n"
+        "}\n"
+        "conflict_after_shadow();\n",
+        "E0502");
+
+    /* Direct CanBorrowMutable/CanBorrowImmutable symbol-ID isolation on shadowed Locals */
+    {
+        Compiler *c = CompNew();
+        FnProto *fn = (FnProto *)calloc(1, sizeof(FnProto));
+        c->current = fn;
+        int outer_slot = CompAddLocal(c, "x", 0);
+        fn->scopedepth = 1;
+        int inner_slot = CompAddLocal(c, "x", 0);
+        RecordBorrow(c, "r_inner", "x", 1, 1, 10);
+        int inner_blocked = !CanBorrowImmutable(c, inner_slot, 1) && !CanBorrowMutable(c, inner_slot, 1);
+        int outer_unaffected = CanBorrowMutable(c, outer_slot, 1) && CanBorrowImmutable(c, outer_slot, 1);
+        /* Swap: remove borrows and borrow ONLY outer_slot by sym_id */
+        c->ownership.borrow_count = 0;
+        c->ownership.borrows[0].borrower_sym_id = 9001;
+        c->ownership.borrows[0].target_sym_id = fn->locals[outer_slot].sym_id;
+        snprintf(c->ownership.borrows[0].target, 128, "x");
+        c->ownership.borrows[0].scope_depth = 0;
+        c->ownership.borrows[0].is_mutable = 1;
+        c->ownership.borrow_count = 1;
+        int outer_blocked = !CanBorrowMutable(c, outer_slot, 1) && !CanBorrowImmutable(c, outer_slot, 1);
+        int inner_isolated = CanBorrowMutable(c, inner_slot, 1) && CanBorrowImmutable(c, inner_slot, 1);
+        free(fn->locals);
+        free(fn);
+        c->current = NULL;
+        CompFree(c);
+        if (inner_blocked && outer_unaffected && outer_blocked && inner_isolated) {
+            printf("PASS: [CanBorrowMutable/Immutable distinguish shadowed Locals by sym_id]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [CanBorrowMutable/Immutable confused shadowed Locals by name]\n");
+            g_fail_count++;
+        }
+    }
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;

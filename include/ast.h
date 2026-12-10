@@ -94,6 +94,7 @@ struct Node {
     int end_col;
     int isstack;
     int is_static_safe; /* 1 = proven exclusive non-escaping static ownership, bypass refcount & valisinvalidated checks */
+    int borrow_sym_id;  /* unique lexical symbol ID assigned by borrow checker (0 = unbound) */
     /* static type annotation  -  set by typer_infer(), NULL until then */
     struct SType *stype;
     union {
