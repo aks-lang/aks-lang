@@ -17,5 +17,7 @@ void PkgSha256Init(PKGSHA256CTX *ctx);
 void PkgSha256Update(PKGSHA256CTX *ctx, const uint8_t *data, size_t len);
 void PkgSha256Final(PKGSHA256CTX *ctx, uint8_t *hash);
 int PkgMkDirp(const char *path);
+int PkgCopyDirRecursive(const char *src, const char *dst);
+void PkgRemoveDirRecursive(const char *path);
 
 #endif // AKS_PKG_INTERNAL_H

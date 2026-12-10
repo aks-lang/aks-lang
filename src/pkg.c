@@ -241,6 +241,8 @@ static void ParseLockfile(void) {
 static char g_registrydir[512] = "";
 
 static const char *GetRegIsTryDir(void) {
+    const char *env_dir = getenv("AKS_REGISTRY_DIR");
+    if (env_dir && env_dir[0]) return env_dir;
     if (g_registrydir[0] != '\0') return g_registrydir;
     const char *home = getenv("USERPROFILE"); // Windows
     if (!home) home = getenv("HOME");          // POSIX
@@ -329,106 +331,279 @@ int PkgLogout(const char *registry_url) {
 
 const char *gcompiletarget = "host";
 
+static int PkgIsExistingDir(const char *path) {
+    if (!path || !path[0]) return 0;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static int PkgPathLstatExists(const char *path, int *is_dir) {
+    if (is_dir) *is_dir = 0;
+    if (!path || !path[0]) return 0;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return 1;
+    if (is_dir) *is_dir = ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    return 1;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (S_ISLNK(st.st_mode)) return 1;
+    if (is_dir) *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    return 1;
+#endif
+}
+
+void PkgRemoveDirRecursive(const char *path) {
+    if (!path || !path[0]) return;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return;
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) _rmdir(path);
+        else remove(path);
+        return;
+    }
+    if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        remove(path);
+        return;
+    }
+    char pat[2048];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", path);
+    if (pn > 0 && (size_t)pn < sizeof(pat)) {
+        WIN32_FIND_DATAA ffd;
+        HANDLE h = FindFirstFileA(pat, &ffd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) continue;
+                char sub[2048];
+                int sn = snprintf(sub, sizeof(sub), "%s\\%s", path, ffd.cFileName);
+                if (sn > 0 && (size_t)sn < sizeof(sub)) {
+                    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) PkgRemoveDirRecursive(sub);
+                    else remove(sub);
+                }
+            } while (FindNextFileA(h, &ffd));
+            FindClose(h);
+        }
+    }
+    _rmdir(path);
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            char sub[2048];
+            int sn = snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+            if (sn > 0 && (size_t)sn < sizeof(sub)) PkgRemoveDirRecursive(sub);
+        }
+        closedir(d);
+    }
+    rmdir(path);
+#endif
+}
+
 // helper to create directory recursively
 int PkgMkDirp(const char *path) {
-    char temp[512];
-    snprintf(temp, sizeof(temp), "%s", path);
-    int len = (int)strlen(temp);
-    if (len == 0) return 0;
-    
-    // trim trailing separators
-    if (temp[len - 1] == '/' || temp[len - 1] == '\\') {
-        temp[len - 1] = '\0';
+    if (!path || !path[0]) return 0;
+    char temp[2048];
+    int len = snprintf(temp, sizeof(temp), "%s", path);
+    if (len <= 0 || (size_t)len >= sizeof(temp)) return 0;
+
+    while (len > 1 && (temp[len - 1] == '/' || temp[len - 1] == '\\')) {
+        temp[--len] = '\0';
     }
-    
+    if (len == 2 && temp[1] == ':') return 1;
+
     for (char *p = temp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
+            if (p == temp + 2 && temp[1] == ':') continue;
             char val = *p;
             *p = '\0';
-            MkDirNative(temp);
+            if (MkDirNative(temp) != 0) {
+                if (errno != EEXIST || !PkgIsExistingDir(temp)) return 0;
+            }
             *p = val;
         }
     }
-    return MkDirNative(temp) == 0 || errno == EEXIST;
+    if (MkDirNative(temp) != 0) {
+        return errno == EEXIST && PkgIsExistingDir(temp);
+    }
+    return 1;
 }
 
 static inline int MkDirp(const char *path) { return PkgMkDirp(path); }
 
 // helper to copy file
 int PkgCopyFile(const char *src, const char *dst) {
-    FILE *in = fopen(src, "rb");
-    if (!in) return 0;
-    
+    if (!src || !dst || !src[0] || !dst[0]) return 0;
+#ifdef _WIN32
+    DWORD sattr = GetFileAttributesA(src);
+    if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & FILE_ATTRIBUTE_DIRECTORY) != 0) return 0;
+#else
+    struct stat src_st;
+    if (stat(src, &src_st) != 0 || S_ISDIR(src_st.st_mode)) return 0;
+#endif
+
     // ensure parent directory exists
-    char dstdir[512];
-    snprintf(dstdir, sizeof(dstdir), "%s", dst);
-    char *lastsep = strrchr(dstdir, '/');
-    if (!lastsep) lastsep = strrchr(dstdir, '\\');
+    char dstdir[2048];
+    int dn = snprintf(dstdir, sizeof(dstdir), "%s", dst);
+    if (dn <= 0 || (size_t)dn >= sizeof(dstdir)) return 0;
+    char *fwd = strrchr(dstdir, '/');
+    char *back = strrchr(dstdir, '\\');
+    char *lastsep = (fwd && back) ? (fwd > back ? fwd : back) : (fwd ? fwd : back);
     if (lastsep) {
         *lastsep = '\0';
-        MkDirp(dstdir);
+        if (dstdir[0] && !(lastsep == dstdir + 2 && dstdir[1] == ':')) {
+            if (!MkDirp(dstdir)) return 0;
+        }
     }
-    
+
+    FILE *in = fopen(src, "rb");
+    if (!in) return 0;
+
     FILE *out = fopen(dst, "wb");
     if (!out) {
         fclose(in);
         return 0;
     }
-    
+
+    int copy_ok = 1;
     char buf[4096];
     size_t bytes;
     while ((bytes = fread(buf, 1, sizeof(buf), in)) > 0) {
-        fwrite(buf, 1, bytes, out);
+        if (fwrite(buf, 1, bytes, out) != bytes) {
+            copy_ok = 0;
+            break;
+        }
     }
-    
-    fclose(in);
-    fclose(out);
+    if (ferror(in) || ferror(out)) {
+        copy_ok = 0;
+    }
+    if (fclose(in) != 0) {
+        copy_ok = 0;
+    }
+    if (fflush(out) != 0) {
+        copy_ok = 0;
+    }
+    if (fclose(out) != 0) {
+        copy_ok = 0;
+    }
+    if (!copy_ok) {
+        remove(dst);
+        return 0;
+    }
     return 1;
 }
 
-static int PkgCopyDirRecursive(const char *src, const char *dst) {
-    MkDirp(dst);
+int PkgCopyDirRecursive(const char *src, const char *dst) {
+    if (!src || !dst || !src[0] || !dst[0]) return 0;
 #ifdef _WIN32
-    char pat[512];
-    snprintf(pat, sizeof(pat), "%s\\*", src);
+    DWORD sattr = GetFileAttributesA(src);
+    if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (sattr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return 0;
+    }
+    if (!MkDirp(dst)) return 0;
+    char pat[2048];
+    int pn = snprintf(pat, sizeof(pat), "%s\\*", src);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) return 0;
     WIN32_FIND_DATAA ffd;
     HANDLE h = FindFirstFileA(pat, &ffd);
     if (h == INVALID_HANDLE_VALUE) return 0;
+    int ok = 1;
     do {
         const char *name = ffd.cFileName;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (strcmp(name, ".git") == 0 || strcmp(name, ".akspackages") == 0) continue;
-        char ssub[512], dsub[512];
-        snprintf(ssub, sizeof(ssub), "%s/%s", src, name);
-        snprintf(dsub, sizeof(dsub), "%s/%s", dst, name);
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            ok = 0;
+            break;
+        }
+        char ssub[2048], dsub[2048];
+        int sn1 = snprintf(ssub, sizeof(ssub), "%s/%s", src, name);
+        int sn2 = snprintf(dsub, sizeof(dsub), "%s/%s", dst, name);
+        if (sn1 <= 0 || (size_t)sn1 >= sizeof(ssub) ||
+            sn2 <= 0 || (size_t)sn2 >= sizeof(dsub)) {
+            ok = 0;
+            break;
+        }
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            PkgCopyDirRecursive(ssub, dsub);
+            if (!PkgCopyDirRecursive(ssub, dsub)) {
+                ok = 0;
+                break;
+            }
         } else {
-            PkgCopyFile(ssub, dsub);
+            if (!PkgCopyFile(ssub, dsub)) {
+                ok = 0;
+                break;
+            }
         }
     } while (FindNextFileA(h, &ffd));
+    if (ok && GetLastError() != ERROR_NO_MORE_FILES) {
+        ok = 0;
+    }
     FindClose(h);
-    return 1;
+    return ok;
 #else
+    struct stat src_st;
+    if (lstat(src, &src_st) != 0 || S_ISLNK(src_st.st_mode) || !S_ISDIR(src_st.st_mode)) {
+        return 0;
+    }
+    if (!MkDirp(dst)) return 0;
     DIR *d = opendir(src);
     if (!d) return 0;
+    int ok = 1;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            if (errno != 0) ok = 0;
+            break;
+        }
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
         if (strcmp(name, ".git") == 0 || strcmp(name, ".akspackages") == 0) continue;
-        char ssub[512], dsub[512];
-        snprintf(ssub, sizeof(ssub), "%s/%s", src, name);
-        snprintf(dsub, sizeof(dsub), "%s/%s", dst, name);
+        char ssub[2048], dsub[2048];
+        int sn1 = snprintf(ssub, sizeof(ssub), "%s/%s", src, name);
+        int sn2 = snprintf(dsub, sizeof(dsub), "%s/%s", dst, name);
+        if (sn1 <= 0 || (size_t)sn1 >= sizeof(ssub) ||
+            sn2 <= 0 || (size_t)sn2 >= sizeof(dsub)) {
+            ok = 0;
+            break;
+        }
         struct stat st;
-        if (stat(ssub, &st) == 0 && S_ISDIR(st.st_mode)) {
-            PkgCopyDirRecursive(ssub, dsub);
+        if (lstat(ssub, &st) != 0 || S_ISLNK(st.st_mode)) {
+            ok = 0;
+            break;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (!PkgCopyDirRecursive(ssub, dsub)) {
+                ok = 0;
+                break;
+            }
         } else {
-            PkgCopyFile(ssub, dsub);
+            if (!PkgCopyFile(ssub, dsub)) {
+                ok = 0;
+                break;
+            }
         }
     }
-    closedir(d);
-    return 1;
+    if (closedir(d) != 0) ok = 0;
+    return ok;
 #endif
 }
 
@@ -1093,6 +1268,16 @@ int PkgInit(const char *name) {
     return 0;
 }
 
+static int PkgIsSafeSingleSeg(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':') return 0;
+    }
+    return 1;
+}
+
 int PkgPublish(void) {
     return PkgPublishTo(NULL);
 }
@@ -1103,12 +1288,12 @@ int PkgPublishTo(const char *registry_url) {
         fprintf(stderr, "Error: Missing aks.json manifest\n");
         return 1;
     }
-    
+
     char name[128];
     char version[64];
     char entrypoint[256];
     char manifest_reg[256] = "";
-    
+
     if (!JSONGetVal(json, "name", name, sizeof(name)) ||
         !JSONGetVal(json, "version", version, sizeof(version)) ||
         !JSONGetVal(json, "entrypoint", entrypoint, sizeof(entrypoint))) {
@@ -1118,30 +1303,66 @@ int PkgPublishTo(const char *registry_url) {
     }
     JSONGetVal(json, "registry", manifest_reg, sizeof(manifest_reg));
     free(json);
-    
+
+    if (!PkgIsSafeSingleSeg(name) || !PkgIsSafeSingleSeg(version) || !entrypoint[0]) {
+        fprintf(stderr, "Error: Unsafe package name, version, or entrypoint in aks.json\n");
+        return 1;
+    }
+
     printf("Publishing package '%s@%s' to local registry\n", name, version);
-    
+
     char destdir[1024];
-    snprintf(destdir, sizeof(destdir), "%s/%s/%s", GetRegIsTryDir(), name, version);
-    MkDirp(destdir);
-    
+    int dn = snprintf(destdir, sizeof(destdir), "%s/%s/%s", GetRegIsTryDir(), name, version);
+    if (dn <= 0 || (size_t)dn >= sizeof(destdir)) {
+        fprintf(stderr, "Error: Registry destination path too long\n");
+        return 1;
+    }
+    int destdir_existed = PkgIsExistingDir(destdir);
+    if (!MkDirp(destdir)) {
+        fprintf(stderr, "Error: Failed to create local registry directory '%s'\n", destdir);
+        return 1;
+    }
+
     // copy manifest
     char dstmanifest[1536];
-    snprintf(dstmanifest, sizeof(dstmanifest), "%s/aks.json", destdir);
-    PkgCopyFile("aks.json", dstmanifest);
-    
+    int mn = snprintf(dstmanifest, sizeof(dstmanifest), "%s/aks.json", destdir);
+    if (mn <= 0 || (size_t)mn >= sizeof(dstmanifest) || !PkgCopyFile("aks.json", dstmanifest)) {
+        fprintf(stderr, "Error: Failed to copy manifest to '%s'\n", dstmanifest);
+        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+        return 1;
+    }
+
     // copy entrypoint and src/ recursively
     char dstentry[1536];
-    snprintf(dstentry, sizeof(dstentry), "%s/%s", destdir, entrypoint);
-    PkgCopyFile(entrypoint, dstentry);
-    char dstsrc[1536];
-    snprintf(dstsrc, sizeof(dstsrc), "%s/src", destdir);
-    PkgCopyDirRecursive("src", dstsrc);
+    int en = snprintf(dstentry, sizeof(dstentry), "%s/%s", destdir, entrypoint);
+    if (en <= 0 || (size_t)en >= sizeof(dstentry) || !PkgCopyFile(entrypoint, dstentry)) {
+        fprintf(stderr, "Error: Failed to copy entrypoint '%s' to '%s'\n", entrypoint, dstentry);
+        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+        return 1;
+    }
+
+    int src_is_dir = 0;
+    if (PkgPathLstatExists("src", &src_is_dir)) {
+        char dstsrc[1536];
+        int sn = snprintf(dstsrc, sizeof(dstsrc), "%s/src", destdir);
+        if (sn <= 0 || (size_t)sn >= sizeof(dstsrc) ||
+            !src_is_dir || !PkgCopyDirRecursive("src", dstsrc)) {
+            fprintf(stderr, "Error: Failed to copy 'src' directory to '%s'\n", dstsrc);
+            if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+            return 1;
+        }
+    }
 
     char reg_bundle[1536];
-    snprintf(reg_bundle, sizeof(reg_bundle), "%s/%s-%s.akspkg", destdir, name, version);
     char sha_hex[65] = "";
-    PkgCreateBundle(".", entrypoint, reg_bundle, sha_hex);
+    int bn = snprintf(reg_bundle, sizeof(reg_bundle), "%s/%s-%s.akspkg", destdir, name, version);
+    if (bn <= 0 || (size_t)bn >= sizeof(reg_bundle) ||
+        !PkgCreateBundle(".", entrypoint, reg_bundle, sha_hex)) {
+        fprintf(stderr, "Error: Failed to create registry package bundle '%s'\n", reg_bundle);
+        remove(reg_bundle);
+        if (!destdir_existed) PkgRemoveDirRecursive(destdir);
+        return 1;
+    }
 
     printf("Local registry: %s (SHA-256: %s)\n", destdir, sha_hex);
 
@@ -1158,29 +1379,41 @@ int PkgPublishTo(const char *registry_url) {
             printf("Notice: Publishing anonymously. Run 'aks login <token>' to use credentials.\n");
         }
         char local_bundle[512];
-        snprintf(local_bundle, sizeof(local_bundle), "%s-%s.akspkg", name, version);
-        if (!PkgCreateBundle(".", entrypoint, local_bundle, sha_hex)) {
+        int lbn = snprintf(local_bundle, sizeof(local_bundle), "%s-%s.akspkg", name, version);
+        if (lbn <= 0 || (size_t)lbn >= sizeof(local_bundle) ||
+            !PkgCreateBundle(".", entrypoint, local_bundle, sha_hex)) {
             fprintf(stderr, "Error: Failed to create package bundle '%s'\n", local_bundle);
+            remove(local_bundle);
             if (auth_tok) free(auth_tok);
             return 1;
         }
         printf("Packaging bundle: %s (SHA-256: %s)\n", local_bundle, sha_hex);
 
         FILE *bf = fopen(local_bundle, "rb");
-        long bsz = 0;
+        long bsz = -1;
         uint8_t *bdata = NULL;
+        int read_ok = 0;
         if (bf) {
-            fseek(bf, 0, SEEK_END);
-            bsz = ftell(bf);
-            rewind(bf);
-            if (bsz > 0) {
-                bdata = (uint8_t *)malloc((size_t)bsz);
-                if (bdata && fread(bdata, 1, (size_t)bsz, bf) != (size_t)bsz) {
-                    free(bdata);
-                    bdata = NULL;
+            if (fseek(bf, 0, SEEK_END) == 0) {
+                bsz = ftell(bf);
+                if (bsz > 0 && fseek(bf, 0, SEEK_SET) == 0) {
+                    bdata = (uint8_t *)malloc((size_t)bsz);
+                    if (bdata && fread(bdata, 1, (size_t)bsz, bf) == (size_t)bsz && !ferror(bf)) {
+                        read_ok = 1;
+                    } else {
+                        free(bdata);
+                        bdata = NULL;
+                    }
                 }
             }
-            fclose(bf);
+            if (fclose(bf) != 0) read_ok = 0;
+        }
+        if (!read_ok || !bdata) {
+            fprintf(stderr, "Error: Failed to read package bundle '%s'\n", local_bundle);
+            free(bdata);
+            remove(local_bundle);
+            if (auth_tok) free(auth_tok);
+            return 1;
         }
         char extra_hdrs[512];
         snprintf(extra_hdrs, sizeof(extra_hdrs),
@@ -1192,19 +1425,20 @@ int PkgPublishTo(const char *registry_url) {
         uint8_t *resp = NULL;
         size_t rlen = 0;
         int status = 0;
-        int ok = bdata && PkgHttpRequest("POST", target_url, auth_tok, extra_hdrs,
-                                         bdata, (size_t)bsz, &resp, &rlen, &status);
+        int ok = PkgHttpRequest("POST", target_url, auth_tok, extra_hdrs,
+                                bdata, (size_t)bsz, &resp, &rlen, &status);
         free(bdata);
         if (auth_tok) free(auth_tok);
         if (resp) free(resp);
         if (!ok || status < 200 || status >= 300) {
             fprintf(stderr, "Error: Remote registry upload failed (HTTP %d) to %s\n", status, target_url);
+            remove(local_bundle);
             return 1;
         }
         printf("Remote upload complete (HTTP %d). Package '%s@%s' is live on %s\n",
                status, name, version, target_url);
     }
-    
+
     printf("Package published successfully.\n");
     return 0;
 }
@@ -1464,8 +1698,10 @@ static int ResolvePackage(const char *name, const char *constraint) {
         
         char venvpkgdir[512];
         snprintf(venvpkgdir, sizeof(venvpkgdir), ".akspackages/%s", name);
-        MkDirp(".akspackages");
-        PkgCopyDirRecursive(normsrc, venvpkgdir);
+        if (!MkDirp(".akspackages") || !PkgCopyDirRecursive(normsrc, venvpkgdir)) {
+            fprintf(stderr, "Error: Failed to copy path dependency '%s' from '%s'\n", name, srcpath);
+            return 0;
+        }
         
         char entrypath[1024];
         snprintf(entrypath, sizeof(entrypath), "%s/%s", venvpkgdir, entrypoint);
@@ -1886,7 +2122,10 @@ int PkgInstall(void) {
         
         char venvpkgdir[512];
         snprintf(venvpkgdir, sizeof(venvpkgdir), ".akspackages/%.127s", gresolved[i].name);
-        MkDirp(venvpkgdir);
+        if (!MkDirp(venvpkgdir)) {
+            fprintf(stderr, "Error: Failed to create directory '%s'\n", venvpkgdir);
+            return 1;
+        }
 
         char bundle_file[1024];
         snprintf(bundle_file, sizeof(bundle_file), "%.700s/%.127s-%.63s.akspkg",
@@ -1903,16 +2142,25 @@ int PkgInstall(void) {
         } else {
             char dstmanifest[1024];
             snprintf(dstmanifest, sizeof(dstmanifest), "%s/aks.json", venvpkgdir);
-            PkgCopyFile(srcmanifest, dstmanifest);
-
             char dstentry[1024];
             snprintf(dstentry, sizeof(dstentry), "%s/%s", venvpkgdir, entrypoint);
-            PkgCopyFile(srcentry, dstentry);
+            if (!PkgCopyFile(srcmanifest, dstmanifest) || !PkgCopyFile(srcentry, dstentry)) {
+                fprintf(stderr, "Error: Failed to copy package files for '%s@%s'\n",
+                        gresolved[i].name, gresolved[i].version);
+                return 1;
+            }
 
             char regsrc[1024], venvsrc[1024];
             snprintf(regsrc, sizeof(regsrc), "%.900s/src", regpkgdir);
             snprintf(venvsrc, sizeof(venvsrc), "%s/src", venvpkgdir);
-            PkgCopyDirRecursive(regsrc, venvsrc);
+            int regsrc_is_dir = 0;
+            if (PkgPathLstatExists(regsrc, &regsrc_is_dir)) {
+                if (!regsrc_is_dir || !PkgCopyDirRecursive(regsrc, venvsrc)) {
+                    fprintf(stderr, "Error: Failed to copy 'src' directory for '%s@%s'\n",
+                            gresolved[i].name, gresolved[i].version);
+                    return 1;
+                }
+            }
         }
 
         printf("Installed package '%s@%s' (SHA-256: %s) to local environment.\n", gresolved[i].name, gresolved[i].version, computed_hash);

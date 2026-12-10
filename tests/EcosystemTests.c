@@ -395,6 +395,180 @@ int main(void) {
         }
     }
 
+    /* PkgCopyFile, PkgCopyDirRecursive & PkgPublishTo failure propagation */
+    {
+        PkgRemoveDirRecursive("pkg_cp_src");
+        PkgRemoveDirRecursive("pkg_cp_dst");
+        PkgRemoveDirRecursive("pkg_pub_src");
+        PkgRemoveDirRecursive("pkg_pub_reg");
+        remove("pkg_cp_blk");
+
+        PkgMkDirp("pkg_cp_src/sub");
+        FILE *f = fopen("pkg_cp_src/sub/hello.aks", "wb");
+        if (f) {
+            fputs("let x = 42;\n", f);
+            fclose(f);
+        }
+        /* Regular file blocking parent/child directory creation */
+        FILE *bf = fopen("pkg_cp_blk", "wb");
+        if (bf) {
+            fputs("block", bf);
+            fclose(bf);
+        }
+
+        int cf_missing = !PkgCopyFile("pkg_cp_src/does_not_exist.aks", "pkg_cp_dst/miss.aks");
+        int cf_dir_src = !PkgCopyFile("pkg_cp_src/sub", "pkg_cp_dst/dir_as_file.aks");
+        int cf_blk_dst = !PkgCopyFile("pkg_cp_src/sub/hello.aks", "pkg_cp_blk/out.aks");
+        int cf_ok = PkgCopyFile("pkg_cp_src/sub/hello.aks", "pkg_cp_dst/sub/hello.aks");
+        FILE *cf_chk = fopen("pkg_cp_dst/sub/hello.aks", "rb");
+        int cf_exists = (cf_chk != NULL);
+        if (cf_chk) fclose(cf_chk);
+
+        /* Child failure propagation in PkgCopyDirRecursive (blocked destination subdir) */
+        PkgMkDirp("pkg_cp_dst_blk");
+        FILE *sub_blk = fopen("pkg_cp_dst_blk/sub", "wb");
+        if (sub_blk) {
+            fputs("file_not_dir", sub_blk);
+            fclose(sub_blk);
+        }
+        int cd_missing = !PkgCopyDirRecursive("pkg_cp_nonexistent_dir", "pkg_cp_dst_none");
+        int cd_child_fail = !PkgCopyDirRecursive("pkg_cp_src", "pkg_cp_dst_blk");
+        int cd_ok = PkgCopyDirRecursive("pkg_cp_src", "pkg_cp_dst2");
+
+        /* PkgPublishTo error propagation and cleanup on local publish failures */
+        char orig_cwd[1024] = "";
+        char abs_reg[1280] = "";
+#ifdef _WIN32
+        int cwd_ok = (_getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+#else
+        int cwd_ok = (getcwd(orig_cwd, sizeof(orig_cwd)) != NULL);
+#endif
+        int pub_bad_entry_fail = 0;
+        int pub_bad_entry_clean = 0;
+        int pub_bad_src_fail = 0;
+        int pub_bad_name_fail = 0;
+        int pub_ok = 0;
+        int pub_bundle_ok = 0;
+
+        if (cwd_ok) {
+            PkgMkDirp("pkg_pub_reg");
+            snprintf(abs_reg, sizeof(abs_reg), "%s/pkg_pub_reg", orig_cwd);
+#ifdef _WIN32
+            _putenv_s("AKS_REGISTRY_DIR", abs_reg);
+#else
+            setenv("AKS_REGISTRY_DIR", abs_reg, 1);
+#endif
+            PkgMkDirp("pkg_pub_src/src/sub");
+            FILE *sf = fopen("pkg_pub_src/src/sub/helper.aks", "wb");
+            if (sf) {
+                fputs("fn helper() -> int { return 7; }\n", sf);
+                fclose(sf);
+            }
+            FILE *mf = fopen("pkg_pub_src/src/main.aks", "wb");
+            if (mf) {
+                fputs("print(7);\n", mf);
+                fclose(mf);
+            }
+            FILE *jm = fopen("pkg_pub_src/aks.json", "wb");
+            if (jm) {
+                fputs("{\n  \"name\": \"pubtest\",\n  \"version\": \"1.0.0\",\n  \"entrypoint\": \"src/missing.aks\"\n}\n", jm);
+                fclose(jm);
+            }
+
+#ifdef _WIN32
+            int ch_ok = (_chdir("pkg_pub_src") == 0);
+#else
+            int ch_ok = (chdir("pkg_pub_src") == 0);
+#endif
+            if (ch_ok) {
+                /* 1) Missing entrypoint must fail PkgPublishTo and remove partial destdir */
+                pub_bad_entry_fail = (PkgPublishTo(NULL) != 0);
+                char check_manifest[1536];
+                snprintf(check_manifest, sizeof(check_manifest), "%s/pubtest/1.0.0/aks.json", abs_reg);
+                FILE *cm = fopen(check_manifest, "rb");
+                pub_bad_entry_clean = (cm == NULL);
+                if (cm) fclose(cm);
+
+                /* 2) Unsafe package name must fail PkgPublishTo */
+                FILE *jb = fopen("aks.json", "wb");
+                if (jb) {
+                    fputs("{\n  \"name\": \"../evil\",\n  \"version\": \"1.0.0\",\n  \"entrypoint\": \"src/main.aks\"\n}\n", jb);
+                    fclose(jb);
+                }
+                pub_bad_name_fail = (PkgPublishTo(NULL) != 0);
+
+                /* 3) Symlink/reparse point inside src/ must propagate child error through PkgCopyDirRecursive */
+                FILE *jg = fopen("aks.json", "wb");
+                if (jg) {
+                    fputs("{\n  \"name\": \"pubtest\",\n  \"version\": \"1.0.0\",\n  \"entrypoint\": \"src/main.aks\"\n}\n", jg);
+                    fclose(jg);
+                }
+                int pub_sym_created = 0;
+#ifdef _WIN32
+                {
+                    char cmd[2048];
+                    snprintf(cmd, sizeof(cmd), "mklink /J \"src\\bad_link\" \"%s\\pkg_cp_src\" >NUL 2>&1", orig_cwd);
+                    pub_sym_created = (system(cmd) == 0);
+                }
+#else
+                pub_sym_created = (symlink("/tmp", "src/bad_link") == 0);
+#endif
+                if (pub_sym_created) {
+                    pub_bad_src_fail = (PkgPublishTo(NULL) != 0);
+#ifdef _WIN32
+                    _rmdir("src\\bad_link");
+#else
+                    unlink("src/bad_link");
+#endif
+                } else {
+                    pub_bad_src_fail = 1;
+                }
+
+                /* 4) Clean package must publish and produce an extractable .akspkg bundle */
+                pub_ok = (PkgPublishTo(NULL) == 0);
+                char check_bundle[1536];
+                snprintf(check_bundle, sizeof(check_bundle), "%s/pubtest/1.0.0/pubtest-1.0.0.akspkg", abs_reg);
+                char pub_ext_dir[1536];
+                snprintf(pub_ext_dir, sizeof(pub_ext_dir), "%s/pubtest/1.0.0/ext_verify", abs_reg);
+                pub_bundle_ok = pub_ok && PkgExtractBundle(check_bundle, pub_ext_dir, NULL);
+
+#ifdef _WIN32
+                if (_chdir(orig_cwd) != 0) g_fail_count++;
+#else
+                if (chdir(orig_cwd) != 0) g_fail_count++;
+#endif
+            }
+#ifdef _WIN32
+            _putenv_s("AKS_REGISTRY_DIR", "");
+#else
+            unsetenv("AKS_REGISTRY_DIR");
+#endif
+        }
+
+        PkgRemoveDirRecursive("pkg_cp_src");
+        PkgRemoveDirRecursive("pkg_cp_dst");
+        PkgRemoveDirRecursive("pkg_cp_dst_blk");
+        PkgRemoveDirRecursive("pkg_cp_dst2");
+        PkgRemoveDirRecursive("pkg_pub_src");
+        PkgRemoveDirRecursive("pkg_pub_reg");
+        remove("pkg_cp_blk");
+
+        if (cf_missing && cf_dir_src && cf_blk_dst && cf_ok && cf_exists &&
+            cd_missing && cd_child_fail && cd_ok &&
+            pub_bad_entry_fail && pub_bad_entry_clean &&
+            pub_bad_src_fail && pub_bad_name_fail && pub_ok && pub_bundle_ok) {
+            printf("PASS: [PkgCopyFile, PkgCopyDirRecursive & PkgPublishTo propagate all errors safely]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [PkgCopy/Publish errors: cf=(%d,%d,%d,%d,%d) cd=(%d,%d,%d) pub=(%d,%d,%d,%d,%d,%d)]\n",
+                   cf_missing, cf_dir_src, cf_blk_dst, cf_ok, cf_exists,
+                   cd_missing, cd_child_fail, cd_ok,
+                   pub_bad_entry_fail, pub_bad_entry_clean, pub_bad_src_fail,
+                   pub_bad_name_fail, pub_ok, pub_bundle_ok);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }
