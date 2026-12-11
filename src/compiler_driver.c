@@ -176,8 +176,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
       }
     }
     if (!found && c->aliascount < 512) {
-      COMP_ENSURE_CAP(c->aliases, c->aliascount, c->aliascap,
-                      CompilerTypeAlias);
+      COMP_ENSURE_CAP_OR(c->aliases, c->aliascount, c->aliascap,
+                         CompilerTypeAlias,
+                         { if (mangled) free(mangled); CompError(c, n->line, "Out of memory registering type alias"); break; });
       CompilerTypeAlias *a = &c->aliases[c->aliascount++];
       strncpy(a->name, alias_reg_name, 127);
       strncpy(a->target, n->typealias.target, 255);
@@ -201,8 +202,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
         }
       }
       if (!unfound && c->aliascount < 512) {
-        COMP_ENSURE_CAP(c->aliases, c->aliascount, c->aliascap,
-                        CompilerTypeAlias);
+        COMP_ENSURE_CAP_OR(c->aliases, c->aliascount, c->aliascap,
+                           CompilerTypeAlias,
+                           { free(mangled); CompError(c, n->line, "Out of memory registering type alias"); break; });
         CompilerTypeAlias *a = &c->aliases[c->aliascount++];
         strncpy(a->name, n->typealias.name, 127);
         strncpy(a->target, n->typealias.target, 255);
@@ -233,8 +235,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
         }
       }
       if (!found && c->templatecount < 512) {
-        COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                        TemplateDecl);
+        COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                           TemplateDecl,
+                           { if (mangled) free(mangled); CompError(c, n->line, "Out of memory registering template"); break; });
         TemplateDecl *t = &c->templates[c->templatecount++];
         strncpy(t->name, struct_reg_name, 127);
         t->ast = NodeCopy(n);
@@ -261,8 +264,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
           }
         }
         if (!unfound && c->templatecount < 512) {
-          COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                          TemplateDecl);
+          COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                             TemplateDecl,
+                             { free(mangled); CompError(c, n->line, "Out of memory registering template"); break; });
           TemplateDecl *t = &c->templates[c->templatecount++];
           strncpy(t->name, n->strct.name, 127);
           t->ast = NodeCopy(n);
@@ -296,8 +300,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
             free(mangled);
           break;
         }
-        COMP_ENSURE_CAP(c->structs, c->structcount, c->structcap,
-                        CompilerStruct);
+        COMP_ENSURE_CAP_OR(c->structs, c->structcount, c->structcap,
+                           CompilerStruct,
+                           { if (mangled) free(mangled); CompError(c, n->line, "Out of memory registering struct"); break; });
         CompilerStruct *s = &c->structs[c->structcount++];
         strncpy(s->name, struct_reg_name, 127);
         s->fc = n->strct.fc;
@@ -327,8 +332,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
           }
         }
         if (!unfound && c->structcount < 512) {
-          COMP_ENSURE_CAP(c->structs, c->structcount, c->structcap,
-                          CompilerStruct);
+          COMP_ENSURE_CAP_OR(c->structs, c->structcount, c->structcap,
+                             CompilerStruct,
+                             { free(mangled); CompError(c, n->line, "Out of memory registering struct"); break; });
           CompilerStruct *s = &c->structs[c->structcount++];
           strncpy(s->name, n->strct.name, 127);
           s->fc = n->strct.fc;
@@ -368,7 +374,8 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
         CompError(c, n->line, "Too many enums registered (limit 512)");
         break;
       }
-      COMP_ENSURE_CAP(c->enums, c->enumcount, c->enumcap, CompilerEnum);
+      COMP_ENSURE_CAP_OR(c->enums, c->enumcount, c->enumcap, CompilerEnum,
+                         { CompError(c, n->line, "Out of memory registering enum"); break; });
       CompilerEnum *en = &c->enums[c->enumcount++];
       strncpy(en->name, n->enumdecl.name, 127);
       en->count = n->enumdecl.count;
@@ -395,8 +402,9 @@ void CompPreregisterTypes(Compiler *c, Node *n) {
         CompError(c, n->line, "Too many interfaces registered (limit 512)");
         break;
       }
-      COMP_ENSURE_CAP(c->interfaces, c->interfacecount, c->interfacecap,
-                      CompilerInterface);
+      COMP_ENSURE_CAP_OR(c->interfaces, c->interfacecount, c->interfacecap,
+                         CompilerInterface,
+                         { CompError(c, n->line, "Out of memory registering interface"); break; });
       CompilerInterface *inf = &c->interfaces[c->interfacecount++];
       strncpy(inf->name, n->interfacedecl.name, 127);
       inf->count = n->interfacedecl.count;

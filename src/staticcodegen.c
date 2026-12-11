@@ -2945,6 +2945,8 @@ static int StaticIsCopyTypeName(const char *t) {
 typedef struct {
     const char *locals[MAXLOCALS];
     const char *types[MAXLOCALS];
+    int sym_ids[MAXLOCALS];
+    int is_param[MAXLOCALS];
     int is_mut_borrowed[MAXLOCALS];   /* >0 if actively mutably borrowed */
     int is_immut_borrowed[MAXLOCALS]; /* >0 if actively immutably borrowed */
     int is_moved[MAXLOCALS];
@@ -2961,6 +2963,7 @@ static void StaticEmitDiag(Compiler *c, int line, const char *code, const char *
         DiagnosticEmit(&diag);
     }
     fprintf(stderr, "error[%s]: %s\n", code, msg);
+    c->error_count++;
     c->haderror = 1;
 }
 
@@ -2976,6 +2979,8 @@ static void ValidateStaticNodeBorrows(Compiler *c, Node *n, StaticBorrowCtx *ctx
             int idx = ctx->count++;
             ctx->locals[idx] = n->decl.name;
             ctx->types[idx] = n->decl.tname ? n->decl.tname : "";
+            ctx->sym_ids[idx] = n->borrow_sym_id > 0 ? n->borrow_sym_id : idx + 1;
+            ctx->is_param[idx] = 0;
             ctx->is_mut_borrowed[idx] = 0;
             ctx->is_immut_borrowed[idx] = 0;
             ctx->is_moved[idx] = 0;
@@ -3048,14 +3053,34 @@ static void ValidateStaticNodeBorrows(Compiler *c, Node *n, StaticBorrowCtx *ctx
     case NRETURN:
         if (n->single.expr) {
             int returns_local_ref = 0;
-            if (n->single.expr->type == NREF || n->single.expr->type == NMUTREF) {
-                Node *op = n->single.expr->refnode.expr;
-                if (op && op->type == NIDENT && StaticFindLocalIdx(ctx->locals, ctx->count, op->sval) >= 0) {
-                    returns_local_ref = 1;
+            Node *q[32];
+            int qh = 0, qt = 0;
+            q[qt++] = n->single.expr;
+            while (qh < qt && !returns_local_ref) {
+                Node *e = q[qh++];
+                if (!e) continue;
+                if (e->type == NREF || e->type == NMUTREF) {
+                    Node *op = e->refnode.expr;
+                    while (op && op->type == NMEMBER) op = op->member.obj;
+                    while (op && op->type == NINDEX) op = op->index.arr;
+                    if (op && op->type == NIDENT && StaticFindLocalIdx(ctx->locals, ctx->count, op->sval) >= 0) {
+                        returns_local_ref = 1;
+                    }
+                } else if (e->type == NIDENT) {
+                    int ri = StaticFindLocalIdx(ctx->locals, ctx->count, e->sval);
+                    if (ri >= 0 && ctx->borrowed_from[ri] >= 0 && !ctx->is_param[ctx->borrowed_from[ri]]) {
+                        returns_local_ref = 1;
+                    }
+                } else if (e->type == NTUPLE) {
+                    for (int i = 0; i < e->tuple.count && qt < 32; i++) q[qt++] = e->tuple.elems[i];
+                } else if (e->type == NARRLIT) {
+                    for (int i = 0; i < e->arrlit.count && qt < 32; i++) q[qt++] = e->arrlit.elems[i];
+                } else if (e->type == NSTRUCTINIT) {
+                    for (int i = 0; i < e->structinit.fc && qt < 32; i++) q[qt++] = e->structinit.fvals[i];
+                } else if (e->type == NTERNARY) {
+                    if (qt < 32) q[qt++] = e->ternary.tval;
+                    if (qt < 32) q[qt++] = e->ternary.fval;
                 }
-            } else if (n->single.expr->type == NIDENT) {
-                int ri = StaticFindLocalIdx(ctx->locals, ctx->count, n->single.expr->sval);
-                if (ri >= 0 && ctx->borrowed_from[ri] >= 0) returns_local_ref = 1;
             }
             if (returns_local_ref) {
                 StaticEmitDiag(c, n->line, "E0515", "cannot return reference to local variable in static mode",
@@ -3099,7 +3124,13 @@ static void ValidateStaticNodeBorrows(Compiler *c, Node *n, StaticBorrowCtx *ctx
         ValidateStaticNodeBorrows(c, n->ifn.then, &then_ctx);
         if (n->ifn.els) ValidateStaticNodeBorrows(c, n->ifn.els, &else_ctx);
         for (int i = 0; i < ctx->count; i++) {
-            ctx->is_moved[i] = then_ctx.is_moved[i] || (n->ifn.els ? else_ctx.is_moved[i] : 0);
+            ctx->is_moved[i] = n->ifn.els
+                ? (then_ctx.is_moved[i] || else_ctx.is_moved[i])
+                : (ctx->is_moved[i] || then_ctx.is_moved[i]);
+            if (then_ctx.is_mut_borrowed[i] > ctx->is_mut_borrowed[i]) ctx->is_mut_borrowed[i] = then_ctx.is_mut_borrowed[i];
+            if (else_ctx.is_mut_borrowed[i] > ctx->is_mut_borrowed[i]) ctx->is_mut_borrowed[i] = else_ctx.is_mut_borrowed[i];
+            if (then_ctx.is_immut_borrowed[i] > ctx->is_immut_borrowed[i]) ctx->is_immut_borrowed[i] = then_ctx.is_immut_borrowed[i];
+            if (else_ctx.is_immut_borrowed[i] > ctx->is_immut_borrowed[i]) ctx->is_immut_borrowed[i] = else_ctx.is_immut_borrowed[i];
         }
         break;
     }
@@ -3132,7 +3163,62 @@ static void ValidateStaticNodeBorrows(Compiler *c, Node *n, StaticBorrowCtx *ctx
         break;
     case NPRINT:
     case NEXPRSTMT:
+    case NDEFER:
+    case NERRDEFER:
+    case NTHROW:
         ValidateStaticNodeBorrows(c, n->single.expr, ctx);
+        break;
+    case NTERNARY:
+        ValidateStaticNodeBorrows(c, n->ternary.cond, ctx);
+        ValidateStaticNodeBorrows(c, n->ternary.tval, ctx);
+        ValidateStaticNodeBorrows(c, n->ternary.fval, ctx);
+        break;
+    case NFORIN: {
+        ValidateStaticNodeBorrows(c, n->forin.iter, ctx);
+        int sc = ctx->count;
+        if (n->forin.var && ctx->count < MAXLOCALS) {
+            int vi = ctx->count++;
+            ctx->locals[vi] = n->forin.var;
+            ctx->types[vi] = "";
+            ctx->borrowed_from[vi] = -1;
+        }
+        ValidateStaticNodeBorrows(c, n->forin.body, ctx);
+        ctx->count = sc;
+        break;
+    }
+    case NMATCH:
+        ValidateStaticNodeBorrows(c, n->match.expr, ctx);
+        for (int i = 0; i < n->match.count; i++) {
+            if (n->match.guards) ValidateStaticNodeBorrows(c, n->match.guards[i], ctx);
+            if (n->match.bodies) ValidateStaticNodeBorrows(c, n->match.bodies[i], ctx);
+        }
+        break;
+    case NTRYCATCH:
+        ValidateStaticNodeBorrows(c, n->trycatch.tryblock, ctx);
+        ValidateStaticNodeBorrows(c, n->trycatch.catchblock, ctx);
+        ValidateStaticNodeBorrows(c, n->trycatch.finallyblock, ctx);
+        break;
+    case NREGION:
+        ValidateStaticNodeBorrows(c, n->region.body, ctx);
+        break;
+    case NNURSERY:
+        ValidateStaticNodeBorrows(c, n->nursery.body, ctx);
+        break;
+    case NTUPLE:
+        for (int i = 0; i < n->tuple.count; i++) ValidateStaticNodeBorrows(c, n->tuple.elems[i], ctx);
+        break;
+    case NARRLIT:
+        for (int i = 0; i < n->arrlit.count; i++) ValidateStaticNodeBorrows(c, n->arrlit.elems[i], ctx);
+        break;
+    case NMAPLIT:
+        for (int i = 0; i < n->maplit.count; i++) ValidateStaticNodeBorrows(c, n->maplit.vals[i], ctx);
+        break;
+    case NSTRUCTINIT:
+        ValidateStaticNodeBorrows(c, n->structinit.spread, ctx);
+        for (int i = 0; i < n->structinit.fc; i++) ValidateStaticNodeBorrows(c, n->structinit.fvals[i], ctx);
+        break;
+    case NCAST:
+        ValidateStaticNodeBorrows(c, n->cast.expr, ctx);
         break;
     case NUNSAFE:
         break;
@@ -3146,8 +3232,18 @@ void StaticBorrowCheck(Compiler *c, Node *fn_node) {
     StaticBorrowCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     for (int i = 0; i < MAXLOCALS; i++) ctx.borrowed_from[i] = -1;
-    if (fn_node->type == NFNDECL && fn_node->fn.body) {
-        ValidateStaticNodeBorrows(c, fn_node->fn.body, &ctx);
+    if (fn_node->type == NFNDECL) {
+        for (int p = 0; p < fn_node->fn.pc && ctx.count < MAXLOCALS; p++) {
+            if (fn_node->fn.pnames && fn_node->fn.pnames[p]) {
+                int idx = ctx.count++;
+                ctx.locals[idx] = fn_node->fn.pnames[p];
+                ctx.types[idx] = (fn_node->fn.ptypes && fn_node->fn.ptypes[p]) ? fn_node->fn.ptypes[p] : "";
+                ctx.is_param[idx] = 1;
+            }
+        }
+        if (fn_node->fn.body) {
+            ValidateStaticNodeBorrows(c, fn_node->fn.body, &ctx);
+        }
     }
 }
 

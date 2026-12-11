@@ -444,9 +444,12 @@ void CompMangleTypeName(const char *type, char *dest, size_t destsize) {
 
 static void SplitTypeTopLevel(const char *type, char op, char ***parts,
                               int *count) {
-  int cap = 4;
-  *parts = malloc(cap * sizeof(char *));
+  *parts = NULL;
   *count = 0;
+  if (!type) return;
+  int cap = 4;
+  *parts = (char **)malloc((size_t)cap * sizeof(char *));
+  if (!*parts) return;
 
   int depth = 0;
   int brace_depth = 0;
@@ -458,18 +461,22 @@ static void SplitTypeTopLevel(const char *type, char op, char ***parts,
     else if (*p == '}' && brace_depth > 0)
       brace_depth--;
     else if (brace_depth == 0) {
-      if (*p == '<' || *p == '(')
+      if (*p == '<' || *p == '(' || *p == '[')
         depth++;
-      else if ((*p == '>' || *p == ')') && depth > 0)
+      else if ((*p == '>' || *p == ')' || *p == ']') && depth > 0)
         depth--;
       else if (*p == op && depth == 0) {
-        size_t len = p - start;
-        char *part = malloc(len + 1);
+        size_t len = (size_t)(p - start);
+        char *part = (char *)malloc(len + 1);
+        if (!part) return;
         memcpy(part, start, len);
         part[len] = '\0';
         if (*count == cap) {
-          cap *= 2;
-          *parts = realloc(*parts, cap * sizeof(char *));
+          int ncap = cap * 2;
+          char **np = (char **)realloc(*parts, (size_t)ncap * sizeof(char *));
+          if (!np) { free(part); return; }
+          *parts = np;
+          cap = ncap;
         }
         (*parts)[(*count)++] = part;
         start = p + 1;
@@ -477,13 +484,17 @@ static void SplitTypeTopLevel(const char *type, char op, char ***parts,
     }
     p++;
   }
-  size_t len = p - start;
-  char *part = malloc(len + 1);
+  size_t len = (size_t)(p - start);
+  char *part = (char *)malloc(len + 1);
+  if (!part) return;
   memcpy(part, start, len);
   part[len] = '\0';
   if (*count == cap) {
-    cap *= 2;
-    *parts = realloc(*parts, cap * sizeof(char *));
+    int ncap = cap * 2;
+    char **np = (char **)realloc(*parts, (size_t)ncap * sizeof(char *));
+    if (!np) { free(part); return; }
+    *parts = np;
+    cap = ncap;
   }
   (*parts)[(*count)++] = part;
 }
@@ -546,8 +557,24 @@ void CompSubstituteVarWithConst(Node *node, const char *varname,
   }
   switch (node->type) {
   case NBINOP:
+    CompSubstituteVarWithConst(node->binop.left, varname, valnode);
+    CompSubstituteVarWithConst(node->binop.right, varname, valnode);
+    break;
   case NUNOP:
     CompSubstituteVarWithConst(node->unop.operand, varname, valnode);
+    break;
+  case NTERNARY:
+    CompSubstituteVarWithConst(node->ternary.cond, varname, valnode);
+    CompSubstituteVarWithConst(node->ternary.tval, varname, valnode);
+    CompSubstituteVarWithConst(node->ternary.fval, varname, valnode);
+    break;
+  case NCAST:
+    CompSubstituteVarWithConst(node->cast.expr, varname, valnode);
+    break;
+  case NARRLIT:
+    for (int i = 0; i < node->arrlit.count; i++) {
+      CompSubstituteVarWithConst(node->arrlit.elems[i], varname, valnode);
+    }
     break;
   case NCALL:
     CompSubstituteVarWithConst(node->call.callee, varname, valnode);
@@ -566,6 +593,251 @@ void CompSubstituteVarWithConst(Node *node, const char *varname,
     break;
   }
 }
+
+int StypePredNodeEq(const Node *a, const char *va, const Node *b, const char *vb) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->type != b->type) return 0;
+    switch (a->type) {
+        case NINT:   return a->ival == b->ival;
+        case NFLOAT: return a->fval == b->fval;
+        case NBOOL:  return a->ival == b->ival;
+        case NNULL:  return 1;
+        case NSTR:
+            return (a->sval && b->sval) ? (strcmp(a->sval, b->sval) == 0) : (a->sval == b->sval);
+        case NIDENT: {
+            if (!a->sval || !b->sval) return a->sval == b->sval;
+            int a_is_var = (va && *va && strcmp(a->sval, va) == 0);
+            int b_is_var = (vb && *vb && strcmp(b->sval, vb) == 0);
+            if (a_is_var && b_is_var) return 1;
+            if (a_is_var || b_is_var) return 0;
+            return strcmp(a->sval, b->sval) == 0;
+        }
+        case NUNOP:
+            return (a->unop.op && b->unop.op && strcmp(a->unop.op, b->unop.op) == 0) &&
+                   StypePredNodeEq(a->unop.operand, va, b->unop.operand, vb);
+        case NBINOP:
+            return (a->binop.op && b->binop.op && strcmp(a->binop.op, b->binop.op) == 0) &&
+                   StypePredNodeEq(a->binop.left, va, b->binop.left, vb) &&
+                   StypePredNodeEq(a->binop.right, va, b->binop.right, vb);
+        case NCALL:
+            if (!StypePredNodeEq(a->call.callee, va, b->call.callee, vb)) return 0;
+            if (a->call.argc != b->call.argc) return 0;
+            for (int i = 0; i < a->call.argc; i++) {
+                if (!StypePredNodeEq(a->call.args[i], va, b->call.args[i], vb)) return 0;
+            }
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int StypePredContains(const Node *hay, const char *vhay, const Node *needle, const char *vneedle) {
+    if (!hay || !needle) return 0;
+    if (hay->type == NBINOP && hay->binop.op && strcmp(hay->binop.op, "&&") == 0) {
+        if (StypePredContains(hay->binop.left, vhay, needle, vneedle)) return 1;
+        if (StypePredContains(hay->binop.right, vhay, needle, vneedle)) return 1;
+    }
+    return StypePredNodeEq(hay, vhay, needle, vneedle);
+}
+
+static int StypeEvalConstNum(const Node *n, double *out) {
+    if (!n || !out) return 0;
+    if (n->type == NINT) { *out = (double)n->ival; return 1; }
+    if (n->type == NFLOAT) { *out = n->fval; return 1; }
+    if (n->type == NUNOP && n->unop.op) {
+        double sub = 0.0;
+        if (!StypeEvalConstNum(n->unop.operand, &sub)) return 0;
+        if (strcmp(n->unop.op, "-") == 0) { *out = -sub; return 1; }
+        if (strcmp(n->unop.op, "+") == 0) { *out = sub; return 1; }
+    }
+    if (n->type == NBINOP && n->binop.op) {
+        double l = 0.0, r = 0.0;
+        if (!StypeEvalConstNum(n->binop.left, &l) || !StypeEvalConstNum(n->binop.right, &r)) return 0;
+        if (strcmp(n->binop.op, "+") == 0) { *out = l + r; return 1; }
+        if (strcmp(n->binop.op, "-") == 0) { *out = l - r; return 1; }
+        if (strcmp(n->binop.op, "*") == 0) { *out = l * r; return 1; }
+        if (strcmp(n->binop.op, "/") == 0 && r != 0.0) { *out = l / r; return 1; }
+    }
+    return 0;
+}
+
+typedef struct {
+    int has_lo, lo_inc;
+    double lo;
+    int has_hi, hi_inc;
+    double hi;
+    int has_eq;
+    double eq_val;
+    int has_neq;
+    double neq_vals[16];
+    int neq_count;
+    int only_simple_bounds;
+} StypeRefDomain;
+
+static void StypeExtractDomainRec(const Node *n, const char *var, StypeRefDomain *dom) {
+    if (!n || !dom) { if (dom) dom->only_simple_bounds = 0; return; }
+    if (n->type == NBINOP && n->binop.op && strcmp(n->binop.op, "&&") == 0) {
+        StypeExtractDomainRec(n->binop.left, var, dom);
+        StypeExtractDomainRec(n->binop.right, var, dom);
+        return;
+    }
+    if (n->type == NBINOP && n->binop.op) {
+        const char *op = n->binop.op;
+        const Node *l = n->binop.left;
+        const Node *r = n->binop.right;
+        double val = 0.0;
+        char norm_op[8] = "";
+        if (l && l->type == NIDENT && l->sval && var && strcmp(l->sval, var) == 0 && StypeEvalConstNum(r, &val)) {
+            snprintf(norm_op, sizeof(norm_op), "%s", op);
+        } else if (r && r->type == NIDENT && r->sval && var && strcmp(r->sval, var) == 0 && StypeEvalConstNum(l, &val)) {
+            if (strcmp(op, "<") == 0) snprintf(norm_op, sizeof(norm_op), ">");
+            else if (strcmp(op, "<=") == 0) snprintf(norm_op, sizeof(norm_op), ">=");
+            else if (strcmp(op, ">") == 0) snprintf(norm_op, sizeof(norm_op), "<");
+            else if (strcmp(op, ">=") == 0) snprintf(norm_op, sizeof(norm_op), "<=");
+            else snprintf(norm_op, sizeof(norm_op), "%s", op);
+        }
+        if (norm_op[0]) {
+            if (strcmp(norm_op, ">") == 0) {
+                if (!dom->has_lo || val > dom->lo || (val == dom->lo && dom->lo_inc)) {
+                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 0;
+                }
+                return;
+            } else if (strcmp(norm_op, ">=") == 0) {
+                if (!dom->has_lo || val > dom->lo) {
+                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1;
+                }
+                return;
+            } else if (strcmp(norm_op, "<") == 0) {
+                if (!dom->has_hi || val < dom->hi || (val == dom->hi && dom->hi_inc)) {
+                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 0;
+                }
+                return;
+            } else if (strcmp(norm_op, "<=") == 0) {
+                if (!dom->has_hi || val < dom->hi) {
+                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1;
+                }
+                return;
+            } else if (strcmp(norm_op, "==") == 0) {
+                dom->has_eq = 1; dom->eq_val = val;
+                if (!dom->has_lo || val > dom->lo) { dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1; }
+                if (!dom->has_hi || val < dom->hi) { dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1; }
+                return;
+            } else if (strcmp(norm_op, "!=") == 0) {
+                dom->has_neq = 1;
+                if (dom->neq_count < 16) dom->neq_vals[dom->neq_count++] = val;
+                else dom->only_simple_bounds = 0;
+                return;
+            }
+        }
+    }
+    dom->only_simple_bounds = 0;
+}
+
+static int StypeDomainImplies(const StypeRefDomain *act, const StypeRefDomain *exp) {
+    if (!exp->only_simple_bounds) return 0;
+    if (exp->has_lo) {
+        if (!act->has_lo) return 0;
+        if (act->lo < exp->lo) return 0;
+        if (act->lo == exp->lo && !exp->lo_inc && act->lo_inc) return 0;
+    }
+    if (exp->has_hi) {
+        if (!act->has_hi) return 0;
+        if (act->hi > exp->hi) return 0;
+        if (act->hi == exp->hi && !exp->hi_inc && act->hi_inc) return 0;
+    }
+    if (exp->has_eq) {
+        int eq_ok = (act->has_eq && act->eq_val == exp->eq_val) ||
+                    (act->has_lo && act->has_hi && act->lo_inc && act->hi_inc &&
+                     act->lo == exp->eq_val && act->hi == exp->eq_val);
+        if (!eq_ok) return 0;
+    }
+    for (int i = 0; i < exp->neq_count; i++) {
+        double v = exp->neq_vals[i];
+        int excluded = 0;
+        if (act->has_lo && (act->lo > v || (act->lo == v && !act->lo_inc))) excluded = 1;
+        if (act->has_hi && (act->hi < v || (act->hi == v && !act->hi_inc))) excluded = 1;
+        for (int j = 0; j < act->neq_count && !excluded; j++) {
+            if (act->neq_vals[j] == v) excluded = 1;
+        }
+        if (!excluded) return 0;
+    }
+    return 1;
+}
+
+static int StypeCheckExpConjunct(const Node *ec, const char *exp_var, const SType *actual, const StypeRefDomain *act_dom) {
+    if (!ec) return 1;
+    if (ec->type == NBINOP && ec->binop.op && strcmp(ec->binop.op, "&&") == 0) {
+        return StypeCheckExpConjunct(ec->binop.left, exp_var, actual, act_dom) &&
+               StypeCheckExpConjunct(ec->binop.right, exp_var, actual, act_dom);
+    }
+    if (actual->ref_pred && StypePredContains(actual->ref_pred, actual->ref_var, ec, exp_var)) {
+        return 1;
+    }
+    StypeRefDomain exp_dom;
+    memset(&exp_dom, 0, sizeof(exp_dom));
+    exp_dom.only_simple_bounds = 1;
+    StypeExtractDomainRec(ec, exp_var, &exp_dom);
+    if (exp_dom.only_simple_bounds && StypeDomainImplies(act_dom, &exp_dom)) {
+        return 1;
+    }
+    return 0;
+}
+
+int StypeCheckRefSubsumption(const SType *expected, const SType *actual) {
+    if (!expected || expected->kind != STYPE_REFINEMENT) return 1;
+    if (!actual || actual->kind != STYPE_REFINEMENT) return 0;
+    if (!expected->ref_pred) return 1;
+    if (!actual->ref_pred) return 0;
+    if (StypePredNodeEq(expected->ref_pred, expected->ref_var, actual->ref_pred, actual->ref_var)) {
+        return 1;
+    }
+    StypeRefDomain act_dom;
+    memset(&act_dom, 0, sizeof(act_dom));
+    act_dom.only_simple_bounds = 1;
+    StypeExtractDomainRec(actual->ref_pred, actual->ref_var, &act_dom);
+    return StypeCheckExpConjunct(expected->ref_pred, expected->ref_var, actual, &act_dom);
+}
+
+SType *StypeMakeRefinement(Compiler *c, SType *base, const char *var, const char *cond_str, struct Node *pred_ast) {
+    if (!c) {
+        if (pred_ast) NodeFree(pred_ast);
+        return base;
+    }
+    if (!base) base = StypeInternGet(c, STYPE_UNKNOWN, "any");
+    const char *vname = (var && *var) ? var : "x";
+    const char *cstr = (cond_str && *cond_str) ? cond_str : "";
+    char bname[64];
+    StypeName(base, bname, sizeof(bname));
+    char key[128];
+    snprintf(key, sizeof(key), "%.44s{%.24s:%.55s}", bname, vname, cstr);
+    unsigned int idx = TyperHashSType(STYPE_REFINEMENT, key);
+    for (SType *t = c->stype_intern[idx]; t; t = t->next_bucket) {
+        if (t->kind == STYPE_REFINEMENT && strcmp(t->name, key) == 0 &&
+            t->inner == base && strcmp(t->ref_var, vname) == 0 &&
+            strcmp(t->ref_src ? t->ref_src : "", cstr) == 0) {
+            if (pred_ast) NodeFree(pred_ast);
+            return t;
+        }
+    }
+    if (!pred_ast && cstr[0] && !strchr(cstr, '?')) {
+        int parseerr = 0;
+        pred_ast = ParseExpr(cstr, &parseerr);
+        if (parseerr && pred_ast) { NodeFree(pred_ast); pred_ast = NULL; }
+    }
+    if (pred_ast) pred_ast = NodeOpt(pred_ast);
+    SType *t = TyperAllocSType(c, STYPE_REFINEMENT);
+    t->inner = base;
+    t->is_copy = base->is_copy;
+    snprintf(t->name, sizeof(t->name), "%.127s", key);
+    snprintf(t->ref_var, sizeof(t->ref_var), "%.63s", vname);
+    t->ref_src = cstr[0] ? strdup(cstr) : NULL;
+    t->ref_pred = pred_ast;
+    t->next_bucket = c->stype_intern[idx];
+    c->stype_intern[idx] = t;
+    return t;
+}
+
 
 int CompIsRefType(Compiler *c, const char *typename) {
   if (!typename || !*typename)
@@ -587,17 +859,39 @@ const char *CompRefBaseType(Compiler *c, const char *typename, char *buf,
     return buf;
   if (c) {
     SType *st = StypeResolve(c, typename);
-    while (st && st->kind == STYPE_REFINEMENT && st->inner)
+    while (st && (st->kind == STYPE_REFINEMENT || st->kind == STYPE_REF ||
+                  st->kind == STYPE_MUTREF || st->kind == STYPE_PTR) && st->inner)
       st = st->inner;
     if (st && st->name[0]) {
       CompSafeCopy(buf, bufsize, st->name);
       return buf;
     }
   }
-  CompSafeCopy(buf, bufsize, typename);
+  const char *p = typename;
+  for (;;) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '&') {
+      p++;
+      while (*p == ' ' || *p == '\t') p++;
+      if (strncmp(p, "mut", 3) == 0 && (p[3] == ' ' || p[3] == '\t')) p += 3;
+      continue;
+    }
+    if (*p == '*') {
+      p++;
+      while (*p == ' ' || *p == '\t') p++;
+      if (strncmp(p, "mut", 3) == 0 && (p[3] == ' ' || p[3] == '\t')) p += 3;
+      else if (strncmp(p, "const", 5) == 0 && (p[5] == ' ' || p[5] == '\t')) p += 5;
+      continue;
+    }
+    break;
+  }
+  while (*p == ' ' || *p == '\t') p++;
+  CompSafeCopy(buf, bufsize, p);
   char *brace = strchr(buf, '{');
   if (brace)
     *brace = '\0';
+  size_t bl = strlen(buf);
+  while (bl > 0 && (buf[bl - 1] == ' ' || buf[bl - 1] == '\t')) buf[--bl] = '\0';
   return buf;
 }
 
@@ -777,33 +1071,174 @@ void CompEmitRefCheck(Compiler *c, const char *typename, int line,
   c->current->localcount--;
 }
 
+int CompMatchClosingDelim(const char *s, size_t open_pos, char open_ch,
+                          char close_ch) {
+  if (!s || s[open_pos] != open_ch) return -1;
+  int ad = 0, pd = 0, bd = 0, kd = 0;
+  for (size_t i = open_pos; s[i]; i++) {
+    char ch = s[i];
+    if (ch == '<') ad++;
+    else if (ch == '>' && ad > 0) ad--;
+    else if (ch == '(') pd++;
+    else if (ch == ')' && pd > 0) pd--;
+    else if (ch == '[') bd++;
+    else if (ch == ']' && bd > 0) bd--;
+    else if (ch == '{') kd++;
+    else if (ch == '}' && kd > 0) kd--;
+    if (i > open_pos && ch == close_ch && ad == 0 && pd == 0 && bd == 0 && kd == 0) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static void TrimSpaceRange(const char *s, size_t *start_out, size_t *end_out) {
+  size_t a = *start_out, b = *end_out;
+  while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+  *start_out = a;
+  *end_out = b;
+}
+
+static int ExtractTypeBindingDepth(const char *pat, const char *conc,
+                                   const char *param, char *out,
+                                   size_t out_cap, int depth) {
+  if (!pat || !conc || !param || !out || out_cap == 0 || depth > 32) return 0;
+  size_t ps = 0, pe = strlen(pat);
+  size_t cs = 0, ce = strlen(conc);
+  TrimSpaceRange(pat, &ps, &pe);
+  TrimSpaceRange(conc, &cs, &ce);
+  size_t plen = pe - ps, clen = ce - cs;
+  if (plen == 0 || clen == 0) return 0;
+
+  if (strlen(param) == plen && strncmp(pat + ps, param, plen) == 0) {
+    if (clen >= out_cap) clen = out_cap - 1;
+    memcpy(out, conc + cs, clen);
+    out[clen] = '\0';
+    return 1;
+  }
+  if (pat[ps] == '&' && conc[cs] == '&') {
+    ps++; cs++;
+    TrimSpaceRange(pat, &ps, &pe);
+    TrimSpaceRange(conc, &cs, &ce);
+    int pm = (pe - ps >= 3 && strncmp(pat + ps, "mut", 3) == 0 &&
+              (pat[ps + 3] == ' ' || pat[ps + 3] == '\t'));
+    int cm = (ce - cs >= 3 && strncmp(conc + cs, "mut", 3) == 0 &&
+              (conc[cs + 3] == ' ' || conc[cs + 3] == '\t'));
+    if (pm != cm) return 0;
+    if (pm) { ps += 3; cs += 3; }
+    char pb[256], cb[256];
+    snprintf(pb, sizeof(pb), "%.*s", (int)(pe - ps), pat + ps);
+    snprintf(cb, sizeof(cb), "%.*s", (int)(ce - cs), conc + cs);
+    return ExtractTypeBindingDepth(pb, cb, param, out, out_cap, depth + 1);
+  }
+  if (pat[ps] == '[' && conc[cs] == '[' && pat[pe - 1] == ']' && conc[ce - 1] == ']') {
+    const char *psemi = NULL, *csemi = NULL;
+    int pd = 0, ad = 0, bd = 0;
+    for (size_t i = ps + 1; i + 1 < pe; i++) {
+      if (pat[i] == '<') ad++; else if (pat[i] == '>' && ad > 0) ad--;
+      else if (pat[i] == '(') pd++; else if (pat[i] == ')' && pd > 0) pd--;
+      else if (pat[i] == '[') bd++; else if (pat[i] == ']' && bd > 0) bd--;
+      else if (pat[i] == ';' && ad == 0 && pd == 0 && bd == 0) { psemi = pat + i; break; }
+    }
+    pd = ad = bd = 0;
+    for (size_t i = cs + 1; i + 1 < ce; i++) {
+      if (conc[i] == '<') ad++; else if (conc[i] == '>' && ad > 0) ad--;
+      else if (conc[i] == '(') pd++; else if (conc[i] == ')' && pd > 0) pd--;
+      else if (conc[i] == '[') bd++; else if (conc[i] == ']' && bd > 0) bd--;
+      else if (conc[i] == ';' && ad == 0 && pd == 0 && bd == 0) { csemi = conc + i; break; }
+    }
+    size_t p_end = psemi ? (size_t)(psemi - pat) : (pe - 1);
+    size_t c_end = csemi ? (size_t)(csemi - conc) : (ce - 1);
+    char pb[256], cb[256];
+    snprintf(pb, sizeof(pb), "%.*s", (int)(p_end - (ps + 1)), pat + ps + 1);
+    snprintf(cb, sizeof(cb), "%.*s", (int)(c_end - (cs + 1)), conc + cs + 1);
+    return ExtractTypeBindingDepth(pb, cb, param, out, out_cap, depth + 1);
+  }
+  if (pat[ps] == '(' && conc[cs] == '(' && pat[pe - 1] == ')' && conc[ce - 1] == ')') {
+    char pb[256], cb[256];
+    snprintf(pb, sizeof(pb), "%.*s", (int)(pe - ps - 2), pat + ps + 1);
+    snprintf(cb, sizeof(cb), "%.*s", (int)(ce - cs - 2), conc + cs + 1);
+    char **pp = NULL, **cp = NULL;
+    int pc = 0, cc = 0, found = 0;
+    SplitTypeTopLevel(pb, ',', &pp, &pc);
+    SplitTypeTopLevel(cb, ',', &cp, &cc);
+    for (int i = 0; i < pc && i < cc && !found; i++) {
+      found = ExtractTypeBindingDepth(pp[i], cp[i], param, out, out_cap, depth + 1);
+    }
+    for (int i = 0; i < pc; i++) free(pp[i]);
+    free(pp);
+    for (int i = 0; i < cc; i++) free(cp[i]);
+    free(cp);
+    return found;
+  }
+  const char *plt = memchr(pat + ps, '<', plen);
+  const char *clt = memchr(conc + cs, '<', clen);
+  if (plt && clt && pat[pe - 1] == '>' && conc[ce - 1] == '>') {
+    size_t pbase = (size_t)(plt - (pat + ps));
+    size_t cbase = (size_t)(clt - (conc + cs));
+    if (pbase == cbase && strncmp(pat + ps, conc + cs, pbase) == 0) {
+      size_t pin_len = (size_t)((pat + pe - 1) - (plt + 1));
+      size_t cin_len = (size_t)((conc + ce - 1) - (clt + 1));
+      char pb[256], cb[256];
+      snprintf(pb, sizeof(pb), "%.*s", (int)pin_len, plt + 1);
+      snprintf(cb, sizeof(cb), "%.*s", (int)cin_len, clt + 1);
+      char **pp = NULL, **cp = NULL;
+      int pc = 0, cc = 0, found = 0;
+      SplitTypeTopLevel(pb, ',', &pp, &pc);
+      SplitTypeTopLevel(cb, ',', &cp, &cc);
+      for (int i = 0; i < pc && i < cc && !found; i++) {
+        found = ExtractTypeBindingDepth(pp[i], cp[i], param, out, out_cap, depth + 1);
+      }
+      for (int i = 0; i < pc; i++) free(pp[i]);
+      free(pp);
+      for (int i = 0; i < cc; i++) free(cp[i]);
+      free(cp);
+      return found;
+    }
+  }
+  return 0;
+}
+
+int CompExtractTypeParamBinding(const char *pattern, const char *concrete,
+                                const char *param, char *out, size_t out_cap) {
+  return ExtractTypeBindingDepth(pattern, concrete, param, out, out_cap, 0);
+}
+
 static int ParseFnTypeParts(const char *fntype, char ***params, int *paramcount,
                             char **ret) {
-  if (strncmp(fntype, "fn(", 3) != 0)
+  *params = NULL;
+  *paramcount = 0;
+  *ret = NULL;
+  if (!fntype || strncmp(fntype, "fn(", 3) != 0)
     return 0;
   const char *p = fntype + 3;
   int cap = 4;
-  *params = malloc(cap * sizeof(char *));
-  *paramcount = 0;
+  *params = (char **)malloc((size_t)cap * sizeof(char *));
+  if (!*params) return 0;
   int depth = 0;
   const char *start = p;
   while (*p) {
-    if (*p == '<' || *p == '(')
+    if (*p == '<' || *p == '(' || *p == '[')
       depth++;
-    else if (*p == '>' || *p == ')')
+    else if (*p == '>' || *p == ')' || *p == ']')
       depth--;
 
     if (depth < 0) {
       break;
     }
     if (*p == ',' && depth == 0) {
-      size_t len = p - start;
-      char *part = malloc(len + 1);
+      size_t len = (size_t)(p - start);
+      char *part = (char *)malloc(len + 1);
+      if (!part) goto oom;
       memcpy(part, start, len);
       part[len] = '\0';
       if (*paramcount == cap) {
-        cap *= 2;
-        *params = realloc(*params, cap * sizeof(char *));
+        int ncap = cap * 2;
+        char **np = (char **)realloc(*params, (size_t)ncap * sizeof(char *));
+        if (!np) { free(part); goto oom; }
+        *params = np;
+        cap = ncap;
       }
       (*params)[(*paramcount)++] = part;
       start = p + 1;
@@ -811,13 +1246,17 @@ static int ParseFnTypeParts(const char *fntype, char ***params, int *paramcount,
     p++;
   }
   if (p > start) {
-    size_t len = p - start;
-    char *part = malloc(len + 1);
+    size_t len = (size_t)(p - start);
+    char *part = (char *)malloc(len + 1);
+    if (!part) goto oom;
     memcpy(part, start, len);
     part[len] = '\0';
     if (*paramcount == cap) {
-      cap *= 2;
-      *params = realloc(*params, cap * sizeof(char *));
+      int ncap = cap * 2;
+      char **np = (char **)realloc(*params, (size_t)ncap * sizeof(char *));
+      if (!np) { free(part); goto oom; }
+      *params = np;
+      cap = ncap;
     }
     (*params)[(*paramcount)++] = part;
   }
@@ -829,63 +1268,63 @@ static int ParseFnTypeParts(const char *fntype, char ***params, int *paramcount,
   } else {
     *ret = strdup("void");
   }
+  if (!*ret) goto oom;
   return 1;
+
+oom:
+  for (int i = 0; i < *paramcount; i++) free((*params)[i]);
+  free(*params);
+  *params = NULL;
+  *paramcount = 0;
+  return 0;
 }
 
 static void ParseGenericArgs(const char *typename, char ***args,
                              int *argcount) {
+  *args = NULL;
+  *argcount = 0;
+  if (!typename) return;
   const char *start = strchr(typename, '<');
-  if (!start) {
-    *args = NULL;
-    *argcount = 0;
-    return;
-  }
+  if (!start) return;
+  int close_idx = CompMatchClosingDelim(typename, (size_t)(start - typename), '<', '>');
+  if (close_idx <= (int)(start - typename) + 1) return;
+  const char *end = typename + close_idx;
   start++;
-  const char *end = strrchr(start, '>');
-  if (!end || end <= start) {
-    *args = NULL;
-    *argcount = 0;
-    return;
-  }
-  size_t len = end - start;
-  char *inner = malloc(len + 1);
-  strncpy(inner, start, len);
+  size_t len = (size_t)(end - start);
+  char *inner = (char *)malloc(len + 1);
+  if (!inner) return;
+  memcpy(inner, start, len);
   inner[len] = '\0';
   SplitTypeTopLevel(inner, ',', args, argcount);
   free(inner);
 }
 
-const char *CompResolveType(Compiler *c, const char *typename) {
-  if (!typename)
-    return NULL;
+static const char *CompResolveTypeDepth(Compiler *c, const char *typename, int depth) {
+  if (!typename || depth > 32)
+    return typename;
   const char *lt = strchr(typename, '<');
   if (lt) {
-    char base[128];
-    size_t len = lt - typename;
-    if (len >= 128)
-      len = 127;
-    strncpy(base, typename, len);
-    base[len] = '\0';
-    for (int i = 0; i < c->aliascount; i++) {
-      if (strcmp(c->aliases[i].name, base) == 0) {
-        char **targs = NULL;
-        int tc = 0;
-        ParseGenericArgs(typename, &targs, &tc);
-        char *target = strdup(c->aliases[i].target);
-        for (int k = 0; k < c->aliases[i].tpc && k < tc; k++) {
-          char *replaced =
-              CompReplAceTypeParam(target, c->aliases[i].tparams[k], targs[k]);
+    int close_idx = CompMatchClosingDelim(typename, (size_t)(lt - typename), '<', '>');
+    if (close_idx > 0 && typename[close_idx + 1] == '\0') {
+      char base[128];
+      size_t len = (size_t)(lt - typename);
+      if (len >= 128) len = 127;
+      memcpy(base, typename, len);
+      base[len] = '\0';
+      for (int i = 0; i < c->aliascount; i++) {
+        if (strcmp(c->aliases[i].name, base) == 0) {
+          char **targs = NULL;
+          int tc = 0;
+          ParseGenericArgs(typename, &targs, &tc);
+          char *target = CompSubstTypeParams(c->aliases[i].target, c->aliases[i].tparams,
+                                             c->aliases[i].tpc, targs, tc);
+          const char *res = target ? CompResolveTypeDepth(c, target, depth + 1) : typename;
+          int sid = AddStr(c, res);
           free(target);
-          target = replaced;
-        }
-        const char *res = CompResolveType(c, target);
-        int sid = AddStr(c, res);
-        free(target);
-        for (int k = 0; k < tc; k++)
-          free(targs[k]);
-        if (targs)
+          for (int k = 0; k < tc; k++) free(targs[k]);
           free(targs);
-        return c->strpool[sid];
+          return (c->strpool && sid >= 0 && sid < c->strcount) ? c->strpool[sid] : typename;
+        }
       }
     }
   }
@@ -894,10 +1333,14 @@ const char *CompResolveType(Compiler *c, const char *typename) {
       if (c->aliases[i].isopaque) {
         return typename;
       }
-      return CompResolveType(c, c->aliases[i].target);
+      return CompResolveTypeDepth(c, c->aliases[i].target, depth + 1);
     }
   }
   return typename;
+}
+
+const char *CompResolveType(Compiler *c, const char *typename) {
+  return CompResolveTypeDepth(c, typename, 0);
 }
 
 int CompTypeNameMatches(const char *t1, const char *t2) {

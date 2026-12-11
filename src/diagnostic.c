@@ -52,41 +52,76 @@ void DiagnosticSetHelp(Diagnostic *d, const char *help) {
     if (help) strncpy(d->help, help, sizeof(d->help) - 1);
 }
 
-static char *GetLineFromFile(const char *path, int target_line) {
+char *DiagReadSourceLine(const char *path, int target_line) {
     if (!path || path[0] == '\0' || target_line <= 0) return NULL;
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    char buf[1024];
     int cur = 1;
-    char *result = NULL;
-    while (fgets(buf, sizeof(buf), f)) {
-        if (cur == target_line) {
-            size_t len = strlen(buf);
-            while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n')) {
-                buf[--len] = '\0';
+    int c;
+    while (cur < target_line && (c = fgetc(f)) != EOF) {
+        if (c == '\n') cur++;
+    }
+    if (cur != target_line) {
+        fclose(f);
+        return NULL;
+    }
+    c = fgetc(f);
+    if (c == EOF) {
+        fclose(f);
+        return NULL;
+    }
+    size_t cap = 256, len = 0;
+    char *line = (char *)malloc(cap);
+    if (!line) {
+        fclose(f);
+        return NULL;
+    }
+    while (c != EOF && c != '\n') {
+        if (len + 1 >= cap) {
+            if (cap > (size_t)1048576) break;
+            size_t ncap = cap * 2;
+            char *nl = (char *)realloc(line, ncap);
+            if (!nl) {
+                free(line);
+                fclose(f);
+                return NULL;
             }
-            result = (char*)malloc(len * 4 + 1);
-            if (result) {
-                // Expand tabs to 4 spaces for aligned column carets
-                size_t out_idx = 0;
-                for (size_t i = 0; i < len; i++) {
-                    if (buf[i] == '\t') {
-                        result[out_idx++] = ' ';
-                        result[out_idx++] = ' ';
-                        result[out_idx++] = ' ';
-                        result[out_idx++] = ' ';
-                    } else {
-                        result[out_idx++] = buf[i];
-                    }
-                }
-                result[out_idx] = '\0';
-            }
-            break;
+            line = nl;
+            cap = ncap;
         }
-        cur++;
+        line[len++] = (char)c;
+        c = fgetc(f);
     }
     fclose(f);
-    return result;
+    while (len > 0 && line[len - 1] == '\r') len--;
+    line[len] = '\0';
+    return line;
+}
+
+static size_t VisualColForOffset(const char *raw, int one_based_col) {
+    if (!raw || one_based_col <= 1) return 0;
+    size_t raw_len = strlen(raw);
+    size_t target = (size_t)(one_based_col - 1);
+    size_t vis = 0;
+    for (size_t i = 0; i < target && i < raw_len; i++) {
+        vis += (raw[i] == '\t') ? 4 : 1;
+    }
+    if (target > raw_len) vis += (target - raw_len);
+    return vis;
+}
+
+static size_t VisualLenForSpan(const char *raw, int one_based_col, int raw_span_len) {
+    if (raw_span_len <= 0) return 1;
+    if (!raw) return (size_t)raw_span_len;
+    size_t raw_len = strlen(raw);
+    size_t start = one_based_col > 1 ? (size_t)(one_based_col - 1) : 0;
+    size_t vis = 0;
+    for (int k = 0; k < raw_span_len; k++) {
+        size_t idx = start + (size_t)k;
+        if (idx < raw_len && raw[idx] == '\t') vis += 4;
+        else vis += 1;
+    }
+    return vis > 0 ? vis : 1;
 }
 
 static DiagnosticHandler g_diag_handler = NULL;
@@ -155,22 +190,27 @@ void DiagnosticEmit(const Diagnostic *d) {
     // 3. Spans with source lines and underlines
     for (int i = 0; i < d->span_count; i++) {
         const DiagnosticSpan *span = &d->spans[i];
-        char *srcline = GetLineFromFile(span->file, span->line);
+        char *srcline = DiagReadSourceLine(span->file, span->line);
         if (srcline) {
-            fprintf(stderr, "%s%4d |%s %s\n", c_blue, span->line, c_reset, srcline);
+            fprintf(stderr, "%s%4d |%s ", c_blue, span->line, c_reset);
+            for (size_t j = 0; srcline[j] != '\0'; j++) {
+                if (srcline[j] == '\t') fputs("    ", stderr);
+                else fputc(srcline[j], stderr);
+            }
+            fputc('\n', stderr);
             fprintf(stderr, "   %s|%s ", c_blue, c_reset);
 
-            int col = span->col > 0 ? span->col - 1 : 0;
-            for (int k = 0; k < col; k++) {
+            size_t col = VisualColForOffset(srcline, span->col);
+            for (size_t k = 0; k < col; k++) {
                 fputc(' ', stderr);
             }
 
             const char *span_color = span->is_primary ? c_red : c_blue;
             char marker = span->is_primary ? '^' : '-';
-            int len = span->length > 0 ? span->length : 1;
+            size_t len = VisualLenForSpan(srcline, span->col, span->length);
 
             fprintf(stderr, "%s", span_color);
-            for (int k = 0; k < len; k++) {
+            for (size_t k = 0; k < len; k++) {
                 fputc(marker, stderr);
             }
             if (span->label[0] != '\0') {
@@ -178,6 +218,9 @@ void DiagnosticEmit(const Diagnostic *d) {
             }
             fprintf(stderr, "%s\n", c_reset);
             free(srcline);
+        } else if (span->label[0] != '\0') {
+            const char *span_color = span->is_primary ? c_red : c_blue;
+            fprintf(stderr, "%s%4d |%s %s%s%s\n", c_blue, span->line, c_reset, span_color, span->label, c_reset);
         }
     }
 
@@ -198,7 +241,7 @@ void DiagnosticEmitSimple(const char *file, int line, const char *code, const ch
     Diagnostic d;
     DiagnosticInit(&d, DIAG_ERROR, code, message);
     if (line > 0) {
-        DiagnosticAddSpan(&d, file, line, 1, 4, "", 1);
+        DiagnosticAddSpan(&d, file, line, 1, 1, "", 1);
     }
     DiagnosticEmit(&d);
 }

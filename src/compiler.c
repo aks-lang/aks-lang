@@ -934,8 +934,8 @@ const char *CompSuggestLocal(Compiler *c, const char *name) {
 
 // compiler helpers
 void CompError(Compiler *c, int line, const char *msg) {
-    if (c->trydepth > 0) {
-        if (!c->is_type_checking_pass && c->current) {
+    if (c->trydepth > 0 && !c->is_type_checking_pass) {
+        if (c->current) {
             Chunk *ch = &c->current->chunk;
             int id = AddStr(c, msg);
             ChunkWrite(ch, OPPUSHSTR, line);
@@ -948,23 +948,11 @@ void CompError(Compiler *c, int line, const char *msg) {
         if (c->currentfilepath[0] != '\0') {
             fprintf(stderr, "Compiler error in '%s' on line %d: %s\n", c->currentfilepath, line, msg);
             if (line > 0) {
-                FILE *f = fopen(c->currentfilepath, "r");
-                if (f) {
-                    char linebuf[512];
-                    int cur_line = 1;
-                    while (fgets(linebuf, sizeof(linebuf), f)) {
-                        if (cur_line == line) {
-                            size_t l = strlen(linebuf);
-                            while (l > 0 && (linebuf[l - 1] == '\r' || linebuf[l - 1] == '\n')) {
-                                linebuf[--l] = '\0';
-                            }
-                            fprintf(stderr, "  %4d | %s\n", line, linebuf);
-                            fprintf(stderr, "       | ^~~~\n");
-                            break;
-                        }
-                        cur_line++;
-                    }
-                    fclose(f);
+                char *srcline = DiagReadSourceLine(c->currentfilepath, line);
+                if (srcline) {
+                    fprintf(stderr, "  %4d | %s\n", line, srcline);
+                    fprintf(stderr, "       | ^~~~\n");
+                    free(srcline);
                 }
             }
         } else {
@@ -1044,22 +1032,26 @@ int CompResolveLocal(Compiler *c, const char *name) {
 }
 
 char *CompReplAceTypeParam(const char *src, const char *param, const char *arg) {
+    if (!src || !param || !param[0] || !arg) return src ? strdup(src) : NULL;
     size_t paramlen = strlen(param);
     size_t arglen = strlen(arg);
     size_t srclen = strlen(src);
     size_t cap = srclen * 2 + arglen + 16;
-    char *dest = malloc(cap);
+    char *dest = (char *)malloc(cap);
+    if (!dest) return NULL;
     size_t d = 0;
-    
     size_t i = 0;
     while (i < srclen) {
         if (strncmp(src + i, param, paramlen) == 0) {
-            int leftboundary = (i == 0 || (!isalnum((unsigned char)src[i-1]) && src[i-1] != '_'));
+            int leftboundary = (i == 0 || (!isalnum((unsigned char)src[i - 1]) && src[i - 1] != '_'));
             int rightboundary = (src[i + paramlen] == '\0' || (!isalnum((unsigned char)src[i + paramlen]) && src[i + paramlen] != '_'));
             if (leftboundary && rightboundary) {
-                if (d + arglen >= cap) {
-                    cap = cap * 2 + arglen;
-                    dest = realloc(dest, cap);
+                if (d + arglen + 1 >= cap) {
+                    size_t ncap = (d + arglen + 16) * 2;
+                    char *nd = (char *)realloc(dest, ncap);
+                    if (!nd) { free(dest); return NULL; }
+                    dest = nd;
+                    cap = ncap;
                 }
                 memcpy(dest + d, arg, arglen);
                 d += arglen;
@@ -1067,9 +1059,12 @@ char *CompReplAceTypeParam(const char *src, const char *param, const char *arg) 
                 continue;
             }
         }
-        if (d + 1 >= cap) {
-            cap *= 2;
-            dest = realloc(dest, cap);
+        if (d + 2 >= cap) {
+            size_t ncap = cap * 2;
+            char *nd = (char *)realloc(dest, ncap);
+            if (!nd) { free(dest); return NULL; }
+            dest = nd;
+            cap = ncap;
         }
         dest[d++] = src[i++];
     }
@@ -1077,10 +1072,59 @@ char *CompReplAceTypeParam(const char *src, const char *param, const char *arg) 
     return dest;
 }
 
+char *CompSubstTypeParams(const char *src, char **tparams, int tpc, char **targs, int tc) {
+    if (!src) return NULL;
+    int n = (tpc < tc) ? tpc : tc;
+    if (n <= 0 || !tparams || !targs) return strdup(src);
+    size_t srclen = strlen(src);
+    size_t cap = srclen * 2 + 32;
+    char *dest = (char *)malloc(cap);
+    if (!dest) return NULL;
+    size_t d = 0, i = 0;
+    while (i < srclen) {
+        unsigned char ch = (unsigned char)src[i];
+        if (isalpha(ch) || ch == '_') {
+            size_t start = i;
+            while (i < srclen && (isalnum((unsigned char)src[i]) || src[i] == '_')) i++;
+            size_t idlen = i - start;
+            const char *rep = NULL;
+            for (int k = 0; k < n; k++) {
+                if (tparams[k] && targs[k] && strlen(tparams[k]) == idlen &&
+                    strncmp(src + start, tparams[k], idlen) == 0) {
+                    rep = targs[k];
+                    break;
+                }
+            }
+            const char *piece = rep ? rep : (src + start);
+            size_t plen = rep ? strlen(rep) : idlen;
+            if (d + plen + 1 >= cap) {
+                size_t ncap = (d + plen + 16) * 2;
+                char *nd = (char *)realloc(dest, ncap);
+                if (!nd) { free(dest); return NULL; }
+                dest = nd;
+                cap = ncap;
+            }
+            memcpy(dest + d, piece, plen);
+            d += plen;
+        } else {
+            if (d + 2 >= cap) {
+                size_t ncap = cap * 2;
+                char *nd = (char *)realloc(dest, ncap);
+                if (!nd) { free(dest); return NULL; }
+                dest = nd;
+                cap = ncap;
+            }
+            dest[d++] = src[i++];
+        }
+    }
+    dest[d] = '\0';
+    return dest;
+}
+
 void SubstituteTypes(char **typeptr, char **tparams, int tpc, char **targs, int tc) {
     if (!typeptr || !*typeptr) return;
-    for (int k = 0; k < tpc && k < tc; k++) {
-        char *replaced = CompReplAceTypeParam(*typeptr, tparams[k], targs[k]);
+    char *replaced = CompSubstTypeParams(*typeptr, tparams, tpc, targs, tc);
+    if (replaced) {
         free(*typeptr);
         *typeptr = replaced;
     }
@@ -1191,6 +1235,10 @@ int CompCloneFns(Compiler *dst, FnProto **src_fns, int src_fncount) {
             if (dst->fns[i]->chunk.fieldcache) free(dst->fns[i]->chunk.fieldcache);
             if (dst->fns[i]->chunk.loopcounters) free(dst->fns[i]->chunk.loopcounters);
             free(dst->fns[i]->locals);
+            free(dst->fns[i]->defers);
+            free(dst->fns[i]->defer_depths);
+            free(dst->fns[i]->errdefers);
+            free(dst->fns[i]->errdefer_depths);
             free(dst->fns[i]);
         }
         dst->fns[i] = newproto;
@@ -1200,21 +1248,39 @@ int CompCloneFns(Compiler *dst, FnProto **src_fns, int src_fncount) {
 }
 
 const char *CompGetPayLoadType(Compiler *c, const char *type) {
-    if (type && (strncmp(type, "Result<", 7) == 0 || strncmp(type, "Option<", 7) == 0)) {
+    if (c && type && (strncmp(type, "Result<", 7) == 0 || strncmp(type, "Option<", 7) == 0)) {
         const char *start = strchr(type, '<');
         if (start) {
             start++;
-            const char *comma = strchr(start, ',');
-            const char *gt = strchr(start, '>');
-            const char *end = (comma && comma < gt) ? comma : gt;
+            while (*start == ' ' || *start == '\t') start++;
+            int angle = 0, paren = 0, bracket = 0;
+            const char *p = start;
+            const char *end = NULL;
+            while (*p) {
+                if (*p == '<') angle++;
+                else if (*p == '>') {
+                    if (angle == 0 && paren == 0 && bracket == 0) { end = p; break; }
+                    if (angle > 0) angle--;
+                } else if (*p == '(') paren++;
+                else if (*p == ')') { if (paren > 0) paren--; }
+                else if (*p == '[') bracket++;
+                else if (*p == ']') { if (bracket > 0) bracket--; }
+                else if (*p == ',' && angle == 0 && paren == 0 && bracket == 0) {
+                    end = p;
+                    break;
+                }
+                p++;
+            }
             if (end) {
-                size_t len = end - start;
-                char *buf = malloc(len + 1);
-                strncpy(buf, start, len);
+                while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+                size_t len = (size_t)(end - start);
+                char *buf = (char *)malloc(len + 1);
+                if (!buf) return "any";
+                memcpy(buf, start, len);
                 buf[len] = '\0';
                 int sid = AddStr(c, buf);
                 free(buf);
-                return c->strpool[sid];
+                if (c->strpool && sid >= 0 && sid < c->strcount) return c->strpool[sid];
             }
         }
     }
@@ -1286,167 +1352,225 @@ void ChkStaticRecUrsion(Compiler *c, Node *node, const char *fnname, int incond)
     }
 }
 
-void TypeSubstitute(Node *n, char **tparams, char **targs, int tc) {
-    if (!n) return;
+static void TypeSubstituteDepth(Node *n, char **tparams, char **targs, int tc, int depth) {
+    if (!n || depth > 512) return;
     if (n->type == NFNDECL) {
-        if (n->fn.ret) {
-            for (int j = 0; j < tc; j++) {
-                if (strcmp(n->fn.ret, tparams[j]) == 0) {
-                    free(n->fn.ret);
-                    n->fn.ret = strdup(targs[j]);
-                    break;
-                }
-            }
-        }
+        if (n->fn.ret) SubstituteTypes(&n->fn.ret, tparams, tc, targs, tc);
         for (int i = 0; i < n->fn.pc; i++) {
-            if (n->fn.ptypes && n->fn.ptypes[i]) {
-                for (int j = 0; j < tc; j++) {
-                    if (strcmp(n->fn.ptypes[i], tparams[j]) == 0) {
-                        free(n->fn.ptypes[i]);
-                        n->fn.ptypes[i] = strdup(targs[j]);
-                        break;
-                    }
-                }
-            }
+            if (n->fn.ptypes && n->fn.ptypes[i]) SubstituteTypes(&n->fn.ptypes[i], tparams, tc, targs, tc);
+            if (n->fn.pdefaults && n->fn.pdefaults[i]) TypeSubstituteDepth(n->fn.pdefaults[i], tparams, targs, tc, depth + 1);
         }
-        TypeSubstitute(n->fn.body, tparams, targs, tc);
+        for (int i = 0; i < n->fn.req_count; i++) {
+            if (n->fn.requires && n->fn.requires[i]) TypeSubstituteDepth(n->fn.requires[i], tparams, targs, tc, depth + 1);
+        }
+        for (int i = 0; i < n->fn.ens_count; i++) {
+            if (n->fn.ensures && n->fn.ensures[i]) TypeSubstituteDepth(n->fn.ensures[i], tparams, targs, tc, depth + 1);
+        }
+        TypeSubstituteDepth(n->fn.body, tparams, targs, tc, depth + 1);
     } else if (n->type == NVARDECL || n->type == NCONSTDECL) {
-        if (n->decl.tname) {
-            for (int j = 0; j < tc; j++) {
-                if (strcmp(n->decl.tname, tparams[j]) == 0) {
-                    free(n->decl.tname);
-                    n->decl.tname = strdup(targs[j]);
-                    break;
-                }
-            }
-        }
-        TypeSubstitute(n->decl.init, tparams, targs, tc);
-        TypeSubstitute(n->decl.isconst, tparams, targs, tc);
+        if (n->decl.tname) SubstituteTypes(&n->decl.tname, tparams, tc, targs, tc);
+        TypeSubstituteDepth(n->decl.init, tparams, targs, tc, depth + 1);
+        TypeSubstituteDepth(n->decl.isconst, tparams, targs, tc, depth + 1);
     } else {
         switch (n->type) {
             case NBINOP:
-                TypeSubstitute(n->binop.left, tparams, targs, tc);
-                TypeSubstitute(n->binop.right, tparams, targs, tc);
+                TypeSubstituteDepth(n->binop.left, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->binop.right, tparams, targs, tc, depth + 1);
                 break;
             case NUNOP:
-                TypeSubstitute(n->unop.operand, tparams, targs, tc);
+                TypeSubstituteDepth(n->unop.operand, tparams, targs, tc, depth + 1);
                 break;
             case NBLOCK: case NPROGRAM:
                 for (int i = 0; i < n->block.count; i++) {
-                    TypeSubstitute(n->block.stmts[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->block.stmts[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             case NIF:
-                TypeSubstitute(n->ifn.cond, tparams, targs, tc);
-                TypeSubstitute(n->ifn.then, tparams, targs, tc);
-                TypeSubstitute(n->ifn.els, tparams, targs, tc);
+                TypeSubstituteDepth(n->ifn.cond, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->ifn.then, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->ifn.els, tparams, targs, tc, depth + 1);
+                break;
+            case NTERNARY:
+                TypeSubstituteDepth(n->ternary.cond, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->ternary.tval, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->ternary.fval, tparams, targs, tc, depth + 1);
                 break;
             case NWHILE:
-                TypeSubstitute(n->whilen.cond, tparams, targs, tc);
-                TypeSubstitute(n->whilen.body, tparams, targs, tc);
+                TypeSubstituteDepth(n->whilen.cond, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->whilen.body, tparams, targs, tc, depth + 1);
                 break;
             case NFOR:
-                TypeSubstitute(n->forn.init, tparams, targs, tc);
-                TypeSubstitute(n->forn.cond, tparams, targs, tc);
-                TypeSubstitute(n->forn.post, tparams, targs, tc);
-                TypeSubstitute(n->forn.body, tparams, targs, tc);
+                TypeSubstituteDepth(n->forn.init, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->forn.cond, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->forn.post, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->forn.body, tparams, targs, tc, depth + 1);
                 break;
             case NFORIN:
-                TypeSubstitute(n->forin.iter, tparams, targs, tc);
-                TypeSubstitute(n->forin.body, tparams, targs, tc);
+                TypeSubstituteDepth(n->forin.iter, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->forin.body, tparams, targs, tc, depth + 1);
                 break;
             case NRETURN: case NPRINT: case NEXPRSTMT: case NIMPORT:
-                TypeSubstitute(n->single.expr, tparams, targs, tc);
+            case NDEFER: case NERRDEFER: case NUNSAFE: case NCONST_EVAL:
+                TypeSubstituteDepth(n->single.expr, tparams, targs, tc, depth + 1);
+                break;
+            case NREF: case NMUTREF:
+                TypeSubstituteDepth(n->refnode.expr, tparams, targs, tc, depth + 1);
+                break;
+            case NCAST:
+                if (n->cast.targettype) SubstituteTypes(&n->cast.targettype, tparams, tc, targs, tc);
+                TypeSubstituteDepth(n->cast.expr, tparams, targs, tc, depth + 1);
+                break;
+            case NNEW:
+                if (n->newobj.name) SubstituteTypes(&n->newobj.name, tparams, tc, targs, tc);
+                for (int i = 0; i < n->newobj.tc; i++) {
+                    if (n->newobj.targs && n->newobj.targs[i]) {
+                        SubstituteTypes(&n->newobj.targs[i], tparams, tc, targs, tc);
+                    }
+                }
                 break;
             case NTRYCATCH:
-                TypeSubstitute(n->trycatch.tryblock, tparams, targs, tc);
-                TypeSubstitute(n->trycatch.catchblock, tparams, targs, tc);
-                TypeSubstitute(n->trycatch.finallyblock, tparams, targs, tc);
+                TypeSubstituteDepth(n->trycatch.tryblock, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->trycatch.catchblock, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->trycatch.finallyblock, tparams, targs, tc, depth + 1);
+                break;
+            case NMATCH:
+                TypeSubstituteDepth(n->match.expr, tparams, targs, tc, depth + 1);
+                for (int i = 0; i < n->match.count; i++) {
+                    if (n->match.patterns) TypeSubstituteDepth(n->match.patterns[i], tparams, targs, tc, depth + 1);
+                    if (n->match.guards) TypeSubstituteDepth(n->match.guards[i], tparams, targs, tc, depth + 1);
+                    if (n->match.bodies) TypeSubstituteDepth(n->match.bodies[i], tparams, targs, tc, depth + 1);
+                }
                 break;
             case NTHROW:
-                TypeSubstitute(n->throwstmt.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->throwstmt.expr, tparams, targs, tc, depth + 1);
                 break;
             case NCOALESCE:
-                TypeSubstitute(n->coalesce.left, tparams, targs, tc);
-                TypeSubstitute(n->coalesce.right, tparams, targs, tc);
+                TypeSubstituteDepth(n->coalesce.left, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->coalesce.right, tparams, targs, tc, depth + 1);
                 break;
             case NOPTCHAIN:
-                TypeSubstitute(n->optchain.obj, tparams, targs, tc);
-                TypeSubstitute(n->optchain.idx, tparams, targs, tc);
+                TypeSubstituteDepth(n->optchain.obj, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->optchain.idx, tparams, targs, tc, depth + 1);
                 break;
             case NSTRUCTINIT:
-                TypeSubstitute(n->structinit.spread, tparams, targs, tc);
+                if (n->structinit.typename) SubstituteTypes(&n->structinit.typename, tparams, tc, targs, tc);
+                TypeSubstituteDepth(n->structinit.spread, tparams, targs, tc, depth + 1);
                 for (int i = 0; i < n->structinit.fc; i++) {
-                    TypeSubstitute(n->structinit.fvals[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->structinit.fvals[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             case NCHAINEDCMP:
-                for (int i = 0; i < n->chainedcmp.count + 1; i++) {
-                    TypeSubstitute(n->chainedcmp.exprs[i], tparams, targs, tc);
+                for (int i = 0; i < n->chainedcmp.count; i++) {
+                    TypeSubstituteDepth(n->chainedcmp.exprs[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             case NRANGE:
-                TypeSubstitute(n->range.start, tparams, targs, tc);
-                TypeSubstitute(n->range.end, tparams, targs, tc);
+                TypeSubstituteDepth(n->range.start, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->range.end, tparams, targs, tc, depth + 1);
                 break;
             case NASSIGN:
-                TypeSubstitute(n->assign.target, tparams, targs, tc);
-                TypeSubstitute(n->assign.value, tparams, targs, tc);
+                TypeSubstituteDepth(n->assign.target, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->assign.value, tparams, targs, tc, depth + 1);
                 break;
             case NCALL:
             case NMACROCALL:
             case NTEMPLATECALL:
-                TypeSubstitute(n->call.callee, tparams, targs, tc);
+                TypeSubstituteDepth(n->call.callee, tparams, targs, tc, depth + 1);
+                for (int i = 0; i < n->call.tc; i++) {
+                    if (n->call.targs && n->call.targs[i]) {
+                        SubstituteTypes(&n->call.targs[i], tparams, tc, targs, tc);
+                    }
+                }
                 for (int i = 0; i < n->call.argc; i++) {
-                    TypeSubstitute(n->call.args[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->call.args[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             case NINDEX:
-                TypeSubstitute(n->index.arr, tparams, targs, tc);
-                TypeSubstitute(n->index.idx, tparams, targs, tc);
+                TypeSubstituteDepth(n->index.arr, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->index.idx, tparams, targs, tc, depth + 1);
                 break;
             case NMEMBER:
-                TypeSubstitute(n->member.obj, tparams, targs, tc);
+                TypeSubstituteDepth(n->member.obj, tparams, targs, tc, depth + 1);
                 break;
             case NARRLIT:
                 for (int i = 0; i < n->arrlit.count; i++) {
-                    TypeSubstitute(n->arrlit.elems[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->arrlit.elems[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             case NMAPLIT:
                 for (int i = 0; i < n->maplit.count; i++) {
-                    TypeSubstitute(n->maplit.vals[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->maplit.vals[i], tparams, targs, tc, depth + 1);
                 }
                 break;
+            case NTUPLE:
+                for (int i = 0; i < n->tuple.count; i++) {
+                    TypeSubstituteDepth(n->tuple.elems[i], tparams, targs, tc, depth + 1);
+                }
+                break;
+            case NREGION:
+                TypeSubstituteDepth(n->region.body, tparams, targs, tc, depth + 1);
+                break;
+            case NNURSERY:
+                TypeSubstituteDepth(n->nursery.body, tparams, targs, tc, depth + 1);
+                break;
+            case NHANDLE:
+                TypeSubstituteDepth(n->handlen.body, tparams, targs, tc, depth + 1);
+                for (int i = 0; i < n->handlen.count; i++) {
+                    if (n->handlen.handlers) TypeSubstituteDepth(n->handlen.handlers[i], tparams, targs, tc, depth + 1);
+                }
+                break;
+            case NPERFORM:
+                for (int i = 0; i < n->performn.argcount; i++) {
+                    TypeSubstituteDepth(n->performn.args[i], tparams, targs, tc, depth + 1);
+                }
+                break;
+            case NRESUME:
+                TypeSubstituteDepth(n->resumen.expr, tparams, targs, tc, depth + 1);
+                break;
+            case NATOMIC:
+                TypeSubstituteDepth(n->atomicn.body, tparams, targs, tc, depth + 1);
+                break;
+            case NSELECT:
+                for (int i = 0; i < n->selectn.count; i++) {
+                    if (n->selectn.cases) TypeSubstituteDepth(n->selectn.cases[i], tparams, targs, tc, depth + 1);
+                    if (n->selectn.bodies) TypeSubstituteDepth(n->selectn.bodies[i], tparams, targs, tc, depth + 1);
+                }
+                TypeSubstituteDepth(n->selectn.defaultbody, tparams, targs, tc, depth + 1);
+                break;
             case NINC: case NDEC:
-                TypeSubstitute(n->incdec.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->incdec.expr, tparams, targs, tc, depth + 1);
                 break;
             case NAWAIT:
-                TypeSubstitute(n->awaitn.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->awaitn.expr, tparams, targs, tc, depth + 1);
+                TypeSubstituteDepth(n->awaitn.timeout, tparams, targs, tc, depth + 1);
                 break;
             case NSPAWN:
-                TypeSubstitute(n->spawnn.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->spawnn.expr, tparams, targs, tc, depth + 1);
                 break;
             case NYIELD:
-                TypeSubstitute(n->yieldstmt.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->yieldstmt.expr, tparams, targs, tc, depth + 1);
                 break;
             case NSPREAD:
-                TypeSubstitute(n->spread.expr, tparams, targs, tc);
+                TypeSubstituteDepth(n->spread.expr, tparams, targs, tc, depth + 1);
                 break;
             case NDESTRUCTARR:
-                TypeSubstitute(n->destructarr.value, tparams, targs, tc);
+                TypeSubstituteDepth(n->destructarr.value, tparams, targs, tc, depth + 1);
                 break;
             case NDESTRUCTOBJ:
-                TypeSubstitute(n->destructobj.value, tparams, targs, tc);
+                TypeSubstituteDepth(n->destructobj.value, tparams, targs, tc, depth + 1);
                 break;
             case NMULTIRETURN:
                 for (int i = 0; i < n->multiret.count; i++) {
-                    TypeSubstitute(n->multiret.exprs[i], tparams, targs, tc);
+                    TypeSubstituteDepth(n->multiret.exprs[i], tparams, targs, tc, depth + 1);
                 }
                 break;
             default: break;
         }
     }
+}
+
+void TypeSubstitute(Node *n, char **tparams, char **targs, int tc) {
+    TypeSubstituteDepth(n, tparams, targs, tc, 0);
 }
 
 // forward decls
@@ -2837,6 +2961,10 @@ void CompFree(Compiler *c) {
         if (c->fns[i]->owns_ast && c->fns[i]->ast) NodeFree(c->fns[i]->ast);
         free(c->fns[i]->autopar_plan);
         free(c->fns[i]->locals);
+        free(c->fns[i]->defers);
+        free(c->fns[i]->defer_depths);
+        free(c->fns[i]->errdefers);
+        free(c->fns[i]->errdefer_depths);
         free(c->fns[i]);
     }
     free(c->fns);

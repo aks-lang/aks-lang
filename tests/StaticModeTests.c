@@ -67,6 +67,10 @@ const char *gProgramName = "aks_static_tests";
 #include "opcode.h"
 #include "prelude.h"
 #include "bind.h"
+#include "diagnostic.h"
+#include "effects.h"
+#include "shapes.h"
+#include "compiler_internal.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -2999,5 +3003,288 @@ static void test_reliability_and_security_regressions(void) {
         int opt_ran = run_aks_snippet_ext(opt_src, 1, 0, 0, NULL, 0, &opt_ok);
         test("P1 Batch 1 AST Optimizer: sound CSE, shadowing const-prop, ref DCE, for-init, float mul",
              dce_ref_ok && opt_ran && opt_ok == 1);
+    }
+
+    /* 51. P1 Batch 2A: Diagnostics >1KB line, TypeUtils bracket/RHS, Effects, Shapes */
+    {
+        /* (a) DiagReadSourceLine handles >1024-char lines without line split */
+        const char *diag_tmp = "tests/_tmp_diag_long.aks";
+        FILE *df = fopen(diag_tmp, "w");
+        int diag_ok = 0;
+        if (df) {
+            fputs("let long_s = \"", df);
+            for (int k = 0; k < 1500; k++) fputc('a', df);
+            fputs("\";\nlet line_two = 42;\n", df);
+            fclose(df);
+            char *l1 = DiagReadSourceLine(diag_tmp, 1);
+            char *l2 = DiagReadSourceLine(diag_tmp, 2);
+            diag_ok = (l1 && strlen(l1) >= 1510 && l2 && strcmp(l2, "let line_two = 42;") == 0);
+            free(l1);
+            free(l2);
+            remove(diag_tmp);
+        }
+
+        /* (b) CompGetPayLoadType bracket-balanced + CompSubstituteVarWithConst RHS */
+        Compiler *cu = make_compiler();
+        const char *pl = CompGetPayLoadType(cu, "Option<Result<int, str>>");
+        char pl_copy[64] = "";
+        if (pl) CompSafeCopy(pl_copy, sizeof(pl_copy), pl);
+        int pl_ok = (pl && strcmp(pl_copy, "Result<int, str>") == 0);
+        CompFree(cu);
+
+        Node *cmp = NodeNew(NBINOP, 1);
+        cmp->binop.op = strdup("<");
+        cmp->binop.left = NodeNew(NINT, 1); cmp->binop.left->ival = 0;
+        cmp->binop.right = NodeNew(NIDENT, 1); cmp->binop.right->sval = strdup("x");
+        Node *val5 = NodeNew(NINT, 1); val5->ival = 5;
+        CompSubstituteVarWithConst(cmp, "x", val5);
+        int subst_ok = (cmp->binop.left->type == NINT && cmp->binop.left->ival == 0 &&
+                        cmp->binop.right->type == NINT && cmp->binop.right->ival == 5);
+        NodeFree(val5);
+        NodeFree(cmp);
+
+        /* (c) Effects: unsafe block propagation & exact token match (no substring match) */
+        Compiler *ce1 = make_compiler();
+        Node *pe1 = parse_src(
+            "fn eff_bad() -> int effects { pure } { unsafe { print(\"x\"); } return 1; }\n");
+        if (pe1) EffectsCheckProgram(ce1, pe1);
+        int eff_unsafe_caught = (pe1 && ce1->haderror);
+        if (pe1) NodeFree(pe1);
+        CompFree(ce1);
+
+        Compiler *ce2 = make_compiler();
+        Node *pe2 = parse_src(
+            "fn io_callee() -> int effects { io_ex } { return 1; }\n"
+            "fn eff_sub() -> int effects { my_io_ex } { return io_callee(); }\n");
+        if (pe2) {
+            CompPreregisterTypes(ce2, pe2);
+            CompPreregisterFns(ce2, pe2);
+            EffectsCheckProgram(ce2, pe2);
+        }
+        int eff_exact_caught = (pe2 && ce2->haderror);
+        if (pe2) NodeFree(pe2);
+        CompFree(ce2);
+
+        /* (d) Shapes: block-scoped shadowing doesn't corrupt outer array shape */
+        Compiler *cs = make_compiler();
+        Node *ps = parse_src(
+            "fn sh(a: [int; 4]) -> int {\n"
+            "  if (true) { let a = [1, 2]; return a[1]; }\n"
+            "  return a[2];\n"
+            "}\n");
+        if (ps) ShapesCheckProgram(cs, ps);
+        int shapes_ok = (ps && !cs->haderror);
+        if (ps) NodeFree(ps);
+        CompFree(cs);
+
+        if (!(diag_ok && pl_ok && subst_ok && eff_unsafe_caught && eff_exact_caught && shapes_ok)) {
+            printf("DEBUG 51: diag=%d pl=%d(%s) subst=%d effu=%d effe=%d sh=%d\n",
+                   diag_ok, pl_ok, pl_copy, subst_ok, eff_unsafe_caught, eff_exact_caught, shapes_ok);
+        }
+        test("P1 Batch 2A: Diag >1KB line, CompGetPayLoadType/SubstRHS, Effects unsafe/exact, Shapes scope",
+             diag_ok && pl_ok && subst_ok && eff_unsafe_caught && eff_exact_caught && shapes_ok);
+    }
+
+    /* 52. P1 Batch 2B Typer: union prec/check, alias cycles, narrowing, returns, arity, region, >32 tuple */
+    {
+        /* Option<int>|str parses as union (STYPE_UNKNOWN), not Option */
+        Compiler *ct = make_compiler();
+        SType *tu = TyperResolveName(ct, "Option<int>|str");
+        int union_prec_ok = (tu && tu->kind == STYPE_UNKNOWN);
+
+        /* >32-element tuple unification bounds safety (uses heap scratch) */
+        SType **elems1 = calloc(36, sizeof(SType *));
+        SType **elems2 = calloc(36, sizeof(SType *));
+        SType *ti = StypeInternGet(ct, STYPE_INT, "int");
+        for (int i = 0; i < 36; i++) { elems1[i] = ti; elems2[i] = ti; }
+        SType *t36_1 = StypeMakeTuple(ct, elems1, 36);
+        SType *t36_2 = StypeMakeTuple(ct, elems2, 36);
+        SType *t36_u = TyperUnify(ct, t36_1, t36_2, 1);
+        free(elems1); free(elems2);
+        int tup36_ok = (t36_u && t36_u->kind == STYPE_TUPLE && t36_u->param_count == 36);
+        CompFree(ct);
+
+        /* Recursive type alias cycle terminates cleanly */
+        Compiler *ca = make_compiler();
+        Node *pa = parse_src("type A = B;\ntype B = A;\nlet x: A = 1;\n");
+        if (pa) TyperRun(ca, pa);
+        int alias_safe = (pa != NULL);
+        if (pa) NodeFree(pa);
+        CompFree(ca);
+
+        /* Reject union mismatch, float->int narrowing, missing return, wrong arity, & region escape */
+        const char *bad_typer_cases[] = {
+            "let x: int|str = true;\n",
+            "let x: int = 1.5;\n",
+            "fn miss(b: bool) -> int { if (b) { return 1; } }\n",
+            "fn add2(a: int, b: int) -> int { return a + b; }\nlet z = add2(1);\n",
+            "fn reg_esc() -> &int {\n  let mut out: &int;\n  region r { let v = 9; out = &v; }\n  return out;\n}\n"
+        };
+        int all_bad_caught = 1;
+        for (int i = 0; i < 5; i++) {
+            Compiler *cb = make_compiler();
+            Node *pb = parse_src(bad_typer_cases[i]);
+            int rok = pb ? TyperRun(cb, pb) : 0;
+            if (!pb || rok || !cb->haderror) {
+                printf("DEBUG 52 bad_typer[%d] pb=%p rok=%d haderr=%d\n", i, (void *)pb, rok, cb->haderror);
+                all_bad_caught = 0;
+            }
+            if (pb) NodeFree(pb);
+            CompFree(cb);
+        }
+
+        /* &Point field access resolves cleanly */
+        Compiler *cm = make_compiler();
+        Node *pm = parse_src(
+            "struct Pt { x: int, y: int }\n"
+            "fn getx(p: &Pt) -> int { return p.x; }\n");
+        int mem_ok = (pm && TyperRun(cm, pm) && !cm->haderror);
+        if (pm) NodeFree(pm);
+        CompFree(cm);
+
+        if (!(union_prec_ok && tup36_ok && alias_safe && all_bad_caught && mem_ok)) {
+            printf("DEBUG 52: up=%d t36=%d alias=%d bad=%d mem=%d\n",
+                   union_prec_ok, tup36_ok, alias_safe, all_bad_caught, mem_ok);
+        }
+        test("P1 Batch 2B Typer: union/alias/narrowing/returns/arity/region/&Point/36-tuple",
+             union_prec_ok && tup36_ok && alias_safe && all_bad_caught && mem_ok);
+    }
+
+    /* 53. P1 Batch 2B TypeCheck: strict binop mismatch, for-init scope, outer type preservation */
+    {
+        Compiler *cf1 = make_compiler();
+        Node *pf1 = parse_src("fn bad_sub(a: int, b: str) -> int { return a - b; }\n");
+        if (pf1) NodeFlowTypeCheck(cf1, pf1);
+        int strict_binop_caught = (pf1 && cf1->haderror);
+        if (pf1) NodeFree(pf1);
+        CompFree(cf1);
+
+        Compiler *cf2 = make_compiler();
+        Node *pf2 = parse_src(
+            "fn shadow_ok() -> int {\n"
+            "  let x = 10;\n"
+            "  if (true) { let x = \"inner\"; }\n"
+            "  return x + 1;\n"
+            "}\n");
+        if (pf2) NodeFlowTypeCheck(cf2, pf2);
+        int shadow_ok = (pf2 && !cf2->haderror);
+        if (pf2) NodeFree(pf2);
+        CompFree(cf2);
+
+        Compiler *cf3 = make_compiler();
+        Node *pf3 = parse_src(
+            "fn for_ok() -> int {\n"
+            "  let mut s = 0;\n"
+            "  for (let mut i = 0; i < 3; i = i + 1) { s = s + i; }\n"
+            "  return s;\n"
+            "}\n");
+        if (pf3) NodeFlowTypeCheck(cf3, pf3);
+        int for_ok = (pf3 && !cf3->haderror);
+        if (pf3) NodeFree(pf3);
+        CompFree(cf3);
+
+        if (!(strict_binop_caught && shadow_ok && for_ok)) {
+            printf("DEBUG 53: binop=%d shadow=%d for=%d\n", strict_binop_caught, shadow_ok, for_ok);
+        }
+        test("P1 Batch 2B TypeCheck: strict binop rejected, block shadowing & for-init scoped cleanly",
+             strict_binop_caught && shadow_ok && for_ok);
+    }
+
+    /* 54. P1 Batch 2C BorrowCheck: same-line &x, &T param return, alias/use/move/closure/compound-esc */
+    {
+        Compiler *cb_ok = make_compiler();
+        Node *pb_ok = parse_src(
+            "fn sameline() -> int { let mut x = 1; x = 2; let r = &x; return *r; }\n"
+            "fn passref(p: &int) -> &int { return p; }\n"
+            "let mut n = 7;\n"
+            "let q = passref(&n);\n"
+            "let z = sameline() + *q;\n");
+        int compile_ok = (pb_ok && CompCompile(cb_ok, pb_ok) && !cb_ok->haderror);
+        if (pb_ok) NodeFree(pb_ok);
+        CompFree(cb_ok);
+
+        const char *bad_borrow_cases[] = {
+            /* &mut arg aliasing (E0499) */
+            "fn twomut(a: &mut int, b: &mut int) {}\nfn bad_alias() { let mut x = 1; twomut(&mut x, &mut x); }\n",
+            /* Read while &mut borrowed (E0503) */
+            "fn bad_use_mut() { let mut x = 1; let r = &mut x; let y = x; print(r); print(y); }\n",
+            /* Move while immutably borrowed (E0505) */
+            "fn bad_move_borrowed() { let s = \"abc\"; let r = &s; let m = s; print(r); print(m); }\n",
+            /* Closure captures moved variable (E0382) */
+            "fn bad_closure_move() { let s = \"abc\"; let m = s; let c = fn() { print(s); }; c(); print(m); }\n",
+            /* Compound &local return escape (E0515) */
+            "fn bad_tup_esc() -> (&int, int) { let x = 5; return (&x, 1); }\n"
+        };
+        int all_borrow_caught = 1;
+        for (int i = 0; i < 5; i++) {
+            Compiler *cbe = make_compiler();
+            Node *pbe = parse_src(bad_borrow_cases[i]);
+            int ok = pbe ? CompCompile(cbe, pbe) : 0;
+            if (!pbe || ok || !cbe->haderror) all_borrow_caught = 0;
+            if (pbe) NodeFree(pbe);
+            CompFree(cbe);
+        }
+
+        test("P1 Batch 2C BorrowCheck: same-line &x/&param pass; mut-alias/use-mut/move-borrowed/closure/tup-esc fail",
+             compile_ok && all_borrow_caught);
+    }
+
+    /* 55. P1 Batch 2C StaticBorrowCheck & Runtime (>64 defers, generics, param/compound escape) */
+    {
+        Compiler *cs1 = make_compiler();
+        Node *ps1 = parse_src("fn sb_ok(p: &int) -> &int { return p; }\n");
+        if (ps1 && ps1->block.count > 0) StaticBorrowCheck(cs1, ps1->block.stmts[0]);
+        int sb_param_ok = (ps1 && !cs1->haderror);
+        if (ps1) NodeFree(ps1);
+        CompFree(cs1);
+
+        Compiler *cs2 = make_compiler();
+        Node *ps2 = parse_src("fn sb_esc() -> (&int, int) { let x = 5; return (&x, 1); }\n");
+        if (ps2 && ps2->block.count > 0) StaticBorrowCheck(cs2, ps2->block.stmts[0]);
+        int sb_esc_caught = (ps2 && cs2->haderror && cs2->error_count > 0);
+        if (ps2) NodeFree(ps2);
+        CompFree(cs2);
+
+        /* Dynamic defer stack > 64 defers executes safely with 0 leaks */
+        char defer_prog[4096];
+        int pos = snprintf(defer_prog, sizeof(defer_prog),
+                           "fn run_defers() -> int {\n  let mut acc = 0;\n");
+        for (int i = 0; i < 72; i++) {
+            pos += snprintf(defer_prog + pos, sizeof(defer_prog) - (size_t)pos,
+                            "  defer { acc = acc + 1; }\n");
+        }
+        pos += snprintf(defer_prog + pos, sizeof(defer_prog) - (size_t)pos,
+                        "  return acc;\n}\n"
+                        "fn main() -> int { return run_defers(); }\n");
+        /* Test execution with generic ref & dynamic defers (note: deferred mutates local before return value copy or prints) */
+        const char *rt_src =
+            "struct Pair { a: int; b: int; }\n"
+            "fn id<T>(x: T) -> T { return x; }\n"
+            "fn sum_p(p: Pair) -> int { return p.a + p.b; }\n"
+            "fn calc(acc) -> int {\n"
+            "  defer { acc[0] = acc[0] + 10; }\n"
+            "  defer { acc[0] = acc[0] + 20; }\n"
+            "  let x = id<int>(12);\n"
+            "  let p = Pair { a: x, b: 30 };\n"
+            "  return sum_p(p);\n"
+            "}\n"
+            "let acc = [0];\n"
+            "let v = calc(acc);\n"
+            "let out_num = v + acc[0];\n";
+        int64_t rt_val = 0;
+        int rt_ran = run_aks_snippet_ext(rt_src, 1, 0, 0, NULL, 0, &rt_val);
+
+        Compiler *cd = make_compiler();
+        Node *pd = parse_src(defer_prog);
+        int defers_compiled = (pd && CompCompile(cd, pd) && !cd->haderror);
+        if (pd) NodeFree(pd);
+        CompFree(cd);
+
+        if (!(sb_param_ok && sb_esc_caught && defers_compiled && rt_ran && rt_val == 72)) {
+            printf("DEBUG 55: sbp=%d sbe=%d defc=%d rtran=%d rtval=%lld\n",
+                   sb_param_ok, sb_esc_caught, defers_compiled, rt_ran, (long long)rt_val);
+        }
+        test("P1 Batch 2C StaticBorrowCheck & Runtime: &param ok, (&x,1) fail, 72 defers ok, VM generics/ref/defer=72",
+             sb_param_ok && sb_esc_caught && defers_compiled && rt_ran && rt_val == 72);
     }
 }

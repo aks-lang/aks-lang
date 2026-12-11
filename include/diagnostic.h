@@ -40,5 +40,6 @@ void DiagnosticSetNote(Diagnostic *d, const char *note);
 void DiagnosticSetHelp(Diagnostic *d, const char *help);
 void DiagnosticEmit(const Diagnostic *d);
 void DiagnosticEmitSimple(const char *file, int line, const char *code, const char *message);
+char *DiagReadSourceLine(const char *path, int target_line);
 
 #endif // AKS_DIAGNOSTIC_H

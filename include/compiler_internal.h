@@ -81,13 +81,26 @@ static inline int CompStructAddMethod(CompilerStruct *s, const char *methodname,
 
 #define COMP_ENSURE_CAP(arr, count, cap, elem_type) do { \
     if ((count) >= (cap)) { \
-        int _new_cap = ((cap) > 0) ? ((cap) * 2) : 64; \
+        int _old_cap = (cap); \
+        int _new_cap = (_old_cap > 0) ? (_old_cap * 2) : 64; \
         elem_type *_tmp = (elem_type *)realloc((arr), (size_t)_new_cap * sizeof(elem_type)); \
         if (_tmp) { \
-            memset(_tmp + (cap), 0, (size_t)(_new_cap - (cap)) * sizeof(elem_type)); \
+            memset(_tmp + _old_cap, 0, (size_t)(_new_cap - _old_cap) * sizeof(elem_type)); \
             (arr) = _tmp; \
             (cap) = _new_cap; \
         } \
+    } \
+} while (0)
+
+#define COMP_ENSURE_CAP_OR(arr, count, cap, elem_type, on_oom) do { \
+    if ((count) >= (cap)) { \
+        int _old_cap = (cap); \
+        int _new_cap = (_old_cap > 0) ? (_old_cap * 2) : 64; \
+        elem_type *_tmp = (elem_type *)realloc((arr), (size_t)_new_cap * sizeof(elem_type)); \
+        if (!_tmp) { on_oom; } \
+        memset(_tmp + _old_cap, 0, (size_t)(_new_cap - _old_cap) * sizeof(elem_type)); \
+        (arr) = _tmp; \
+        (cap) = _new_cap; \
     } \
 } while (0)
 
@@ -149,6 +162,11 @@ void CompChkRefConst(Compiler *c, const char *typename, int line, Node *valnode)
 void CompGetNodeStr(Node *n, char *buf, size_t bufsize);
 const char *CompGetPayLoadType(Compiler *c, const char *type);
 char *CompReplAceTypeParam(const char *src, const char *param, const char *arg);
+int  CompMatchClosingDelim(const char *s, size_t open_pos, char open_ch, char close_ch);
+int  CompExtractTypeParamBinding(const char *pattern, const char *concrete, const char *param, char *out, size_t out_cap);
+SType *TyperAllocSType(Compiler *c, STypeKind kind);
+unsigned int TyperHashSType(STypeKind kind, const char *name);
+int  StypePredNodeEq(const Node *a, const char *va, const Node *b, const char *vb);
 int  ChunkEmitJump(Chunk *ch, uint8_t op, int line);
 void ChunkPatchJump(Chunk *ch, int offset);
 
@@ -163,6 +181,7 @@ void CompOptBytecode(Chunk *ch);
 
 
 /* Shared compiler module helpers */
+char *CompSubstTypeParams(const char *src, char **tparams, int tpc, char **targs, int tc);
 void SubstituteTypes(char **typeptr, char **tparams, int tpc, char **targs, int tc);
 void CompileContractCheck(Compiler *c, Node *cond, const char *err_msg, int line);
 void VerifyFnContracts(Compiler *c, Node *n);

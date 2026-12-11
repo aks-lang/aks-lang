@@ -31,16 +31,18 @@
 
 /* SType intern table */
 
-static unsigned int StypeHash(STypeKind kind, const char *name) {
+unsigned int TyperHashSType(STypeKind kind, const char *name) {
     unsigned int h = (unsigned int)kind * 2654435761u;
     if (name) {
         for (const char *p = name; *p; p++) h = h * 31 + (unsigned char)*p;
     }
     return h % STYPE_INTERN_BUCKETS;
 }
+#define StypeHash TyperHashSType
 
-static SType *StypeAlloc(Compiler *c, STypeKind kind) {
+SType *TyperAllocSType(Compiler *c, STypeKind kind) {
     SType *t = (SType*)calloc(1, sizeof(SType));
+    if (!t) return NULL;
     t->kind = kind;
     if (c) {
         t->next_intern = c->all_stypes;
@@ -48,19 +50,17 @@ static SType *StypeAlloc(Compiler *c, STypeKind kind) {
     }
     return t;
 }
+#define StypeAlloc TyperAllocSType
 
 SType *StypeInternGet(Compiler *c, STypeKind kind, const char *name) {
     if (!c) return NULL;
     const char *sname = name ? name : "";
     unsigned int idx = StypeHash(kind, sname);
-    /* Walk the per-bucket chain (next_bucket) — O(bucket_size), not O(total_types) */
     for (SType *t = c->stype_intern[idx]; t; t = t->next_bucket) {
         if (t->kind == kind && strcmp(t->name, sname) == 0) return t;
     }
-    /* Not found: allocate and chain at the bucket head.
-     * next_intern is updated by StypeAlloc (global GC list).
-     * next_bucket links only types in this specific bucket. */
     SType *t = StypeAlloc(c, kind);
+    if (!t) return NULL;
     strncpy(t->name, sname, sizeof(t->name) - 1);
     if (kind == STYPE_INT || kind == STYPE_FLOAT || kind == STYPE_BOOL) t->is_copy = 1;
     t->next_bucket = c->stype_intern[idx];  /* push at bucket head */
@@ -141,6 +141,32 @@ uint64_t TyperComputeNodeHash(Node *n) {
         h *= 0x100000001b3ULL;
         h ^= TyperComputeNodeHash(n->index.idx);
         h *= 0x100000001b3ULL;
+    } else if (n->type == NBOOL) {
+        HASH_INT(n->ival);
+    } else if (n->type == NFOR) {
+        h ^= TyperComputeNodeHash(n->forn.init) ^ TyperComputeNodeHash(n->forn.cond) ^
+             TyperComputeNodeHash(n->forn.post) ^ TyperComputeNodeHash(n->forn.body);
+        h *= 0x100000001b3ULL;
+    } else if (n->type == NFORIN) {
+        HASH_STR(n->forin.var);
+        h ^= TyperComputeNodeHash(n->forin.iter) ^ TyperComputeNodeHash(n->forin.body);
+    } else if (n->type == NTUPLE) {
+        for (int i = 0; i < n->tuple.count; i++) { h ^= TyperComputeNodeHash(n->tuple.elems[i]); h *= 0x100000001b3ULL; }
+    } else if (n->type == NARRLIT) {
+        for (int i = 0; i < n->arrlit.count; i++) { h ^= TyperComputeNodeHash(n->arrlit.elems[i]); h *= 0x100000001b3ULL; }
+    } else if (n->type == NCAST) {
+        HASH_STR(n->cast.targettype); h ^= TyperComputeNodeHash(n->cast.expr);
+    } else if (n->type == NREF || n->type == NMUTREF) {
+        h ^= TyperComputeNodeHash(n->refnode.expr);
+    } else if (n->type == NTERNARY) {
+        h ^= TyperComputeNodeHash(n->ternary.cond) ^ TyperComputeNodeHash(n->ternary.tval) ^ TyperComputeNodeHash(n->ternary.fval);
+    } else if (n->type == NMATCH) {
+        h ^= TyperComputeNodeHash(n->match.expr);
+        for (int i = 0; i < n->match.count; i++) {
+            h ^= TyperComputeNodeHash(n->match.bodies ? n->match.bodies[i] : NULL);
+        }
+    } else if (n->type == NTRYCATCH) {
+        h ^= TyperComputeNodeHash(n->trycatch.tryblock) ^ TyperComputeNodeHash(n->trycatch.catchblock);
     } else if (n->type == NRETURN || n->type == NEXPRSTMT) {
         h ^= TyperComputeNodeHash(n->single.expr);
         h *= 0x100000001b3ULL;
@@ -315,15 +341,31 @@ static SType *StypeMakePtr(Compiler *c, SType *inner, int is_mut) {
 
 SType *StypeMakeFn(Compiler *c, SType **params, int pc, SType *ret) {
     SType *t = StypeAlloc(c, STYPE_FN);
+    if (!t) return NULL;
     t->params = (pc > 0 && params) ? (SType**)malloc((size_t)pc * sizeof(SType*)) : NULL;
     if (pc > 0 && params && t->params) memcpy(t->params, params, (size_t)pc * sizeof(SType*));
-    t->param_count = (pc > 0 && params && t->params) ? pc : 0; t->ret = ret;
+    t->param_count = (pc > 0 && params && t->params) ? pc : 0;
+    t->ret = ret;
+    char fnm[128] = "fn(";
+    for (int i = 0; i < t->param_count; i++) {
+        char pnm[32];
+        StypeName(t->params[i], pnm, sizeof(pnm));
+        if (i > 0) CompSafeCat(fnm, sizeof(fnm), ",");
+        CompSafeCat(fnm, sizeof(fnm), pnm);
+    }
+    CompSafeCat(fnm, sizeof(fnm), ")->");
+    char rnm[32];
+    StypeName(ret, rnm, sizeof(rnm));
+    CompSafeCat(fnm, sizeof(fnm), ret ? rnm : "void");
+    CompSafeCopy(t->name, sizeof(t->name), fnm);
     return t;
 }
 
 SType *StypeMakeTuple(Compiler *c, SType **elems, int count) {
     SType *t = StypeAlloc(c, STYPE_TUPLE);
+    if (!t) return NULL;
     t->params = (SType**)malloc((size_t)(count > 0 ? count : 1) * sizeof(SType*));
+    if (!t->params) { t->param_count = 0; CompSafeCopy(t->name, sizeof(t->name), "()"); return t; }
     if (count > 0 && elems) memcpy(t->params, elems, (size_t)count * sizeof(SType*));
     t->param_count = count;
     char tname[128] = "(";
@@ -353,248 +395,6 @@ SType *StypeMakeResult(Compiler *c, SType *ok, SType *err) {
     StypeName(ok, ok_name, sizeof(ok_name));
     StypeName(err, err_name, sizeof(err_name));
     snprintf(t->name, sizeof(t->name), "Result<%.55s,%.55s>", ok_name, err_name);
-    return t;
-}
-
-static int StypePredNodeEq(const Node *a, const char *va, const Node *b, const char *vb) {
-    if (a == b) return 1;
-    if (!a || !b) return 0;
-    if (a->type != b->type) return 0;
-    switch (a->type) {
-        case NINT:   return a->ival == b->ival;
-        case NFLOAT: return a->fval == b->fval;
-        case NBOOL:  return a->ival == b->ival;
-        case NNULL:  return 1;
-        case NSTR:
-            return (a->sval && b->sval) ? (strcmp(a->sval, b->sval) == 0) : (a->sval == b->sval);
-        case NIDENT: {
-            if (!a->sval || !b->sval) return a->sval == b->sval;
-            int a_is_var = (va && *va && strcmp(a->sval, va) == 0);
-            int b_is_var = (vb && *vb && strcmp(b->sval, vb) == 0);
-            if (a_is_var && b_is_var) return 1;
-            if (a_is_var || b_is_var) return 0;
-            return strcmp(a->sval, b->sval) == 0;
-        }
-        case NUNOP:
-            return (a->unop.op && b->unop.op && strcmp(a->unop.op, b->unop.op) == 0) &&
-                   StypePredNodeEq(a->unop.operand, va, b->unop.operand, vb);
-        case NBINOP:
-            return (a->binop.op && b->binop.op && strcmp(a->binop.op, b->binop.op) == 0) &&
-                   StypePredNodeEq(a->binop.left, va, b->binop.left, vb) &&
-                   StypePredNodeEq(a->binop.right, va, b->binop.right, vb);
-        case NCALL:
-            if (!StypePredNodeEq(a->call.callee, va, b->call.callee, vb)) return 0;
-            if (a->call.argc != b->call.argc) return 0;
-            for (int i = 0; i < a->call.argc; i++) {
-                if (!StypePredNodeEq(a->call.args[i], va, b->call.args[i], vb)) return 0;
-            }
-            return 1;
-        default:
-            return 0;
-    }
-}
-
-static int StypePredContains(const Node *hay, const char *vhay, const Node *needle, const char *vneedle) {
-    if (!hay || !needle) return 0;
-    if (hay->type == NBINOP && hay->binop.op && strcmp(hay->binop.op, "&&") == 0) {
-        if (StypePredContains(hay->binop.left, vhay, needle, vneedle)) return 1;
-        if (StypePredContains(hay->binop.right, vhay, needle, vneedle)) return 1;
-    }
-    return StypePredNodeEq(hay, vhay, needle, vneedle);
-}
-
-static int StypeEvalConstNum(const Node *n, double *out) {
-    if (!n || !out) return 0;
-    if (n->type == NINT) { *out = (double)n->ival; return 1; }
-    if (n->type == NFLOAT) { *out = n->fval; return 1; }
-    if (n->type == NUNOP && n->unop.op) {
-        double sub = 0.0;
-        if (!StypeEvalConstNum(n->unop.operand, &sub)) return 0;
-        if (strcmp(n->unop.op, "-") == 0) { *out = -sub; return 1; }
-        if (strcmp(n->unop.op, "+") == 0) { *out = sub; return 1; }
-    }
-    if (n->type == NBINOP && n->binop.op) {
-        double l = 0.0, r = 0.0;
-        if (!StypeEvalConstNum(n->binop.left, &l) || !StypeEvalConstNum(n->binop.right, &r)) return 0;
-        if (strcmp(n->binop.op, "+") == 0) { *out = l + r; return 1; }
-        if (strcmp(n->binop.op, "-") == 0) { *out = l - r; return 1; }
-        if (strcmp(n->binop.op, "*") == 0) { *out = l * r; return 1; }
-        if (strcmp(n->binop.op, "/") == 0 && r != 0.0) { *out = l / r; return 1; }
-    }
-    return 0;
-}
-
-typedef struct {
-    int has_lo, lo_inc;
-    double lo;
-    int has_hi, hi_inc;
-    double hi;
-    int has_eq;
-    double eq_val;
-    int has_neq;
-    double neq_vals[16];
-    int neq_count;
-    int only_simple_bounds;
-} StypeRefDomain;
-
-static void StypeExtractDomainRec(const Node *n, const char *var, StypeRefDomain *dom) {
-    if (!n || !dom) { if (dom) dom->only_simple_bounds = 0; return; }
-    if (n->type == NBINOP && n->binop.op && strcmp(n->binop.op, "&&") == 0) {
-        StypeExtractDomainRec(n->binop.left, var, dom);
-        StypeExtractDomainRec(n->binop.right, var, dom);
-        return;
-    }
-    if (n->type == NBINOP && n->binop.op) {
-        const char *op = n->binop.op;
-        const Node *l = n->binop.left;
-        const Node *r = n->binop.right;
-        double val = 0.0;
-        char norm_op[8] = "";
-        if (l && l->type == NIDENT && l->sval && var && strcmp(l->sval, var) == 0 && StypeEvalConstNum(r, &val)) {
-            snprintf(norm_op, sizeof(norm_op), "%s", op);
-        } else if (r && r->type == NIDENT && r->sval && var && strcmp(r->sval, var) == 0 && StypeEvalConstNum(l, &val)) {
-            if (strcmp(op, "<") == 0) snprintf(norm_op, sizeof(norm_op), ">");
-            else if (strcmp(op, "<=") == 0) snprintf(norm_op, sizeof(norm_op), ">=");
-            else if (strcmp(op, ">") == 0) snprintf(norm_op, sizeof(norm_op), "<");
-            else if (strcmp(op, ">=") == 0) snprintf(norm_op, sizeof(norm_op), "<=");
-            else snprintf(norm_op, sizeof(norm_op), "%s", op);
-        }
-        if (norm_op[0]) {
-            if (strcmp(norm_op, ">") == 0) {
-                if (!dom->has_lo || val > dom->lo || (val == dom->lo && dom->lo_inc)) {
-                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 0;
-                }
-                return;
-            } else if (strcmp(norm_op, ">=") == 0) {
-                if (!dom->has_lo || val > dom->lo) {
-                    dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1;
-                }
-                return;
-            } else if (strcmp(norm_op, "<") == 0) {
-                if (!dom->has_hi || val < dom->hi || (val == dom->hi && dom->hi_inc)) {
-                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 0;
-                }
-                return;
-            } else if (strcmp(norm_op, "<=") == 0) {
-                if (!dom->has_hi || val < dom->hi) {
-                    dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1;
-                }
-                return;
-            } else if (strcmp(norm_op, "==") == 0) {
-                dom->has_eq = 1; dom->eq_val = val;
-                if (!dom->has_lo || val > dom->lo) { dom->has_lo = 1; dom->lo = val; dom->lo_inc = 1; }
-                if (!dom->has_hi || val < dom->hi) { dom->has_hi = 1; dom->hi = val; dom->hi_inc = 1; }
-                return;
-            } else if (strcmp(norm_op, "!=") == 0) {
-                dom->has_neq = 1;
-                if (dom->neq_count < 16) dom->neq_vals[dom->neq_count++] = val;
-                return;
-            }
-        }
-    }
-    dom->only_simple_bounds = 0;
-}
-
-static int StypeDomainImplies(const StypeRefDomain *act, const StypeRefDomain *exp) {
-    if (!exp->only_simple_bounds) return 0;
-    if (exp->has_lo) {
-        if (!act->has_lo) return 0;
-        if (act->lo < exp->lo) return 0;
-        if (act->lo == exp->lo && !exp->lo_inc && act->lo_inc) return 0;
-    }
-    if (exp->has_hi) {
-        if (!act->has_hi) return 0;
-        if (act->hi > exp->hi) return 0;
-        if (act->hi == exp->hi && !exp->hi_inc && act->hi_inc) return 0;
-    }
-    if (exp->has_eq) {
-        int eq_ok = (act->has_eq && act->eq_val == exp->eq_val) ||
-                    (act->has_lo && act->has_hi && act->lo_inc && act->hi_inc &&
-                     act->lo == exp->eq_val && act->hi == exp->eq_val);
-        if (!eq_ok) return 0;
-    }
-    for (int i = 0; i < exp->neq_count; i++) {
-        double v = exp->neq_vals[i];
-        int excluded = 0;
-        if (act->has_lo && (act->lo > v || (act->lo == v && !act->lo_inc))) excluded = 1;
-        if (act->has_hi && (act->hi < v || (act->hi == v && !act->hi_inc))) excluded = 1;
-        for (int j = 0; j < act->neq_count && !excluded; j++) {
-            if (act->neq_vals[j] == v) excluded = 1;
-        }
-        if (!excluded) return 0;
-    }
-    return 1;
-}
-
-static int StypeCheckExpConjunct(const Node *ec, const char *exp_var, const SType *actual, const StypeRefDomain *act_dom) {
-    if (!ec) return 1;
-    if (ec->type == NBINOP && ec->binop.op && strcmp(ec->binop.op, "&&") == 0) {
-        return StypeCheckExpConjunct(ec->binop.left, exp_var, actual, act_dom) &&
-               StypeCheckExpConjunct(ec->binop.right, exp_var, actual, act_dom);
-    }
-    if (actual->ref_pred && StypePredContains(actual->ref_pred, actual->ref_var, ec, exp_var)) {
-        return 1;
-    }
-    StypeRefDomain exp_dom;
-    memset(&exp_dom, 0, sizeof(exp_dom));
-    exp_dom.only_simple_bounds = 1;
-    StypeExtractDomainRec(ec, exp_var, &exp_dom);
-    if (exp_dom.only_simple_bounds && StypeDomainImplies(act_dom, &exp_dom)) {
-        return 1;
-    }
-    return 0;
-}
-
-int StypeCheckRefSubsumption(const SType *expected, const SType *actual) {
-    if (!expected || expected->kind != STYPE_REFINEMENT) return 1;
-    if (!actual || actual->kind != STYPE_REFINEMENT) return 0;
-    if (!expected->ref_pred) return 1;
-    if (!actual->ref_pred) return 0;
-    if (StypePredNodeEq(expected->ref_pred, expected->ref_var, actual->ref_pred, actual->ref_var)) {
-        return 1;
-    }
-    StypeRefDomain act_dom;
-    memset(&act_dom, 0, sizeof(act_dom));
-    act_dom.only_simple_bounds = 1;
-    StypeExtractDomainRec(actual->ref_pred, actual->ref_var, &act_dom);
-    return StypeCheckExpConjunct(expected->ref_pred, expected->ref_var, actual, &act_dom);
-}
-
-SType *StypeMakeRefinement(Compiler *c, SType *base, const char *var, const char *cond_str, struct Node *pred_ast) {
-    if (!c) {
-        if (pred_ast) NodeFree(pred_ast);
-        return base;
-    }
-    if (!base) base = StypeInternGet(c, STYPE_UNKNOWN, "any");
-    const char *vname = (var && *var) ? var : "x";
-    const char *cstr = (cond_str && *cond_str) ? cond_str : "";
-    char bname[64];
-    StypeName(base, bname, sizeof(bname));
-    char key[128];
-    snprintf(key, sizeof(key), "%.44s{%.24s:%.55s}", bname, vname, cstr);
-    unsigned int idx = StypeHash(STYPE_REFINEMENT, key);
-    for (SType *t = c->stype_intern[idx]; t; t = t->next_bucket) {
-        if (t->kind == STYPE_REFINEMENT && strcmp(t->name, key) == 0 &&
-            t->inner == base && strcmp(t->ref_var, vname) == 0) {
-            if (pred_ast) NodeFree(pred_ast);
-            return t;
-        }
-    }
-    if (!pred_ast && cstr[0] && !strchr(cstr, '?')) {
-        int parseerr = 0;
-        pred_ast = ParseExpr(cstr, &parseerr);
-        if (parseerr && pred_ast) { NodeFree(pred_ast); pred_ast = NULL; }
-    }
-    if (pred_ast) pred_ast = NodeOpt(pred_ast);
-    SType *t = StypeAlloc(c, STYPE_REFINEMENT);
-    t->inner = base;
-    t->is_copy = base->is_copy;
-    snprintf(t->name, sizeof(t->name), "%.127s", key);
-    snprintf(t->ref_var, sizeof(t->ref_var), "%.63s", vname);
-    t->ref_src = cstr[0] ? strdup(cstr) : NULL;
-    t->ref_pred = pred_ast;
-    t->next_bucket = c->stype_intern[idx];
-    c->stype_intern[idx] = t;
     return t;
 }
 
@@ -813,21 +613,11 @@ static void TyperError(TyperCtx *ctx, int line, const char *msg) {
         if (file) {
             fprintf(stderr, "Type error in '%s' on line %d: %s\n", file, line, msg);
             if (line > 0) {
-                FILE *f = fopen(file, "r");
-                if (f) {
-                    char linebuf[512];
-                    int cur = 1;
-                    while (fgets(linebuf, sizeof(linebuf), f)) {
-                        if (cur == line) {
-                            size_t l = strlen(linebuf);
-                            while (l > 0 && (linebuf[l - 1] == '\r' || linebuf[l - 1] == '\n')) linebuf[--l] = '\0';
-                            fprintf(stderr, "  %4d | %s\n", line, linebuf);
-                            fprintf(stderr, "       | ^~~~\n");
-                            break;
-                        }
-                        cur++;
-                    }
-                    fclose(f);
+                char *srcline = DiagReadSourceLine(file, line);
+                if (srcline) {
+                    fprintf(stderr, "  %4d | %s\n", line, srcline);
+                    fprintf(stderr, "       | ^~~~\n");
+                    free(srcline);
                 }
             }
         } else {
@@ -859,8 +649,14 @@ static void TyperWarn(TyperCtx *ctx, int line, const char *msg) {
 
 /* Type name resolution */
 
+static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth);
+
 SType *TyperResolveName(Compiler *c, const char *tname) {
-    if (!tname || tname[0] == '\0') return StypeInternGet(c, STYPE_UNKNOWN, "");
+    return TyperResolveNameDepth(c, tname, 0);
+}
+
+static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth) {
+    if (!tname || tname[0] == '\0' || depth > 32) return StypeInternGet(c, STYPE_UNKNOWN, "");
     const char *tp = tname;
     while (*tp == ' ' || *tp == '\t' || *tp == '\r' || *tp == '\n') tp++;
     /* Strip trailing top-level !Effect annotations while preserving spaces inside {x: pred} */
@@ -1019,67 +815,66 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
         }
     }
 
-    /* Check for Option<T> */
-    if (strncmp(clean, "Option<", 7) == 0) {
+    if (strncmp(clean, "Option<", 7) == 0 && CompMatchClosingDelim(clean, 6, '<', '>') == (int)strlen(clean) - 1) {
         size_t nlen = strlen(clean + 7);
         char *inner_name = (char *)malloc(nlen + 1);
         if (!inner_name) { free(clean); return StypeMakeOption(c, StypeInternGet(c, STYPE_UNKNOWN, "any")); }
         memcpy(inner_name, clean + 7, nlen + 1);
         if (nlen > 0 && inner_name[nlen - 1] == '>') inner_name[nlen - 1] = '\0';
-        SType *inner = TyperResolveName(c, inner_name);
+        SType *inner = TyperResolveNameDepth(c, inner_name, depth + 1);
         free(inner_name);
         free(clean);
         return StypeMakeOption(c, inner);
     }
-    /* Check for Result<T,E> */
-    if (strncmp(clean, "Result<", 7) == 0) {
+    if (strncmp(clean, "Result<", 7) == 0 && CompMatchClosingDelim(clean, 6, '<', '>') == (int)strlen(clean) - 1) {
         size_t rlen = strlen(clean + 7);
         char *rest = (char *)malloc(rlen + 1);
         if (rest) {
             memcpy(rest, clean + 7, rlen + 1);
             if (rlen > 0 && rest[rlen - 1] == '>') rest[rlen - 1] = '\0';
-            int pd = 0, ad = 0;
+            int pd = 0, ad = 0, bd = 0;
             char *comma = NULL;
             for (char *q = rest; *q; q++) {
                 if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
                 else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
-                else if (*q == ',' && pd == 0 && ad == 0) { comma = q; break; }
+                else if (*q == '[') bd++; else if (*q == ']' && bd > 0) bd--;
+                else if (*q == ',' && pd == 0 && ad == 0 && bd == 0) { comma = q; break; }
             }
             if (comma) {
                 *comma = '\0';
-                SType *res_t = StypeMakeResult(c, TyperResolveName(c, rest), TyperResolveName(c, comma + 1));
+                SType *res_t = StypeMakeResult(c, TyperResolveNameDepth(c, rest, depth + 1),
+                                               TyperResolveNameDepth(c, comma + 1, depth + 1));
                 free(rest); free(clean);
                 return res_t;
             }
             free(rest);
         }
     }
-    /* Check for Array<T, N> */
-    if (strncmp(clean, "Array<", 6) == 0) {
+    if (strncmp(clean, "Array<", 6) == 0 && CompMatchClosingDelim(clean, 5, '<', '>') == (int)strlen(clean) - 1) {
         size_t rlen = strlen(clean + 6);
         char *rest = (char *)malloc(rlen + 1);
         if (rest) {
             memcpy(rest, clean + 6, rlen + 1);
             if (rlen > 0 && rest[rlen - 1] == '>') rest[rlen - 1] = '\0';
-            int pd = 0, ad = 0;
+            int pd = 0, ad = 0, bd = 0;
             char *comma = NULL;
             for (char *q = rest; *q; q++) {
                 if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
                 else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
-                else if (*q == ',' && pd == 0 && ad == 0) { comma = q; break; }
+                else if (*q == '[') bd++; else if (*q == ']' && bd > 0) bd--;
+                else if (*q == ',' && pd == 0 && ad == 0 && bd == 0) { comma = q; break; }
             }
             if (comma) {
                 *comma = '\0';
                 int n = atoi(comma + 1);
-                SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), n);
+                SType *arr_t = StypeMakeArray(c, TyperResolveNameDepth(c, rest, depth + 1), n);
                 free(rest); free(clean);
                 return arr_t;
             }
             free(rest);
         }
     }
-    /* Check for array [T; N] */
-    if (clean[0] == '[') {
+    if (clean[0] == '[' && CompMatchClosingDelim(clean, 0, '[', ']') == (int)strlen(clean) - 1) {
         size_t rlen = strlen(clean + 1);
         char *rest = (char *)malloc(rlen + 1);
         if (rest) {
@@ -1096,17 +891,16 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
             if (semi) {
                 *semi = '\0';
                 int n = atoi(semi + 1);
-                SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), n);
+                SType *arr_t = StypeMakeArray(c, TyperResolveNameDepth(c, rest, depth + 1), n);
                 free(rest); free(clean);
                 return arr_t;
             }
-            SType *arr_t = StypeMakeArray(c, TyperResolveName(c, rest), -1);
+            SType *arr_t = StypeMakeArray(c, TyperResolveNameDepth(c, rest, depth + 1), -1);
             free(rest); free(clean);
             return arr_t;
         }
     }
-    /* Check for tuple (T1, T2, ...) */
-    if (clean[0] == '(') {
+    if (clean[0] == '(' && CompMatchClosingDelim(clean, 0, '(', ')') == (int)strlen(clean) - 1) {
         size_t rlen = strlen(clean + 1);
         char *rest = (char *)malloc(rlen + 1);
         if (rest) {
@@ -1120,7 +914,7 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
                 if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
                     char ch = *q;
                     *q = '\0';
-                    if (*seg && elem_count < 32) elems[elem_count++] = TyperResolveName(c, seg);
+                    if (*seg && elem_count < 32) elems[elem_count++] = TyperResolveNameDepth(c, seg, depth + 1);
                     if (ch == '\0') break;
                     seg = q + 1;
                 } else if (*q == '(') pd++;
@@ -1170,47 +964,37 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
                         return st;
                     }
                 }
-                SType *st = TyperResolveName(c, target_buf);
+                SType *st = TyperResolveNameDepth(c, target_buf, depth + 1);
                 free(target_buf); free(clean);
                 return st;
             }
             int aname_len = (int)strlen(c->aliases[i].name);
-            if (strncmp(clean, c->aliases[i].name, aname_len) == 0 && clean[aname_len] == '<') {
+            if (strncmp(clean, c->aliases[i].name, (size_t)aname_len) == 0 && clean[aname_len] == '<' &&
+                CompMatchClosingDelim(clean, (size_t)aname_len, '<', '>') == (int)strlen(clean) - 1) {
                 size_t targ_len = strlen(clean + aname_len + 1);
                 char *targ = (char *)malloc(targ_len + 1);
                 if (targ) {
                     memcpy(targ, clean + aname_len + 1, targ_len + 1);
                     if (targ_len > 0 && targ[targ_len - 1] == '>') targ[targ_len - 1] = '\0';
                     if (c->aliases[i].tpc > 0 && c->aliases[i].tparams) {
-                        const char *pname = c->aliases[i].tparams[0];
-                        size_t pnamelen = strlen(pname);
-                        size_t rcap = strlen(c->aliases[i].target) + targ_len * 4 + 64;
-                        char *replaced = (char *)malloc(rcap);
+                        char *targs[16] = {0};
+                        int tc = 0, pd = 0, ad = 0, bd = 0;
+                        char *seg = targ;
+                        for (char *q = targ; ; q++) {
+                            if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
+                                char ch = *q;
+                                *q = '\0';
+                                if (tc < 16 && *seg) targs[tc++] = seg;
+                                if (ch == '\0') break;
+                                seg = q + 1;
+                            } else if (*q == '(') pd++; else if (*q == ')' && pd > 0) pd--;
+                            else if (*q == '<') ad++; else if (*q == '>' && ad > 0) ad--;
+                            else if (*q == '[') bd++; else if (*q == ']' && bd > 0) bd--;
+                        }
+                        char *replaced = CompSubstTypeParams(c->aliases[i].target, c->aliases[i].tparams,
+                                                             c->aliases[i].tpc, targs, tc);
                         if (replaced) {
-                            replaced[0] = '\0';
-                            const char *pos = c->aliases[i].target;
-                            const char *match;
-                            size_t used = 0;
-                            while ((match = strstr(pos, pname)) != NULL) {
-                                size_t pref = (size_t)(match - pos);
-                                if (used + pref + strlen(targ) + 1 >= rcap) {
-                                    rcap = (rcap + pref + strlen(targ)) * 2;
-                                    char *nb = (char *)realloc(replaced, rcap);
-                                    if (!nb) break;
-                                    replaced = nb;
-                                }
-                                memcpy(replaced + used, pos, pref); used += pref;
-                                memcpy(replaced + used, targ, strlen(targ)); used += strlen(targ);
-                                replaced[used] = '\0';
-                                pos = match + pnamelen;
-                            }
-                            size_t rem = strlen(pos);
-                            if (used + rem + 1 >= rcap) {
-                                char *nb = (char *)realloc(replaced, used + rem + 1);
-                                if (nb) replaced = nb;
-                            }
-                            if (used + rem < rcap) memcpy(replaced + used, pos, rem + 1);
-                            SType *st = TyperResolveName(c, replaced);
+                            SType *st = TyperResolveNameDepth(c, replaced, depth + 1);
                             free(replaced); free(targ); free(clean);
                             return st;
                         }
@@ -1248,16 +1032,11 @@ SType *TyperResolveName(Compiler *c, const char *tname) {
         free(clean);
         return st;
     }
-    /* Generic parameter / union / unresolved symbol */
-    SType *gen = StypeInternGet(c, STYPE_GENERIC, clean);
+    SType *res_sym = (clean[0] != '$' && (strchr(clean, '|') || strchr(clean, '&')))
+        ? StypeInternGet(c, STYPE_UNKNOWN, clean)
+        : StypeInternGet(c, STYPE_GENERIC, clean);
     free(clean);
-    return gen;
-    /* Generic parameter / union / unresolved symbol */
-    if (clean[0] == '$') return StypeInternGet(c, STYPE_GENERIC, clean);
-    if (strchr(clean, '|') || strchr(clean, '&')) {
-        return StypeInternGet(c, STYPE_UNKNOWN, clean);
-    }
-    return StypeInternGet(c, STYPE_GENERIC, clean);
+    return res_sym;
 }
 
 static int StypeHasTopChar(const SType *t, char sep) {
@@ -1546,18 +1325,28 @@ static int TyperCheckTraitImpl(Compiler *c, const char *struct_name, const char 
 
 /* Unification */
 
+static int StypeIsCompoundUnknown(const SType *t) {
+    return t && t->kind == STYPE_UNKNOWN && (StypeHasTopChar(t, '|') || StypeHasTopChar(t, '&'));
+}
+
 SType *TyperUnify(Compiler *c, SType *a, SType *b, int line) {
-    if (!a || a->kind == STYPE_UNKNOWN) return b;
-    if (!b || b->kind == STYPE_UNKNOWN) return a;
+    if (!a || (a->kind == STYPE_UNKNOWN && !StypeIsCompoundUnknown(a))) return b;
+    if (!b || (b->kind == STYPE_UNKNOWN && !StypeIsCompoundUnknown(b))) return a;
     if (a->kind == STYPE_GENERIC) return b;
     if (b->kind == STYPE_GENERIC) return a;
     if (a->kind == STYPE_NEVER) return b;
     if (b->kind == STYPE_NEVER) return a;
     if (StypeEquals(a, b)) return a;
+    if (StypeIsCompoundUnknown(a) || StypeIsCompoundUnknown(b)) {
+        if (StypeIsCompoundUnknown(a) && StypeIsCompatible(c, a, b)) return a;
+        if (StypeIsCompoundUnknown(b) && StypeIsCompatible(c, b, a)) return b;
+    }
     if (a->kind == STYPE_REFINEMENT && b->kind == STYPE_REFINEMENT) {
         SType *base = TyperUnify(c, a->inner, b->inner, line);
         if (!base) return NULL;
-        return StypeCheckRefSubsumption(a, b) ? a : base;
+        if (StypeCheckRefSubsumption(a, b)) return a;
+        if (StypeCheckRefSubsumption(b, a)) return b;
+        return NULL;
     }
     if (a->kind == STYPE_REFINEMENT) return TyperUnify(c, a->inner, b, line);
     if (b->kind == STYPE_REFINEMENT) return TyperUnify(c, a, b->inner, line);
@@ -1601,30 +1390,44 @@ SType *TyperUnify(Compiler *c, SType *a, SType *b, int line) {
         }
         return StypeMakeArray(c, inner, len);
     }
-    /* Ref/MutRef unification */
-    if (a->kind == b->kind && (a->kind == STYPE_REF || a->kind == STYPE_MUTREF)) {
+    if (a->kind == b->kind && (a->kind == STYPE_REF || a->kind == STYPE_MUTREF || a->kind == STYPE_PTR)) {
         SType *inner = TyperUnify(c, a->inner, b->inner, line);
-        return inner ? StypeMakeRef(c, inner, a->kind == STYPE_MUTREF) : NULL;
+        if (!inner) return NULL;
+        return (a->kind == STYPE_PTR) ? StypeMakePtr(c, inner, 0) : StypeMakeRef(c, inner, a->kind == STYPE_MUTREF);
     }
-    /* Option unification */
+    if (a->kind == STYPE_FN && b->kind == STYPE_FN && a->param_count == b->param_count) {
+        int pc = a->param_count;
+        SType **ps = pc > 0 ? (SType **)malloc((size_t)pc * sizeof(SType *)) : NULL;
+        for (int i = 0; i < pc; i++) {
+            SType *p = TyperUnify(c, a->params[i], b->params[i], line);
+            if (!p) { free(ps); return NULL; }
+            if (ps) ps[i] = p;
+        }
+        SType *rt = TyperUnify(c, a->ret, b->ret, line);
+        SType *res = rt ? StypeMakeFn(c, ps, pc, rt) : NULL;
+        free(ps);
+        if (res) return res;
+    }
     if (a->kind == STYPE_OPTION && b->kind == STYPE_OPTION) {
         SType *inner = TyperUnify(c, a->inner, b->inner, line);
         return inner ? StypeMakeOption(c, inner) : NULL;
     }
-    /* Result unification */
     if (a->kind == STYPE_RESULT && b->kind == STYPE_RESULT) {
         SType *ok = TyperUnify(c, a->inner, b->inner, line);
         SType *err = TyperUnify(c, a->inner2, b->inner2, line);
         return (ok && err) ? StypeMakeResult(c, ok, err) : NULL;
     }
-    /* Tuple unification */
     if (a->kind == STYPE_TUPLE && b->kind == STYPE_TUPLE && a->param_count == b->param_count) {
-        SType *elems[32];
-        for (int i = 0; i < a->param_count && i < 32; i++) {
-            elems[i] = TyperUnify(c, a->params[i], b->params[i], line);
-            if (!elems[i]) return NULL;
+        int pc = a->param_count;
+        SType **elems = pc > 0 ? (SType **)malloc((size_t)pc * sizeof(SType *)) : NULL;
+        for (int i = 0; i < pc; i++) {
+            SType *et = TyperUnify(c, a->params[i], b->params[i], line);
+            if (!et) { free(elems); return NULL; }
+            if (elems) elems[i] = et;
         }
-        return StypeMakeTuple(c, elems, a->param_count);
+        SType *res = StypeMakeTuple(c, elems, pc);
+        free(elems);
+        return res;
     }
     /* Mismatch */
     char na[64], nb[64];
@@ -1901,6 +1704,91 @@ int TyperConstFold(Compiler *c, Node *n) {
 
 /* Core type inference */
 
+static int AstAllPathsReturn(const Node *n) {
+    if (!n) return 0;
+    switch (n->type) {
+    case NRETURN:
+    case NTHROW:
+        return 1;
+    case NBLOCK:
+    case NPROGRAM:
+        for (int i = 0; i < n->block.count; i++) {
+            if (AstAllPathsReturn(n->block.stmts[i])) return 1;
+        }
+        return 0;
+    case NIF:
+        return n->ifn.then && n->ifn.els &&
+               AstAllPathsReturn(n->ifn.then) && AstAllPathsReturn(n->ifn.els);
+    case NMATCH:
+        if (n->match.count <= 0) return 0;
+        for (int i = 0; i < n->match.count; i++) {
+            if (!n->match.bodies || !AstAllPathsReturn(n->match.bodies[i])) return 0;
+        }
+        return 1;
+    case NTRYCATCH:
+        if (n->trycatch.finallyblock && AstAllPathsReturn(n->trycatch.finallyblock)) return 1;
+        return n->trycatch.tryblock && n->trycatch.catchblock &&
+               AstAllPathsReturn(n->trycatch.tryblock) && AstAllPathsReturn(n->trycatch.catchblock);
+    default:
+        return 0;
+    }
+}
+
+static SType *TyperCheckAssignable(Compiler *c, SType *expected, SType *actual, int line) {
+    if (expected && actual && expected->kind == STYPE_INT && actual->kind == STYPE_FLOAT) {
+        extern int gStrictTypes;
+        if (gStrictTypes || (c && c->is_static_mode)) {
+            if (c) {
+                fprintf(stderr, "Type error on line %d: cannot implicitly narrow 'float' to 'int'\n", line);
+                c->error_count++;
+                c->haderror = 1;
+            }
+            return NULL;
+        }
+    }
+    return TyperUnify(c, expected, actual, line);
+}
+
+static int ExprRegionDepth(TypeEnv *env, const Node *n, int depth) {
+    if (!n || depth > 64) return 0;
+    switch (n->type) {
+    case NIDENT: {
+        TypeEnvEntry *en = n->sval ? EnvGetEntry(env, n->sval) : NULL;
+        return en ? en->is_region_scoped : 0;
+    }
+    case NREF:
+    case NMUTREF:
+        return ExprRegionDepth(env, n->refnode.expr, depth + 1);
+    case NUNOP:
+        return ExprRegionDepth(env, n->unop.operand, depth + 1);
+    case NCAST:
+        return ExprRegionDepth(env, n->cast.expr, depth + 1);
+    case NTUPLE: {
+        int m = 0;
+        for (int i = 0; i < n->tuple.count; i++) {
+            int d = ExprRegionDepth(env, n->tuple.elems[i], depth + 1);
+            if (d > m) m = d;
+        }
+        return m;
+    }
+    case NSTRUCTINIT: {
+        int m = ExprRegionDepth(env, n->structinit.spread, depth + 1);
+        for (int i = 0; i < n->structinit.fc; i++) {
+            int d = ExprRegionDepth(env, n->structinit.fvals[i], depth + 1);
+            if (d > m) m = d;
+        }
+        return m;
+    }
+    case NTERNARY: {
+        int d1 = ExprRegionDepth(env, n->ternary.tval, depth + 1);
+        int d2 = ExprRegionDepth(env, n->ternary.fval, depth + 1);
+        return d1 > d2 ? d1 : d2;
+    }
+    default:
+        return 0;
+    }
+}
+
 static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n);
 static void CheckNode(TyperCtx *ctx, TypeEnv *env, Node *n, SType *expected);
 static void TyperPreregister(TyperCtx *ctx, TypeEnv *env, Node *program);
@@ -2092,7 +1980,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             if (n->decl.init) {
                 SType *init_type = InferNode(ctx, env, n->decl.init);
                 if (decl_type) {
-                    result = TyperUnify(c, decl_type, init_type, n->line);
+                    result = TyperCheckAssignable(c, decl_type, init_type, n->line);
                     if (!result) {
                         ctx->had_error = 1;
                         ctx->error_count++;
@@ -2108,7 +1996,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 EnvSet(env, n->decl.name, result);
                 if (ctx->region_depth > 0) {
                     TypeEnvEntry *en = EnvGetEntry(env, n->decl.name);
-                    if (en) en->is_region_scoped = 1;
+                    if (en) en->is_region_scoped = ctx->region_depth;
                 }
             }
             /* Always try const folding on the init expr  -  eliminates
@@ -2207,20 +2095,19 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
         }
 
         case NRETURN: {
-            if (ctx->region_depth > 0 && n->single.expr) {
-                if (n->single.expr->type == NIDENT) {
-                    TypeEnvEntry *en = EnvGetEntry(env, n->single.expr->sval);
-                    if (en && en->is_region_scoped) {
-                        TyperError(ctx, n->line, "Affine lifetime error: region-scoped value cannot escape via return statement");
-                    }
-                }
+            if (ctx->region_depth > 0 && n->single.expr &&
+                ExprRegionDepth(env, n->single.expr, 0) > 0) {
+                TyperError(ctx, n->line, "Affine lifetime error: region-scoped value cannot escape via return statement");
             }
             SType *ret_t = n->single.expr
                 ? InferNode(ctx, env, n->single.expr)
                 : StypeInternGet(c, STYPE_VOID, "void");
             if (n->single.expr) ctx->has_value_return = 1;
             if (ctx->current_fn_ret && ctx->current_fn_ret->kind != STYPE_UNKNOWN) {
-                TyperUnify(c, ctx->current_fn_ret, ret_t, n->line);
+                if (!TyperCheckAssignable(c, ctx->current_fn_ret, ret_t, n->line)) {
+                    ctx->had_error = 1;
+                    ctx->error_count++;
+                }
             } else if (ctx->current_fn_ret && ctx->current_fn_ret->kind == STYPE_UNKNOWN) {
                 ctx->current_fn_ret = ret_t;
             }
@@ -2256,11 +2143,13 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
         case NIF: {
             InferNode(ctx, env, n->ifn.cond);
             SType *then_t = InferNode(ctx, env, n->ifn.then);
-            SType *else_t = n->ifn.els
-                ? InferNode(ctx, env, n->ifn.els)
-                : StypeInternGet(c, STYPE_VOID, "void");
-            result = TyperUnify(c, then_t, else_t, n->line);
-            if (!result) result = then_t;
+            if (n->ifn.els) {
+                SType *else_t = InferNode(ctx, env, n->ifn.els);
+                result = TyperUnify(c, then_t, else_t, n->line);
+                if (!result) result = then_t;
+            } else {
+                result = StypeInternGet(c, STYPE_VOID, "void");
+            }
             break;
         }
 
@@ -2332,13 +2221,10 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 n->assign.target->stype = rhs;
                 if (ctx->region_depth > 0 && n->assign.target->type == NIDENT && n->assign.value) {
                     TypeEnvEntry *target_en = EnvGetEntry(env, n->assign.target->sval);
-                    if (target_en && !target_en->is_region_scoped) {
-                        if (n->assign.value->type == NIDENT) {
-                            TypeEnvEntry *src_en = EnvGetEntry(env, n->assign.value->sval);
-                            if (src_en && src_en->is_region_scoped) {
-                                TyperError(ctx, n->line, "Affine lifetime error: region-scoped value cannot be assigned to an outer scope variable");
-                            }
-                        }
+                    int dst_reg = target_en ? target_en->is_region_scoped : 0;
+                    int src_reg = ExprRegionDepth(env, n->assign.value, 0);
+                    if (src_reg > dst_reg) {
+                        TyperError(ctx, n->line, "Affine lifetime error: region-scoped value cannot be assigned to an outer scope variable");
                     }
                 }
             }
@@ -2379,6 +2265,13 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                         found = 1;
                     }
                 }
+                FnProto *found_fp = NULL;
+                for (int i = 0; i < c->fncount; i++) {
+                    if (c->fns[i] && strcmp(c->fns[i]->name, fname) == 0) {
+                        found_fp = c->fns[i];
+                        break;
+                    }
+                }
                 TypeEnvEntry *fn_en = !found ? EnvGetEntry(env, fname) : NULL;
                 if (fn_en && fn_en->stype) {
                     if (fn_en->stype->kind == STYPE_FN) {
@@ -2389,12 +2282,43 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     }
                     found = 1;
                 }
-                /* Look for FnProto */
-                for (int i = 0; !found && i < c->fncount; i++) {
-                    if (strcmp(c->fns[i]->name, fname) == 0) {
-                        result = TyperResolveName(c, c->fns[i]->rettype);
-                        found = 1;
-                        break;
+                /* Look for FnProto and build callee_fn_t when not in local env */
+                if (!found && found_fp) {
+                    SType *pt_arr[32] = {0};
+                    int pc = found_fp->paramcount > 32 ? 32 : found_fp->paramcount;
+                    for (int p = 0; p < pc; p++) {
+                        pt_arr[p] = found_fp->paramtypes[p][0] ? TyperResolveName(c, found_fp->paramtypes[p])
+                                                               : StypeInternGet(c, STYPE_UNKNOWN, "");
+                    }
+                    result = TyperResolveName(c, found_fp->rettype);
+                    callee_fn_t = StypeMakeFn(c, pt_arr, pc, result);
+                    found = 1;
+                }
+                if (found && callee_fn_t && callee_fn_t->kind == STYPE_FN) {
+                    extern int gStrictTypes;
+                    if (gStrictTypes || (c && c->is_static_mode)) {
+                        if (found_fp && found_fp->ast && found_fp->ast->type == NFNDECL) {
+                            if (!found_fp->ast->fn.isvariadic) {
+                                int min_pc = found_fp->paramcount;
+                                while (min_pc > 0 && found_fp->ast->fn.pdefaults &&
+                                       found_fp->ast->fn.pdefaults[min_pc - 1]) {
+                                    min_pc--;
+                                }
+                                if (n->call.argc < min_pc || n->call.argc > found_fp->paramcount) {
+                                    char msg[256];
+                                    snprintf(msg, sizeof(msg),
+                                             "function '%s' expects %d argument(s), got %d",
+                                             fname, found_fp->paramcount, n->call.argc);
+                                    TyperError(ctx, n->line, msg);
+                                }
+                            }
+                        } else if (!found_fp && n->call.argc != callee_fn_t->param_count) {
+                            char msg[256];
+                            snprintf(msg, sizeof(msg),
+                                     "function '%s' expects %d argument(s), got %d",
+                                     fname, callee_fn_t->param_count, n->call.argc);
+                            TyperError(ctx, n->line, msg);
+                        }
                     }
                 }
                 if (!found) {
@@ -2447,7 +2371,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     if (gStrictTypes || (c && c->is_static_mode)) {
                         SType *pt = callee_fn_t->params[i];
                         if (pt && pt->kind != STYPE_UNKNOWN) {
-                            if (!TyperUnify(c, pt, arg_t, n->line)) {
+                            if (!TyperCheckAssignable(c, pt, arg_t, n->line)) {
                                 ctx->had_error = 1;
                                 ctx->error_count++;
                             }
@@ -2503,6 +2427,12 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     }
                 }
                 break;
+            }
+            /* Unwrap reference/pointer/refinement wrappers for field lookup */
+            while (obj_t && (obj_t->kind == STYPE_REF || obj_t->kind == STYPE_MUTREF ||
+                             obj_t->kind == STYPE_PTR || obj_t->kind == STYPE_REFINEMENT) &&
+                   obj_t->inner) {
+                obj_t = obj_t->inner;
             }
             /* Field type lookup for known structs */
             if (obj_t && obj_t->kind == STYPE_STRUCT) {
@@ -2567,83 +2497,90 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
         }
 
         case NFNDECL: {
-            /* Annotate param types in env, infer body */
             TypeEnv *inner = EnvPush(env);
             SType *ret_t = n->fn.ret ? TyperResolveName(c, n->fn.ret)
                                      : StypeInternGet(c, STYPE_UNKNOWN, "");
-            SType *param_stypes[32] = {0};
-            for (int i = 0; i < n->fn.pc && i < 32; i++) {
+            int pc_safe = n->fn.pc > 0 ? n->fn.pc : 0;
+            SType **param_stypes = pc_safe > 0 ? (SType **)calloc((size_t)pc_safe, sizeof(SType *)) : NULL;
+            for (int i = 0; i < pc_safe; i++) {
                 const char *pname = (n->fn.pnames) ? n->fn.pnames[i] : NULL;
                 const char *ptype = (n->fn.ptypes) ? n->fn.ptypes[i] : NULL;
                 SType *pt = (ptype && ptype[0]) ? TyperResolveName(c, ptype)
                                                 : StypeInternGet(c, STYPE_UNKNOWN, "");
-                param_stypes[i] = pt;
-                if (pname) {
-                    EnvSet(inner, pname, pt);
-                }
+                if (param_stypes) param_stypes[i] = pt;
+                if (pname) EnvSet(inner, pname, pt);
             }
-
-            /* Incremental signature cache verification */
             uint64_t body_hash = TyperComputeNodeHash(n->fn.body);
+            for (int i = 0; i < pc_safe; i++) {
+                const char *pt = (n->fn.ptypes && n->fn.ptypes[i]) ? n->fn.ptypes[i] : "";
+                for (const char *p = pt; *p; p++) body_hash = (body_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+            }
+            for (const char *p = (n->fn.ret ? n->fn.ret : ""); *p; p++) body_hash = (body_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+            if (c && c->currentfilepath[0]) {
+                for (const char *p = c->currentfilepath; *p; p++) body_hash = (body_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+            }
             FnSigEntry *cached = n->fn.name ? TyperLookupSig(n->fn.name) : NULL;
-            if (!c->is_static_mode && cached && cached->is_valid && cached->body_hash == body_hash && TyperIsSigValid(cached)) {
+            if (!c->is_static_mode && !n->fn.body && cached && cached->is_valid &&
+                cached->body_hash == body_hash && TyperIsSigValid(cached)) {
                 if (cached->ret_type) ret_t = cached->ret_type;
                 result = StypeMakeFn(c, cached->param_types, cached->param_count, ret_t);
                 n->stype = result;
+                free(param_stypes);
                 EnvFreeLocal(inner); EnvPop(inner);
                 if (n->fn.name) EnvSet(env, n->fn.name, result);
                 break;
             }
-
             SType *saved_ret = ctx->current_fn_ret;
             int saved_has_val_ret = ctx->has_value_return;
             ctx->current_fn_ret = ret_t;
             ctx->has_value_return = 0;
             int saved_const = ctx->in_const_fn;
             if (n->fn.name && strncmp(n->fn.name, "const_", 6) == 0) ctx->in_const_fn = 1;
-
-            /* Track dependencies during body inference */
             int saved_collecting = ctx->collecting_deps;
             int saved_dep_count = ctx->dep_count;
             char saved_deps[32][128];
             memcpy(saved_deps, ctx->current_deps, sizeof(saved_deps));
             ctx->collecting_deps = 1;
             ctx->dep_count = 0;
-
             if (n->fn.body) InferNode(ctx, inner, n->fn.body);
-
             if (ret_t->kind == STYPE_UNKNOWN && ctx->current_fn_ret && ctx->current_fn_ret->kind != STYPE_UNKNOWN) {
                 ret_t = ctx->current_fn_ret;
             }
             if (ret_t->kind == STYPE_UNKNOWN && !ctx->has_value_return) {
                 ret_t = StypeInternGet(c, STYPE_VOID, "void");
             }
-
-            for (int i = 0; i < n->fn.pc && i < 32; i++) {
-                const char *pname = (n->fn.pnames) ? n->fn.pnames[i] : NULL;
-                if (pname) {
-                    SType *inferred_pt = EnvGet(inner, pname);
-                    if (inferred_pt && inferred_pt->kind != STYPE_UNKNOWN) {
-                        param_stypes[i] = inferred_pt;
-                    }
+            {
+                extern int gStrictTypes;
+                if ((gStrictTypes || (c && c->is_static_mode)) && n->fn.body &&
+                    n->fn.ret && n->fn.ret[0] &&
+                    ret_t->kind != STYPE_VOID && ret_t->kind != STYPE_UNKNOWN &&
+                    !AstAllPathsReturn(n->fn.body)) {
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "function '%s' does not return a value on all control-flow paths",
+                             n->fn.name ? n->fn.name : "<anon>");
+                    TyperError(ctx, n->line, msg);
                 }
             }
-
-            /* Save signature to cache */
-            if (n->fn.name) {
-                TyperStoreSig(n->fn.name, body_hash, ret_t, param_stypes, n->fn.pc,
-                              ctx->current_deps, ctx->dep_count);
+            for (int i = 0; i < pc_safe; i++) {
+                const char *pname = (n->fn.pnames) ? n->fn.pnames[i] : NULL;
+                if (pname && param_stypes) {
+                    SType *inferred_pt = EnvGet(inner, pname);
+                    if (inferred_pt && inferred_pt->kind != STYPE_UNKNOWN) param_stypes[i] = inferred_pt;
+                }
             }
-
+            if (n->fn.name) {
+                TyperStoreSig(n->fn.name, body_hash, ret_t, param_stypes,
+                              pc_safe > 32 ? 32 : pc_safe, ctx->current_deps, ctx->dep_count);
+            }
             ctx->collecting_deps = saved_collecting;
             ctx->dep_count = saved_dep_count;
             memcpy(ctx->current_deps, saved_deps, sizeof(saved_deps));
-
             ctx->current_fn_ret = saved_ret;
             ctx->has_value_return = saved_has_val_ret;
             ctx->in_const_fn = saved_const;
-
-            result = StypeMakeFn(c, param_stypes, n->fn.pc, ret_t);
+            result = StypeMakeFn(c, param_stypes, param_stypes ? pc_safe : 0, ret_t);
+            free(param_stypes);
             n->stype = result;
             EnvFreeLocal(inner); EnvPop(inner);
             if (n->fn.name) EnvSet(env, n->fn.name, result);
@@ -3201,9 +3138,9 @@ SType *TyperInfer(Compiler *c, Node *n) {
     ctx.env = &root;
     ctx.current_fn_ret = StypeInternGet(c, STYPE_VOID, "void");
     SType *t = InferNode(&ctx, &root, n);
-    if (ctx.error_count > 50) {
-        EnvFreeLocal(&root);
-        return t;
+    if (c && ctx.had_error) {
+        c->haderror = 1;
+        c->error_count += ctx.error_count;
     }
     EnvFreeLocal(&root);
     return t;
@@ -3242,20 +3179,31 @@ static void MonoSanitizeIdent(const char *src, char *dst, size_t cap) {
 /* Instantiate a specialized copy of a generic function AST with concrete
    type arguments, substitute type parameters across signature and body, and
    compile the specialized FnProto (cached in Compiler.mono_cache). */
+static char g_mono_active[32][256];
+static int g_mono_depth = 0;
+
 int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_line) {
     if (!c || !fn_node || fn_node->type != NFNDECL) return -1;
     const char *base_name = (fn_node->fn.name && fn_node->fn.name[0]) ? fn_node->fn.name : "__anon";
 
-    /* Build cache key ("fn_name<T1,T2,...>") and mangled symbol name ("fn_name_T1_T2...") */
+    uint64_t full_hash = 0xcbf29ce484222325ULL;
+    for (const char *p = base_name; *p; p++) full_hash = (full_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+    for (int i = 0; i < argc; i++) {
+        char tb[64];
+        if (arg_types && arg_types[i]) StypeName(arg_types[i], tb, sizeof(tb));
+        else snprintf(tb, sizeof(tb), "any");
+        for (const char *p = tb; *p; p++) full_hash = (full_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+        full_hash = (full_hash ^ ',') * 0x100000001b3ULL;
+    }
     char key[256];
     char mangled[256];
-    size_t klen = (size_t)snprintf(key, sizeof(key), "%.120s<", base_name);
+    size_t klen = (size_t)snprintf(key, sizeof(key), "%.96s<", base_name);
     if (klen >= sizeof(key)) klen = sizeof(key) - 1;
     size_t mlen = (size_t)snprintf(mangled, sizeof(mangled), "%.120s", base_name);
     if (mlen >= sizeof(mangled)) mlen = sizeof(mangled) - 1;
 
-    char arg_tstrs[16][64];
-    int use_argc = (argc > 16) ? 16 : (argc < 0 ? 0 : argc);
+    char arg_tstrs[32][64];
+    int use_argc = (argc > 32) ? 32 : (argc < 0 ? 0 : argc);
     for (int i = 0; i < use_argc; i++) {
         if (arg_types && arg_types[i]) {
             StypeName(arg_types[i], arg_tstrs[i], sizeof(arg_tstrs[i]));
@@ -3270,7 +3218,6 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
                 if (klen >= sizeof(key)) klen = sizeof(key) - 1;
             }
         }
-
         char clean[64];
         MonoSanitizeIdent(arg_tstrs[i], clean, sizeof(clean));
         if (mlen + 1 < sizeof(mangled)) {
@@ -3281,18 +3228,26 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
             }
         }
     }
-    if (klen + 1 < sizeof(key)) {
-        key[klen++] = '>';
-        key[klen] = '\0';
-    } else if (sizeof(key) >= 2) {
-        key[sizeof(key) - 2] = '>';
-        key[sizeof(key) - 1] = '\0';
+    if (klen + 20 < sizeof(key)) {
+        snprintf(key + klen, sizeof(key) - klen, ">#%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+    } else {
+        snprintf(key + sizeof(key) - 11, 11, ">#%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
     }
 
-    /* Check cache */
     for (int i = 0; i < c->mono_cache_count; i++) {
         if (strcmp(c->mono_cache[i].key, key) == 0) return c->mono_cache[i].fnid;
     }
+    for (int d = 0; d < g_mono_depth; d++) {
+        if (strcmp(g_mono_active[d], key) == 0) {
+            CompError(c, call_line, "Cyclic or infinite generic monomorphization detected");
+            return -1;
+        }
+    }
+    if (g_mono_depth >= 32) {
+        CompError(c, call_line, "Maximum generic monomorphization depth exceeded");
+        return -1;
+    }
+    snprintf(g_mono_active[g_mono_depth++], 256, "%s", key);
 
     char *scoped = CompMangleName(c, mangled);
     const char *lookup_name = (scoped && scoped[0]) ? scoped : mangled;
@@ -3307,35 +3262,35 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
     }
 
     if (fnid < 0) {
-        char tp_buf[16][64];
-        char ta_buf[16][64];
-        char *tp_ptrs[16];
-        char *ta_ptrs[16];
+        char tp_buf[32][64];
+        char ta_buf[32][64];
+        char *tp_ptrs[32];
+        char *ta_ptrs[32];
         int tc = 0;
 
         if (fn_node->fn.tpc > 0 && fn_node->fn.tparams) {
-            int max_tp = fn_node->fn.tpc > 16 ? 16 : fn_node->fn.tpc;
+            int max_tp = fn_node->fn.tpc > 32 ? 32 : fn_node->fn.tpc;
             for (int j = 0; j < max_tp; j++) {
                 if (!fn_node->fn.tparams[j]) continue;
                 snprintf(tp_buf[tc], sizeof(tp_buf[tc]), "%.63s", fn_node->fn.tparams[j]);
-                const char *resolved = NULL;
+                ta_buf[tc][0] = '\0';
                 for (int p = 0; p < fn_node->fn.pc && p < use_argc; p++) {
                     if (fn_node->fn.ptypes && fn_node->fn.ptypes[p] &&
-                        strcmp(fn_node->fn.ptypes[p], tp_buf[tc]) == 0) {
-                        resolved = arg_tstrs[p];
+                        CompExtractTypeParamBinding(fn_node->fn.ptypes[p], arg_tstrs[p],
+                                                    tp_buf[tc], ta_buf[tc], sizeof(ta_buf[tc]))) {
                         break;
                     }
                 }
-                if (!resolved) {
-                    resolved = (j < use_argc) ? arg_tstrs[j] : "any";
+                if (!ta_buf[tc][0]) {
+                    snprintf(ta_buf[tc], sizeof(ta_buf[tc]), "%.63s",
+                             (j < use_argc) ? arg_tstrs[j] : "any");
                 }
-                snprintf(ta_buf[tc], sizeof(ta_buf[tc]), "%.63s", resolved);
                 tp_ptrs[tc] = tp_buf[tc];
                 ta_ptrs[tc] = ta_buf[tc];
                 tc++;
             }
         } else {
-            for (int p = 0; p < fn_node->fn.pc && p < use_argc && tc < 16; p++) {
+            for (int p = 0; p < fn_node->fn.pc && p < use_argc && tc < 32; p++) {
                 if (fn_node->fn.ptypes && fn_node->fn.ptypes[p] && fn_node->fn.ptypes[p][0]) {
                     const char *pt = fn_node->fn.ptypes[p];
                     int dup = 0;
@@ -3395,12 +3350,12 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
     }
     if (scoped) free(scoped);
 
+    if (g_mono_depth > 0) g_mono_depth--;
     if (fnid >= 0 && c->mono_cache_count < 1024) {
         snprintf(c->mono_cache[c->mono_cache_count].key,
                  sizeof(c->mono_cache[c->mono_cache_count].key), "%s", key);
         c->mono_cache[c->mono_cache_count].fnid = fnid;
         c->mono_cache_count++;
     }
-    (void)call_line;
     return fnid;
 }

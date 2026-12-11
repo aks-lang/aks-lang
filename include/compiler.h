@@ -127,6 +127,7 @@ typedef struct {
     int sym_id;
     int decl_line;
     int scope_depth;
+    int is_param;
     char name[128];
     char typename[128];
 } BorrowSym;
@@ -202,13 +203,43 @@ typedef struct {
     void *autopar_plan;
     int (*fast_handler)(void *vm, void *task, int argc, void *stacktopptr);
     int (*stdlib_handler)(void *vm, void *task, const char *name, int argc, void *stacktopptr);
-    struct Node *defers[64];
-    int defer_depths[64];
+    struct Node **defers;
+    int *defer_depths;
     int defer_count;
-    struct Node *errdefers[64];
-    int errdefer_depths[64];
+    int defer_cap;
+    struct Node **errdefers;
+    int *errdefer_depths;
     int errdefer_count;
+    int errdefer_cap;
 } FnProto;
+
+static inline int FnEnsureDefers(FnProto *fn, int needed) {
+    if (!fn || needed <= fn->defer_cap) return 1;
+    int ncap = fn->defer_cap > 0 ? fn->defer_cap * 2 : 16;
+    while (ncap < needed) ncap *= 2;
+    struct Node **nd = (struct Node **)realloc(fn->defers, (size_t)ncap * sizeof(struct Node *));
+    if (!nd) return 0;
+    fn->defers = nd;
+    int *ndep = (int *)realloc(fn->defer_depths, (size_t)ncap * sizeof(int));
+    if (!ndep) return 0;
+    fn->defer_depths = ndep;
+    fn->defer_cap = ncap;
+    return 1;
+}
+
+static inline int FnEnsureErrDefers(FnProto *fn, int needed) {
+    if (!fn || needed <= fn->errdefer_cap) return 1;
+    int ncap = fn->errdefer_cap > 0 ? fn->errdefer_cap * 2 : 16;
+    while (ncap < needed) ncap *= 2;
+    struct Node **nd = (struct Node **)realloc(fn->errdefers, (size_t)ncap * sizeof(struct Node *));
+    if (!nd) return 0;
+    fn->errdefers = nd;
+    int *ndep = (int *)realloc(fn->errdefer_depths, (size_t)ncap * sizeof(int));
+    if (!ndep) return 0;
+    fn->errdefer_depths = ndep;
+    fn->errdefer_cap = ncap;
+    return 1;
+}
 
 static inline int FnEnsureLocals(FnProto *fn, int needed) {
     if (!fn || needed <= 0) return 1;

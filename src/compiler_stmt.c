@@ -945,7 +945,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     break;
   }
   case NDEFER: {
-    if (c->current && c->current->defer_count < 64) {
+    if (c->current) {
+      if (!FnEnsureDefers(c->current, c->current->defer_count + 1)) {
+        CompError(c, n->line, "Out of memory extending defer table");
+        break;
+      }
       c->current->defers[c->current->defer_count] = n->single.expr;
       c->current->defer_depths[c->current->defer_count] =
           c->current->scopedepth;
@@ -961,7 +965,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     break;
   }
   case NERRDEFER: {
-    if (c->current && c->current->errdefer_count < 64) {
+    if (c->current) {
+      if (!FnEnsureErrDefers(c->current, c->current->errdefer_count + 1)) {
+        CompError(c, n->line, "Out of memory extending errdefer table");
+        break;
+      }
       c->current->errdefers[c->current->errdefer_count] = n->single.expr;
       c->current->errdefer_depths[c->current->errdefer_count] =
           c->current->scopedepth;
