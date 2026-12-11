@@ -10,6 +10,7 @@
 
 Node *NodeNew(NType t, int line) {
   Node *n = calloc(1, sizeof(Node));
+  if (!n) return NULL;
   n->type = t;
   n->line = line;
   n->isstack = 0;
@@ -105,7 +106,7 @@ void NodeFree(Node *n) {
             free(n->selectn.bodies);
             NodeFree(n->selectn.defaultbody);
             break;
-        case NRETURN: case NPRINT: case NEXPRSTMT: case NINPUT: case NDEFER: case NERRDEFER: case NUNSAFE:
+        case NRETURN: case NPRINT: case NEXPRSTMT: case NINPUT: case NDEFER: case NERRDEFER: case NUNSAFE: case NCONST_EVAL:
             NodeFree(n->single.expr); free(n->single.var);
             break;
         case NIMPORT:
@@ -271,12 +272,16 @@ void NodeFree(Node *n) {
             for(int i=0; i<n->interfacedecl.count; i++) {
                 free(n->interfacedecl.fnames[i]);
                 free(n->interfacedecl.rettypes[i]);
-                if (n->interfacedecl.paramcounts[i] > 0) {
+                if (n->interfacedecl.paramtypes && n->interfacedecl.paramtypes[i]) {
                     for(int j=0; j<n->interfacedecl.paramcounts[i]; j++) {
                         free(n->interfacedecl.paramtypes[i][j]);
-                        free(n->interfacedecl.paramnames[i][j]);
                     }
                     free(n->interfacedecl.paramtypes[i]);
+                }
+                if (n->interfacedecl.paramnames && n->interfacedecl.paramnames[i]) {
+                    for(int j=0; j<n->interfacedecl.paramcounts[i]; j++) {
+                        free(n->interfacedecl.paramnames[i][j]);
+                    }
                     free(n->interfacedecl.paramnames[i]);
                 }
                 if (n->interfacedecl.hasdefault && n->interfacedecl.hasdefault[i]) {
@@ -456,12 +461,12 @@ Node *NodeCopyInternal(Node *n);
 Node *NodeCopy(Node *n) {
   if (!n)
     return NULL;
-  copy_depth++;
-  if (copy_depth > 500) {
-    fprintf(stderr, "INFINITE RECURSION in nodecopy: type=%d, line=%d\n",
+  if (copy_depth >= 512) {
+    fprintf(stderr, "Error: maximum AST copy recursion depth exceeded: type=%d, line=%d\n",
             n->type, n->line);
-    exit(1);
+    return NULL;
   }
+  copy_depth++;
   Node *res = NodeCopyInternal(n);
   copy_depth--;
   return res;
@@ -471,6 +476,8 @@ Node *NodeCopyInternal(Node *n) {
   if (!n)
     return NULL;
   Node *copy = NodeNew(n->type, n->line);
+  if (!copy)
+    return NULL;
   copy->isstack = n->isstack;
   copy->is_static_safe = n->is_static_safe;
   switch (n->type) {
@@ -519,6 +526,7 @@ Node *NodeCopyInternal(Node *n) {
     copy->decl.init = NodeCopy(n->decl.init);
     copy->decl.isconst = NodeCopy(n->decl.isconst);
     copy->decl.isconstflag = n->decl.isconstflag;
+    copy->decl.visibility = n->decl.visibility;
     break;
   case NFNDECL:
   case NMACRODECL:
@@ -659,6 +667,7 @@ Node *NodeCopyInternal(Node *n) {
   case NDEFER:
   case NERRDEFER:
   case NUNSAFE:
+  case NCONST_EVAL:
     copy->single.expr = NodeCopy(n->single.expr);
     copy->single.var = n->single.var ? strdup(n->single.var) : NULL;
     break;
@@ -678,6 +687,7 @@ Node *NodeCopyInternal(Node *n) {
   case NMODULE:
     copy->single.var = n->single.var ? strdup(n->single.var) : NULL;
     copy->single.expr = NodeCopy(n->single.expr);
+    copy->decl.visibility = n->decl.visibility;
     break;
   case NUSE:
     copy->decl.name = n->decl.name ? strdup(n->decl.name) : NULL;
@@ -807,6 +817,8 @@ Node *NodeCopyInternal(Node *n) {
     break;
   case NSTRUCTDECL:
     copy->strct.name = n->strct.name ? strdup(n->strct.name) : NULL;
+    copy->strct.visibility = n->strct.visibility;
+    copy->strct.is_reflect = n->strct.is_reflect;
     copy->strct.fc = n->strct.fc;
     if (n->strct.fc > 0) {
       copy->strct.fnames = malloc(sizeof(char *) * n->strct.fc);
@@ -1016,6 +1028,7 @@ Node *NodeCopyInternal(Node *n) {
     break;
   case NENUMDECL:
     copy->enumdecl.name = n->enumdecl.name ? strdup(n->enumdecl.name) : NULL;
+    copy->enumdecl.visibility = n->enumdecl.visibility;
     copy->enumdecl.count = n->enumdecl.count;
     copy->enumdecl.isadt = n->enumdecl.isadt;
     if (n->enumdecl.count > 0) {
@@ -1221,6 +1234,9 @@ Node *NodeCopyInternal(Node *n) {
     break;
   case NATOMIC:
     copy->atomicn.body = NodeCopy(n->atomicn.body);
+    break;
+  case NASM:
+    copy->asmstmt.code = n->asmstmt.code ? strdup(n->asmstmt.code) : NULL;
     break;
   case NCHOREO:
     copy->choreodecl.name =

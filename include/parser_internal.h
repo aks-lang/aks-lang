@@ -54,23 +54,90 @@ static inline int Match(Parser *p, TType t) {
 
 static inline void TypeStrInit(TypeStr *ts) {
   ts->buf = (char *)malloc(16);
-  ts->buf[0] = '\0';
+  if (ts->buf) {
+    ts->buf[0] = '\0';
+    ts->cap = 16;
+  } else {
+    ts->cap = 0;
+  }
   ts->len = 0;
-  ts->cap = 16;
 }
 
 static inline void TypeStrAppend(TypeStr *ts, const char *s) {
+  if (!ts || !s || !ts->buf) return;
   size_t slen = strlen(s);
   if (ts->len + slen + 1 > ts->cap) {
-    while (ts->len + slen + 1 > ts->cap)
-      ts->cap *= 2;
-    ts->buf = (char *)realloc(ts->buf, ts->cap);
+    size_t ncap = ts->cap ? ts->cap : 16;
+    while (ts->len + slen + 1 > ncap)
+      ncap *= 2;
+    char *nb = (char *)realloc(ts->buf, ncap);
+    if (!nb) return;
+    ts->buf = nb;
+    ts->cap = ncap;
   }
   memcpy(ts->buf + ts->len, s, slen + 1);
   ts->len += slen;
 }
 
 static inline void TypeStrFree(TypeStr *ts) { free(ts->buf); }
+
+static inline int ParserTokenIsIdentStart(const Token *t) {
+  if (!t || !t->val || !t->val[0]) return 0;
+  unsigned char c = (unsigned char)t->val[0];
+  return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$');
+}
+
+static inline int ParserIsIdentLike(const Token *t) {
+  if (!t) return 0;
+  TType tt = t->type;
+  if (tt == TIDENT) return 1;
+  if (tt == TEOF || tt == TERROR || tt == TINTLIT || tt == TFLOATLIT ||
+      tt == TSTRLIT || tt == TRAWSTRLIT || tt == TTRUE || tt == TFALSE ||
+      tt == TNULL || tt == TLET || tt == TCONST || tt == TFN ||
+      tt == TRETURN || tt == TIF || tt == TELSE || tt == TWHILE ||
+      tt == TFOR || tt == TBREAK || tt == TCONTINUE || tt == TSTRUCT ||
+      tt == TENUM || tt == TTRY || tt == TCATCH || tt == TTHROW ||
+      tt == TNEW || tt == TIMPORT) {
+    return 0;
+  }
+  return ParserTokenIsIdentStart(t);
+}
+
+static inline int ParserIsMemberIdentLike(const Token *t) {
+  if (!t) return 0;
+  TType tt = t->type;
+  if (tt == TIDENT) return 1;
+  if (tt == TEOF || tt == TERROR || tt == TINTLIT || tt == TFLOATLIT ||
+      tt == TSTRLIT || tt == TRAWSTRLIT || tt == TTRUE || tt == TFALSE ||
+      tt == TNULL) {
+    return 0;
+  }
+  return ParserTokenIsIdentStart(t);
+}
+
+static inline int ParserCheckGT(const Parser *p) {
+  return p->cur.type == TGT || p->cur.type == TSHR;
+}
+
+static inline Token ParserConsumeGT(Parser *p) {
+  if (p->cur.type == TSHR) {
+    Token second_gt;
+    second_gt.type = TGT;
+    second_gt.val = strdup(">");
+    second_gt.line = p->cur.line;
+    second_gt.col = p->cur.col + 1;
+    second_gt.end_line = p->cur.end_line;
+    second_gt.end_col = p->cur.end_col;
+    (void)LexPushFront(&p->lex, p->peek);
+    p->peek = second_gt;
+    p->cur.type = TGT;
+    free(p->cur.val);
+    p->cur.val = strdup(">");
+    p->cur.end_col = p->cur.col + 1;
+    return Consume(p);
+  }
+  return Expect(p, TGT);
+}
 
 void ParseSynchronize(Parser *p);
 char *ParseType(Parser *p);

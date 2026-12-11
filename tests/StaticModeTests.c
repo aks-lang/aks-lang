@@ -66,6 +66,7 @@ const char *gProgramName = "aks_static_tests";
 #include "jit_regalloc.h"
 #include "opcode.h"
 #include "prelude.h"
+#include "bind.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -2888,5 +2889,115 @@ static void test_reliability_and_security_regressions(void) {
         CompFree(c);
         test("True Monomorphization: compiles distinct specialized FnProtos for <int> and <float>",
              distinct_ok);
+    }
+
+    /* 48. P1 Batch 1 Lexer & Parser Hardening */
+    {
+        int err = 0;
+        Node *n = Parse("'unclosed", &err);
+        int lex_sq_err = (err != 0);
+        if (n) NodeFree(n);
+
+        const char *bad_cases[] = {
+            "let x = 0x;",
+            "let x = 0b;",
+            "let x = 0xFFFFFFFFFFFFFFFFFFFF;",
+            "let x = 0b11111111111111111111111111111111111111111111111111111111111111111;",
+            "let = 5;",
+            "fn () {}",
+            "let a = 1; let b = a.;",
+            "let z = [1; 0];",
+            "let neg = [1; -1];",
+        };
+        int all_bad_rejected = 1;
+        for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+            int ce = 0;
+            Node *cn = Parse(bad_cases[i], &ce);
+            if (ce == 0) all_bad_rejected = 0;
+            if (cn) NodeFree(cn);
+        }
+
+        /* Deep unary nesting hits recursion guard cleanly without stack overflow */
+        char deep_u[1400];
+        for (int i = 0; i < 620; i++) {
+            deep_u[i * 2] = '-';
+            deep_u[i * 2 + 1] = ' ';
+        }
+        deep_u[1240] = '1';
+        deep_u[1241] = ';';
+        deep_u[1242] = '\0';
+        int de = 0;
+        Node *dn = Parse(deep_u, &de);
+        int depth_guard_ok = (de != 0);
+        if (dn) NodeFree(dn);
+
+        /* Nested >> generic type & f-string postfix precedence */
+        int ge = 0;
+        Node *gn = Parse("let v: Vec<Vec<int>> = [];\nlet u = f\"ab{1}\".upper();", &ge);
+        int nested_gt_ok = (gn != NULL && ge == 0 && gn->block.count == 2 &&
+                            gn->block.stmts[1]->type == NVARDECL &&
+                            gn->block.stmts[1]->decl.init &&
+                            gn->block.stmts[1]->decl.init->type == NCALL &&
+                            gn->block.stmts[1]->decl.init->call.callee &&
+                            gn->block.stmts[1]->decl.init->call.callee->type == NMEMBER &&
+                            gn->block.stmts[1]->decl.init->call.callee->member.obj &&
+                            gn->block.stmts[1]->decl.init->call.callee->member.obj->type == NBINOP);
+        if (gn) NodeFree(gn);
+
+        const char *front_src =
+            "let mut total = 0;\n"
+            "for (let x in [3, 4, 5]) { total = total + x; }\n"
+            "let m = { \"a\": 10 };\n"
+            "let cfg = { type: \"k\", def: 8 };\n"
+            "let s = f\"\\{ok\\}={total}\";\n"
+            "let slen = len(f\"ab{1}\");\n"
+            "let out_num = (total == 12 && m[\"a\"] == 10 && cfg[\"def\"] == 8 && s == (\"{\" + \"ok}=12\") && slen == 3) ? 1 : 0;\n";
+        int64_t front_ok = 0;
+        int front_ran = run_aks_snippet_ext(front_src, 1, 0, 0, NULL, 0, &front_ok);
+        test("P1 Batch 1 Lexer/Parser: rejects invalid forms & depth bombs, runs map/for-in/f-string/nested generics",
+             lex_sq_err && all_bad_rejected && depth_guard_ok && nested_gt_ok && front_ran && front_ok == 1);
+    }
+
+    /* 49. P1 Batch 1 AST Clone & FFI Binder Bounds */
+    {
+        int pe = 0;
+        Node *ast = Parse("interface I { fn m(x: int) -> int; }\nlet c = comptime { return 2 + 3; };\n", &pe);
+        Node *cloned = (ast && pe == 0) ? NodeCopy(ast) : NULL;
+        int copy_ok = (cloned != NULL && cloned->block.count == 2);
+        if (cloned) NodeFree(cloned);
+        if (ast) NodeFree(ast);
+
+        char long_wit[1300];
+        memset(long_wit, 'a', 1250);
+        long_wit[1250] = '\0';
+        int glue_rej = (AKSGenerateWasmGlue(long_wit, "/nonexistent/out.js", NULL) < 0);
+        test("P1 Batch 1 AST & Bind: NodeCopy handles interface/comptime & WASM glue rejects overlong paths",
+             copy_ok && glue_rej);
+    }
+
+    /* 50. P1 Batch 1 AST Optimizer Soundness */
+    {
+        int dpe = 0;
+        Node *dce_ast = Parse("let y = 7;\nlet r = &y;\nprint(r);\n", &dpe);
+        if (dce_ast && !dpe) dce_ast = NodeDceOpt(dce_ast);
+        int dce_ref_ok = (dce_ast && !dpe && dce_ast->block.count == 3);
+        if (dce_ast) NodeFree(dce_ast);
+
+        const char *opt_src =
+            "let mut x = 1;\n"
+            "let a = x + 1;\n"
+            "x = 10;\n"
+            "let b = x + 1;\n"
+            "let out_x = 5;\n"
+            "fn shad(out_x) { return out_x + 1; }\n"
+            "let sres = shad(20);\n"
+            "let mut k = 0;\n"
+            "for (k = 5; false; k = k + 1) { k = 99; }\n"
+            "let fp = 3.5 * 4;\n"
+            "let out_num = (a == 2 && b == 11 && sres == 21 && k == 5 && fp == 14.0) ? 1 : 0;\n";
+        int64_t opt_ok = 0;
+        int opt_ran = run_aks_snippet_ext(opt_src, 1, 0, 0, NULL, 0, &opt_ok);
+        test("P1 Batch 1 AST Optimizer: sound CSE, shadowing const-prop, ref DCE, for-init, float mul",
+             dce_ref_ok && opt_ran && opt_ok == 1);
     }
 }

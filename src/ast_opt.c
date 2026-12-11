@@ -5,6 +5,75 @@
 #include <string.h>
 
 #define INT48_MIN (-140737488355328LL)
+#define INT48_MAX (140737488355327LL)
+
+static int FitsInt48(int64_t v) {
+  return v >= INT48_MIN && v <= INT48_MAX;
+}
+
+static int IsProvenIntExpr(const Node *n) {
+  if (!n) return 0;
+  if (n->type == NINT) return 1;
+  if (n->type == NUNOP && n->unop.op &&
+      (strcmp(n->unop.op, "-") == 0 || strcmp(n->unop.op, "~") == 0)) {
+    return IsProvenIntExpr(n->unop.operand);
+  }
+  if (n->type == NBINOP && n->binop.op) {
+    if (strcmp(n->binop.op, "&") == 0 || strcmp(n->binop.op, "|") == 0 ||
+        strcmp(n->binop.op, "^") == 0 || strcmp(n->binop.op, "<<") == 0 ||
+        strcmp(n->binop.op, ">>") == 0 || strcmp(n->binop.op, "%") == 0) {
+      return 1;
+    }
+    if (strcmp(n->binop.op, "+") == 0 || strcmp(n->binop.op, "-") == 0 ||
+        strcmp(n->binop.op, "*") == 0) {
+      return IsProvenIntExpr(n->binop.left) && IsProvenIntExpr(n->binop.right);
+    }
+  }
+  return 0;
+}
+
+static int HasControlTransfer(const Node *n) {
+  if (!n) return 0;
+  switch (n->type) {
+  case NBREAK:
+  case NCONTINUE:
+  case NRETURN:
+  case NTHROW:
+  case NYIELD:
+    return 1;
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < n->block.count; i++) {
+      if (HasControlTransfer(n->block.stmts[i])) return 1;
+    }
+    return 0;
+  case NIF:
+    return HasControlTransfer(n->ifn.then) || HasControlTransfer(n->ifn.els);
+  case NTERNARY:
+    return HasControlTransfer(n->ternary.tval) || HasControlTransfer(n->ternary.fval);
+  case NTRYCATCH:
+    return HasControlTransfer(n->trycatch.tryblock) ||
+           HasControlTransfer(n->trycatch.catchblock) ||
+           HasControlTransfer(n->trycatch.finallyblock);
+  case NMATCH:
+    for (int i = 0; i < n->match.count; i++) {
+      if (HasControlTransfer(n->match.bodies[i])) return 1;
+    }
+    return 0;
+  case NUNSAFE:
+  case NDEFER:
+  case NERRDEFER:
+    return HasControlTransfer(n->single.expr);
+  case NREGION:
+    return HasControlTransfer(n->region.body);
+  case NNURSERY:
+    return HasControlTransfer(n->nursery.body);
+  case NATOMIC:
+    return HasControlTransfer(n->atomicn.body);
+  default:
+    return 0;
+  }
+}
 
 typedef struct {
   char name[128];
@@ -98,12 +167,23 @@ static int IsPureNode(const Node *n) {
   case NIDENT:
     return 1;
   case NBINOP:
-    if ((strcmp(n->binop.op, "/") == 0 || strcmp(n->binop.op, "%") == 0) &&
-        n->binop.right && n->binop.right->type == NINT &&
-        n->binop.right->ival == 0) {
-      return 0;
+    if (strcmp(n->binop.op, "/") == 0 || strcmp(n->binop.op, "%") == 0) {
+      if (!n->binop.right) return 0;
+      if (n->binop.right->type == NINT) {
+        if (n->binop.right->ival == 0) return 0;
+      } else if (n->binop.right->type == NFLOAT) {
+        if (n->binop.right->fval == 0.0) return 0;
+      } else {
+        return 0;
+      }
     }
     return IsPureNode(n->binop.left) && IsPureNode(n->binop.right);
+  case NSTRUCTINIT:
+    if (n->structinit.spread && !IsPureNode(n->structinit.spread)) return 0;
+    for (int i = 0; i < n->structinit.fc; i++) {
+      if (!IsPureNode(n->structinit.fvals[i])) return 0;
+    }
+    return 1;
   case NUNOP:
     return IsPureNode(n->unop.operand);
   case NTUPLE:
@@ -129,44 +209,115 @@ static int IsPureNode(const Node *n) {
 }
 
 static int StmtModIfiesVar(Node *stmt, const char *varname) {
-  if (!stmt)
+  if (!stmt || !varname)
     return 0;
-  if (stmt->type == NASSIGN) {
+  switch (stmt->type) {
+  case NASSIGN: {
     Node *target = stmt->assign.target;
-    if (target->type == NIDENT && strcmp(target->sval, varname) == 0) {
+    if (target && target->type == NIDENT && target->sval &&
+        strcmp(target->sval, varname) == 0) {
       return 1;
     }
+    return StmtModIfiesVar(stmt->assign.target, varname) ||
+           StmtModIfiesVar(stmt->assign.value, varname);
   }
-  if (stmt->type == NINC || stmt->type == NDEC) {
+  case NINC:
+  case NDEC: {
     Node *target = stmt->incdec.expr;
-    if (target->type == NIDENT && strcmp(target->sval, varname) == 0) {
+    if (target && target->type == NIDENT && target->sval &&
+        strcmp(target->sval, varname) == 0) {
       return 1;
     }
+    return StmtModIfiesVar(target, varname);
   }
-  if (stmt->type == NVARDECL || stmt->type == NCONSTDECL) {
-    if (strcmp(stmt->decl.name, varname) == 0) {
+  case NVARDECL:
+  case NCONSTDECL:
+    if (stmt->decl.name && strcmp(stmt->decl.name, varname) == 0) {
       return 1;
     }
-  }
-  if (stmt->type == NBLOCK || stmt->type == NPROGRAM) {
-    for (int i = 0; i < stmt->block.count; i++) {
-      if (StmtModIfiesVar(stmt->block.stmts[i], varname))
+    return StmtModIfiesVar(stmt->decl.init, varname);
+  case NEXPRSTMT:
+  case NRETURN:
+  case NPRINT:
+  case NDEFER:
+  case NERRDEFER:
+  case NUNSAFE:
+  case NINPUT:
+    if (stmt->type == NINPUT) return 1;
+    return StmtModIfiesVar(stmt->single.expr, varname);
+  case NDESTRUCTARR:
+    for (int i = 0; i < stmt->destructarr.count; i++) {
+      if (stmt->destructarr.names && stmt->destructarr.names[i] &&
+          strcmp(stmt->destructarr.names[i], varname) == 0) {
         return 1;
+      }
     }
-  }
-  if (stmt->type == NIF) {
-    return StmtModIfiesVar(stmt->ifn.then, varname) ||
+    return StmtModIfiesVar(stmt->destructarr.value, varname);
+  case NDESTRUCTOBJ:
+    for (int i = 0; i < stmt->destructobj.count; i++) {
+      const char *bn = (stmt->destructobj.aliases && stmt->destructobj.aliases[i])
+                           ? stmt->destructobj.aliases[i]
+                           : (stmt->destructobj.keys ? stmt->destructobj.keys[i] : NULL);
+      if (bn && strcmp(bn, varname) == 0) return 1;
+    }
+    return StmtModIfiesVar(stmt->destructobj.value, varname);
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < stmt->block.count; i++) {
+      if (StmtModIfiesVar(stmt->block.stmts[i], varname)) return 1;
+    }
+    return 0;
+  case NIF:
+    return StmtModIfiesVar(stmt->ifn.cond, varname) ||
+           StmtModIfiesVar(stmt->ifn.then, varname) ||
            (stmt->ifn.els && StmtModIfiesVar(stmt->ifn.els, varname));
-  }
-  if (stmt->type == NWHILE) {
-    return StmtModIfiesVar(stmt->whilen.body, varname);
-  }
-  if (stmt->type == NFOR) {
-    return (stmt->forn.init && StmtModIfiesVar(stmt->forn.init, varname)) ||
-           (stmt->forn.post && StmtModIfiesVar(stmt->forn.post, varname)) ||
+  case NTERNARY:
+    return StmtModIfiesVar(stmt->ternary.cond, varname) ||
+           StmtModIfiesVar(stmt->ternary.tval, varname) ||
+           StmtModIfiesVar(stmt->ternary.fval, varname);
+  case NWHILE:
+    return StmtModIfiesVar(stmt->whilen.cond, varname) ||
+           StmtModIfiesVar(stmt->whilen.body, varname);
+  case NFOR:
+    return StmtModIfiesVar(stmt->forn.init, varname) ||
+           StmtModIfiesVar(stmt->forn.cond, varname) ||
+           StmtModIfiesVar(stmt->forn.post, varname) ||
            StmtModIfiesVar(stmt->forn.body, varname);
+  case NFORIN:
+    if (stmt->forin.var && strcmp(stmt->forin.var, varname) == 0) return 1;
+    return StmtModIfiesVar(stmt->forin.iter, varname) ||
+           StmtModIfiesVar(stmt->forin.body, varname);
+  case NTRYCATCH:
+    if (stmt->trycatch.errvar && strcmp(stmt->trycatch.errvar, varname) == 0) return 1;
+    return StmtModIfiesVar(stmt->trycatch.tryblock, varname) ||
+           StmtModIfiesVar(stmt->trycatch.catchblock, varname) ||
+           StmtModIfiesVar(stmt->trycatch.finallyblock, varname);
+  case NMATCH:
+    if (StmtModIfiesVar(stmt->match.expr, varname)) return 1;
+    for (int i = 0; i < stmt->match.count; i++) {
+      if (StmtModIfiesVar(stmt->match.bodies[i], varname)) return 1;
+      if (stmt->match.guards && StmtModIfiesVar(stmt->match.guards[i], varname)) return 1;
+    }
+    return 0;
+  case NBINOP:
+    return StmtModIfiesVar(stmt->binop.left, varname) ||
+           StmtModIfiesVar(stmt->binop.right, varname);
+  case NUNOP:
+    return StmtModIfiesVar(stmt->unop.operand, varname);
+  case NCALL:
+  case NMACROCALL:
+  case NTEMPLATECALL:
+    /* Calls may mutate captured/global/referenced variables */
+    return 1;
+  case NREGION:
+    return StmtModIfiesVar(stmt->region.body, varname);
+  case NNURSERY:
+    return StmtModIfiesVar(stmt->nursery.body, varname);
+  case NATOMIC:
+    return StmtModIfiesVar(stmt->atomicn.body, varname);
+  default:
+    return 0;
   }
-  return 0;
 }
 
 static int ExprInvalidatedByStmt(Node *expr, Node *stmt) {
@@ -229,7 +380,8 @@ Node *NodeCseOpt(Node *n) {
       } else if (stmt1->type == NEXPRSTMT) {
         expr1 = stmt1->single.expr;
       }
-      if (expr1 && expr1->type == NBINOP) {
+      if (expr1 && expr1->type == NBINOP &&
+          !ExprInvalidatedByStmt(expr1, stmt1) && IsPureNode(expr1)) {
         Node *left = expr1->binop.left;
         Node *right = expr1->binop.right;
         if ((left->type == NIDENT || left->type == NINT ||
@@ -373,47 +525,54 @@ Node *NodeOpt(Node *n) {
       int folded = 0;
       char *op = n->binop.op;
 
-      if (strcmp(op, "+") == 0) {
-        val = l + r;
-        folded = 1;
-      } else if (strcmp(op, "-") == 0) {
-        val = l - r;
-        folded = 1;
-      } else if (strcmp(op, "*") == 0) {
-        val = l * r;
-        folded = 1;
-      } else if (strcmp(op, "/") == 0) {
-        if (r != 0 && !(l == INT48_MIN && r == -1)) {
-          val = l / r;
+      if (FitsInt48(l) && FitsInt48(r)) {
+        if (strcmp(op, "+") == 0) {
+          int64_t sum = (int64_t)((uint64_t)l + (uint64_t)r);
+          if (FitsInt48(sum)) { val = sum; folded = 1; }
+        } else if (strcmp(op, "-") == 0) {
+          int64_t diff = (int64_t)((uint64_t)l - (uint64_t)r);
+          if (FitsInt48(diff)) { val = diff; folded = 1; }
+        } else if (strcmp(op, "*") == 0) {
+          if (l == 0 || r == 0) {
+            val = 0; folded = 1;
+          } else {
+            int64_t prod = (int64_t)((uint64_t)l * (uint64_t)r);
+            if (FitsInt48(prod) && prod / r == l) { val = prod; folded = 1; }
+          }
+        } else if (strcmp(op, "/") == 0) {
+          if (r != 0 && !(l == INT48_MIN && r == -1) && !(l == INT64_MIN && r == -1)) {
+            int64_t q = l / r;
+            if (FitsInt48(q)) { val = q; folded = 1; }
+          }
+        } else if (strcmp(op, "%") == 0) {
+          if (r != 0 && !(l == INT48_MIN && r == -1) && !(l == INT64_MIN && r == -1)) {
+            int64_t rem = l % r;
+            if (FitsInt48(rem)) { val = rem; folded = 1; }
+          }
+        } else if (strcmp(op, "&") == 0) {
+          val = l & r;
           folded = 1;
-        }
-      } else if (strcmp(op, "%") == 0) {
-        if (r != 0 && !(l == INT48_MIN && r == -1)) {
-          val = l % r;
+        } else if (strcmp(op, "|") == 0) {
+          val = l | r;
           folded = 1;
-        }
-      } else if (strcmp(op, "&") == 0) {
-        val = l & r;
-        folded = 1;
-      } else if (strcmp(op, "|") == 0) {
-        val = l | r;
-        folded = 1;
-      } else if (strcmp(op, "^") == 0) {
-        val = l ^ r;
-        folded = 1;
-      } else if (strcmp(op, "<<") == 0) {
-        if (r >= 0 && r < 64) {
-          val = l << r;
+        } else if (strcmp(op, "^") == 0) {
+          val = l ^ r;
           folded = 1;
+        } else if (strcmp(op, "<<") == 0) {
+          if (r >= 0 && r < 48) {
+            int64_t sh = (int64_t)((uint64_t)l << (unsigned int)r);
+            if (FitsInt48(sh) && (sh >> r) == l) { val = sh; folded = 1; }
+          }
+        } else if (strcmp(op, ">>") == 0) {
+          if (r >= 0 && r < 48) {
+            val = l >> r;
+            folded = 1;
+          }
         }
-      } else if (strcmp(op, ">>") == 0) {
-        if (r >= 0 && r < 64) {
-          val = l >> r;
-          folded = 1;
-        }
-      } else if (strcmp(op, "<") == 0 || strcmp(op, ">") == 0 ||
-                 strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
-                 strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
+      }
+      if (!folded && (strcmp(op, "<") == 0 || strcmp(op, ">") == 0 ||
+                      strcmp(op, "<=") == 0 || strcmp(op, ">=") == 0 ||
+                      strcmp(op, "==") == 0 || strcmp(op, "!=") == 0)) {
         int bres = (strcmp(op, "<") == 0)  ? (l < r)
                  : (strcmp(op, ">") == 0)  ? (l > r)
                  : (strcmp(op, "<=") == 0) ? (l <= r)
@@ -534,6 +693,7 @@ Node *NodeOpt(Node *n) {
       }
       int shift = 0;
       if (n->binop.right->type == NINT && n->binop.right->ival > 1 &&
+          IsProvenIntExpr(n->binop.left) &&
           IsPowerOfTwo(n->binop.right->ival, &shift)) {
         NodeFree(n->binop.right);
         Node *shiftnode = NodeNew(NINT, n->line);
@@ -542,6 +702,7 @@ Node *NodeOpt(Node *n) {
         free(n->binop.op);
         n->binop.op = strdup("<<");
       } else if (n->binop.left->type == NINT && n->binop.left->ival > 1 &&
+                 IsProvenIntExpr(n->binop.right) &&
                  IsPowerOfTwo(n->binop.left->ival, &shift)) {
         Node *varnode = n->binop.right;
         NodeFree(n->binop.left);
@@ -572,7 +733,7 @@ Node *NodeOpt(Node *n) {
       }
     } else if (strcmp(n->binop.op, "%") == 0) {
       if (n->binop.right->type == NINT && n->binop.right->ival == 1 &&
-          IsPureNode(n->binop.left)) {
+          IsPureNode(n->binop.left) && IsProvenIntExpr(n->binop.left)) {
         Node *res = NodeNew(NINT, n->line);
         res->ival = 0;
         NodeFree(n);
@@ -647,26 +808,30 @@ Node *NodeOpt(Node *n) {
         return res;
       }
     } else if (strcmp(n->binop.op, "<<") == 0) {
-      if (n->binop.right->type == NINT && n->binop.right->ival == 0) {
+      if (n->binop.right->type == NINT && n->binop.right->ival == 0 &&
+          IsProvenIntExpr(n->binop.left)) {
         Node *res = n->binop.left;
         n->binop.left = NULL;
         NodeFree(n);
         return res;
       } else if (n->binop.left->type == NINT && n->binop.left->ival == 0 &&
-                 IsPureNode(n->binop.right)) {
+                 n->binop.right->type == NINT && n->binop.right->ival >= 0 &&
+                 n->binop.right->ival < 64) {
         Node *res = NodeNew(NINT, n->line);
         res->ival = 0;
         NodeFree(n);
         return res;
       }
     } else if (strcmp(n->binop.op, ">>") == 0) {
-      if (n->binop.right->type == NINT && n->binop.right->ival == 0) {
+      if (n->binop.right->type == NINT && n->binop.right->ival == 0 &&
+          IsProvenIntExpr(n->binop.left)) {
         Node *res = n->binop.left;
         n->binop.left = NULL;
         NodeFree(n);
         return res;
       } else if (n->binop.left->type == NINT && n->binop.left->ival == 0 &&
-                 IsPureNode(n->binop.right)) {
+                 n->binop.right->type == NINT && n->binop.right->ival >= 0 &&
+                 n->binop.right->ival < 64) {
         Node *res = NodeNew(NINT, n->line);
         res->ival = 0;
         NodeFree(n);
@@ -750,7 +915,8 @@ Node *NodeOpt(Node *n) {
   }
 
   case NFOR: {
-    if (n->forn.init && n->forn.cond && n->forn.post) {
+    if (n->forn.init && n->forn.init->type == NVARDECL && n->forn.cond &&
+        n->forn.post && n->forn.invariants == NULL) {
       Node *init = n->forn.init;
       Node *cond = n->forn.cond;
       Node *post = n->forn.post;
@@ -880,10 +1046,12 @@ Node *NodeOpt(Node *n) {
             possible = 1;
           }
         }
-        if (possible && itercount >= 0 && itercount <= 4) {
+        if (possible && itercount >= 0 && itercount <= 4 &&
+            !StmtModIfiesVar(n->forn.body, varname) &&
+            !HasControlTransfer(n->forn.body)) {
           Node *block = NodeNew(NBLOCK, n->line);
           block->block.count = (int)itercount;
-          block->block.stmts = malloc(itercount * sizeof(Node *));
+          block->block.stmts = itercount > 0 ? malloc((size_t)itercount * sizeof(Node *)) : NULL;
           int64_t currentval = start;
           for (int64_t idx = 0; idx < itercount; idx++) {
             Node *bodycopy = NodeCopy(n->forn.body);
@@ -906,8 +1074,10 @@ Node *NodeOpt(Node *n) {
     if (n->forn.cond &&
         (n->forn.cond->type == NBOOL || n->forn.cond->type == NINT) &&
         n->forn.cond->ival == 0) {
+      Node *init_kept = n->forn.init;
+      n->forn.init = NULL;
       NodeFree(n);
-      return NULL;
+      return init_kept;
     }
     break;
   }
@@ -927,6 +1097,21 @@ Node *NodeOpt(Node *n) {
       }
 
       n->block.stmts[i] = NodeOpt(n->block.stmts[i]);
+
+      /* Remove any prior const binding shadowed by a declaration in this block */
+      if (n->block.stmts[i] && (n->block.stmts[i]->type == NVARDECL ||
+                                n->block.stmts[i]->type == NCONSTDECL) &&
+          n->block.stmts[i]->decl.name) {
+        const char *dname = n->block.stmts[i]->decl.name;
+        for (int ci = 0; ci < constcount; ci++) {
+          if (strcmp(constnames[ci], dname) == 0) {
+            constnames[ci] = constnames[constcount - 1];
+            constvals[ci] = constvals[constcount - 1];
+            constcount--;
+            ci--;
+          }
+        }
+      }
 
       if (n->block.stmts[i] && (n->block.stmts[i]->type == NCONSTDECL ||
                                 (n->block.stmts[i]->type == NVARDECL &&
@@ -1187,6 +1372,17 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
   case NBLOCK:
   case NPROGRAM:
     for (int i = 0; i < n->block.count; i++) {
+      Node *st = n->block.stmts[i];
+      if (!st) continue;
+      if ((st->type == NVARDECL || st->type == NCONSTDECL) && st->decl.name &&
+          strcmp(st->decl.name, varname) == 0) {
+        NodeSubstitute(&st->decl.init, varname, val);
+        break;
+      }
+      if ((st->type == NFNDECL || st->type == NMACRODECL) && st->fn.name &&
+          strcmp(st->fn.name, varname) == 0) {
+        break;
+      }
       NodeSubstitute(&n->block.stmts[i], varname, val);
     }
     break;
@@ -1277,7 +1473,14 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
     NodeSubstitute(&n->range.end, varname, val);
     break;
   case NASSIGN:
-    NodeSubstitute(&n->assign.target, varname, val);
+    if (n->assign.target && n->assign.target->type != NIDENT) {
+      if (n->assign.target->type == NINDEX) {
+        NodeSubstitute(&n->assign.target->index.arr, varname, val);
+        NodeSubstitute(&n->assign.target->index.idx, varname, val);
+      } else if (n->assign.target->type == NMEMBER) {
+        NodeSubstitute(&n->assign.target->member.obj, varname, val);
+      }
+    }
     NodeSubstitute(&n->assign.value, varname, val);
     break;
   case NCALL:
@@ -1312,7 +1515,9 @@ static void NodeSubstitute(Node **nodeptr, const char *varname, int64_t val) {
     break;
   case NINC:
   case NDEC:
-    NodeSubstitute(&n->incdec.expr, varname, val);
+    if (n->incdec.expr && n->incdec.expr->type != NIDENT) {
+      NodeSubstitute(&n->incdec.expr, varname, val);
+    }
     break;
   case NNEW:
     break;
@@ -1563,6 +1768,43 @@ void ASTSubstitute(Node **nodeptr, char **pnames, Node **args, int pc) {
   }
 }
 
+static int PropagateFilterCopy(char **names, Node **vals, int count,
+                               const char *const *shadowed, int shadow_count,
+                               char ***out_names, Node ***out_vals) {
+  if (count <= 0) {
+    *out_names = NULL;
+    *out_vals = NULL;
+    return 0;
+  }
+  char **nn = malloc((size_t)count * sizeof(char *));
+  Node **nv = malloc((size_t)count * sizeof(Node *));
+  if (!nn || !nv) {
+    free(nn);
+    free(nv);
+    *out_names = NULL;
+    *out_vals = NULL;
+    return 0;
+  }
+  int out_c = 0;
+  for (int i = 0; i < count; i++) {
+    int hide = 0;
+    for (int s = 0; s < shadow_count; s++) {
+      if (shadowed[s] && strcmp(names[i], shadowed[s]) == 0) {
+        hide = 1;
+        break;
+      }
+    }
+    if (!hide) {
+      nn[out_c] = names[i];
+      nv[out_c] = vals[i];
+      out_c++;
+    }
+  }
+  *out_names = nn;
+  *out_vals = nv;
+  return out_c;
+}
+
 static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
                                int count) {
   Node *n = *nodeptr;
@@ -1592,23 +1834,100 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
     ASTPropagateConsts(&n->decl.isconst, names, vals, count);
     break;
   case NFNDECL:
-  case NMACRODECL:
-    if (n->fn.pdefaults) {
+  case NMACRODECL: {
+    char **fn_names = NULL;
+    Node **fn_vals = NULL;
+    int fn_cnt = PropagateFilterCopy(names, vals, count,
+                                     (const char *const *)n->fn.pnames, n->fn.pc,
+                                     &fn_names, &fn_vals);
+    if (n->fn.pdefaults && fn_cnt > 0) {
       for (int i = 0; i < n->fn.pc; i++) {
-        ASTPropagateConsts(&n->fn.pdefaults[i], names, vals, count);
+        ASTPropagateConsts(&n->fn.pdefaults[i], fn_names, fn_vals, fn_cnt);
       }
     }
     /* Don't propagate outer-scope constants into generator/async bodies.
        Their local state (e.g. loop counters) must remain mutable. */
-    if (!n->fn.isgen && !n->fn.isasync)
-      ASTPropagateConsts(&n->fn.body, names, vals, count);
+    if (!n->fn.isgen && !n->fn.isasync && fn_cnt > 0)
+      ASTPropagateConsts(&n->fn.body, fn_names, fn_vals, fn_cnt);
+    free(fn_names);
+    free(fn_vals);
     break;
+  }
   case NBLOCK:
-  case NPROGRAM:
-    for (int i = 0; i < n->block.count; i++) {
-      ASTPropagateConsts(&n->block.stmts[i], names, vals, count);
+  case NPROGRAM: {
+    char **cur_names = NULL;
+    Node **cur_vals = NULL;
+    int cur_cnt = PropagateFilterCopy(names, vals, count, NULL, 0,
+                                      &cur_names, &cur_vals);
+    for (int i = 0; i < n->block.count && cur_cnt > 0; i++) {
+      Node *st = n->block.stmts[i];
+      if (!st) continue;
+      if (st->type == NVARDECL || st->type == NCONSTDECL) {
+        ASTPropagateConsts(&st->decl.init, cur_names, cur_vals, cur_cnt);
+        ASTPropagateConsts(&st->decl.isconst, cur_names, cur_vals, cur_cnt);
+        if (st->decl.name) {
+          for (int k = 0; k < cur_cnt; k++) {
+            if (strcmp(cur_names[k], st->decl.name) == 0) {
+              cur_names[k] = cur_names[cur_cnt - 1];
+              cur_vals[k] = cur_vals[cur_cnt - 1];
+              cur_cnt--;
+              k--;
+            }
+          }
+        }
+        continue;
+      }
+      if (st->type == NFNDECL || st->type == NMACRODECL) {
+        if (st->fn.name) {
+          for (int k = 0; k < cur_cnt; k++) {
+            if (strcmp(cur_names[k], st->fn.name) == 0) {
+              cur_names[k] = cur_names[cur_cnt - 1];
+              cur_vals[k] = cur_vals[cur_cnt - 1];
+              cur_cnt--;
+              k--;
+            }
+          }
+        }
+      } else if (st->type == NDESTRUCTARR) {
+        ASTPropagateConsts(&st->destructarr.value, cur_names, cur_vals, cur_cnt);
+        for (int j = 0; j < st->destructarr.count; j++) {
+          if (st->destructarr.names && st->destructarr.names[j]) {
+            for (int k = 0; k < cur_cnt; k++) {
+              if (strcmp(cur_names[k], st->destructarr.names[j]) == 0) {
+                cur_names[k] = cur_names[cur_cnt - 1];
+                cur_vals[k] = cur_vals[cur_cnt - 1];
+                cur_cnt--;
+                k--;
+              }
+            }
+          }
+        }
+        continue;
+      } else if (st->type == NDESTRUCTOBJ) {
+        ASTPropagateConsts(&st->destructobj.value, cur_names, cur_vals, cur_cnt);
+        for (int j = 0; j < st->destructobj.count; j++) {
+          const char *bn = (st->destructobj.aliases && st->destructobj.aliases[j])
+                               ? st->destructobj.aliases[j]
+                               : (st->destructobj.keys ? st->destructobj.keys[j] : NULL);
+          if (bn) {
+            for (int k = 0; k < cur_cnt; k++) {
+              if (strcmp(cur_names[k], bn) == 0) {
+                cur_names[k] = cur_names[cur_cnt - 1];
+                cur_vals[k] = cur_vals[cur_cnt - 1];
+                cur_cnt--;
+                k--;
+              }
+            }
+          }
+        }
+        continue;
+      }
+      ASTPropagateConsts(&n->block.stmts[i], cur_names, cur_vals, cur_cnt);
     }
+    free(cur_names);
+    free(cur_vals);
     break;
+  }
   case NIF:
     ASTPropagateConsts(&n->ifn.cond, names, vals, count);
     ASTPropagateConsts(&n->ifn.then, names, vals, count);
@@ -1623,19 +1942,39 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
     ASTPropagateConsts(&n->whilen.cond, names, vals, count);
     ASTPropagateConsts(&n->whilen.body, names, vals, count);
     break;
-  case NFOR:
-    if (n->forn.init)
-      ASTPropagateConsts(&n->forn.init, names, vals, count);
-    if (n->forn.cond)
-      ASTPropagateConsts(&n->forn.cond, names, vals, count);
-    if (n->forn.post)
-      ASTPropagateConsts(&n->forn.post, names, vals, count);
-    ASTPropagateConsts(&n->forn.body, names, vals, count);
+  case NFOR: {
+    const char *sh = (n->forn.init &&
+                      (n->forn.init->type == NVARDECL || n->forn.init->type == NCONSTDECL))
+                         ? n->forn.init->decl.name
+                         : NULL;
+    if (n->forn.init) {
+      if (sh) ASTPropagateConsts(&n->forn.init->decl.init, names, vals, count);
+      else ASTPropagateConsts(&n->forn.init, names, vals, count);
+    }
+    char **fn_names = NULL;
+    Node **fn_vals = NULL;
+    int fn_cnt = sh ? PropagateFilterCopy(names, vals, count, &sh, 1, &fn_names, &fn_vals)
+                    : PropagateFilterCopy(names, vals, count, NULL, 0, &fn_names, &fn_vals);
+    if (fn_cnt > 0) {
+      if (n->forn.cond) ASTPropagateConsts(&n->forn.cond, fn_names, fn_vals, fn_cnt);
+      if (n->forn.post) ASTPropagateConsts(&n->forn.post, fn_names, fn_vals, fn_cnt);
+      ASTPropagateConsts(&n->forn.body, fn_names, fn_vals, fn_cnt);
+    }
+    free(fn_names);
+    free(fn_vals);
     break;
-  case NFORIN:
+  }
+  case NFORIN: {
     ASTPropagateConsts(&n->forin.iter, names, vals, count);
-    ASTPropagateConsts(&n->forin.body, names, vals, count);
+    const char *sh = n->forin.var;
+    char **fn_names = NULL;
+    Node **fn_vals = NULL;
+    int fn_cnt = PropagateFilterCopy(names, vals, count, &sh, sh ? 1 : 0, &fn_names, &fn_vals);
+    if (fn_cnt > 0) ASTPropagateConsts(&n->forin.body, fn_names, fn_vals, fn_cnt);
+    free(fn_names);
+    free(fn_vals);
     break;
+  }
   case NRETURN:
   case NPRINT:
   case NEXPRSTMT:
@@ -1648,12 +1987,19 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
     break;
   case NUSE:
     break;
-  case NTRYCATCH:
+  case NTRYCATCH: {
     ASTPropagateConsts(&n->trycatch.tryblock, names, vals, count);
-    ASTPropagateConsts(&n->trycatch.catchblock, names, vals, count);
+    const char *sh = n->trycatch.errvar;
+    char **fn_names = NULL;
+    Node **fn_vals = NULL;
+    int fn_cnt = PropagateFilterCopy(names, vals, count, &sh, sh ? 1 : 0, &fn_names, &fn_vals);
+    if (fn_cnt > 0) ASTPropagateConsts(&n->trycatch.catchblock, fn_names, fn_vals, fn_cnt);
+    free(fn_names);
+    free(fn_vals);
     if (n->trycatch.finallyblock)
       ASTPropagateConsts(&n->trycatch.finallyblock, names, vals, count);
     break;
+  }
   case NTHROW:
     ASTPropagateConsts(&n->throwstmt.expr, names, vals, count);
     break;
@@ -1683,7 +2029,14 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
     ASTPropagateConsts(&n->range.end, names, vals, count);
     break;
   case NASSIGN:
-    ASTPropagateConsts(&n->assign.target, names, vals, count);
+    if (n->assign.target && n->assign.target->type != NIDENT) {
+      if (n->assign.target->type == NINDEX) {
+        ASTPropagateConsts(&n->assign.target->index.arr, names, vals, count);
+        ASTPropagateConsts(&n->assign.target->index.idx, names, vals, count);
+      } else if (n->assign.target->type == NMEMBER) {
+        ASTPropagateConsts(&n->assign.target->member.obj, names, vals, count);
+      }
+    }
     ASTPropagateConsts(&n->assign.value, names, vals, count);
     break;
   case NCALL:
@@ -1718,7 +2071,9 @@ static void ASTPropagateConsts(Node **nodeptr, char **names, Node **vals,
     break;
   case NINC:
   case NDEC:
-    ASTPropagateConsts(&n->incdec.expr, names, vals, count);
+    if (n->incdec.expr && n->incdec.expr->type != NIDENT) {
+      ASTPropagateConsts(&n->incdec.expr, names, vals, count);
+    }
     break;
   case NAWAIT:
     ASTPropagateConsts(&n->awaitn.expr, names, vals, count);
@@ -1987,13 +2342,24 @@ static void InlineCallS(Node **nodeptr, InlineableFn *fns, int count) {
     if (idx >= 0) {
       Node *fn = fns[idx].decl;
       Node *single = GetSingleExpr(fn->fn.body);
-      if (single && n->call.argc == fn->fn.pc) {
+      int args_pure = 1;
+      for (int ai = 0; ai < n->call.argc; ai++) {
+        if ((n->call.isspread && n->call.isspread[ai]) ||
+            !IsPureNode(n->call.args[ai])) {
+          args_pure = 0;
+          break;
+        }
+      }
+      if (single && args_pure && n->call.argc == fn->fn.pc &&
+          !fn->fn.isvariadic && fn->fn.req_count == 0 && fn->fn.ens_count == 0) {
         Node *cloned = NodeCopy(single);
-        ASTSubstitute(&cloned, fn->fn.pnames, n->call.args, fn->fn.pc);
-        NodeFree(n);
-        *nodeptr = cloned;
-        InlineCallS(nodeptr, fns, count);
-        return;
+        if (cloned) {
+          ASTSubstitute(&cloned, fn->fn.pnames, n->call.args, fn->fn.pc);
+          NodeFree(n);
+          *nodeptr = cloned;
+          InlineCallS(nodeptr, fns, count);
+          return;
+        }
       }
     }
   }
@@ -2230,6 +2596,8 @@ Node *NodeInlineOpt(Node *n) {
         int nodes = CountNodes(stmt->fn.body);
         int recursive = CountReferences(stmt->fn.body, stmt->fn.name) > 0;
         if (nodes <= 15 && !recursive && !stmt->fn.isgen && !stmt->fn.isasync &&
+            !stmt->fn.isvariadic && stmt->fn.req_count == 0 && stmt->fn.ens_count == 0 &&
+            stmt->fn.name && strlen(stmt->fn.name) < sizeof(fns[0].name) &&
             !ContainsNonInlineable(stmt->fn.body)) {
           if (count >= cap) {
             cap *= 2;
@@ -2301,6 +2669,10 @@ static int CountReferences(Node *node, const char *name) {
     break;
   case NUNOP:
     count += CountReferences(node->unop.operand, name);
+    break;
+  case NREF:
+  case NMUTREF:
+    count += CountReferences(node->refnode.expr, name);
     break;
   case NVARDECL:
   case NCONSTDECL:
@@ -2548,11 +2920,34 @@ static int HasSideEffects(Node *node) {
     break;
   }
   if (node->type == NBINOP || node->type == NCOALESCE) {
+    if (node->type == NBINOP && node->binop.op &&
+        (strcmp(node->binop.op, "/") == 0 || strcmp(node->binop.op, "%") == 0)) {
+      if (!node->binop.right ||
+          (node->binop.right->type == NINT && node->binop.right->ival == 0) ||
+          (node->binop.right->type == NFLOAT && node->binop.right->fval == 0.0) ||
+          (node->binop.right->type != NINT && node->binop.right->type != NFLOAT)) {
+        return 1;
+      }
+    }
     return HasSideEffects(node->binop.left) ||
            HasSideEffects(node->binop.right);
   }
   if (node->type == NUNOP) {
     return HasSideEffects(node->unop.operand);
+  }
+  if (node->type == NREF || node->type == NMUTREF) {
+    return HasSideEffects(node->refnode.expr);
+  }
+  if (node->type == NSPREAD || node->type == NUNSAFE ||
+      node->type == NSELECT || node->type == NCONST_EVAL) {
+    return 1;
+  }
+  if (node->type == NSTRUCTINIT) {
+    if (node->structinit.spread && HasSideEffects(node->structinit.spread))
+      return 1;
+    for (int i = 0; i < node->structinit.fc; i++) {
+      if (HasSideEffects(node->structinit.fvals[i])) return 1;
+    }
   }
   if (node->type == NBLOCK || node->type == NPROGRAM) {
     for (int i = 0; i < node->block.count; i++) {
@@ -2807,6 +3202,11 @@ static int ChecksEscape(Node *node, const char *name) {
            ChecksEscape(node->binop.right, name);
   case NUNOP:
     return ChecksEscape(node->unop.operand, name);
+  case NREF:
+  case NMUTREF:
+    return ChecksEscape(node->refnode.expr, name);
+  case NCAST:
+    return ChecksEscape(node->cast.expr, name);
   case NVARDECL:
   case NCONSTDECL:
     return ChecksEscape(node->decl.init, name) ||
@@ -2969,7 +3369,7 @@ static int ChecksEscape(Node *node, const char *name) {
     break;
   case NPERFORM:
     for (int i = 0; i < node->performn.argcount; i++) {
-      if (ChecksEscape(node->performn.args[i], name))
+      if (CountReferences(node->performn.args[i], name) > 0)
         return 1;
     }
     break;
@@ -2982,7 +3382,7 @@ static int ChecksEscape(Node *node, const char *name) {
     }
     break;
   case NRESUME:
-    return ChecksEscape(node->resumen.expr, name);
+    return CountReferences(node->resumen.expr, name) > 0;
   case NATOMIC:
     return ChecksEscape(node->atomicn.body, name);
   default:

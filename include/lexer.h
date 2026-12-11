@@ -154,7 +154,9 @@ typedef struct {
 
 Lexer LexNew(const char *src);
 Token LexNext(Lexer *l);
+int LexPushFront(Lexer *l, Token t);
 void TokFree(Token *t);
+void LexFree(Lexer *l);
 const char *ToktypeName(TType t);
 
 #endif // Lexh

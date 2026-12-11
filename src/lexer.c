@@ -5,6 +5,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <errno.h>
 
 Lexer LexNew(const char *src) {
     Lexer l = { src, 0, 1, 1, NULL, 0, 0, 0 };
@@ -35,6 +36,7 @@ static void Skip(Lexer *l) {
 
 static Token MkTok(TType t, const char *v, int line, int col) {
     Token tok; tok.type=t; tok.val=strdup(v?v:""); tok.line=line; tok.col=col;
+    if (!tok.val) tok.type = TERROR;
     tok.end_line = line;
     tok.end_col = col + (v && v[0] ? (int)strlen(v) : 1);
     return tok;
@@ -138,7 +140,7 @@ static TType KeyWord(const char *s) {
     return TIDENT;
 }
 
-static void QTok(Lexer *l, Token t) {
+static int QTok(Lexer *l, Token t) {
     if (l->queued_count == 0) {
         l->queued_head = 0;
     }
@@ -150,12 +152,16 @@ static void QTok(Lexer *l, Token t) {
         if (l->queued_count >= l->queued_capacity) {
             int ncap = l->queued_capacity == 0 ? 8 : l->queued_capacity * 2;
             Token *nq = (Token *)realloc(l->queued, (size_t)ncap * sizeof(Token));
-            if (!nq) return;
+            if (!nq) {
+                TokFree(&t);
+                return 0;
+            }
             l->queued = nq;
             l->queued_capacity = ncap;
         }
     }
     l->queued[l->queued_head + l->queued_count++] = t;
+    return 1;
 }
 
 static inline Token QPop(Lexer *l) {
@@ -165,6 +171,47 @@ static inline Token QPop(Lexer *l) {
         l->queued_head = 0;
     }
     return t;
+}
+
+int LexPushFront(Lexer *l, Token t) {
+    if (!l) {
+        TokFree(&t);
+        return 0;
+    }
+    if (l->queued_head > 0) {
+        l->queued[--l->queued_head] = t;
+        l->queued_count++;
+        return 1;
+    }
+    if (l->queued_count >= l->queued_capacity) {
+        int ncap = l->queued_capacity == 0 ? 8 : l->queued_capacity * 2;
+        Token *nq = (Token *)realloc(l->queued, (size_t)ncap * sizeof(Token));
+        if (!nq) {
+            TokFree(&t);
+            return 0;
+        }
+        l->queued = nq;
+        l->queued_capacity = ncap;
+    }
+    if (l->queued_count > 0) {
+        memmove(l->queued + 1, l->queued, (size_t)l->queued_count * sizeof(Token));
+    }
+    l->queued[0] = t;
+    l->queued_count++;
+    return 1;
+}
+
+void LexFree(Lexer *l) {
+    if (!l) return;
+    while (l->queued_count > 0) {
+        Token t = QPop(l);
+        TokFree(&t);
+    }
+    free(l->queued);
+    l->queued = NULL;
+    l->queued_head = 0;
+    l->queued_count = 0;
+    l->queued_capacity = 0;
 }
 
 Token LexNext(Lexer *l) {
@@ -178,10 +225,15 @@ Token LexNext(Lexer *l) {
 
     // lifetimes
     if(c=='\'') {
+        Adv(l); /* consume ''' */
         size_t startpos=l->pos;
         while(isalnum((unsigned char)Lc(l))||Lc(l)=='_') Adv(l);
         size_t len=l->pos-startpos;
+        if (len == 0) {
+            return MkTok(TERROR, "'", line, col);
+        }
         char *buf=malloc(len+2);
+        if (!buf) return MkTok(TERROR, "", line, col);
         buf[0]='\'';
         memcpy(buf+1,l->src+startpos,len);
         buf[len+1]=0;
@@ -199,7 +251,9 @@ Token LexNext(Lexer *l) {
             Adv(l);
         }
         size_t len=l->pos-start;
-        char *buf=malloc(len+1); memcpy(buf,l->src+start,len); buf[len]=0;
+        char *buf=malloc(len+1);
+        if (!buf) return MkTok(TERROR, "", line, col);
+        memcpy(buf,l->src+start,len); buf[len]=0;
         if(Lc(l)=='"') { Adv(l); Adv(l); Adv(l); }
         Token t=MkTok(TSTRLIT,buf,line,col); free(buf);
         return t;
@@ -214,7 +268,9 @@ Token LexNext(Lexer *l) {
             Adv(l);
         }
         size_t len=l->pos-start;
-        char *buf=malloc(len+1); memcpy(buf,l->src+start,len); buf[len]=0;
+        char *buf=malloc(len+1);
+        if (!buf) return MkTok(TERROR, "", line, col);
+        memcpy(buf,l->src+start,len); buf[len]=0;
         if(Lc(l)=='"') Adv(l);
         Token t=MkTok(TSTRLIT,buf,line,col); free(buf);
         return t;
@@ -228,14 +284,25 @@ Token LexNext(Lexer *l) {
             while (isxdigit((unsigned char)Lc(l)) || Lc(l) == '_') Adv(l);
             size_t len = l->pos - start;
             char *buf = malloc(len + 1);
+            if (!buf) return MkTok(TERROR, "", line, col);
             size_t bi = 0;
             for (size_t i = 0; i < len; i++) {
                 char ch = l->src[start + i];
                 if (ch != '_') buf[bi++] = ch;
             }
             buf[bi] = 0;
-            unsigned long long val = strtoull(buf, NULL, 16);
+            if (bi == 0) {
+                free(buf);
+                return MkTok(TERROR, "0x", line, col);
+            }
+            errno = 0;
+            char *endp = NULL;
+            unsigned long long val = strtoull(buf, &endp, 16);
+            int overflow = (errno == ERANGE || !endp || *endp != '\0');
             free(buf);
+            if (overflow) {
+                return MkTok(TERROR, "hex literal overflow", line, col);
+            }
             char dec[64];
             snprintf(dec, sizeof(dec), "%llu", val);
             return MkTok(TINTLIT, dec, line, col);
@@ -246,14 +313,25 @@ Token LexNext(Lexer *l) {
             while (Lc(l) == '0' || Lc(l) == '1' || Lc(l) == '_') Adv(l);
             size_t len = l->pos - start;
             char *buf = malloc(len + 1);
+            if (!buf) return MkTok(TERROR, "", line, col);
             size_t bi = 0;
             for (size_t i = 0; i < len; i++) {
                 char ch = l->src[start + i];
                 if (ch != '_') buf[bi++] = ch;
             }
             buf[bi] = 0;
-            unsigned long long val = strtoull(buf, NULL, 2);
+            if (bi == 0) {
+                free(buf);
+                return MkTok(TERROR, "0b", line, col);
+            }
+            errno = 0;
+            char *endp = NULL;
+            unsigned long long val = strtoull(buf, &endp, 2);
+            int overflow = (errno == ERANGE || !endp || *endp != '\0');
             free(buf);
+            if (overflow) {
+                return MkTok(TERROR, "binary literal overflow", line, col);
+            }
             char dec[64];
             snprintf(dec, sizeof(dec), "%llu", val);
             return MkTok(TINTLIT, dec, line, col);
@@ -268,6 +346,7 @@ Token LexNext(Lexer *l) {
         }
         size_t len = l->pos - start;
         char *buf = malloc(len + 1);
+        if (!buf) return MkTok(TERROR, "", line, col);
         size_t bi = 0;
         for (size_t i = 0; i < len; i++) {
             char ch = l->src[start + i];
@@ -304,6 +383,7 @@ Token LexNext(Lexer *l) {
             if (l->src[start + i] == '\\') bslash_count++;
         }
         char *buf = malloc(len + bslash_count + 1);
+        if (!buf) return MkTok(TERROR, "", line, col);
         size_t bi = 0;
         for (size_t i = 0; i < len; i++) {
             char ch = l->src[start + i];
@@ -350,17 +430,19 @@ Token LexNext(Lexer *l) {
         }
         size_t len = l->pos - start;
         char *str_body = malloc(len + 1);
+        if (!str_body) return MkTok(TERROR, "", line, col);
         memcpy(str_body, l->src + start, len);
         str_body[len] = '\0';
-        
+
         if (is_triple) {
             if (Lc(l) == '"') { Adv(l); Adv(l); Adv(l); }
         } else {
             if (Lc(l) == '"') Adv(l);
         }
-        
+
         size_t i = 0;
         int first = 1;
+        int needs_group = (strchr(str_body, '{') != NULL);
         while (str_body[i]) {
             if (str_body[i] == '{') {
                 i++; // skip '{'
@@ -374,7 +456,7 @@ Token LexNext(Lexer *l) {
                         if (ch == '\\' && str_body[i+1]) i++;
                         else if (ch == strquote) instring = 0;
                     } else {
-                        if (ch == '"' || ch == '\'') {
+                        if (ch == '"' || (ch == '\'' && i > expr_start && (str_body[i-1] == 'r' || str_body[i-1] == 'R'))) {
                             instring = 1;
                             strquote = ch;
                         } else if (ch == '{') {
@@ -388,19 +470,22 @@ Token LexNext(Lexer *l) {
                 }
                 size_t expr_len = i - expr_start;
                 char *expr_str = malloc(expr_len + 1);
+                if (!expr_str) break;
                 memcpy(expr_str, str_body + expr_start, expr_len);
                 expr_str[expr_len] = '\0';
-                
+
                 if (str_body[i] == '}') i++; // skip '}'
-                
-                if (!first) {
-                    QTok(l, MkTok(TPLUS, "+", line, col));
+
+                if (first) {
+                    if (needs_group) (void)QTok(l, MkTok(TLPAREN, "(", line, col));
+                } else {
+                    (void)QTok(l, MkTok(TPLUS, "+", line, col));
                 }
                 first = 0;
-                
-                QTok(l, MkTok(TIDENT, "String", line, col));
-                QTok(l, MkTok(TLPAREN, "(", line, col));
-                
+
+                (void)QTok(l, MkTok(TIDENT, "String", line, col));
+                (void)QTok(l, MkTok(TLPAREN, "(", line, col));
+
                 Lexer sub = LexNew(expr_str);
                 while (1) {
                     Token subtok = LexNext(&sub);
@@ -408,10 +493,10 @@ Token LexNext(Lexer *l) {
                         TokFree(&subtok);
                         break;
                     }
-                    QTok(l, subtok);
+                    (void)QTok(l, subtok);
                 }
-                free(sub.queued);
-                QTok(l, MkTok(TRPAREN, ")", line, col));
+                LexFree(&sub);
+                (void)QTok(l, MkTok(TRPAREN, ")", line, col));
                 free(expr_str);
             } else {
                 size_t lit_start = i;
@@ -422,10 +507,15 @@ Token LexNext(Lexer *l) {
                 size_t lit_len = i - lit_start;
                 if (lit_len > 0) {
                     char *lit_str = malloc(lit_len + 1);
+                    char *unescaped = malloc(lit_len * 2 + 1);
+                    if (!lit_str || !unescaped) {
+                        free(lit_str);
+                        free(unescaped);
+                        break;
+                    }
                     memcpy(lit_str, str_body + lit_start, lit_len);
                     lit_str[lit_len] = '\0';
-                    
-                    char *unescaped = malloc(lit_len + 1);
+
                     size_t u = 0, k = 0;
                     while (k < lit_len) {
                         if (lit_str[k] == '\\' && k + 1 < lit_len) {
@@ -433,6 +523,8 @@ Token LexNext(Lexer *l) {
                             if (lit_str[k] == 'n') unescaped[u++] = '\n';
                             else if (lit_str[k] == 't') unescaped[u++] = '\t';
                             else if (lit_str[k] == 'r') unescaped[u++] = '\r';
+                            else if (lit_str[k] == '\\') { unescaped[u++] = '\\'; unescaped[u++] = '\\'; }
+                            else if (lit_str[k] == '{' || lit_str[k] == '}' || lit_str[k] == '"') unescaped[u++] = lit_str[k];
                             else unescaped[u++] = lit_str[k];
                         } else {
                             unescaped[u++] = lit_str[k];
@@ -441,23 +533,28 @@ Token LexNext(Lexer *l) {
                     }
                     unescaped[u] = '\0';
                     free(lit_str);
-                    
-                    if (!first) {
-                        QTok(l, MkTok(TPLUS, "+", line, col));
+
+                    if (first) {
+                        if (needs_group) (void)QTok(l, MkTok(TLPAREN, "(", line, col));
+                    } else {
+                        (void)QTok(l, MkTok(TPLUS, "+", line, col));
                     }
                     first = 0;
-                    QTok(l, MkTok(TSTRLIT, unescaped, line, col));
+                    (void)QTok(l, MkTok(TRAWSTRLIT, unescaped, line, col));
                     free(unescaped);
                 }
             }
         }
-        
+
         if (first) {
             free(str_body);
-            return MkTok(TSTRLIT, "", line, col);
+            return MkTok(TRAWSTRLIT, "", line, col);
+        }
+        if (needs_group) {
+            (void)QTok(l, MkTok(TRPAREN, ")", line, col));
         }
         free(str_body);
-        
+
         if (l->queued_count > 0) {
             return QPop(l);
         }
@@ -469,7 +566,9 @@ Token LexNext(Lexer *l) {
         size_t start=l->pos;
         while(isalnum((unsigned char)Lc(l))||Lc(l)=='_'||Lc(l)=='$') Adv(l);
         size_t len=l->pos-start;
-        char *buf=malloc(len+1); memcpy(buf,l->src+start,len); buf[len]=0;
+        char *buf=malloc(len+1);
+        if (!buf) return MkTok(TERROR, "", line, col);
+        memcpy(buf,l->src+start,len); buf[len]=0;
         TType kw=KeyWord(buf);
         Token t=MkTok(kw,buf,line,col); free(buf);
         return t;

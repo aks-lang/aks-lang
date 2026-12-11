@@ -203,15 +203,18 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
 
     BindBuf out = {NULL, 0, 0};
     const char *hdr_label = (libname && libname[0]) ? libname : header_path;
-    BindBufAppendf(&out, "// Automatically generated AKS FFI bindings for '%s'\n\n", hdr_label);
-    if (libname && libname[0]) {
-        BindBufAppendf(&out, "let _ffi_lib = FFILoad(\"%s\");\n\n", libname);
-    } else {
-        BindBufAppendf(&out, "let _ffi_lib = 0;\n\n");
+    int berr = 0;
+    if (BindBufAppendf(&out, "// Automatically generated AKS FFI bindings for '%s'\n\n", hdr_label) < 0) berr = 1;
+    if (!berr) {
+        if (libname && libname[0]) {
+            if (BindBufAppendf(&out, "let _ffi_lib = FFILoad(\"%s\");\n\n", libname) < 0) berr = 1;
+        } else {
+            if (BindBufAppendf(&out, "let _ffi_lib = 0;\n\n") < 0) berr = 1;
+        }
     }
 
     char *p = clean;
-    while (*p) {
+    while (*p && !berr) {
         char *semi = strchr(p, ';');
         char *lbrace = strchr(p, '{');
         char *rbrace = NULL;
@@ -224,13 +227,15 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
             rbrace = strchr(lbrace, '}');
             if (rbrace) {
                 has_body = 1;
-                size_t dlen = lbrace - p;
+                size_t dlen = (size_t)(lbrace - p);
                 decl = malloc(dlen + 1);
+                if (!decl) { berr = 1; break; }
                 memcpy(decl, p, dlen);
                 decl[dlen] = '\0';
 
-                size_t blen = rbrace - lbrace - 1;
+                size_t blen = (size_t)(rbrace - lbrace - 1);
                 body_str = malloc(blen + 1);
+                if (!body_str) { free(decl); berr = 1; break; }
                 memcpy(body_str, lbrace + 1, blen);
                 body_str[blen] = '\0';
 
@@ -239,11 +244,11 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
         }
         if (!has_body) {
             if (!semi) break;
-            size_t decl_len = semi - p;
+            size_t decl_len = (size_t)(semi - p);
             decl = malloc(decl_len + 1);
             if (!decl) {
-                p = semi + 1;
-                continue;
+                berr = 1;
+                break;
             }
             memcpy(decl, p, decl_len);
             decl[decl_len] = '\0';
@@ -294,14 +299,19 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
             char ret_char = GetSigChar(ret_type);
 
             char *params_str = lparen + 1;
-            char param_names[16][64];
-            char param_types[16];
+            char param_names[64][64];
+            char param_types[64];
             int param_count = 0;
 
             char *token = strtok(params_str, ",");
-            while (token && param_count < 16) {
+            while (token) {
                 TrimWhitespace(token);
                 if (strcmp(token, "void") != 0 && token[0] != '\0') {
+                    if (param_count >= 64) {
+                        fprintf(stderr, "Error: binding '%s' exceeds maximum supported parameter count (64)\n", func_name);
+                        berr = 1;
+                        break;
+                    }
                     char param_decl[256];
                     strncpy(param_decl, token, sizeof(param_decl) - 1);
                     param_decl[sizeof(param_decl) - 1] = '\0';
@@ -313,7 +323,9 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
                     if (p_star && (!p_space || p_star > p_space)) {
                         pname = p_star + 1;
                         *p_star = '\0';
-                        strcat(param_decl, "*");
+                        if (strlen(param_decl) + 2 < sizeof(param_decl)) {
+                            strcat(param_decl, "*");
+                        }
                     } else if (p_space) {
                         pname = p_space + 1;
                         *p_space = '\0';
@@ -331,24 +343,30 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
                 }
                 token = strtok(NULL, ",");
             }
+            if (berr) {
+                free(body_str);
+                free(decl);
+                break;
+            }
 
-            char sig_str[64];
+            char sig_str[128];
             int s_idx = snprintf(sig_str, sizeof(sig_str), "%c(", ret_char == 'v' ? 'v' : ret_char);
-            for (int i = 0; i < param_count; i++) {
+            for (int i = 0; i < param_count && s_idx < (int)sizeof(sig_str) - 2; i++) {
                 sig_str[s_idx++] = param_types[i];
             }
             sig_str[s_idx++] = ')';
             sig_str[s_idx] = '\0';
 
             if (has_body && body_str) {
-                BindBufAppendf(&out, "fn %s(", func_name);
-                for (int i = 0; i < param_count; i++) {
-                    BindBufAppendf(&out, "%s", param_names[i]);
-                    if (i + 1 < param_count) BindBufAppendf(&out, ", ");
+                if (BindBufAppendf(&out, "fn %s(", func_name) < 0) berr = 1;
+                for (int i = 0; i < param_count && !berr; i++) {
+                    if (BindBufAppendf(&out, "%s", param_names[i]) < 0) berr = 1;
+                    if (!berr && i + 1 < param_count && BindBufAppendf(&out, ", ") < 0) berr = 1;
                 }
                 TrimWhitespace(body_str);
-                BindBufAppendf(&out, ") {\n    %s\n}\n\n", body_str);
+                if (!berr && BindBufAppendf(&out, ") {\n    %s\n}\n\n", body_str) < 0) berr = 1;
                 free(body_str);
+                body_str = NULL;
             } else {
                 if (is_cpp) {
                     char msvc_name[512] = "";
@@ -356,35 +374,44 @@ char *AKSBindHeadersToStr(const char *header_path, int is_cpp, const char *libna
                     GetMsvcMangled(msvc_name, sizeof(msvc_name), func_name, ret_char, param_types, param_count);
                     GetItaniumMangled(it_name, sizeof(it_name), func_name, param_types, param_count);
 
-                    BindBufAppendf(&out, "let _sym_%s = \"\";\n", func_name);
-                    BindBufAppendf(&out, "if (platform() == \"windows\") {\n");
-                    BindBufAppendf(&out, "    _sym_%s = \"%s\";\n", func_name, msvc_name);
-                    BindBufAppendf(&out, "} else {\n");
-                    BindBufAppendf(&out, "    _sym_%s = \"%s\";\n", func_name, it_name);
-                    BindBufAppendf(&out, "}\n");
+                    if (BindBufAppendf(&out, "let _sym_%s = \"\";\n", func_name) < 0 ||
+                        BindBufAppendf(&out, "if (platform() == \"windows\") {\n") < 0 ||
+                        BindBufAppendf(&out, "    _sym_%s = \"%s\";\n", func_name, msvc_name) < 0 ||
+                        BindBufAppendf(&out, "} else {\n") < 0 ||
+                        BindBufAppendf(&out, "    _sym_%s = \"%s\";\n", func_name, it_name) < 0 ||
+                        BindBufAppendf(&out, "}\n") < 0) {
+                        berr = 1;
+                    }
                 } else {
-                    BindBufAppendf(&out, "let _sym_%s = \"%s\";\n", func_name, func_name);
+                    if (BindBufAppendf(&out, "let _sym_%s = \"%s\";\n", func_name, func_name) < 0) berr = 1;
                 }
 
-                BindBufAppendf(&out, "fn %s(", func_name);
-                for (int i = 0; i < param_count; i++) {
-                    BindBufAppendf(&out, "%s", param_names[i]);
-                    if (i + 1 < param_count) BindBufAppendf(&out, ", ");
+                if (!berr && BindBufAppendf(&out, "fn %s(", func_name) < 0) berr = 1;
+                for (int i = 0; i < param_count && !berr; i++) {
+                    if (BindBufAppendf(&out, "%s", param_names[i]) < 0) berr = 1;
+                    if (!berr && i + 1 < param_count && BindBufAppendf(&out, ", ") < 0) berr = 1;
                 }
-                BindBufAppendf(&out, ") {\n");
-                BindBufAppendf(&out, "    return FFICall(_ffi_lib, _sym_%s, \"%s\", [", func_name, sig_str);
-                for (int i = 0; i < param_count; i++) {
-                    BindBufAppendf(&out, "%s", param_names[i]);
-                    if (i + 1 < param_count) BindBufAppendf(&out, ", ");
+                if (!berr &&
+                    (BindBufAppendf(&out, ") {\n") < 0 ||
+                     BindBufAppendf(&out, "    return FFICall(_ffi_lib, _sym_%s, \"%s\", [", func_name, sig_str) < 0)) {
+                    berr = 1;
                 }
-                BindBufAppendf(&out, "]);\n");
-                BindBufAppendf(&out, "}\n\n");
+                for (int i = 0; i < param_count && !berr; i++) {
+                    if (BindBufAppendf(&out, "%s", param_names[i]) < 0) berr = 1;
+                    if (!berr && i + 1 < param_count && BindBufAppendf(&out, ", ") < 0) berr = 1;
+                }
+                if (!berr && BindBufAppendf(&out, "]);\n}\n\n") < 0) berr = 1;
             }
         }
+        if (body_str) free(body_str);
         free(decl);
     }
 
     free(clean);
+    if (berr) {
+        free(out.data);
+        return NULL;
+    }
     if (!out.data) return strdup("");
     return out.data;
 }
@@ -461,20 +488,22 @@ int AKSGenerateWasmGlue(const char *wit_path, const char *js_path, const char *t
             continue;
         }
 
-        if (strstr(line, "export ") && strstr(line, "func(")) {
-            char *colon = strchr(line, ':');
-            if (colon) {
+        char *exp_pos = strstr(line, "export ");
+        char *func_pos = exp_pos ? strstr(exp_pos, "func(") : NULL;
+        if (exp_pos && func_pos) {
+            char *colon = strchr(exp_pos, ':');
+            if (colon && colon > exp_pos + 7) {
                 *colon = '\0';
-                char *func_name_raw = line + 7;
+                char *func_name_raw = exp_pos + 7;
                 TrimWhitespace(func_name_raw);
-                
+
                 char func_name[256];
                 int fn_idx = 0;
-                for (int i = 0; func_name_raw[i]; i++) {
+                for (int i = 0; func_name_raw[i] && fn_idx < 255; i++) {
                     if (func_name_raw[i] == '-') {
-                        i++;
-                        if (func_name_raw[i]) {
-                            func_name[fn_idx++] = toupper((unsigned char)func_name_raw[i]);
+                        if (func_name_raw[i + 1] != '\0') {
+                            i++;
+                            func_name[fn_idx++] = (char)toupper((unsigned char)func_name_raw[i]);
                         }
                     } else {
                         func_name[fn_idx++] = func_name_raw[i];
@@ -484,11 +513,10 @@ int AKSGenerateWasmGlue(const char *wit_path, const char *js_path, const char *t
 
                 char wasm_export_name[256];
                 fn_idx = 0;
-                for (int i = 0; func_name_raw[i]; i++) {
-                    if (func_name_raw[i] == '-') {
-                        func_name_raw[i] = '_';
-                    }
-                    wasm_export_name[fn_idx++] = func_name_raw[i];
+                for (int i = 0; func_name_raw[i] && fn_idx < 255; i++) {
+                    char ch = func_name_raw[i];
+                    if (ch == '-') ch = '_';
+                    wasm_export_name[fn_idx++] = ch;
                 }
                 wasm_export_name[fn_idx] = '\0';
 

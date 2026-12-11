@@ -817,6 +817,10 @@ static Node *ParsePipeline(Parser *p) {
     Token op = Consume(p);
     TokFree(&op);
     Node *right = ParseOr(p);
+    if (!right) {
+      p->err = 1;
+      return left;
+    }
     if (right->type == NCALL) {
       right->call.args =
           realloc(right->call.args, (right->call.argc + 1) * sizeof(Node *));
@@ -901,6 +905,10 @@ static Node *ParseCmp(Parser *p) {
     Token ot = Consume(p);
     TokFree(&ot);
     Node *right = ParseShift(p);
+    if (!right) {
+      right = NodeNew(NNULL, line);
+      p->err = 1;
+    }
     if (count + 1 >= cap) {
       cap *= 2;
       exprs = realloc(exprs, cap * sizeof(Node *));
@@ -952,49 +960,29 @@ BINLEVEL(ParseMul, ParseUnary, if (tt == TSTAR) op = "*";
          else if (tt == TAT) op = "@";)
 
 static int IsTernary(Parser *p) {
-  Parser pc = *p;
+  Parser saved = ParserSaveState(p);
   int level = 0;
-  int count = 0;
   int found = 0;
-  while (1) {
-    Token t = Consume(&pc);
-    if (t.type == TEOF) {
-      if (count >= 2) {
-        TokFree(&t);
-      }
+  for (;;) {
+    Token t = Consume(p);
+    TType tt = t.type;
+    TokFree(&t);
+    if (tt == TEOF) {
       break;
     }
-    if (t.type == TLPAREN || t.type == TLBRACKET || t.type == TLBRACE) {
+    if (tt == TLPAREN || tt == TLBRACKET || tt == TLBRACE) {
       level++;
-    } else if (t.type == TRPAREN || t.type == TRBRACKET || t.type == TRBRACE) {
+    } else if (tt == TRPAREN || tt == TRBRACKET || tt == TRBRACE) {
       level--;
-      if (level < 0) {
-        if (count >= 2) {
-          TokFree(&t);
-        }
-        break;
-      }
-    } else if (t.type == TCOLON && level == 0) {
-      if (count >= 2) {
-        TokFree(&t);
-      }
+      if (level < 0) break;
+    } else if (tt == TCOLON && level == 0) {
       found = 1;
       break;
-    } else if (t.type == TSEMI && level == 0) {
-      if (count >= 2) {
-        TokFree(&t);
-      }
+    } else if (tt == TSEMI && level == 0) {
       break;
     }
-    if (count >= 2) {
-      TokFree(&t);
-    }
-    count++;
   }
-  if (count >= 1) {
-    TokFree(&pc.cur);
-  }
-  TokFree(&pc.peek);
+  ParserRestoreState(p, &saved);
   return found;
 }
 
@@ -1016,6 +1004,20 @@ static Node *ParseAs(Parser *p) {
 }
 
 static Node *ParseUnary(Parser *p) {
+  if (p->recursion_depth >= PARSER_MAX_RECURSION_DEPTH) {
+    if (!p->suppresserrors) {
+      fprintf(stderr, "Syntax error on line %d: unary nesting exceeds maximum recursion depth\n", p->cur.line);
+      p->error_count++;
+    }
+    p->err = 1;
+    if (!Check(p, TEOF)) {
+      Token skip = Consume(p);
+      TokFree(&skip);
+    }
+    return NodeNew(NNULL, p->cur.line);
+  }
+  p->recursion_depth++;
+  Node *u_res = NULL;
   if (Check(p, TAMPERSAND)) {
     int line = p->cur.line;
     Token amp = Consume(p);
@@ -1031,24 +1033,20 @@ static Node *ParseUnary(Parser *p) {
       is_mut = 1;
     }
     Node *operand = ParseUnary(p);
-    Node *n = NodeNew(is_mut ? NMUTREF : NREF, line);
-    n->refnode.expr = operand;
-    n->refnode.is_mutable = is_mut;
-    return n;
-  }
-  if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE) ||
-      Check(p, TSTAR)) {
+    u_res = NodeNew(is_mut ? NMUTREF : NREF, line);
+    u_res->refnode.expr = operand;
+    u_res->refnode.is_mutable = is_mut;
+  } else if (Check(p, TNOT) || Check(p, TMINUS) || Check(p, TTILDE) ||
+             Check(p, TSTAR)) {
     int line = p->cur.line;
     Token op = Consume(p);
     char *ops = strdup(op.val);
     TokFree(&op);
     Node *operand = ParseUnary(p);
-    Node *n = NodeNew(NUNOP, line);
-    n->unop.op = ops;
-    n->unop.operand = operand;
-    return n;
-  }
-  if (Check(p, TAWAIT)) {
+    u_res = NodeNew(NUNOP, line);
+    u_res->unop.op = ops;
+    u_res->unop.operand = operand;
+  } else if (Check(p, TAWAIT)) {
     int line = p->cur.line;
     Token op = Consume(p);
     TokFree(&op);
@@ -1058,7 +1056,7 @@ static Node *ParseUnary(Parser *p) {
       Token wt = Consume(p);
       TokFree(&wt);
       timeout = ParserExpr(p);
-      if (Check(p, TIDENT) &&
+      if (timeout && Check(p, TIDENT) &&
           (!strcmp(p->cur.val, "s") || !strcmp(p->cur.val, "ms"))) {
         Token unit = Consume(p);
         if (!strcmp(unit.val, "s")) {
@@ -1072,21 +1070,21 @@ static Node *ParseUnary(Parser *p) {
         TokFree(&unit);
       }
     }
-    Node *n = NodeNew(NAWAIT, line);
-    n->awaitn.expr = operand;
-    n->awaitn.timeout = timeout;
-    return n;
-  }
-  if (Check(p, TSPAWN)) {
+    u_res = NodeNew(NAWAIT, line);
+    u_res->awaitn.expr = operand;
+    u_res->awaitn.timeout = timeout;
+  } else if (Check(p, TSPAWN)) {
     int line = p->cur.line;
     Token op = Consume(p);
     TokFree(&op);
     Node *operand = ParseUnary(p);
-    Node *n = NodeNew(NSPAWN, line);
-    n->spawnn.expr = operand;
-    return n;
+    u_res = NodeNew(NSPAWN, line);
+    u_res->spawnn.expr = operand;
+  } else {
+    u_res = ParseAs(p);
   }
-  return ParseAs(p);
+  p->recursion_depth--;
+  return u_res;
 }
 
 /* Lookahead: does the '{' starting at p->cur begin a trailing lambda?
@@ -1095,15 +1093,8 @@ static Node *ParseUnary(Parser *p) {
 static int CheckIsTrailingLambda(Parser *p) {
   if (!Check(p, TLBRACE))
     return 0;
-  /* Use a saved copy of the parser state for speculative scanning */
-  Parser saved = *p;
-  if (saved.cur.val)
-    saved.cur.val = strdup(saved.cur.val);
-  if (saved.peek.val)
-    saved.peek.val = strdup(saved.peek.val);
-  int savedsuppress = p->suppresserrors;
+  Parser saved = ParserSaveState(p);
   p->suppresserrors = 1;
-  int savederr = p->err;
   Token lb = Consume(p);
   TokFree(&lb);
   int ok = 0;
@@ -1126,12 +1117,7 @@ static int CheckIsTrailingLambda(Parser *p) {
     if (Check(p, TFATARROW))
       ok = 1;
   }
-  /* restore parser */
-  p->suppresserrors = savedsuppress;
-  p->err = savederr;
-  TokFree(&p->cur);
-  TokFree(&p->peek);
-  *p = saved;
+  ParserRestoreState(p, &saved);
   return ok;
 }
 
@@ -1213,35 +1199,20 @@ static int CheckIsStructInit(Parser *p) {
   /* { ...  => struct update (spread) */
   if (Check2(p, TDOTDOTDOT))
     return 1;
-  /* { IDENT : => struct field init (but NOT string: that's a map) */
-  /* peek one token ahead */
-  if (p->peek.type == TIDENT || p->peek.type == TACTOR ||
-      (p->peek.val && p->peek.type >= 0)) {
-    /* We need 3 tokens: '{', IDENT, ':' - but we only have 2 lookahead.
-       We'll use a saved-state scan. */
-    Parser saved = *p;
-    if (saved.cur.val)
-      saved.cur.val = strdup(saved.cur.val);
-    if (saved.peek.val)
-      saved.peek.val = strdup(saved.peek.val);
-    int savedsuppress = p->suppresserrors;
+  /* { IDENT : => struct field init (never string literals or non-ident tokens) */
+  if (ParserIsMemberIdentLike(&p->peek)) {
+    Parser saved = ParserSaveState(p);
     p->suppresserrors = 1;
-    int savederr = p->err;
     Token lb = Consume(p);
     TokFree(&lb);
     int ok = 0;
-    if (Check(p, TIDENT) || Check(p, TACTOR) ||
-        (p->cur.val && p->cur.type >= 0)) {
+    if (ParserIsMemberIdentLike(&p->cur)) {
       Token id = Consume(p);
       TokFree(&id);
       if (Check(p, TCOLON))
         ok = 1;
     }
-    p->suppresserrors = savedsuppress;
-    p->err = savederr;
-    TokFree(&p->cur);
-    TokFree(&p->peek);
-    *p = saved;
+    ParserRestoreState(p, &saved);
     return ok;
   }
   return 0;
@@ -1297,8 +1268,7 @@ static Node *ParseStructinit(Parser *p, char *typename_str) {
       fvals = realloc(fvals, fcap * sizeof(Node *));
     }
     Token kn;
-    if (Check(p, TIDENT) || Check(p, TACTOR) ||
-        (p->cur.val && p->cur.type >= 0)) {
+    if (ParserIsMemberIdentLike(&p->cur)) {
       kn = Consume(p);
     } else {
       kn = Expect(p, TIDENT);
@@ -1431,7 +1401,7 @@ static Node *ParsePostfix(Parser *p) {
       TokFree(&lt);
       int tc = 0, tcap = 4;
       char **targs = malloc(tcap * sizeof(char *));
-      while (!Check(p, TGT) && !Check(p, TEOF)) {
+      while (!ParserCheckGT(p) && !Check(p, TEOF)) {
         char *tname = ParseType(p);
         if (tname && tname[0]) {
           if (tc == tcap) {
@@ -1444,13 +1414,13 @@ static Node *ParsePostfix(Parser *p) {
             free(tname);
           break;
         }
-        if (!Check(p, TGT)) {
+        if (!ParserCheckGT(p)) {
           if (!Match(p, TCOMMA))
             break;
         }
       }
-      if (Check(p, TGT) && tc > 0) {
-        Token gt = Consume(p);
+      if (ParserCheckGT(p) && tc > 0) {
+        Token gt = ParserConsumeGT(p);
         TokFree(&gt);
         if (Check(p, TLPAREN)) {
           istemplate = 1;
@@ -1529,7 +1499,7 @@ static Node *ParsePostfix(Parser *p) {
           rng->range.start = startnode;
           rng->range.end = endnode;
           idx = rng;
-        } else if (Check(p, TDOTDOT) && startnode->type != NRANGE) {
+        } else if (Check(p, TDOTDOT) && startnode && startnode->type != NRANGE) {
           Token dd = Consume(p);
           TokFree(&dd);
           Node *endnode = NULL;
@@ -1554,8 +1524,7 @@ static Node *ParsePostfix(Parser *p) {
       Token dt = Consume(p);
       TokFree(&dt);
       Token fn;
-      if (Check(p, TIDENT) || Check(p, TTYPE) ||
-          (p->cur.val && p->cur.type >= 0)) {
+      if (ParserIsMemberIdentLike(&p->cur)) {
         fn = Consume(p);
       } else {
         fn = Expect(p, TIDENT);
@@ -1594,8 +1563,7 @@ static Node *ParsePostfix(Parser *p) {
         expr = n;
       } else {
         Token fn;
-        if (Check(p, TIDENT) || Check(p, TTYPE) ||
-            (p->cur.val && p->cur.type >= 0)) {
+        if (ParserIsMemberIdentLike(&p->cur)) {
           fn = Consume(p);
         } else {
           fn = Expect(p, TIDENT);
@@ -1995,9 +1963,21 @@ Node *ParsePrimary(Parser *p) {
         Node *c_expr = ParserExpr(p);
         Token rb = Expect(p, TRBRACKET);
         TokFree(&rb);
-        if (c_expr->type == NINT) {
+        if (c_expr && c_expr->type == NINT && c_expr->ival > 0 &&
+            c_expr->ival <= 1048576) {
           int rcount = (int)c_expr->ival;
-          Node **repeats = malloc(rcount * sizeof(Node *));
+          Node **repeats = malloc((size_t)rcount * sizeof(Node *));
+          int *rsp = calloc((size_t)rcount, sizeof(int));
+          NodeFree(c_expr);
+          free(elems);
+          free(isspread);
+          if (!repeats || !rsp) {
+            free(repeats);
+            free(rsp);
+            NodeFree(expr);
+            p->err = 1;
+            return NodeNew(NNULL, line);
+          }
           repeats[0] = expr;
           for (int i = 1; i < rcount; i++) {
             repeats[i] = NodeCopy(expr);
@@ -2005,9 +1985,19 @@ Node *ParsePrimary(Parser *p) {
           Node *n = NodeNew(NARRLIT, line);
           n->arrlit.elems = repeats;
           n->arrlit.count = rcount;
-          n->arrlit.isspread = calloc(rcount, sizeof(int));
+          n->arrlit.isspread = rsp;
           return n;
         }
+        if (!p->suppresserrors) {
+          fprintf(stderr, "Syntax error on line %d: array repeat count must be a positive integer literal\n", line);
+          p->error_count++;
+        }
+        p->err = 1;
+        if (expr) NodeFree(expr);
+        if (c_expr) NodeFree(c_expr);
+        free(elems);
+        free(isspread);
+        return NodeNew(NNULL, line);
       }
       if (first && Check(p, TFOR)) {
         Token fortok = Consume(p);
@@ -2123,8 +2113,7 @@ Node *ParsePrimary(Parser *p) {
         TokFree(&kt);
       } else {
         Token kt;
-        if (Check(p, TIDENT) || Check(p, TACTOR) ||
-            (p->cur.val && p->cur.type >= 0)) {
+        if (ParserIsMemberIdentLike(&p->cur)) {
           kt = Consume(p);
         } else {
           kt = Expect(p, TIDENT);
@@ -2166,19 +2155,19 @@ Node *ParsePrimary(Parser *p) {
       TokFree(&lt);
       int tcap = 4;
       targs = malloc(tcap * sizeof(char *));
-      while (!Check(p, TGT) && !Check(p, TEOF)) {
+      while (!ParserCheckGT(p) && !Check(p, TEOF)) {
         char *arg = ParseType(p);
         if (tc == tcap) {
           tcap *= 2;
           targs = realloc(targs, tcap * sizeof(char *));
         }
         targs[tc++] = arg;
-        if (!Check(p, TGT)) {
+        if (!ParserCheckGT(p)) {
           Token cm = Expect(p, TCOMMA);
           TokFree(&cm);
         }
       }
-      Token gt = Expect(p, TGT);
+      Token gt = ParserConsumeGT(p);
       TokFree(&gt);
     }
     n->newobj.targs = targs;
@@ -2191,9 +2180,21 @@ Node *ParsePrimary(Parser *p) {
     return n;
   }
   if (Check(p, TDOTDOTDOT)) {
+    if (p->recursion_depth >= PARSER_MAX_RECURSION_DEPTH) {
+      if (!p->suppresserrors) {
+        fprintf(stderr, "Syntax error on line %d: spread nesting exceeds maximum recursion depth\n", line);
+        p->error_count++;
+      }
+      p->err = 1;
+      Token dt = Consume(p);
+      TokFree(&dt);
+      return NodeNew(NNULL, line);
+    }
+    p->recursion_depth++;
     Token dt = Consume(p);
     TokFree(&dt);
     Node *expr = ParsePrimary(p);
+    p->recursion_depth--;
     Node *n = NodeNew(NSPREAD, line);
     n->spread.expr = expr;
     return n;
@@ -2230,9 +2231,20 @@ Node *Parse(const char *source, int *haderror) {
   prog->block.stmts = malloc(cap * sizeof(Node *));
   prog->block.count = 0;
   while (!Check(&p, TEOF)) {
+    size_t prev_pos = p.lex.pos;
+    TType prev_type = p.cur.type;
+    int prev_q = p.lex.queued_count;
     Node *s = ParseStmt(&p);
     if (!s) {
-      ParseSynchronize(&p);
+      if (p.lex.pos == prev_pos && p.cur.type == prev_type &&
+          p.lex.queued_count == prev_q) {
+        ParseSynchronize(&p);
+        if (p.lex.pos == prev_pos && p.cur.type == prev_type &&
+            p.lex.queued_count == prev_q && !Check(&p, TEOF)) {
+          Token skip = Consume(&p);
+          TokFree(&skip);
+        }
+      }
       continue;
     }
     if (prog->block.count == cap) {
@@ -2252,6 +2264,7 @@ Node *Parse(const char *source, int *haderror) {
   }
   TokFree(&p.cur);
   TokFree(&p.peek);
+  LexFree(&p.lex);
   if (haderror)
     *haderror = p.err;
   return prog;
@@ -2274,6 +2287,7 @@ Node *ParseExpr(const char *source, int *haderror) {
   }
   TokFree(&p.cur);
   TokFree(&p.peek);
+  LexFree(&p.lex);
   if (haderror)
     *haderror = p.err;
   return expr;
@@ -2511,7 +2525,7 @@ static void FindAndRenameLocals(Node *node, char **pnames, int pc,
     }
     break;
   case NCHAINEDCMP:
-    for (int i = 0; i < node->chainedcmp.count + 1; i++) {
+    for (int i = 0; i < node->chainedcmp.count; i++) {
       FindAndRenameLocals(node->chainedcmp.exprs[i], pnames, pc, old_names,
                           new_names, count, cap);
     }
@@ -2707,7 +2721,7 @@ static void SubstituteHygIdents(Node *node, char **old_names, char **new_names,
     }
     break;
   case NCHAINEDCMP:
-    for (int i = 0; i < node->chainedcmp.count + 1; i++) {
+    for (int i = 0; i < node->chainedcmp.count; i++) {
       SubstituteHygIdents(node->chainedcmp.exprs[i], old_names, new_names,
                           count);
     }

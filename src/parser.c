@@ -236,15 +236,27 @@ static void ParseBaseType(Parser *p, TypeStr *ts) {
       TypeStrAppend(ts, "<");
       TokFree(&lt);
 
-      while (!Check(p, TGT) && !Check(p, TEOF)) {
+      while (!ParserCheckGT(p) && !Check(p, TEOF)) {
+        int prev_err = p->error_count;
+        size_t prev_pos = p->lex.pos;
+        TType prev_type = p->cur.type;
         ParseUnionType(p, ts);
-        if (!Check(p, TGT)) {
-          Token cm = Expect(p, TCOMMA);
-          TypeStrAppend(ts, ",");
-          TokFree(&cm);
+        if (!ParserCheckGT(p)) {
+          if (Check(p, TCOMMA)) {
+            Token cm = Consume(p);
+            TypeStrAppend(ts, ",");
+            TokFree(&cm);
+          } else if (p->error_count == prev_err ||
+                     (p->lex.pos == prev_pos && p->cur.type == prev_type)) {
+            Token cm = Expect(p, TCOMMA);
+            TypeStrAppend(ts, ",");
+            TokFree(&cm);
+          } else {
+            break;
+          }
         }
       }
-      Token gt = Expect(p, TGT);
+      Token gt = ParserConsumeGT(p);
       TypeStrAppend(ts, ">");
       TokFree(&gt);
     }
@@ -277,6 +289,19 @@ static void ParseIsectType(Parser *p, TypeStr *ts) {
 }
 
 static void ParseUnionType(Parser *p, TypeStr *ts) {
+  if (p->recursion_depth >= PARSER_MAX_RECURSION_DEPTH) {
+    if (!p->suppresserrors) {
+      fprintf(stderr, "Syntax error on line %d: type nesting exceeds maximum recursion depth\n", p->cur.line);
+      p->error_count++;
+    }
+    p->err = 1;
+    if (!Check(p, TEOF)) {
+      Token skip = Consume(p);
+      TokFree(&skip);
+    }
+    return;
+  }
+  p->recursion_depth++;
   ParseIsectType(p, ts);
   while (Check(p, TPIPE)) {
     Token pipetok = Consume(p);
@@ -284,6 +309,7 @@ static void ParseUnionType(Parser *p, TypeStr *ts) {
     TokFree(&pipetok);
     ParseIsectType(p, ts);
   }
+  p->recursion_depth--;
 }
 
 static void ParseRefTypeSuffix(Parser *p, TypeStr *ts) {
@@ -322,17 +348,38 @@ Parser ParserSaveState(const Parser *p) {
     saved.cur.val = strdup(saved.cur.val);
   if (saved.peek.val)
     saved.peek.val = strdup(saved.peek.val);
+  saved.lex.queued = NULL;
+  saved.lex.queued_head = 0;
+  saved.lex.queued_count = 0;
+  saved.lex.queued_capacity = 0;
+  if (p->lex.queued && p->lex.queued_count > 0) {
+    int n = p->lex.queued_count;
+    Token *qcopy = (Token *)calloc((size_t)n, sizeof(Token));
+    if (qcopy) {
+      for (int i = 0; i < n; i++) {
+        Token orig = p->lex.queued[p->lex.queued_head + i];
+        qcopy[i] = orig;
+        qcopy[i].val = orig.val ? strdup(orig.val) : NULL;
+      }
+      saved.lex.queued = qcopy;
+      saved.lex.queued_count = n;
+      saved.lex.queued_capacity = n;
+    }
+  }
   return saved;
 }
 
 void ParserFreeSavedState(Parser *saved) {
+  if (!saved) return;
   TokFree(&saved->cur);
   TokFree(&saved->peek);
+  LexFree(&saved->lex);
 }
 
 void ParserRestoreState(Parser *p, Parser *saved) {
   TokFree(&p->cur);
   TokFree(&p->peek);
+  LexFree(&p->lex);
   *p = *saved;
 }
 
@@ -356,7 +403,7 @@ char *ParseType(Parser *p) {
       ParseRefTypeSuffix(p, &ts);
     }
   }
-  char *res = strdup(ts.buf);
+  char *res = ts.buf ? strdup(ts.buf) : strdup("");
   TypeStrFree(&ts);
   return res;
 }
@@ -379,13 +426,27 @@ static const char *FindIntErpEnd(const char *s) {
 
 static Node *ParseExprFromStr(const char *source, int line);
 
-Node *ParseInterpolatedStr(const char *str, int line) {
+static Node *ParseInterpolatedStrDepth(const char *str, int line, int depth) {
   const char *start = str;
-  const char *p = strstr(start, "${");
-  int brace_len = 2;
-  if (!p) {
-    p = strchr(start, '{');
-    brace_len = 1;
+  const char *p = NULL;
+  int brace_len = 1;
+  if (depth < PARSER_MAX_RECURSION_DEPTH) {
+    for (const char *scan = start; *scan; scan++) {
+      if (*scan == '\\' && scan[1]) {
+        scan++;
+        continue;
+      }
+      if (scan[0] == '$' && scan[1] == '{') {
+        p = scan;
+        brace_len = 2;
+        break;
+      }
+      if (scan[0] == '{') {
+        p = scan;
+        brace_len = 1;
+        break;
+      }
+    }
   }
   if (!p) {
     Node *n = NodeNew(NSTR, line);
@@ -478,12 +539,16 @@ Node *ParseInterpolatedStr(const char *str, int line) {
   add1->binop.left = prefixnode;
   add1->binop.right = exprnode;
 
-  Node *suffixnode = ParseInterpolatedStr(exprend + 1, line);
+  Node *suffixnode = ParseInterpolatedStrDepth(exprend + 1, line, depth + 1);
   Node *add2 = NodeNew(NBINOP, line);
   add2->binop.op = strdup("+");
   add2->binop.left = add1;
   add2->binop.right = suffixnode;
   return add2;
+}
+
+Node *ParseInterpolatedStr(const char *str, int line) {
+  return ParseInterpolatedStrDepth(str ? str : "", line, 0);
 }
 
 static Node *ParseExprFromStr(const char *source, int line) {
@@ -505,6 +570,7 @@ static Node *ParseExprFromStr(const char *source, int line) {
   }
   TokFree(&p.cur);
   TokFree(&p.peek);
+  LexFree(&p.lex);
   return expr;
 }
 
@@ -517,9 +583,21 @@ Node *ParseBlock(Parser *p) {
   blk->block.stmts = malloc(cap * sizeof(Node *));
   blk->block.count = 0;
   while (!Check(p, TRBRACE) && !Check(p, TEOF)) {
+    size_t prev_pos = p->lex.pos;
+    TType prev_type = p->cur.type;
+    int prev_q = p->lex.queued_count;
     Node *s = ParseStmt(p);
     if (!s) {
-      ParseSynchronize(p);
+      if (p->lex.pos == prev_pos && p->cur.type == prev_type &&
+          p->lex.queued_count == prev_q) {
+        ParseSynchronize(p);
+        if (p->lex.pos == prev_pos && p->cur.type == prev_type &&
+            p->lex.queued_count == prev_q &&
+            !Check(p, TRBRACE) && !Check(p, TEOF)) {
+          Token skip = Consume(p);
+          TokFree(&skip);
+        }
+      }
       continue;
     }
     if (blk->block.count == cap) {
@@ -659,8 +737,7 @@ Node *ParseVar(Parser *p, int isconst) {
   }
 
   char *name = NULL;
-  if (Check(p, TIDENT) || Check(p, TACTOR) ||
-      (p->cur.val && p->cur.type >= 0)) {
+  if (ParserIsIdentLike(&p->cur)) {
     Token nm = Consume(p);
     name = strdup(nm.val);
     TokFree(&nm);
@@ -1006,8 +1083,7 @@ Node *ParseFn(Parser *p) {
     isgen = 1;
   }
   Token nm;
-  if (Check(p, TIDENT) || Check(p, TACTOR) ||
-      (p->cur.val && p->cur.type >= 0)) {
+  if (ParserIsIdentLike(&p->cur)) {
     nm = Consume(p);
   } else {
     nm = Expect(p, TIDENT);
@@ -1017,8 +1093,7 @@ Node *ParseFn(Parser *p) {
     Token dot = Consume(p);
     TokFree(&dot);
     Token sub;
-    if (Check(p, TIDENT) || Check(p, TACTOR) ||
-        (p->cur.val && p->cur.type >= 0)) {
+    if (ParserIsIdentLike(&p->cur)) {
       sub = Consume(p);
     } else {
       sub = Expect(p, TIDENT);
@@ -1076,6 +1151,19 @@ Node *ParseFn(Parser *p) {
 }
 
 Node *ParseIf(Parser *p) {
+  if (p->recursion_depth >= PARSER_MAX_RECURSION_DEPTH) {
+    if (!p->suppresserrors) {
+      fprintf(stderr, "Syntax error on line %d: 'if' nesting exceeds maximum recursion depth\n", p->cur.line);
+      p->error_count++;
+    }
+    p->err = 1;
+    if (!Check(p, TEOF)) {
+      Token skip = Consume(p);
+      TokFree(&skip);
+    }
+    return NULL;
+  }
+  p->recursion_depth++;
   int line = p->cur.line;
   Token kw = Consume(p);
   TokFree(&kw);
@@ -1101,6 +1189,7 @@ Node *ParseIf(Parser *p) {
   n->ifn.cond = cond;
   n->ifn.then = then;
   n->ifn.els = els;
+  p->recursion_depth--;
   return n;
 }
 
@@ -1265,9 +1354,18 @@ Node *ParseFor(Parser *p) {
     return n;
   }
 
-  // for (item in iterable) or for item in iterable
-  if ((Check(p, TIDENT) || Check(p, TLET)) &&
-      (Check2(p, TIN) || (p->cur.type == TIDENT && p->peek.type == TIN))) {
+  // for (item in iterable) or for (let item in iterable) or without parens
+  int is_forin = (Check(p, TIDENT) && Check2(p, TIN));
+  if (!is_forin && Check(p, TLET) && Check2(p, TIDENT)) {
+    Parser saved_forin = ParserSaveState(p);
+    Token kw_let = Consume(p);
+    TokFree(&kw_let);
+    if (Check(p, TIDENT) && Check2(p, TIN)) {
+      is_forin = 1;
+    }
+    ParserRestoreState(p, &saved_forin);
+  }
+  if (is_forin) {
     char *var = NULL;
     if (Check(p, TLET)) {
       Token kw2 = Consume(p);
@@ -2243,6 +2341,19 @@ static Node *ParsePatternPrimary(Parser *p) {
 }
 
 Node *ParsePattern(Parser *p) {
+  if (p->recursion_depth >= PARSER_MAX_RECURSION_DEPTH) {
+    if (!p->suppresserrors) {
+      fprintf(stderr, "Syntax error on line %d: pattern nesting exceeds maximum recursion depth\n", p->cur.line);
+      p->error_count++;
+    }
+    p->err = 1;
+    if (!Check(p, TEOF)) {
+      Token skip = Consume(p);
+      TokFree(&skip);
+    }
+    return NodeNew(NNULL, p->cur.line);
+  }
+  p->recursion_depth++;
   Node *left = ParsePatternPrimary(p);
   while (Check(p, TPIPE)) {
     Token pipetok = Consume(p);
@@ -2253,6 +2364,7 @@ Node *ParsePattern(Parser *p) {
     parent->orpat.right = right;
     left = parent;
   }
+  p->recursion_depth--;
   return left;
 }
 
@@ -2324,9 +2436,24 @@ Node *ParsePatternMatch(Parser *p) {
       body->block.count = 0;
       while (!Check(p, TCASE) && !Check(p, TDEFAULT) && !Check(p, TRBRACE) &&
              !Check(p, TEOF)) {
+        size_t prev_pos = p->lex.pos;
+        TType prev_type = p->cur.type;
+        int prev_q = p->lex.queued_count;
         Node *s = ParseStmt(p);
-        if (!s)
+        if (!s) {
+          if (p->lex.pos == prev_pos && p->cur.type == prev_type &&
+              p->lex.queued_count == prev_q) {
+            ParseSynchronize(p);
+            if (p->lex.pos == prev_pos && p->cur.type == prev_type &&
+                p->lex.queued_count == prev_q &&
+                !Check(p, TCASE) && !Check(p, TDEFAULT) &&
+                !Check(p, TRBRACE) && !Check(p, TEOF)) {
+              Token skip = Consume(p);
+              TokFree(&skip);
+            }
+          }
           continue;
+        }
         if (body->block.count == bcap) {
           bcap *= 2;
           body->block.stmts = realloc(body->block.stmts, bcap * sizeof(Node *));
