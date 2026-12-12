@@ -447,6 +447,8 @@ typedef struct {
         int  fnid;            /* compiled FnProto index */
     } mono_cache[1024];
     int mono_cache_count;
+    char mono_active[32][256];
+    int mono_depth;
     /* Current function's return SType for static codegen */
     SType *current_ret_stype;
     void  *mir_mod; /* Optional MIRModule* retained for AOT/LLVM/C lowering */

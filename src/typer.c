@@ -3179,37 +3179,37 @@ static void MonoSanitizeIdent(const char *src, char *dst, size_t cap) {
 /* Instantiate a specialized copy of a generic function AST with concrete
    type arguments, substitute type parameters across signature and body, and
    compile the specialized FnProto (cached in Compiler.mono_cache). */
-static char g_mono_active[32][256];
-static int g_mono_depth = 0;
-
 int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_line) {
     if (!c || !fn_node || fn_node->type != NFNDECL) return -1;
     const char *base_name = (fn_node->fn.name && fn_node->fn.name[0]) ? fn_node->fn.name : "__anon";
 
+    int use_argc = (argc > 0) ? argc : 0;
+    char (*arg_tstrs)[64] = NULL;
+    if (use_argc > 0) {
+        arg_tstrs = (char (*)[64])calloc((size_t)use_argc, sizeof(*arg_tstrs));
+        if (!arg_tstrs) {
+            CompError(c, call_line, "Out of memory during generic monomorphization");
+            return -1;
+        }
+    }
+
     uint64_t full_hash = 0xcbf29ce484222325ULL;
     for (const char *p = base_name; *p; p++) full_hash = (full_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
-    for (int i = 0; i < argc; i++) {
-        char tb[64];
-        if (arg_types && arg_types[i]) StypeName(arg_types[i], tb, sizeof(tb));
-        else snprintf(tb, sizeof(tb), "any");
-        for (const char *p = tb; *p; p++) full_hash = (full_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
+    for (int i = 0; i < use_argc; i++) {
+        if (arg_types && arg_types[i]) StypeName(arg_types[i], arg_tstrs[i], sizeof(arg_tstrs[i]));
+        else snprintf(arg_tstrs[i], sizeof(arg_tstrs[i]), "any");
+        for (const char *p = arg_tstrs[i]; *p; p++) full_hash = (full_hash ^ (uint8_t)*p) * 0x100000001b3ULL;
         full_hash = (full_hash ^ ',') * 0x100000001b3ULL;
     }
+
     char key[256];
-    char mangled[256];
+    char mangled[112];
     size_t klen = (size_t)snprintf(key, sizeof(key), "%.96s<", base_name);
     if (klen >= sizeof(key)) klen = sizeof(key) - 1;
-    size_t mlen = (size_t)snprintf(mangled, sizeof(mangled), "%.120s", base_name);
-    if (mlen >= sizeof(mangled)) mlen = sizeof(mangled) - 1;
+    size_t mlen = (size_t)snprintf(mangled, sizeof(mangled) - 10, "%.64s", base_name);
+    if (mlen >= sizeof(mangled) - 10) mlen = sizeof(mangled) - 11;
 
-    char arg_tstrs[32][64];
-    int use_argc = (argc > 32) ? 32 : (argc < 0 ? 0 : argc);
     for (int i = 0; i < use_argc; i++) {
-        if (arg_types && arg_types[i]) {
-            StypeName(arg_types[i], arg_tstrs[i], sizeof(arg_tstrs[i]));
-        } else {
-            snprintf(arg_tstrs[i], sizeof(arg_tstrs[i]), "any");
-        }
         if (klen + 1 < sizeof(key)) {
             int n = snprintf(key + klen, sizeof(key) - klen, "%s%.63s",
                              (i > 0) ? "," : "", arg_tstrs[i]);
@@ -3220,11 +3220,12 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
         }
         char clean[64];
         MonoSanitizeIdent(arg_tstrs[i], clean, sizeof(clean));
-        if (mlen + 1 < sizeof(mangled)) {
-            int n = snprintf(mangled + mlen, sizeof(mangled) - mlen, "_%.63s", clean);
+        if (mlen + 1 < sizeof(mangled) - 10) {
+            size_t rem = (sizeof(mangled) - 10) - mlen;
+            int n = snprintf(mangled + mlen, rem, "_%.63s", clean);
             if (n > 0) {
                 mlen += (size_t)n;
-                if (mlen >= sizeof(mangled)) mlen = sizeof(mangled) - 1;
+                if (mlen >= sizeof(mangled) - 10) mlen = sizeof(mangled) - 11;
             }
         }
     }
@@ -3233,21 +3234,31 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
     } else {
         snprintf(key + sizeof(key) - 11, 11, ">#%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
     }
+    if (mlen + 10 <= sizeof(mangled)) {
+        snprintf(mangled + mlen, sizeof(mangled) - mlen, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+    } else {
+        snprintf(mangled + sizeof(mangled) - 10, 10, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+    }
 
     for (int i = 0; i < c->mono_cache_count; i++) {
-        if (strcmp(c->mono_cache[i].key, key) == 0) return c->mono_cache[i].fnid;
+        if (strcmp(c->mono_cache[i].key, key) == 0) {
+            free(arg_tstrs);
+            return c->mono_cache[i].fnid;
+        }
     }
-    for (int d = 0; d < g_mono_depth; d++) {
-        if (strcmp(g_mono_active[d], key) == 0) {
+    for (int d = 0; d < c->mono_depth; d++) {
+        if (strcmp(c->mono_active[d], key) == 0) {
+            free(arg_tstrs);
             CompError(c, call_line, "Cyclic or infinite generic monomorphization detected");
             return -1;
         }
     }
-    if (g_mono_depth >= 32) {
+    if (c->mono_depth >= 32) {
+        free(arg_tstrs);
         CompError(c, call_line, "Maximum generic monomorphization depth exceeded");
         return -1;
     }
-    snprintf(g_mono_active[g_mono_depth++], 256, "%s", key);
+    snprintf(c->mono_active[c->mono_depth++], 256, "%s", key);
 
     char *scoped = CompMangleName(c, mangled);
     const char *lookup_name = (scoped && scoped[0]) ? scoped : mangled;
@@ -3262,15 +3273,23 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
     }
 
     if (fnid < 0) {
-        char tp_buf[32][64];
-        char ta_buf[32][64];
-        char *tp_ptrs[32];
-        char *ta_ptrs[32];
+        int cap_tc = (fn_node->fn.tpc > use_argc) ? fn_node->fn.tpc : use_argc;
+        if (cap_tc < 1) cap_tc = 1;
+        char (*tp_buf)[64] = (char (*)[64])calloc((size_t)cap_tc, sizeof(*tp_buf));
+        char (*ta_buf)[64] = (char (*)[64])calloc((size_t)cap_tc, sizeof(*ta_buf));
+        char **tp_ptrs = (char **)calloc((size_t)cap_tc, sizeof(char *));
+        char **ta_ptrs = (char **)calloc((size_t)cap_tc, sizeof(char *));
+        if (!tp_buf || !ta_buf || !tp_ptrs || !ta_ptrs) {
+            free(tp_buf); free(ta_buf); free(tp_ptrs); free(ta_ptrs);
+            free(scoped); free(arg_tstrs);
+            if (c->mono_depth > 0) c->mono_depth--;
+            CompError(c, call_line, "Out of memory during generic monomorphization");
+            return -1;
+        }
         int tc = 0;
 
         if (fn_node->fn.tpc > 0 && fn_node->fn.tparams) {
-            int max_tp = fn_node->fn.tpc > 32 ? 32 : fn_node->fn.tpc;
-            for (int j = 0; j < max_tp; j++) {
+            for (int j = 0; j < fn_node->fn.tpc; j++) {
                 if (!fn_node->fn.tparams[j]) continue;
                 snprintf(tp_buf[tc], sizeof(tp_buf[tc]), "%.63s", fn_node->fn.tparams[j]);
                 ta_buf[tc][0] = '\0';
@@ -3290,7 +3309,7 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
                 tc++;
             }
         } else {
-            for (int p = 0; p < fn_node->fn.pc && p < use_argc && tc < 32; p++) {
+            for (int p = 0; p < fn_node->fn.pc && p < use_argc && tc < cap_tc; p++) {
                 if (fn_node->fn.ptypes && fn_node->fn.ptypes[p] && fn_node->fn.ptypes[p][0]) {
                     const char *pt = fn_node->fn.ptypes[p];
                     int dup = 0;
@@ -3347,10 +3366,15 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
             }
             NodeFree(inst);
         }
+        free(tp_buf);
+        free(ta_buf);
+        free(tp_ptrs);
+        free(ta_ptrs);
     }
-    if (scoped) free(scoped);
+    free(scoped);
+    free(arg_tstrs);
 
-    if (g_mono_depth > 0) g_mono_depth--;
+    if (c->mono_depth > 0) c->mono_depth--;
     if (fnid >= 0 && c->mono_cache_count < 1024) {
         snprintf(c->mono_cache[c->mono_cache_count].key,
                  sizeof(c->mono_cache[c->mono_cache_count].key), "%s", key);

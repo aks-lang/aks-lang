@@ -6,6 +6,7 @@
 #include "ast.h"
 #include "compiler.h"
 #include "compiler_internal.h"
+#include "typer.h"
 #include "aksmir.h"
 #include "staticcodegen.h"
 #include "wasmcodegen.h"
@@ -290,6 +291,58 @@ int main(void) {
         } else {
             printf("FAIL: [Batch 3C Backends] nok=%d nb=%d sok=%d cbf=%d mok=%d mc=%d dl=%d ct=%d\n",
                    nok, no_bad_case, sok, const_before_fn, mok, mlir_clean, dl_fail, ctok);
+            g_fail_count++;
+        }
+    }
+
+    /* TyperMono: per-Compiler isolation & >32 arg specialization */
+    {
+        int pe_iso = 0;
+        Node *pa = Parse("fn giso<T>(x: T): T { return x; }\n", &pe_iso);
+        Node *pb = Parse("fn giso<T>(x: T): T { return x; }\n", &pe_iso);
+        Compiler *ca = CompNew(); ca->type_checking_enabled = 0;
+        Compiler *cb = CompNew(); cb->type_checking_enabled = 0;
+        Node *fa = (pa && pa->type == NPROGRAM && pa->block.count > 0) ? pa->block.stmts[0] : NULL;
+        Node *fb = (pb && pb->type == NPROGRAM && pb->block.count > 0) ? pb->block.stmts[0] : NULL;
+        SType *ta = fa ? StypeInternGet(ca, STYPE_INT, "int") : NULL;
+        SType *tb = fb ? StypeInternGet(cb, STYPE_INT, "int") : NULL;
+        int seed_id = (fa && ta) ? TyperMono(ca, fa, &ta, 1, 1) : -1;
+        int iso_ok = 0;
+        if (seed_id >= 0 && ca->mono_cache_count > 0 && fb && tb) {
+            snprintf(ca->mono_active[0], sizeof(ca->mono_active[0]), "%s", ca->mono_cache[0].key);
+            ca->mono_depth = 1;
+            ca->mono_cache_count = 0;
+            int cb_id = TyperMono(cb, fb, &tb, 1, 1);
+            int cyc_id = TyperMono(ca, fa, &ta, 1, 1);
+            iso_ok = (cb_id >= 0 && !cb->haderror && cyc_id < 0 && ca->haderror);
+            ca->mono_depth = 0;
+        }
+        if (pa) NodeFree(pa);
+        if (pb) NodeFree(pb);
+        CompFree(ca);
+        CompFree(cb);
+
+        int pe_36 = 0;
+        Node *p36 = Parse("fn m36<T>(x: T): T { return x; }\n", &pe_36);
+        Compiler *cm = CompNew(); cm->type_checking_enabled = 0;
+        Node *f36 = (p36 && p36->type == NPROGRAM && p36->block.count > 0) ? p36->block.stmts[0] : NULL;
+        SType *args36[36];
+        SType *ti = StypeInternGet(cm, STYPE_INT, "int");
+        SType *tf = StypeInternGet(cm, STYPE_FLOAT, "float");
+        for (int i = 0; i < 36; i++) args36[i] = ti;
+        int id_int = f36 ? TyperMono(cm, f36, args36, 36, 1) : -1;
+        args36[35] = tf;
+        int id_flt = f36 ? TyperMono(cm, f36, args36, 36, 1) : -1;
+        int over32_ok = (id_int >= 0 && id_flt >= 0 && id_int != id_flt);
+        if (p36) NodeFree(p36);
+        CompFree(cm);
+
+        if (iso_ok && over32_ok) {
+            printf("PASS: [TyperMono: per-Compiler mono_active isolation & >32 arg specialization]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [TyperMono] iso=%d over32=%d (id1=%d id2=%d)\n",
+                   iso_ok, over32_ok, id_int, id_flt);
             g_fail_count++;
         }
     }

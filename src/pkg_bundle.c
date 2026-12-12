@@ -814,9 +814,9 @@ static int PkgEnsureSafeDestRoot(const char *dest_dir, char *clean_out, size_t c
 static int PkgExtractWriteConfined(const char *dest_clean, PkgRootHandle root_h, const char *rel,
                                    const uint8_t *buf, size_t flen, PkgExtractTrack *tr) {
     char rel_copy[512];
-    char *segs[64];
+    char *segs[64] = {0};
     int seg_count = PkgSplitRelSegs(rel, rel_copy, sizeof(rel_copy), segs);
-    if (seg_count <= 0) return 0;
+    if (seg_count <= 0 || seg_count > 64) return 0;
 
     char cur_path[1024];
     snprintf(cur_path, sizeof(cur_path), "%s", dest_clean);
@@ -979,6 +979,10 @@ static int PkgExtractWriteConfined(const char *dest_clean, PkgRootHandle root_h,
     }
 
     const char *leaf = segs[seg_count - 1];
+    if (!leaf || !leaf[0]) {
+        close(cur_fd);
+        return 0;
+    }
     size_t plen = strlen(cur_path);
     if (plen + 1 + strlen(leaf) + 1 >= sizeof(cur_path)) {
         close(cur_fd);
