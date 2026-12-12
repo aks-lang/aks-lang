@@ -144,7 +144,24 @@ int AotGetInstrLen(uint8_t op, uint8_t *ip) {
   case OPRESTARGS:
     return 2;
   case OP_STATIC_RELEASE:
+  case OPDEREF:
+  case OPCASTINT:
+  case OPCASTFLOAT:
+  case OPCASTBOOL:
+  case OPCASTSTR:
+  case OPISERR:
+  case OPUNWRAP:
+  case OP_EFFECT_PUSH:
+  case OP_EFFECT_POP:
+  case OP_EFFECT_RESUME:
     return 1;
+  case OPNEWTUPLE:
+  case OPPUSHREF:
+  case OPINVALIDATE:
+  case OPASM:
+    return 3;
+  case OP_EFFECT_PERFORM:
+    return 4;
   default:
     return 1;
   }
@@ -162,6 +179,7 @@ int AotGetStackEffect(uint8_t op, uint8_t *ip) {
   case OPDUP:
   case OPNEWSTRUCT:
   case OPPUSHFN:
+  case OPPUSHREF:
     return 1;
 
   case OPSTORE:
@@ -212,11 +230,14 @@ int AotGetStackEffect(uint8_t op, uint8_t *ip) {
     uint8_t argc = ip[1];
     return -((int)argc);
   }
-  case OPNEWARR: {
+  case OPNEWARR:
+  case OPNEWTUPLE: {
     uint16_t count = (ip[1] << 8) | ip[2];
     int actual_count = count & 0x7FFF;
     return -actual_count + 1;
   }
+  case OP_EFFECT_PERFORM:
+    return -((int)ip[3]) + 1;
   case OPSPAWN: {
     uint8_t argc = ip[3];
     return -((int)argc) + 1;
@@ -915,8 +936,17 @@ int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn) {
   for (int b = 0; b < mfn->block_count; b++) {
     const MIRBlock *bb = &mfn->blocks[b];
     for (int i = 0; i < bb->inst_count; i++) {
-      if (!AotIsSupportedMIRTy(bb->insts[i].ty.kind, 1))
+      const MIRInst *in = &bb->insts[i];
+      if (!AotIsSupportedMIRTy(in->ty.kind, 1))
         return 0;
+      if (in->op == MIR_SPAWN || in->op == MIR_AWAIT ||
+          in->op == MIR_PERFORM || in->op == MIR_HANDLE ||
+          in->op == MIR_RESUME || in->op == MIR_THROW ||
+          in->op == MIR_STRUCT_INIT || in->op == MIR_ARRAY_INIT ||
+          in->op == MIR_ADDR_OF ||
+          (in->op == MIR_CLOSURE && in->argc > 0)) {
+        return 0;
+      }
     }
   }
   return 1;
@@ -931,6 +961,22 @@ static void AotEmitPhiCb(void *ctx_ptr, MIRTypeKind ty, int dst_vreg,
   AotPhiEmitCtx *ctx = (AotPhiEmitCtx *)ctx_ptr;
   fprintf(ctx->f, "    v%d = (%s)v%d;\n", dst_vreg, AotCTypeFromMIR(ty),
           src_vreg);
+}
+
+static void AotEmitEscapedCStr(FILE *f, const char *s) {
+  fputc('"', f);
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p == '"') fputs("\\\"", f);
+      else if (*p == '\\') fputs("\\\\", f);
+      else if (*p == '\n') fputs("\\n", f);
+      else if (*p == '\r') fputs("\\r", f);
+      else if (*p == '\t') fputs("\\t", f);
+      else if (*p < 32 || *p >= 127) fprintf(f, "\\x%02x", *p);
+      else fputc(*p, f);
+    }
+  }
+  fputc('"', f);
 }
 
 static void AotEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb,
@@ -1016,7 +1062,9 @@ void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn,
         fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
         break;
       case MIR_CONST_STR:
-        fprintf(f, "    v%d = \"%s\";\n", in->dst, in->sval ? in->sval : "");
+        fprintf(f, "    v%d = ", in->dst);
+        AotEmitEscapedCStr(f, in->sval);
+        fprintf(f, ";\n");
         break;
       case MIR_CONST_NULL:
         fprintf(f, "    v%d = 0;\n", in->dst);
@@ -1507,6 +1555,109 @@ static const char *aot_native_hashmap_dispatch =
 void AotEmitStdlibHelpers(FILE *f) {
   fputs(aot_stdlib_helpers, f);
   fputs(aot_native_hashmap_helpers, f);
+}
+
+void AotEmitExtraRuntimeHelpers(FILE *f) {
+  fputs(
+      "static inline AKSValue aot_cast_int(AKSValue a) {\n"
+      "    ValType t = valtype(a); AKSValue r;\n"
+      "    if (t == VALINT) return valcopy(a);\n"
+      "    if (t == VALFLOAT) r = valint((int64_t)valtofloat(a));\n"
+      "    else if (t == VALBOOL) r = valint(valtobool(a) ? 1 : 0);\n"
+      "    else if (t == VALSTR && valtostrptr(a)) r = valint(strtoll(valtostrptr(a)->data, NULL, 10));\n"
+      "    else r = valint(0);\n"
+      "    valfree(&a); return r;\n"
+      "}\n"
+      "static inline AKSValue aot_cast_float(AKSValue a) {\n"
+      "    ValType t = valtype(a); AKSValue r;\n"
+      "    if (t == VALFLOAT) return valcopy(a);\n"
+      "    if (t == VALINT) r = valfloat((double)valtoint(a));\n"
+      "    else if (t == VALBOOL) r = valfloat(valtobool(a) ? 1.0 : 0.0);\n"
+      "    else if (t == VALSTR && valtostrptr(a)) r = valfloat(strtod(valtostrptr(a)->data, NULL));\n"
+      "    else r = valfloat(0.0);\n"
+      "    valfree(&a); return r;\n"
+      "}\n"
+      "static inline AKSValue aot_cast_bool(AKSValue a) {\n"
+      "    AKSValue r = valbool(valistruthy(a)); valfree(&a); return r;\n"
+      "}\n"
+      "static inline AKSValue aot_cast_str(AKSValue a) {\n"
+      "    AKSValue r = valtostr(a); valfree(&a); return r;\n"
+      "}\n"
+      "static inline AKSValue aot_iserr(AKSValue v) {\n"
+      "    int err = 0;\n"
+      "    if (valtype(v) == VALNULL) err = 1;\n"
+      "    else if (valtype(v) == VALSTRUCT && valtoobj(v)) {\n"
+      "        AKSStruct *s = valtoobj(v);\n"
+      "        for (int i = 0; i < s->fieldcount; i++) {\n"
+      "            if (s->fieldnames[i] && strcmp(s->fieldnames[i], \"$tag\") == 0 &&\n"
+      "                valtype(s->fieldvals[i]) == VALSTR && valtostrptr(s->fieldvals[i]) &&\n"
+      "                strcmp(valtostrptr(s->fieldvals[i])->data, \"Err\") == 0) { err = 1; break; }\n"
+      "        }\n"
+      "    }\n"
+      "    valfree(&v); return valbool(err);\n"
+      "}\n"
+      "static inline AKSValue aot_unwrap(AKSValue v) {\n"
+      "    AKSValue r = v;\n"
+      "    if (valtype(v) == VALSTRUCT && valtoobj(v)) {\n"
+      "        AKSStruct *s = valtoobj(v);\n"
+      "        for (int i = 0; i < s->fieldcount; i++) {\n"
+      "            if (s->fieldnames[i] && (strcmp(s->fieldnames[i], \"_val\") == 0 || strcmp(s->fieldnames[i], \"value\") == 0)) {\n"
+      "                r = valcopy(s->fieldvals[i]); valfree(&v); return r;\n"
+      "            }\n"
+      "        }\n"
+      "    }\n"
+      "    return r;\n"
+      "}\n",
+      f);
+}
+
+void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
+  int has_def = 0;
+  for (int ip = 0; ip < fn->chunk.count;) {
+    uint8_t op = fn->chunk.code[ip];
+    if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) { has_def = 1; break; }
+    ip += AotGetInstrLen(op, &fn->chunk.code[ip]);
+  }
+  if (!has_def) return;
+  fprintf(f, "unwind_defers_%d:\n", fn->id);
+  fprintf(f, "    def_unwind = 1;\n");
+  fprintf(f, "    for (int di = def_cnt - 1; di >= def_min; di--) {\n");
+  fprintf(f, "        if (def_lbls[di] < 0) continue;\n");
+  fprintf(f, "        if (!def_rethrow || !def_err[di]) continue;\n");
+  fprintf(f, "        int tgt = def_lbls[di]; def_lbls[di] = -1;\n");
+  fprintf(f, "        switch (tgt) {\n");
+  for (int ip = 0; ip < fn->chunk.count;) {
+    uint8_t op = fn->chunk.code[ip];
+    int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
+    if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
+      int32_t off = (int32_t)(((uint32_t)fn->chunk.code[ip+1]<<24)|((uint32_t)fn->chunk.code[ip+2]<<16)|((uint32_t)fn->chunk.code[ip+3]<<8)|(uint32_t)fn->chunk.code[ip+4]);
+      int tgt = ip + len + off;
+      fprintf(f, "        case %d: goto label_%d;\n", tgt, tgt);
+    }
+    ip += len;
+  }
+  fprintf(f, "        default: break; }\n    }\n");
+  fprintf(f, "    for (int di = def_cnt - 1; di >= def_min; di--) {\n");
+  fprintf(f, "        if (def_lbls[di] < 0 || def_err[di]) continue;\n");
+  fprintf(f, "        int tgt = def_lbls[di]; def_lbls[di] = -1;\n");
+  fprintf(f, "        switch (tgt) {\n");
+  for (int ip = 0; ip < fn->chunk.count;) {
+    uint8_t op = fn->chunk.code[ip];
+    int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
+    if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
+      int32_t off = (int32_t)(((uint32_t)fn->chunk.code[ip+1]<<24)|((uint32_t)fn->chunk.code[ip+2]<<16)|((uint32_t)fn->chunk.code[ip+3]<<8)|(uint32_t)fn->chunk.code[ip+4]);
+      int tgt = ip + len + off;
+      fprintf(f, "        case %d: goto label_%d;\n", tgt, tgt);
+    }
+    ip += len;
+  }
+  fprintf(f, "        default: break; }\n    }\n");
+  fprintf(f, "    def_cnt = def_min; def_unwind = 0;\n");
+  fprintf(f, "    if (def_rethrow) {\n");
+  fprintf(f, "        if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
+  fprintf(f, "        fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    goto cleanupfn%d;\n", fn->id);
 }
 
 void AotEmitStdlibBenchmarks(FILE *f) {

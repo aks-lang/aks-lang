@@ -154,7 +154,7 @@ static const char *MapAksTypeToC(const char *tname, char *buf, size_t buflen) {
 }
 
 static void AddVarType(NoStdCtx *ctx, const char *name, const char *type) {
-    if (!name || ctx->var_count >= 512) return;
+    if (!name || ctx->var_count >= 512) { if (ctx && ctx->var_count >= 512) ctx->had_error = 1; return; }
     for (int i = ctx->var_count - 1; i >= 0; i--) {
         if (strcmp(ctx->vars[i].name, name) == 0) {
             strncpy(ctx->vars[i].type, type ? type : "int64_t", 63);
@@ -501,7 +501,40 @@ static void PreScanEmbeds(NoStdCtx *ctx, Node *node) {
         PreScanEmbeds(ctx, node->member.obj);
         break;
     case NSTRUCTINIT:
+        PreScanEmbeds(ctx, node->structinit.spread);
         for (int i = 0; i < node->structinit.fc; i++) PreScanEmbeds(ctx, node->structinit.fvals[i]);
+        break;
+    case NMATCH:
+        PreScanEmbeds(ctx, node->match.expr);
+        for (int i = 0; i < node->match.count; i++) {
+            PreScanEmbeds(ctx, node->match.patterns ? node->match.patterns[i] : NULL);
+            PreScanEmbeds(ctx, node->match.guards ? node->match.guards[i] : NULL);
+            PreScanEmbeds(ctx, node->match.bodies ? node->match.bodies[i] : NULL);
+        }
+        break;
+    case NTUPLE:
+        for (int i = 0; i < node->tuple.count; i++) PreScanEmbeds(ctx, node->tuple.elems[i]);
+        break;
+    case NMAPLIT:
+        for (int i = 0; i < node->maplit.count; i++) PreScanEmbeds(ctx, node->maplit.vals[i]);
+        break;
+    case NFORIN:
+        PreScanEmbeds(ctx, node->forin.iter);
+        PreScanEmbeds(ctx, node->forin.body);
+        break;
+    case NTRYCATCH:
+        PreScanEmbeds(ctx, node->trycatch.tryblock);
+        PreScanEmbeds(ctx, node->trycatch.catchblock);
+        PreScanEmbeds(ctx, node->trycatch.finallyblock);
+        break;
+    case NREGION:
+        PreScanEmbeds(ctx, node->region.body);
+        break;
+    case NNURSERY:
+        PreScanEmbeds(ctx, node->nursery.body);
+        break;
+    case NATOMIC:
+        PreScanEmbeds(ctx, node->atomicn.body);
         break;
     default:
         break;
@@ -1019,7 +1052,7 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
                 has_default = 1; default_idx = i;
                 continue;
             }
-            if (pat->type != NINT && pat->type != NFLOAT) {
+            if (pat->type != NINT) {
                 all_int = 0;
             }
         }
@@ -1060,25 +1093,36 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
             WriteIndent(ctx);
             fprintf(ctx->out, "}\n");
         } else {
-            /* Emit as if-else chain */
+            /* Emit properly chained if / else-if / else */
+            int first_branch = 1;
+            int wild_idx = -1;
             for (int i = 0; i < node->match.count; i++) {
                 Node *pat = node->match.patterns[i];
                 if (!pat) continue;
                 if (pat->type == NIDENT && pat->sval && strcmp(pat->sval, "_") == 0) {
-                    WriteIndent(ctx);
-                    fprintf(ctx->out, "{\n");
-                } else {
-                    WriteIndent(ctx);
-                    if (i > 0) fprintf(ctx->out, "else if (");
-                    else fprintf(ctx->out, "if (");
-                    EmitNoStdExpr(ctx, node->match.expr);
-                    fprintf(ctx->out, " == ");
-                    EmitNoStdExpr(ctx, pat);
-                    fprintf(ctx->out, ") {\n");
+                    if (wild_idx < 0) wild_idx = i;
+                    continue;
                 }
+                WriteIndent(ctx);
+                fprintf(ctx->out, "%s (", first_branch ? "if" : "else if");
+                EmitNoStdExpr(ctx, node->match.expr);
+                fprintf(ctx->out, " == ");
+                EmitNoStdExpr(ctx, pat);
+                fprintf(ctx->out, ") {\n");
+                first_branch = 0;
                 ctx->indent++;
                 if (node->match.bodies && node->match.bodies[i])
                     EmitNoStdStmt(ctx, node->match.bodies[i]);
+                ctx->indent--;
+                WriteIndent(ctx);
+                fprintf(ctx->out, "}\n");
+            }
+            if (wild_idx >= 0) {
+                WriteIndent(ctx);
+                fprintf(ctx->out, "%s{\n", first_branch ? "" : "else ");
+                ctx->indent++;
+                if (node->match.bodies && node->match.bodies[wild_idx])
+                    EmitNoStdStmt(ctx, node->match.bodies[wild_idx]);
                 ctx->indent--;
                 WriteIndent(ctx);
                 fprintf(ctx->out, "}\n");
@@ -1153,6 +1197,7 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
         if (node->fn.is_simd) {
             fprintf(ctx->out, "\n/* @simd auto-vectorized kernel */");
         }
+        int fn_saved_vars = ctx->var_count;
         fprintf(ctx->out, "\n%s %s(", ret_type, node->fn.name ? node->fn.name : "unnamed");
         for (int i = 0; i < node->fn.pc; i++) {
             if (i > 0) fprintf(ctx->out, ", ");
@@ -1169,6 +1214,7 @@ static void EmitNoStdStmt(NoStdCtx *ctx, Node *node) {
         ctx->defer_count = 0;
         ctx->loop_depth = 0;
         if (node->fn.body) EmitNoStdStmt(ctx, node->fn.body);
+        ctx->var_count = fn_saved_vars;
         if (strcmp(ret_type, "void") != 0) {
             if (!StmtEndsWithReturn(node->fn.body)) {
                 WriteIndent(ctx);
@@ -1325,16 +1371,22 @@ static void CollectAst(AstCollector *col, Node *node, const char *cur_file_dir) 
                 CollectAst(col, s->single.expr, cur_file_dir);
             } else if (s) {
                 if (col->count >= col->capacity) {
-                    col->capacity = col->capacity ? col->capacity * 2 : 64;
-                    col->nodes = (Node**)realloc(col->nodes, col->capacity * sizeof(Node*));
+                    int nc = col->capacity ? col->capacity * 2 : 64;
+                    Node **na = (Node**)realloc(col->nodes, (size_t)nc * sizeof(Node*));
+                    if (!na) return;
+                    col->nodes = na;
+                    col->capacity = nc;
                 }
                 col->nodes[col->count++] = s;
             }
         }
     } else {
         if (col->count >= col->capacity) {
-            col->capacity = col->capacity ? col->capacity * 2 : 64;
-            col->nodes = (Node**)realloc(col->nodes, col->capacity * sizeof(Node*));
+            int nc = col->capacity ? col->capacity * 2 : 64;
+            Node **na = (Node**)realloc(col->nodes, (size_t)nc * sizeof(Node*));
+            if (!na) return;
+            col->nodes = na;
+            col->capacity = nc;
         }
         col->nodes[col->count++] = node;
     }
@@ -1472,6 +1524,7 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
     int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
     MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
     MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+    if (!vty || !alloc_ty) { free(vty); free(alloc_ty); return; }
     for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
 
     for (int b = 0; b < mfn->block_count; b++) {
@@ -1525,7 +1578,20 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                     fprintf(f, "    v%d = %d;\n", in->dst, in->ival ? 1 : 0);
                     break;
                 case MIR_CONST_STR:
-                    fprintf(f, "    v%d = \"%s\";\n", in->dst, in->sval ? in->sval : "");
+                    if (in->dst < 0 || in->dst >= nv) break;
+                    fprintf(f, "    v%d = \"", in->dst);
+                    if (in->sval) {
+                        for (const unsigned char *p = (const unsigned char *)in->sval; *p; p++) {
+                            if (*p == '"') fputs("\\\"", f);
+                            else if (*p == '\\') fputs("\\\\", f);
+                            else if (*p == '\n') fputs("\\n", f);
+                            else if (*p == '\r') fputs("\\r", f);
+                            else if (*p == '\t') fputs("\\t", f);
+                            else if (*p < 32 || *p >= 127) fprintf(f, "\\x%02x", *p);
+                            else fputc(*p, f);
+                        }
+                    }
+                    fprintf(f, "\";\n");
                     break;
                 case MIR_CONST_NULL:
                     fprintf(f, "    v%d = 0;\n", in->dst);
@@ -1588,8 +1654,9 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                             in->dst, NostdCTyFromMIR(vty[in->dst]), in->sval ? in->sval : "0");
                     break;
                 case MIR_CALL_INDIRECT: {
-                    const char *rt = NostdCTyFromMIR(vty[in->dst]);
-                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                    MIRTypeKind rkind = (in->dst >= 0 && in->dst < nv) ? vty[in->dst] : MIR_TY_VOID;
+                    const char *rt = NostdCTyFromMIR(rkind);
+                    if (in->dst >= 0 && in->dst < nv && in->ty.kind != MIR_TY_VOID) {
                         fprintf(f, "    v%d = ((%s (*)(", in->dst, rt);
                     } else {
                         fprintf(f, "    ((void (*)(");
@@ -1642,7 +1709,18 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                         case MIR_LOG_AND: op = "&&"; break; case MIR_LOG_OR: op = "||"; break;
                         default: break;
                     }
-                    fprintf(f, "    v%d = (v%d %s v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    MIRTypeKind lk = (in->lhs >= 0 && in->lhs < nv) ? vty[in->lhs] : MIR_TY_I64;
+                    MIRTypeKind rk = (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I64;
+                    if (in->op == MIR_MOD && (lk == MIR_TY_F64 || rk == MIR_TY_F64)) {
+                        fprintf(f, "    v%d = ((double)v%d - (double)((int64_t)((double)v%d / (double)v%d)) * (double)v%d);\n",
+                                in->dst, in->lhs, in->lhs, in->rhs, in->rhs);
+                    } else if ((in->op == MIR_SHL || in->op == MIR_SHR || in->op == MIR_AND ||
+                                in->op == MIR_OR || in->op == MIR_XOR) &&
+                               (lk == MIR_TY_F64 || rk == MIR_TY_F64)) {
+                        fprintf(f, "    v%d = ((int64_t)v%d %s (int64_t)v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    } else {
+                        fprintf(f, "    v%d = (v%d %s v%d);\n", in->dst, in->lhs, op, in->rhs);
+                    }
                     break;
                 }
                 case MIR_NEG:
@@ -1652,7 +1730,7 @@ static void NostdEmitMIRFunc(NoStdCtx *ctx, const MIRFunc *mfn, const Node *ast_
                     fprintf(f, "    v%d = !v%d;\n", in->dst, in->lhs);
                     break;
                 case MIR_BITNOT:
-                    fprintf(f, "    v%d = ~v%d;\n", in->dst, in->lhs);
+                    fprintf(f, "    v%d = ~(int64_t)v%d;\n", in->dst, in->lhs);
                     break;
                 case MIR_CAST:
                     fprintf(f, "    v%d = (%s)v%d;\n", in->dst, NostdCTyFromMIR(vty[in->dst]), in->lhs);

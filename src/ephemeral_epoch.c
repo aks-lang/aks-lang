@@ -31,7 +31,7 @@ static inline void EpochLock(void) { pthread_mutex_lock(&g_epoch_mtx); }
 static inline void EpochUnlock(void) { pthread_mutex_unlock(&g_epoch_mtx); }
 #endif
 
-/* ================= Static Ephemeral Lifetime Escape Checker ================= */
+/* Static Ephemeral Lifetime Escape Checker */
 
 typedef struct {
     char name[64];
@@ -203,7 +203,7 @@ int AksEpochVerifyCode(const char *src, AksEpochVerifyReport *report_out) {
     return ok;
 }
 
-/* ================= Encrypted Epoch Store & O(1) Erasure ================= */
+/* Encrypted Epoch Store & O(1) Erasure */
 
 #define MAX_EPOCHS 32
 

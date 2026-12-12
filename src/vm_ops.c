@@ -360,43 +360,74 @@ void TriggerPanic(VM *vm, VMTask *task, const char *msg, uint8_t **ipptr) {
   exit(101);
 }
 
+static int VMRunOneDeferHandler(VM *vm, VMTask *task, VMDeferHandler dh,
+                                AKSValue **stacktopptr, CallFrame **frameptr,
+                                AKSValue **frameslotsptr) {
+  if (!dh.handler_ip || task->framecount <= 0)
+    return 1;
+  CallFrame *df = &task->frames[task->framecount - 1];
+  uint8_t *saved_ip = df->ip;
+  int saved_dis_reg = vm->disable_reg_vm;
+  int saved_jit = vm->jitmode;
+  df->ip = dh.handler_ip;
+  task->stacktop = (int)(*stacktopptr - task->stack);
+  vm->disable_reg_vm = 1;
+  vm->jitmode = 0;
+  task->defer_unwinding++;
+  int rc = RunTaskSlice(vm, task, 100000);
+  task->defer_unwinding--;
+  vm->disable_reg_vm = saved_dis_reg;
+  vm->jitmode = saved_jit;
+  if (task->framecount > 0) {
+    *frameptr = &task->frames[task->framecount - 1];
+    *frameslotsptr = task->stack + (*frameptr)->slotsbase;
+    *stacktopptr = task->stack + task->stacktop;
+    if (rc == 4) {
+      (*frameptr)->ip = saved_ip;
+    }
+  }
+  return !(task->state == 3 || task->haserror);
+}
+
 static void VMUnwindDefersForFrame(VM *vm, VMTask *task, int target_frame,
                                      int min_defer_idx, uint8_t **ipptr,
                                      AKSValue **stacktopptr,
                                      CallFrame **frameptr,
                                      AKSValue **frameslotsptr) {
-  while (task->deferhandlercount > min_defer_idx &&
-         task->deferhandlers[task->deferhandlercount - 1].frameindex ==
-             target_frame) {
-    VMDeferHandler dh = task->deferhandlers[--task->deferhandlercount];
-    if (!dh.handler_ip || task->framecount <= 0)
-      continue;
-    CallFrame *df = &task->frames[task->framecount - 1];
-    uint8_t *saved_ip = df->ip;
-    int saved_dis_reg = vm->disable_reg_vm;
-    int saved_jit = vm->jitmode;
-    df->ip = dh.handler_ip;
-    task->stacktop = (int)(*stacktopptr - task->stack);
-    vm->disable_reg_vm = 1;
-    vm->jitmode = 0;
-    task->defer_unwinding++;
-    int rc = RunTaskSlice(vm, task, 100000);
-    task->defer_unwinding--;
-    vm->disable_reg_vm = saved_dis_reg;
-    vm->jitmode = saved_jit;
-    if (task->framecount > 0) {
-      *frameptr = &task->frames[task->framecount - 1];
-      *frameslotsptr = task->stack + (*frameptr)->slotsbase;
-      *stacktopptr = task->stack + task->stacktop;
-      if (rc == 4) {
-        (*frameptr)->ip = saved_ip;
-      }
-    }
-    (void)ipptr;
-    if (task->state == 3 || task->haserror) {
-      break;
+  (void)ipptr;
+  int start_idx = task->deferhandlercount;
+  while (start_idx > min_defer_idx &&
+         task->deferhandlers[start_idx - 1].frameindex == target_frame) {
+    start_idx--;
+  }
+  int count = task->deferhandlercount - start_idx;
+  if (count <= 0)
+    return;
+  VMDeferHandler stack_buf[32];
+  VMDeferHandler *handlers = stack_buf;
+  if (count > 32) {
+    handlers = (VMDeferHandler *)malloc(sizeof(VMDeferHandler) * (size_t)count);
+    if (!handlers)
+      return;
+  }
+  memcpy(handlers, &task->deferhandlers[start_idx],
+         sizeof(VMDeferHandler) * (size_t)count);
+  task->deferhandlercount = start_idx;
+  int ok = 1;
+  for (int i = count - 1; i >= 0 && ok; i--) {
+    if (handlers[i].is_errdefer) {
+      ok = VMRunOneDeferHandler(vm, task, handlers[i], stacktopptr, frameptr,
+                                frameslotsptr);
     }
   }
+  for (int i = count - 1; i >= 0 && ok; i--) {
+    if (!handlers[i].is_errdefer) {
+      ok = VMRunOneDeferHandler(vm, task, handlers[i], stacktopptr, frameptr,
+                                frameslotsptr);
+    }
+  }
+  if (handlers != stack_buf)
+    free(handlers);
 }
 
 void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,

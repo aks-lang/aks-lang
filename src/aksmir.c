@@ -1173,20 +1173,6 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
           st->lhs = ptr;
           st->rhs = upd_v;
         }
-      case NCAST: {
-        MIRType sty;
-        int val = MIRLowerExpr(b, n->cast.expr, &sty);
-        MIRType tty = n->cast.targettype
-                          ? MIRTypeFromName(b->mod, n->cast.targettype)
-                          : ty;
-        if (tty.kind == MIR_TY_VOID)
-          tty = ty;
-        *out_ty = tty;
-        MIRInst *ci = MIREmitRaw(b, MIR_CAST, tty, n->line);
-        if (ci)
-          ci->lhs = val;
-        return ci ? ci->dst : -1;
-      }
         return cur;
       }
     }
@@ -1253,6 +1239,20 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
     b->fn->unsupported_nodes++;
     MIRInst *c = MIREmitRaw(b, MIR_CONST_INT, ty, n->line);
     return c ? c->dst : -1;
+  }
+  case NCAST: {
+    MIRType sty;
+    int val = MIRLowerExpr(b, n->cast.expr, &sty);
+    MIRType tty = n->cast.targettype
+                      ? MIRTypeFromName(b->mod, n->cast.targettype)
+                      : ty;
+    if (tty.kind == MIR_TY_VOID)
+      tty = ty;
+    *out_ty = tty;
+    MIRInst *ci = MIREmitRaw(b, MIR_CAST, tty, n->line);
+    if (ci)
+      ci->lhs = val;
+    return ci ? ci->dst : -1;
   }
   case NASSIGN: {
     if (n->assign.target && n->assign.target->type == NIDENT &&
@@ -1625,10 +1625,12 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
     }
     break;
   case NDEFER:
-  case NERRDEFER:
     if (b->defer_count < 64 && n->single.expr) {
       b->defers[b->defer_count++] = n->single.expr;
     }
+    break;
+  case NERRDEFER:
+    b->fn->unsupported_nodes++;
     break;
   case NUNSAFE:
     if (n->single.expr)
@@ -1908,6 +1910,7 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
       MIRLowerStmt(b, n->atomicn.body);
     break;
   case NTRYCATCH: {
+    b->fn->unsupported_nodes++;
     int catch_bb = MIRNewBlock(b->fn, "try_catch");
     int fin_bb = MIRNewBlock(b->fn, "try_end");
     if (n->trycatch.tryblock)
@@ -2482,6 +2485,7 @@ void MIRInlineSmallLeafFuncs(MIRModule *m) {
         int param_idx = 0;
         int ret_vreg = -1;
         int extra_insts = 0;
+        int has_param_store = 0;
         for (int k = 0; k < cbb->inst_count; k++) {
           const MIRInst *ci = &cbb->insts[k];
           if (ci->op == MIR_NOP)
@@ -2492,6 +2496,11 @@ void MIRInlineSmallLeafFuncs(MIRModule *m) {
             }
             param_idx++;
             continue;
+          }
+          if (ci->op == MIR_STORE && ci->lhs >= 0 &&
+              ci->lhs < callee->next_vreg && vmap[ci->lhs] <= -2) {
+            has_param_store = 1;
+            break;
           }
           if (ci->op == MIR_LOAD && ci->lhs >= 0 &&
               ci->lhs < callee->next_vreg && vmap[ci->lhs] <= -2) {
@@ -2511,6 +2520,10 @@ void MIRInlineSmallLeafFuncs(MIRModule *m) {
             vmap[ci->dst] = caller->next_vreg++;
           }
           extra_insts++;
+        }
+        if (has_param_store) {
+          free(vmap);
+          continue;
         }
 
         if (extra_insts > 0) {
@@ -2722,6 +2735,9 @@ void MIRStrengthReduce(MIRModule *m) {
             MIRRewriteVregUsesInFunc(fn, in->dst, in->rhs);
             in->op = MIR_NOP;
           } else if (in->op == MIR_MUL &&
+                     (in->ty.kind == MIR_TY_I64 ||
+                      in->ty.kind == MIR_TY_I32 ||
+                      in->ty.kind == MIR_TY_I1) &&
                      ((is_ci[in->rhs] && ci[in->rhs] == 0) ||
                       (is_ci[in->lhs] && ci[in->lhs] == 0))) {
             in->op = MIR_CONST_INT;
@@ -2767,30 +2783,46 @@ void MIRConstFoldAndDCE(MIRModule *m) {
           }
         } else if (in->lhs >= 0 && in->rhs >= 0 && in->lhs < fn->next_vreg &&
                    in->rhs < fn->next_vreg && is_const_i[in->lhs] &&
-                   is_const_i[in->rhs]) {
+                   is_const_i[in->rhs] &&
+                   in->ty.kind != MIR_TY_F64) {
           int64_t a = const_i[in->lhs], c = const_i[in->rhs], res = 0;
+          int is_i32 = (in->ty.kind == MIR_TY_I32);
           int folded = 1;
           switch (in->op) {
           case MIR_ADD:
-            res = a + c;
+            res = (int64_t)((uint64_t)a + (uint64_t)c);
             break;
           case MIR_SUB:
-            res = a - c;
+            res = (int64_t)((uint64_t)a - (uint64_t)c);
             break;
           case MIR_MUL:
-            res = a * c;
+            res = (int64_t)((uint64_t)a * (uint64_t)c);
             break;
           case MIR_DIV:
-            if (c != 0)
+            if (is_i32) {
+              int32_t a32 = (int32_t)a, c32 = (int32_t)c;
+              if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1))
+                res = (int64_t)(a32 / c32);
+              else
+                folded = 0;
+            } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
               res = a / c;
-            else
+            } else {
               folded = 0;
+            }
             break;
           case MIR_MOD:
-            if (c != 0)
+            if (is_i32) {
+              int32_t a32 = (int32_t)a, c32 = (int32_t)c;
+              if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1))
+                res = (int64_t)(a32 % c32);
+              else
+                folded = 0;
+            } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
               res = a % c;
-            else
+            } else {
               folded = 0;
+            }
             break;
           case MIR_EQ:
             res = (a == c);
@@ -2815,6 +2847,9 @@ void MIRConstFoldAndDCE(MIRModule *m) {
             break;
           }
           if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
+            if (is_i32 && (in->op == MIR_ADD || in->op == MIR_SUB || in->op == MIR_MUL)) {
+              res = (int64_t)(int32_t)(uint32_t)res;
+            }
             in->op =
                 (in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
             in->ival = res;
@@ -2825,10 +2860,29 @@ void MIRConstFoldAndDCE(MIRModule *m) {
           }
         } else if (in->op == MIR_CONDBR && in->cond >= 0 &&
                    in->cond < fn->next_vreg && is_const_i[in->cond]) {
+          int keep = const_i[in->cond] ? in->target_bb : in->else_bb;
+          int drop = const_i[in->cond] ? in->else_bb : in->target_bb;
           in->op = MIR_BR;
-          in->target_bb = const_i[in->cond] ? in->target_bb : in->else_bb;
+          in->target_bb = keep;
           in->else_bb = -1;
           in->cond = -1;
+          if (drop >= 0 && drop < fn->block_count && drop != keep) {
+            MIRBlock *dbb = &fn->blocks[drop];
+            int w = 0;
+            for (int p = 0; p < dbb->pred_count; p++) {
+              if (dbb->preds[p] != b)
+                dbb->preds[w++] = dbb->preds[p];
+            }
+            dbb->pred_count = w;
+          }
+          if (bb->succs && bb->succ_count > 0) {
+            if (keep >= 0) {
+              bb->succs[0] = keep;
+              bb->succ_count = 1;
+            } else {
+              bb->succ_count = 0;
+            }
+          }
         }
       }
       for (int i = 0; i < bb->inst_count; i++) {
@@ -2856,7 +2910,13 @@ void MIRConstFoldAndDCE(MIRModule *m) {
             in->op != MIR_CALL_INDIRECT && in->op != MIR_SPAWN &&
             in->op != MIR_AWAIT && in->op != MIR_PERFORM &&
             in->op != MIR_STRUCT_INIT && in->op != MIR_ARRAY_INIT &&
-            in->op != MIR_CLOSURE) {
+            in->op != MIR_CLOSURE && in->op != MIR_DIV && in->op != MIR_MOD &&
+            in->op != MIR_PTR_LOAD && in->op != MIR_PTR_STORE &&
+            in->op != MIR_GEP_INDEX && in->op != MIR_GEP_FIELD &&
+            in->op != MIR_FIELD_STORE && in->op != MIR_INDEX_STORE &&
+            in->op != MIR_RESUME && in->op != MIR_HANDLE &&
+            in->op != MIR_THROW && in->op != MIR_PRINT &&
+            in->op != MIR_ASSUME) {
           in->op = MIR_NOP;
         }
       }

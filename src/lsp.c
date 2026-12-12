@@ -1947,7 +1947,7 @@ static void CollectInlayHints(Node *n, InlayContext *ctx) {
                     h->line = arg->line > 0 ? arg->line - 1 : 0;
                     h->col = col > 0 ? col - 1 : 0;
                     char pname_tmp[62];
-                    snprintf(pname_tmp, sizeof(pname_tmp), "%s", found_fn->pnames[a]);
+                    snprintf(pname_tmp, sizeof(pname_tmp), "%.61s", found_fn->pnames[a]);
                     snprintf(h->label, sizeof(h->label), "%s:", pname_tmp);
                     h->kind = 2; // Parameter
                 }

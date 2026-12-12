@@ -840,7 +840,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
     int patch_rax_not_float = buf->size;
     JITEmitDword(buf, 0);
 
-    // --- rax IS FLOAT ---
+    // rax IS FLOAT
     // cmp rdx, rcx
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0x39, 0xCA}, 3);
     // jae rdx_not_float (0x0F 0x83)
@@ -865,7 +865,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
     int patch_float_done1 = buf->size;
     JITEmitDword(buf, 0);
 
-    // --- rdx_not_float (rax is float) ---
+    // rdx_not_float (rax is float)
     int target_rdx_not_float = buf->size;
     JITPatchI32(buf->code, patch_rdx_not_float, (int32_t)(target_rdx_not_float - patch_rdx_not_float - 4));
     // Check if rdx is tagged int: mov r8, rdx; shr r8, 48; cmp r8w, 0xFFF1; jne call_helper
@@ -891,7 +891,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
     int patch_float_done2 = buf->size;
     JITEmitDword(buf, 0);
 
-    // --- rax_not_float ---
+    // rax_not_float
     int target_rax_not_float = buf->size;
     JITPatchI32(buf->code, patch_rax_not_float, (int32_t)(target_rax_not_float - patch_rax_not_float - 4));
     // Check if rax is tagged int: mov r8, rax; shr r8, 48; cmp r8w, 0xFFF1; jne call_helper
@@ -923,7 +923,7 @@ static void JITEmitFloatArithFallback(JITBuffer *buf, int regA, int regB, uint8_
     int patch_float_done3 = buf->size;
     JITEmitDword(buf, 0);
 
-    // --- call_helper ---
+    // call_helper
     int target_helper = buf->size;
     JITPatchI32(buf->code, patch_call_helper1, (int32_t)(target_helper - patch_call_helper1 - 4));
     JITPatchI32(buf->code, patch_call_helper2, (int32_t)(target_helper - patch_call_helper2 - 4));
@@ -2186,7 +2186,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 int patch_remainder = buf.size;
                 JITEmitDword(&buf, 0);
 
-                // --- 64x fast path inner loop ---
+                // 64x fast path inner loop
                 int loop_64x = buf.size;
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xD8, 0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 11);
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x06}, 4);
@@ -2206,7 +2206,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 int rel_loop = loop_64x - (buf.size + 4);
                 JITEmitDword(&buf, (uint32_t)rel_loop);
 
-                // --- Remainder loop (1x) ---
+                // Remainder loop (1x)
                 int remainder_target = buf.size;
                 JITPatchI32(buf.code, patch_remainder, (int32_t)(remainder_target - patch_remainder - 4));
                 int rem_loop = buf.size;
@@ -2247,7 +2247,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 int patch_remainder = buf.size;
                 JITEmitDword(&buf, 0);
 
-                // --- 64x fast path inner loop ---
+                // 64x fast path inner loop
                 int loop_64x = buf.size;
                 JITEmitBytes(&buf, (const uint8_t[]){0x4C, 0x89, 0xF0, 0x48, 0xC1, 0xE0, 0x10, 0x48, 0xC1, 0xF8, 0x10}, 11);
                 JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE0, 0x06}, 4);
@@ -2267,7 +2267,7 @@ void *CompileX64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 int rel_loop = loop_64x - (buf.size + 4);
                 JITEmitDword(&buf, (uint32_t)rel_loop);
 
-                // --- Remainder loop (1x) ---
+                // Remainder loop (1x)
                 int remainder_target = buf.size;
                 JITPatchI32(buf.code, patch_remainder, (int32_t)(remainder_target - patch_remainder - 4));
                 int rem_loop = buf.size;

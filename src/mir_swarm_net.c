@@ -678,9 +678,7 @@ int AksRemoteOffloadExec(const char *host, uint16_t port,
     return rep.executed_remotely && rep.verified_receipt;
 }
 
-/* ============================================================================
- * Distributed UDP Peer Discovery + Cluster Algebraic Execution Memory
- * ============================================================================ */
+/* Distributed UDP Peer Discovery & Cluster Algebraic Execution Memory */
 typedef struct {
     char magic[7];      /* "AKSD01!" */
     uint16_t tcp_port;

@@ -192,7 +192,19 @@ int ResolveDropFn(Compiler *c, const char *typename);
 void ChkStaticRecUrsion(Compiler *c, Node *node, const char *fnname, int incond);
 void TypeSubstitute(Node *n, char **tparams, char **targs, int tc);
 void EmitStructTraitMetadata(Compiler *c, int tmpslot, CompilerStruct *s, int line);
-void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps, int *failcount);
+typedef struct {
+    int *jumps;
+    int count;
+    int cap;
+    int failed;
+} CompJumpVec;
+int CompJumpVecPush(CompJumpVec *v, int offset);
+void CompJumpVecPatchAll(Chunk *ch, CompJumpVec *v);
+void CompJumpVecFree(CompJumpVec *v);
+void CompEmitScopeDrops(Compiler *c, int min_depth, int max_depth, int skip_slot, int mark_moved, int line);
+void CompEmitBlockCleanup(Compiler *c, int depth, int line);
+int CompAddConstGlobal(Compiler *c, const char *name, Node *init);
+void EmitPatternCheck(Compiler *c, Node *pat, int valslot, CompJumpVec *failjumps);
 void EmitStructMetadata(Compiler *c, Node *n);
 int MatchPatternMatchesVariant(Node *pat, const char *variant);
 
@@ -209,6 +221,8 @@ const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name);
 int AotFindFnIndex(Compiler *c, const char *name);
 int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn);
 void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn);
+void AotEmitExtraRuntimeHelpers(FILE *f);
+void AotEmitDeferDispatcher(FILE *f, FnProto *fn);
 void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath);
 
 #endif

@@ -665,10 +665,12 @@ int CompAot(Compiler *c, const char *outputpath) {
 
     fprintf(f, "int aotselect(AOTChannel **chans, int *is_send, int count, int "
                "has_default) {\n");
+    fprintf(f, "    if (count <= 0) return -1;\n");
     fprintf(f, "    HANDLE hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);\n");
-    fprintf(f, "    AOTChannel *sorted_chans[32];\n");
-    fprintf(f,
-            "    memcpy(sorted_chans, chans, count * sizeof(AOTChannel*));\n");
+    fprintf(f, "    AOTChannel *sorted_buf[32];\n");
+    fprintf(f, "    AOTChannel **sorted_chans = (count <= 32) ? sorted_buf : malloc((size_t)count * sizeof(AOTChannel*));\n");
+    fprintf(f, "    if (!sorted_chans) { CloseHandle(hEvent); return -1; }\n");
+    fprintf(f, "    memcpy(sorted_chans, chans, (size_t)count * sizeof(AOTChannel*));\n");
     fprintf(f, "    for (int i = 0; i < count - 1; i++) {\n");
     fprintf(f, "        for (int j = i + 1; j < count; j++) {\n");
     fprintf(f, "            if ((uintptr_t)sorted_chans[i] > "
@@ -702,6 +704,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     fprintf(f, "                    }\n");
     fprintf(f, "                    for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
+    fprintf(f, "                    if (sorted_chans != sorted_buf) free(sorted_chans);\n");
     fprintf(f, "                    CloseHandle(hEvent);\n");
     fprintf(f, "                    return i;\n");
     fprintf(f, "                }\n");
@@ -722,6 +725,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     fprintf(f, "                    }\n");
     fprintf(f, "                    for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
+    fprintf(f, "                    if (sorted_chans != sorted_buf) free(sorted_chans);\n");
     fprintf(f, "                    CloseHandle(hEvent);\n");
     fprintf(f, "                    return i;\n");
     fprintf(f, "                }\n");
@@ -742,6 +746,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     fprintf(f, "            }\n");
     fprintf(f, "            for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
+    fprintf(f, "            if (sorted_chans != sorted_buf) free(sorted_chans);\n");
     fprintf(f, "            CloseHandle(hEvent);\n");
     fprintf(f, "            return -1;\n");
     fprintf(f, "        }\n");
@@ -1066,9 +1071,9 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "        return r;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
-  fprintf(f, "        int64_t res;\n");
-  fprintf(f, "        if (chkaddovf(valtoint(a), valtoint(b), &res)) return "
-             "valfloat((double)valtoint(a) + (double)valtoint(b));\n");
+  fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
+  fprintf(f, "        if (chkaddovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+             "valfloat((double)ia + (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if(valtype(a)==VALFLOAT|| valtype(b)==VALFLOAT) {\n");
@@ -1102,9 +1107,9 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    AKSValue ovres;\n");
   fprintf(f, "    if (chkopoverload(a, b, \"opsub\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
-  fprintf(f, "        int64_t res;\n");
-  fprintf(f, "        if (chksubovf(valtoint(a), valtoint(b), &res)) return "
-             "valfloat((double)valtoint(a) - (double)valtoint(b));\n");
+  fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
+  fprintf(f, "        if (chksubovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+             "valfloat((double)ia - (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
   fprintf(f, "    double "
@@ -1137,9 +1142,9 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    AKSValue ovres;\n");
   fprintf(f, "    if (chkopoverload(a, b, \"opmul\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
-  fprintf(f, "        int64_t res;\n");
-  fprintf(f, "        if (chkmulovf(valtoint(a), valtoint(b), &res)) return "
-             "valfloat((double)valtoint(a) * (double)valtoint(b));\n");
+  fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
+  fprintf(f, "        if (chkmulovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+             "valfloat((double)ia * (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
   fprintf(f, "    double "
@@ -1587,8 +1592,8 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    char *name;\n");
   fprintf(f, "    AKSValue val;\n");
   fprintf(f, "} GlobalVar;\n");
-  fprintf(f, "GlobalVar globals[512];\n");
-  fprintf(f, "int globalcount = 0;\n\n");
+  fprintf(f, "GlobalVar *globals = NULL;\n");
+  fprintf(f, "int globalcount = 0, globalcap = 0;\n\n");
 
   fprintf(f, "static const char *strpool[%d];\n",
           c->strcount > 0 ? c->strcount : 1);
@@ -1612,6 +1617,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "            return;\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");
+  fprintf(f, "    if (globalcount >= globalcap) { int nc = globalcap ? globalcap * 2 : 64; GlobalVar *ng = realloc(globals, (size_t)nc * sizeof(GlobalVar)); if (!ng) abort(); globals = ng; globalcap = nc; }\n");
   fprintf(f, "    globals[globalcount].name = strdup(name);\n");
   fprintf(f, "    globals[globalcount].val = val;\n");
   fprintf(f, "    globalcount++;\n");
@@ -1814,13 +1820,11 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "static const int gfncount = %d;\n\n", c->fncount);
 
   // dynamic exception handlers & try catch stacks
-  fprintf(f, "typedef struct {\n");
-  fprintf(f, "    jmp_buf buf;\n");
-  fprintf(f, "    int vtop;\n");
-  fprintf(f, "} TryHandler;\n");
-  fprintf(f, "THREAD_LOCAL TryHandler tryhandlers[256];\n");
-  fprintf(f, "THREAD_LOCAL int tryhandlercount = 0;\n");
-  fprintf(f, "THREAD_LOCAL AKSValue gexception;\n\n");
+  fprintf(f, "typedef struct { jmp_buf buf; int vtop; void *frame_ptr; int def_base; } TryHandler;\n");
+  fprintf(f, "THREAD_LOCAL TryHandler *tryhandlers = NULL;\n");
+  fprintf(f, "THREAD_LOCAL int tryhandlercount = 0, tryhandlercap = 0;\n");
+  fprintf(f, "THREAD_LOCAL AKSValue gexception;\n");
+  fprintf(f, "static inline int aot_ensure_try(void) { if (tryhandlercount >= tryhandlercap) { int nc = tryhandlercap ? tryhandlercap * 2 : 32; TryHandler *nt = realloc(tryhandlers, (size_t)nc * sizeof(TryHandler)); if (!nt) abort(); tryhandlers = nt; tryhandlercap = nc; } return 1; }\n\n");
   fprintf(f, "static void aot_raise_cancelled(void) {\n");
   fprintf(f,
           "    gexception = valstr(\"CancelledError: task was cancelled\");\n");
@@ -1834,6 +1838,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "}\n\n");
 
   AotEmitStdlibHelpers(f);
+  AotEmitExtraRuntimeHelpers(f);
 
   // embedded stdlib execution code
   fprintf(f, "static int executestdlib(VM *vm, VMTask *task, const char *name, "
@@ -2611,12 +2616,14 @@ int CompAot(Compiler *c, const char *outputpath) {
     for (int i = 0; i < fn->chunk.count; i++)
       depths[i] = -1;
 
+    int max_iters = fn->chunk.count + 256;
     depths[0] = 0;
     int changed = 1;
     int iter = 0;
+    int has_defers = 0;
     while (changed) {
       iter++;
-      if (iter > 100) {
+      if (iter > max_iters) {
         break;
       }
       changed = 0;
@@ -2642,12 +2649,14 @@ int CompAot(Compiler *c, const char *outputpath) {
           }
         }
 
+        if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) has_defers = 1;
         if (op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL ||
-            op == OPCOALESCE || op == OPTRYPUSH) {
+            op == OPCOALESCE || op == OPTRYPUSH ||
+            op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
           int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
           int target = ip + len + offset;
           int targetdepth =
-              (op == OPJUMP)
+              (op == OPJUMP || op == OPDEFERPUSH || op == OPERRDEFERPUSH)
                   ? currentdepth
                   : ((op == OPTRYPUSH) ? (currentdepth + 1) : nextdepth);
           if (target >= 0 && target < fn->chunk.count &&
@@ -2668,8 +2677,8 @@ int CompAot(Compiler *c, const char *outputpath) {
     int numregs = maxstackdepth + 8;
     if (numregs < 8)
       numregs = 8;
-    if (numregs > 128)
-      numregs = 128;
+    if (has_defers)
+      fprintf(f, "    int def_lbls[64]; uint8_t def_err[64]; int def_cnt = 0, def_min = 0, def_unwind = 0, def_rethrow = 0;\n");
 
     // parameters to locals
     int maxlocalslot = GetMaxLocalSlot(fn);
@@ -2760,13 +2769,13 @@ int CompAot(Compiler *c, const char *outputpath) {
       }
       case OPSTORE: {
         uint16_t slot = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    valfree(&local_%d); local_%d = r%d;\n", slot, slot,
-                d - 1);
+        fprintf(f, "    valfree(&local_%d); local_%d = r%d; r%d = valnull();\n", slot, slot,
+                d - 1, d - 1);
         break;
       }
       case OPSTOREGLOBAL: {
         uint16_t gsid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    setglobal(%d, r%d);\n", gsid, d - 1);
+        fprintf(f, "    setglobal(%d, r%d); r%d = valnull();\n", gsid, d - 1, d - 1);
         break;
       }
       case OPDUP:
@@ -3097,18 +3106,11 @@ int CompAot(Compiler *c, const char *outputpath) {
         break;
       case OPTRYPUSH: {
         int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    if (tryhandlercount < 256) {\n");
-        fprintf(f, "        tryhandlers[tryhandlercount].vtop = vtop;\n");
-        fprintf(
-            f,
-            "        if (setjmp(tryhandlers[tryhandlercount].buf) != 0) {\n");
-        fprintf(f, "            vtop = tryhandlers[tryhandlercount].vtop;\n");
-        fprintf(f, "            FREESTACKFROM(vtop);\n");
-        fprintf(f, "            tryhandlercount--;\n");
-        fprintf(f, "            r%d = gexception;\n", d);
-        fprintf(f, "            gexception = valnull();\n");
-        fprintf(f, "            vtop++;\n");
-        fprintf(f, "            goto label_%d;\n", ip + len + offset);
+        fprintf(f, "    if (aot_ensure_try()) {\n");
+        fprintf(f, "        tryhandlers[tryhandlercount].vtop = vtop; tryhandlers[tryhandlercount].frame_ptr = &vtop; tryhandlers[tryhandlercount].def_base = %s;\n", has_defers ? "def_cnt" : "0");
+        fprintf(f, "        if (setjmp(tryhandlers[tryhandlercount].buf) != 0) {\n");
+        fprintf(f, "            vtop = tryhandlers[tryhandlercount].vtop; FREESTACKFROM(vtop); tryhandlercount--;\n");
+        fprintf(f, "            r%d = gexception; gexception = valnull(); vtop++; goto label_%d;\n", d, ip + len + offset);
         fprintf(f, "        }\n");
         fprintf(f, "        tryhandlercount++;\n");
         fprintf(f, "    }\n");
@@ -3118,21 +3120,41 @@ int CompAot(Compiler *c, const char *outputpath) {
         fprintf(f, "    if (tryhandlercount > 0) tryhandlercount--;\n");
         break;
       case OPDEFERPUSH:
-      case OPERRDEFERPUSH:
+      case OPERRDEFERPUSH: {
+        int32_t off = GetJumpOffset(op, &fn->chunk.code[ip]);
+        fprintf(f, "    if (def_cnt < 64) { def_lbls[def_cnt] = %d; def_err[def_cnt++] = %d; }\n", ip + len + off, op == OPERRDEFERPUSH ? 1 : 0);
+        break;
+      }
       case OPDEFERPOP:
+        fprintf(f, "    if (def_cnt > 0) def_cnt--;\n");
+        break;
       case OPDEFERRET:
+        fprintf(f, "    if (def_unwind) goto unwind_defers_%d;\n", fn->id);
         break;
       case OPTHROW:
-        fprintf(f, "    if (tryhandlercount > 0) {\n");
-        fprintf(f, "        gexception = r%d;\n", d - 1);
-        fprintf(f,
-                "        longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
-        fprintf(f, "    } else {\n");
-        fprintf(f, "        fprintf(stderr, \"Unhandled exception: \");\n");
-        fprintf(f, "        valprintln(r%d);\n", d - 1);
-        fprintf(f, "        exit(1);\n");
-        fprintf(f, "    }\n");
+        fprintf(f, "    gexception = r%d; r%d = valnull();\n", d - 1, d - 1);
+        if (has_defers)
+          fprintf(f, "    def_min = (tryhandlercount > 0 && tryhandlers[tryhandlercount-1].frame_ptr == &vtop) ? tryhandlers[tryhandlercount-1].def_base : 0; if (def_cnt > def_min) { def_rethrow = 1; goto unwind_defers_%d; }\n", fn->id);
+        fprintf(f, "    if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
+        fprintf(f, "    fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
         break;
+      case OPCASTINT: fprintf(f, "    r%d = aot_cast_int(r%d);\n", d - 1, d - 1); break;
+      case OPCASTFLOAT: fprintf(f, "    r%d = aot_cast_float(r%d);\n", d - 1, d - 1); break;
+      case OPCASTBOOL: fprintf(f, "    r%d = aot_cast_bool(r%d);\n", d - 1, d - 1); break;
+      case OPCASTSTR: fprintf(f, "    r%d = aot_cast_str(r%d);\n", d - 1, d - 1); break;
+      case OPISERR: fprintf(f, "    r%d = aot_iserr(r%d);\n", d - 1, d - 1); break;
+      case OPUNWRAP: fprintf(f, "    r%d = aot_unwrap(r%d);\n", d - 1, d - 1); break;
+      case OPPRINTREPL: fprintf(f, "    valprintln(r%d); valfree(&r%d); r%d = valnull();\n", d - 1, d - 1, d - 1); break;
+      case OPPUSHREF: { uint16_t slot = (fn->chunk.code[ip+1]<<8)|fn->chunk.code[ip+2]; fprintf(f, "    r%d = valcopy(local_%d);\n", d, slot); break; }
+      case OPDEREF:
+      case OP_STATIC_RELEASE: break;
+      case OPNEWTUPLE: {
+        uint16_t cnt = (uint16_t)(((fn->chunk.code[ip+1]<<8)|fn->chunk.code[ip+2]) & 0x7FFF);
+        fprintf(f, "    { AKSValue arr = valarr(%d); valtoarr(arr)->count = %d; ", cnt, cnt);
+        for (int k = 0; k < cnt; k++) fprintf(f, "valtoarr(arr)->items[%d] = r%d; r%d = valnull(); ", k, d - cnt + k, d - cnt + k);
+        fprintf(f, "r%d = arr; }\n", d - cnt);
+        break;
+      }
       case OPRETURN:
         fprintf(f, "    goto cleanupfn%d;\n", fn->id);
         break;
@@ -3389,6 +3411,7 @@ int CompAot(Compiler *c, const char *outputpath) {
       ip += len;
     }
 
+    AotEmitDeferDispatcher(f, fn);
     // output function cleanup label
     fprintf(f, "cleanupfn%d:\n", fn->id);
     for (int i = 0; i <= maxlocalslot; i++) {

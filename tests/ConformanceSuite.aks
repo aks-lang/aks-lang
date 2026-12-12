@@ -1,7 +1,7 @@
 // AKS Core Language Conformance Suite (CONF-01 .. CONF-08)
 // Every assertion maps directly to a documented rule in docs/CONFORMANCE.md.
 
-// --- CONF-01: Scalar Arithmetic, Booleans & Strings ---
+// CONF-01: Scalar Arithmetic, Booleans & Strings
 fn test_conf01_scalars() {
     let a = 10;
     let b = 3;
@@ -25,7 +25,7 @@ fn test_conf01_scalars() {
     assert(s + " world" == "hello world", "CONF-01: string concat");
 }
 
-// --- CONF-02: Control Flow, Range Iteration & Short-Circuit Semantics ---
+// CONF-02: Control Flow, Range Iteration & Short-Circuit Semantics
 fn bump_true(arr) {
     arr[0] = arr[0] + 1;
     return true;
@@ -53,7 +53,7 @@ fn test_conf02_control_flow() {
     assert(sc2 && counter[0] == 0, "CONF-02: short-circuit ||");
 }
 
-// --- CONF-03: Functions, First-Class Values & Recursion ---
+// CONF-03: Functions, First-Class Values & Recursion
 fn conf_fib(n: int) -> int {
     if (n <= 1) { return n; }
     return conf_fib(n - 1) + conf_fib(n - 2);
@@ -72,7 +72,7 @@ fn test_conf03_functions() {
     assert(apply_twice(add_one, 40) == 42, "CONF-03: higher-order function call");
 }
 
-// --- CONF-04: Aggregates, Slices, Maps & Structs ---
+// CONF-04: Aggregates, Slices, Maps & Structs
 struct ConfVec {
     x: int;
     y: int;
@@ -102,7 +102,7 @@ fn test_conf04_aggregates() {
     assert(m["alpha"] + m["beta"] == 3, "CONF-04: map literal lookup");
 }
 
-// --- CONF-05: ADTs & Exhaustive Pattern Matching ---
+// CONF-05: ADTs & Exhaustive Pattern Matching
 enum ConfOutcome {
     Ok(int),
     Pair(int, int),
@@ -125,7 +125,7 @@ fn test_conf05_adts() {
     assert(eval_outcome(ConfOutcome.Empty) == 0, "CONF-05: unit enum variant");
 }
 
-// --- CONF-06: Deterministic Cleanup (defer & regions) ---
+// CONF-06: Deterministic Cleanup (defer & regions)
 fn helper_defer(log) {
     defer { append(log, 3); }
     defer { append(log, 2); }
@@ -145,7 +145,7 @@ fn test_conf06_resources() {
     assert(region_sum == 18, "CONF-06: scoped region block");
 }
 
-// --- CONF-07: Concurrency (spawn, await, channel, mutex) ---
+// CONF-07: Concurrency (spawn, await, channel, mutex)
 fn worker_add(ch, m, shared, n) {
     for (i in 0..n) {
         lock(m);
@@ -168,7 +168,7 @@ fn test_conf07_concurrency() {
     assert(shared[0] == 30 && c1 + c2 == 30, "CONF-07: mutex + channel fairness");
 }
 
-// --- CONF-08: Verified Contracts & Error Handling ---
+// CONF-08: Verified Contracts & Error Handling
 fn safe_div(a: int, b: int) -> int
     requires b != 0
     ensures result * b <= a

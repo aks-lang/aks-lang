@@ -9,7 +9,7 @@
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__aarch64__) && !defined(__arm64__)
 
-/* ---- General Method CFG SSA Linear-Scan Codegen (x86-64) ---- */
+/* General Method CFG SSA Linear-Scan Codegen (x86-64) */
 
 static const int kX64PhysRegs[8] = {
     3 /* RBX */, 12 /* R12 */, 13 /* R13 */, 14 /* R14 */,
@@ -353,7 +353,7 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
      * SysV saves rbx,r12,r13,r14,r15,rbp (+ret=56 -> %16==8). Both need frame_bytes % 16 == 8. */
     lay.frame_bytes = ((raw_bytes + 15) & ~15) + 8;
 
-    /* ---- Entry offset 0: VM JIT ABI wrapper ----
+    /* Entry offset 0: VM JIT ABI wrapper
      * int jitfn(stack, stacktopptr, locals, vm, valcopy, valfree) */
     X64Push(&buf, 5 /* RBP */);
     X64MovRR(&buf, 5 /* RBP */, 4 /* RSP */);
@@ -407,7 +407,7 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
     X64Pop(&buf, 5 /* RBP */);
     JITEmitByte(&buf, 0xC3);
 
-    /* ---- Internal Native Entry: AKSValue fn(locals, vm, valcopy, valfree) ---- */
+    /* Internal Native Entry: AKSValue fn(locals, vm, valcopy, valfree) */
     lay.internal_entry = buf.size;
     {
         int32_t rel = (int32_t)(lay.internal_entry - (wrap_call_patch + 5));

@@ -93,6 +93,11 @@ int CheckAndRunEmbeddedPayload(int argc, char **argv) {
     fclose(f);
 
     VM *aksVM = VMNew();
+    if (!aksVM) {
+        free(payload);
+        fprintf(stderr, "Fatal error: failed to allocate VM\n");
+        return 1;
+    }
     aksVM->jitmode = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--jit") == 0) {
@@ -115,13 +120,16 @@ int CheckAndRunEmbeddedPayload(int argc, char **argv) {
 static char *ReadFileContent(const char *path, size_t *out_size) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz < 0) { fclose(f); return NULL; }
-    char *buf = (char*)malloc(sz + 1);
+    if (fseek(f, 0, SEEK_SET) != 0 || sz < 0 || (unsigned long)sz > (size_t)-2) {
+        fclose(f); return NULL;
+    }
+    size_t usz = (size_t)sz;
+    char *buf = (char*)malloc(usz + 1);
     if (!buf) { fclose(f); return NULL; }
-    size_t rd = fread(buf, 1, sz, f);
+    size_t rd = usz > 0 ? fread(buf, 1, usz, f) : 0;
+    if (rd != usz && ferror(f)) { free(buf); fclose(f); return NULL; }
     buf[rd] = '\0';
     fclose(f);
     if (out_size) *out_size = rd;
@@ -145,6 +153,14 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     gBorrowCheckerEnabled = 0;
 
     Compiler *aksCompiler = CompNew();
+    if (!aksCompiler) {
+        fprintf(stderr, "Compiler error: out of memory allocating compiler.\n");
+        free(rawsource);
+        gImmutableByDefault = savedImmutable;
+        gTypeCheckingEnabled = savedType;
+        gBorrowCheckerEnabled = savedBorrow;
+        return 0;
+    }
     int parseError = 0;
     Node *preludeAst = Parse(AKSPRELUDE, &parseError);
     if (parseError || !preludeAst) {
@@ -169,7 +185,7 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     }
     NodeFree(preludeAst);
 
-    if (aksCompiler->fns[0]->chunk.count > 0 &&
+    if (aksCompiler->fncount > 0 && aksCompiler->fns[0] && aksCompiler->fns[0]->chunk.count > 0 &&
         aksCompiler->fns[0]->chunk.code[aksCompiler->fns[0]->chunk.count - 1] == OPHALT) {
         aksCompiler->fns[0]->chunk.count--;
     }
@@ -253,9 +269,8 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     /* Write host PE/ELF binary image */
     if (fwrite(host_data, 1, host_size, outf) != host_size) {
         fprintf(stderr, "Compiler error: Failed to write host image to '%s'.\n", outputpath);
-        fclose(outf);
-        free(bc_data);
-        free(host_data);
+        fclose(outf); remove(outputpath);
+        free(bc_data); free(host_data);
         return 0;
     }
     free(host_data);
@@ -263,7 +278,7 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     /* Write compiled AKS bytecode payload */
     if (fwrite(bc_data, 1, bc_size, outf) != bc_size) {
         fprintf(stderr, "Compiler error: Failed to write bytecode payload to '%s'.\n", outputpath);
-        fclose(outf);
+        fclose(outf); remove(outputpath);
         free(bc_data);
         return 0;
     }
@@ -275,10 +290,14 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     trailer.magic = AKS_EMBED_MAGIC;
     if (fwrite(&trailer, sizeof(trailer), 1, outf) != 1) {
         fprintf(stderr, "Compiler error: Failed to write embed trailer to '%s'.\n", outputpath);
-        fclose(outf);
+        fclose(outf); remove(outputpath);
         return 0;
     }
-    fclose(outf);
+    if (fclose(outf) != 0) {
+        fprintf(stderr, "Compiler error: Failed to flush/close '%s'.\n", outputpath);
+        remove(outputpath);
+        return 0;
+    }
 
 #ifndef _WIN32
     chmod(outputpath, 0755);

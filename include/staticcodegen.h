@@ -16,7 +16,7 @@ typedef struct {
     char name[64];
     char ret_type[32];
     int param_count;
-    char param_types[16][32];
+    char param_types[64][32];
 } ScgFnSig;
 
 typedef struct {
@@ -44,18 +44,23 @@ typedef struct SCGCtx {
     int        resume_count;
     int        in_async;
     
-    /* Function signature registry for cross-call validation */
-    ScgFnSig   fn_sigs[256];
+    /* Function signature & struct registries */
+    ScgFnSig  *fn_sigs;
     int        fn_sig_count;
-    ScgStructDef structs[64];
+    int        fn_sig_cap;
+    ScgStructDef *structs;
     int        struct_count;
-    Node      *defer_stack[64];
+    int        struct_cap;
+    Node     **defer_stack;
     int        defer_count;
-    
+    int        defer_cap;
+    int        cur_loop_defer_base;
+
     /* Loop vectorization metadata */
     int        loop_meta_id;           /* Counter for loop !meta IDs */
-    char       loop_metas[128][256];   /* Buffered metadata source strings */
+    char     **loop_metas;             /* Buffered metadata source strings */
     int        loop_meta_count;
+    int        loop_meta_cap;
     
     /* Pure-function detection for readnone/readonly attributes */
     int        fn_has_ptr_param;       /* 1 if function takes any pointer, reference, or array argument */

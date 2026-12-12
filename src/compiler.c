@@ -780,6 +780,10 @@ void EmitDestructureStore(Compiler *c, Node *target, int line) {
         char tmpvar[64];
         snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d", c->current->localcount);
         int tmpslot = CompAddLocal(c, tmpvar, 0);
+        if (tmpslot < 0) {
+            ChunkWrite(ch, OPPOP, line);
+            return;
+        }
         strcpy(c->current->locals[tmpslot].typename, "any");
         ChunkWrite(ch, OPSTORE, line);
         ChunkWriteU16(ch, (uint16_t)tmpslot, line);
@@ -795,6 +799,10 @@ void EmitDestructureStore(Compiler *c, Node *target, int line) {
         char tmpvar[64];
         snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d", c->current->localcount);
         int tmpslot = CompAddLocal(c, tmpvar, 0);
+        if (tmpslot < 0) {
+            ChunkWrite(ch, OPPOP, line);
+            return;
+        }
         strcpy(c->current->locals[tmpslot].typename, "any");
         ChunkWrite(ch, OPSTORE, line);
         ChunkWriteU16(ch, (uint16_t)tmpslot, line);
@@ -1190,9 +1198,125 @@ int ResolveDropFn(Compiler *c, const char *typename) {
     return CompResolveGlobal(c, dropname, 0);
 }
 
+int CompJumpVecPush(CompJumpVec *v, int offset) {
+    if (!v || v->failed) return 0;
+    if (v->count >= v->cap) {
+        int ncap = v->cap > 0 ? v->cap * 2 : 32;
+        int *np = (int *)realloc(v->jumps, (size_t)ncap * sizeof(int));
+        if (!np) {
+            v->failed = 1;
+            return 0;
+        }
+        v->jumps = np;
+        v->cap = ncap;
+    }
+    v->jumps[v->count++] = offset;
+    return 1;
+}
+
+void CompJumpVecPatchAll(Chunk *ch, CompJumpVec *v) {
+    if (!ch || !v) return;
+    for (int i = 0; i < v->count; i++) {
+        ChunkPatchJump(ch, v->jumps[i]);
+    }
+}
+
+void CompJumpVecFree(CompJumpVec *v) {
+    if (!v) return;
+    free(v->jumps);
+    v->jumps = NULL;
+    v->count = 0;
+    v->cap = 0;
+}
+
+void CompEmitScopeDrops(Compiler *c, int min_depth, int max_depth, int skip_slot,
+                        int mark_moved, int line) {
+    if (!c || !c->current) return;
+    Chunk *ch = &c->current->chunk;
+    for (int d = max_depth; d >= min_depth; d--) {
+        for (int i = c->current->localcount - 1; i >= 0; i--) {
+            Local *l = &c->current->locals[i];
+            if (l->depth == d && !l->ismoved && l->slot != skip_slot) {
+                int fnid = ResolveDropFn(c, l->typename);
+                if (fnid >= 0) {
+                    ChunkWrite(ch, OPLOAD, line);
+                    ChunkWriteU16(ch, (uint16_t)l->slot, line);
+                    ChunkWrite(ch, OPCALL, line);
+                    ChunkWriteU16(ch, (uint16_t)fnid, line);
+                    ChunkWrite(ch, 1, line);
+                    ChunkWrite(ch, OPPOP, line);
+                    if (mark_moved) l->ismoved = 1;
+                } else if (mark_moved && c->is_static_mode) {
+                    ChunkWrite(ch, OPLOAD, line);
+                    ChunkWriteU16(ch, (uint16_t)l->slot, line);
+                    ChunkWrite(ch, OP_STATIC_RELEASE, line);
+                    l->ismoved = 1;
+                }
+            }
+        }
+    }
+}
+
+void CompEmitBlockCleanup(Compiler *c, int depth, int line) {
+    if (!c || !c->current) return;
+    Chunk *ch = &c->current->chunk;
+    while (c->current->defer_count > 0 &&
+           c->current->defer_depths[c->current->defer_count - 1] == depth) {
+        c->current->defer_count--;
+        ChunkWrite(ch, OPDEFERPOP, line);
+        CompEmitNode(c, c->current->defers[c->current->defer_count]);
+    }
+    CompEmitScopeDrops(c, depth, depth, -1, 1, line);
+    while (c->current->errdefer_count > 0 &&
+           c->current->errdefer_depths[c->current->errdefer_count - 1] == depth) {
+        c->current->errdefer_count--;
+        ChunkWrite(ch, OPDEFERPOP, line);
+    }
+}
+
+int CompAddConstGlobal(Compiler *c, const char *name, Node *init) {
+    if (!c || !name) return 0;
+    COMP_ENSURE_CAP_OR(c->const_globals, c->const_global_count, c->const_global_cap,
+                       CompConstGlobal, {
+        CompError(c, init ? init->line : 0, "Out of memory registering const global");
+        return 0;
+    });
+    int cgi = c->const_global_count++;
+    CompSafeCopy(c->const_globals[cgi].name, sizeof(c->const_globals[cgi].name), name);
+    c->const_globals[cgi].kind = 0;
+    c->const_globals[cgi].ival = 0;
+    c->const_globals[cgi].fval = 0.0;
+    c->const_globals[cgi].sval[0] = '\0';
+    if (init) {
+        if (init->type == NINT) {
+            c->const_globals[cgi].kind = 1;
+            c->const_globals[cgi].ival = init->ival;
+        } else if (init->type == NFLOAT) {
+            c->const_globals[cgi].kind = 2;
+            c->const_globals[cgi].fval = init->fval;
+        } else if (init->type == NSTR && init->sval && strlen(init->sval) < 128) {
+            c->const_globals[cgi].kind = 3;
+            CompSafeCopy(c->const_globals[cgi].sval, sizeof(c->const_globals[cgi].sval), init->sval);
+        } else if (init->type == NBOOL) {
+            c->const_globals[cgi].kind = 4;
+            c->const_globals[cgi].ival = init->ival ? 1 : 0;
+        } else if (init->type == NNULL) {
+            c->const_globals[cgi].kind = 5;
+        }
+    }
+    return 1;
+}
+
 FnProto *CompNewFn(Compiler *c, const char *name) {
-    COMP_ENSURE_CAP(c->fns, c->fncount, c->fncap, FnProto *);
+    COMP_ENSURE_CAP_OR(c->fns, c->fncount, c->fncap, FnProto *, {
+        CompError(c, 0, "Out of memory registering function");
+        return NULL;
+    });
     FnProto *fn=calloc(1,sizeof(FnProto));
+    if (!fn) {
+        CompError(c, 0, "Out of memory allocating FnProto");
+        return NULL;
+    }
     strncpy(fn->name,name,127);
     strncpy(fn->file_name, c->currentfilepath, sizeof(fn->file_name) - 1);
     fn->file_name[sizeof(fn->file_name) - 1] = '\0';
@@ -3118,6 +3242,7 @@ void CompFree(Compiler *c) {
         MIRFreeModule((MIRModule *)c->mir_mod);
         c->mir_mod = NULL;
     }
+    free(c->const_globals);
     if (c->modules) free(c->modules);
     free(c);
 }

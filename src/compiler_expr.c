@@ -60,6 +60,10 @@ void EmitStructTraitMetadata(Compiler *c, int tmpslot, CompilerStruct *s,
       int vtslot = CompResolveLocal(c, "__vtable_tmp");
       if (vtslot < 0)
         vtslot = CompAddLocal(c, "__vtable_tmp", 0);
+      if (vtslot < 0) {
+        ChunkWrite(ch, OPPOP, line);
+        return;
+      }
       ChunkWrite(ch, OPSTORE, line);
       ChunkWriteU16(ch, (uint16_t)vtslot, line);
 
@@ -266,21 +270,21 @@ void CompEmitExpr(Compiler *c, Node *n) {
         }
         int is_const_folded = 0;
         for (int gi = 0; gi < c->const_global_count; gi++) {
-          if (strcmp(c->const_globals[gi], n->sval) == 0 &&
-              c->const_vals[gi].kind != 0) {
-            switch (c->const_vals[gi].kind) {
+          if (strcmp(c->const_globals[gi].name, n->sval) == 0 &&
+              c->const_globals[gi].kind != 0) {
+            switch (c->const_globals[gi].kind) {
             case 1: // int
               ChunkWrite(ch, OPPUSHINT, n->line);
-              ChunkWriteI64(ch, c->const_vals[gi].ival, n->line);
+              ChunkWriteI64(ch, c->const_globals[gi].ival, n->line);
               is_const_folded = 1;
               break;
             case 2: // float
               ChunkWrite(ch, OPPUSHFLOAT, n->line);
-              ChunkWriteF64(ch, c->const_vals[gi].fval, n->line);
+              ChunkWriteF64(ch, c->const_globals[gi].fval, n->line);
               is_const_folded = 1;
               break;
             case 3: { // str
-              int sid = AddStr(c, c->const_vals[gi].sval);
+              int sid = AddStr(c, c->const_globals[gi].sval);
               ChunkWrite(ch, OPPUSHSTR, n->line);
               ChunkWriteU16(ch, (uint16_t)sid, n->line);
               is_const_folded = 1;
@@ -288,7 +292,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
             }
             case 4: // bool
               ChunkWrite(ch, OPPUSHBOOL, n->line);
-              ChunkWrite(ch, c->const_vals[gi].ival ? 1 : 0, n->line);
+              ChunkWrite(ch, c->const_globals[gi].ival ? 1 : 0, n->line);
               is_const_folded = 1;
               break;
             case 5: // null
@@ -464,6 +468,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
         snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d",
                  c->current->localcount);
         int tmpslot = CompAddLocal(c, tmpvar, 0);
+        if (tmpslot < 0) {
+          ChunkWrite(ch, OPPOP, n->line);
+          break;
+        }
         strcpy(c->current->locals[tmpslot].typename, "any");
         ChunkWrite(ch, OPSTORE, n->line);
         ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
@@ -484,6 +492,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
         snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d",
                  c->current->localcount);
         int tmpslot = CompAddLocal(c, tmpvar, 0);
+        if (tmpslot < 0) {
+          ChunkWrite(ch, OPPOP, n->line);
+          break;
+        }
         strcpy(c->current->locals[tmpslot].typename, "any");
         ChunkWrite(ch, OPSTORE, n->line);
         ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
@@ -587,7 +599,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
         ChunkWriteU16(ch, (uint16_t)slot, n->line);
       } else {
         for (int gi = 0; gi < c->const_global_count; gi++) {
-          if (strcmp(c->const_globals[gi], target->sval) == 0) {
+          if (strcmp(c->const_globals[gi].name, target->sval) == 0) {
             char buf[256];
             snprintf(buf, sizeof(buf), "cannot assign to const variable '%s'",
                      target->sval);
@@ -712,6 +724,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
       char tmpvar[64];
       snprintf(tmpvar, sizeof(tmpvar), "argstmp%d", c->current->localcount);
       int tmpslot = CompAddLocal(c, tmpvar, 0);
+      if (tmpslot < 0) {
+        ChunkWrite(ch, OPPUSHNULL, n->line);
+        break;
+      }
       strcpy(c->current->locals[tmpslot].typename, "any");
 
       ChunkWrite(ch, OPNEWARR, n->line);
@@ -1130,6 +1146,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
       char tmpvar[64];
       snprintf(tmpvar, sizeof(tmpvar), "arrtmp%d", c->current->localcount);
       int tmpslot = CompAddLocal(c, tmpvar, 0);
+      if (tmpslot < 0) {
+        ChunkWrite(ch, OPPUSHNULL, n->line);
+        break;
+      }
       strcpy(c->current->locals[tmpslot].typename, "any");
 
       ChunkWrite(ch, OPNEWARR, n->line);
@@ -1189,6 +1209,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
     char tmpvar[64];
     snprintf(tmpvar, sizeof(tmpvar), "maptmp%d", c->current->localcount);
     int tmpslot = CompAddLocal(c, tmpvar, 0);
+    if (tmpslot < 0) {
+      ChunkWrite(ch, OPPUSHNULL, n->line);
+      break;
+    }
     strcpy(c->current->locals[tmpslot].typename, "any");
 
     int tid = AddStr(c, "Object");
@@ -1324,7 +1348,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
         ChunkWriteU16(ch, (uint16_t)slot, n->line);
       } else {
         for (int gi = 0; gi < c->const_global_count; gi++) {
-          if (strcmp(c->const_globals[gi], n->incdec.expr->sval) == 0) {
+          if (strcmp(c->const_globals[gi].name, n->incdec.expr->sval) == 0) {
             char buf[256];
             snprintf(buf, sizeof(buf), "cannot assign to const variable '%s'",
                      n->incdec.expr->sval);
@@ -1354,7 +1378,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
         ChunkWriteU16(ch, (uint16_t)slot, n->line);
       } else {
         for (int gi = 0; gi < c->const_global_count; gi++) {
-          if (strcmp(c->const_globals[gi], n->incdec.expr->sval) == 0) {
+          if (strcmp(c->const_globals[gi].name, n->incdec.expr->sval) == 0) {
             char buf[256];
             snprintf(buf, sizeof(buf), "cannot assign to const variable '%s'",
                      n->incdec.expr->sval);
@@ -1499,11 +1523,13 @@ void CompEmitExpr(Compiler *c, Node *n) {
         if (tmpslot < 0) {
           tmpslot = CompAddLocal(c, "newstructtmp", 0);
         }
-        ChunkWrite(ch, OPSTORE, n->line);
-        ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
-        EmitStructTraitMetadata(c, tmpslot, s, n->line);
-        ChunkWrite(ch, OPLOAD, n->line);
-        ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
+        if (tmpslot >= 0) {
+          ChunkWrite(ch, OPSTORE, n->line);
+          ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
+          EmitStructTraitMetadata(c, tmpslot, s, n->line);
+          ChunkWrite(ch, OPLOAD, n->line);
+          ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
+        }
       }
     }
     break;
@@ -1634,6 +1660,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
     char hmap_var[64];
     snprintf(hmap_var, sizeof(hmap_var), "__hmap_%d", c->current->localcount);
     int tmpslot = CompAddLocal(c, hmap_var, 0);
+    if (tmpslot < 0) {
+      ChunkWrite(ch, OPPUSHNULL, n->line);
+      break;
+    }
 
     int map_sid = AddStr(c, "EffectHandlerMap");
     ChunkWrite(ch, OPNEWSTRUCT, n->line);
@@ -1694,11 +1724,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
       ChunkWrite(ch, 1, n->line);
     }
 
-    int commit_ok_jump = ChunkEmitJump(ch, OPJUMP, n->line);
-    (void)ChunkEmitJump(ch, OPJUMP, n->line);
-
-    // Rewrite retry logic: if commit returns false, jump back to retry_label
-    ChunkPatchJump(ch, commit_ok_jump);
+    // If commit returns false, jump back to retry_label
     // check top of stack bool
     int pass_jump = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
     // If commit was true: jump over backward jump
@@ -1731,11 +1757,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
         free(m->pnames[p]);
       free(m->pnames);
     } else {
-      if (c->macrocount >= 128) {
-        CompError(c, n->line, "Too many macros registered");
+      COMP_ENSURE_CAP_OR(c->macros, c->macrocount, c->macrocap, MacroDecl, {
+        CompError(c, n->line, "Out of memory registering macro");
         break;
-      }
-      COMP_ENSURE_CAP(c->macros, c->macrocount, c->macrocap, MacroDecl);
+      });
       m = &c->macros[c->macrocount++];
     }
     strncpy(m->name, n->fn.name, 127);
@@ -1752,12 +1777,11 @@ void CompEmitExpr(Compiler *c, Node *n) {
       DesugArgEn(c, n);
     }
     if (n->fn.tpc > 0) {
-      if (c->templatecount >= 128) {
-        CompError(c, n->line, "Too many templates registered");
+      COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                         TemplateDecl, {
+        CompError(c, n->line, "Out of memory registering template");
         break;
-      }
-      COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                      TemplateDecl);
+      });
       TemplateDecl *t = &c->templates[c->templatecount++];
       strncpy(t->name, n->fn.name, 127);
       t->ast = NodeCopy(n);
@@ -1784,7 +1808,12 @@ void CompEmitExpr(Compiler *c, Node *n) {
     if (!fn)
       break;
     CompSetFnAst(fn, n);
-    fn->paramcount = n->fn.pc;
+    int lpc = n->fn.pc;
+    if (lpc > 32) {
+      CompError(c, n->line, "Lambda exceeds maximum parameter count (32)");
+      lpc = 32;
+    }
+    fn->paramcount = lpc;
     fn->isasync = n->fn.isasync;
     fn->is_simd = n->fn.is_simd;
     fn->is_adaptive = n->fn.is_adaptive;
@@ -1795,12 +1824,12 @@ void CompEmitExpr(Compiler *c, Node *n) {
     fn->is_realtime = n->fn.is_realtime;
     fn->realtime_budget = n->fn.realtime_budget;
     if (n->fn.ret)
-      strncpy(fn->rettype, n->fn.ret, 63);
+      CompSafeCopy(fn->rettype, sizeof(fn->rettype), n->fn.ret);
     else
       strcpy(fn->rettype, "any");
-    for (int i = 0; i < n->fn.pc; i++) {
-      if (n->fn.ptypes[i])
-        strncpy(fn->paramtypes[i], n->fn.ptypes[i], 63);
+    for (int i = 0; i < lpc; i++) {
+      if (n->fn.ptypes && n->fn.ptypes[i])
+        CompSafeCopy(fn->paramtypes[i], sizeof(fn->paramtypes[i]), n->fn.ptypes[i]);
       else
         strcpy(fn->paramtypes[i], "any");
     }
@@ -1872,7 +1901,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
     break;
   }
   case NBLOCK: {
-    c->current->scopedepth++;
+    int depth = ++c->current->scopedepth;
     for (int i = 0; i < n->block.count; i++) {
       if (i == n->block.count - 1) {
         if (n->block.stmts[i]->type == NRETURN) {
@@ -1895,6 +1924,35 @@ void CompEmitExpr(Compiler *c, Node *n) {
     if (n->block.count == 0) {
       ChunkWrite(ch, OPPUSHNULL, n->line);
     }
+    int needs_cleanup =
+        (c->current->defer_count > 0 &&
+         c->current->defer_depths[c->current->defer_count - 1] == depth) ||
+        (c->current->errdefer_count > 0 &&
+         c->current->errdefer_depths[c->current->errdefer_count - 1] == depth);
+    if (!needs_cleanup) {
+      for (int i = c->current->localcount - 1; i >= 0; i--) {
+        Local *l = &c->current->locals[i];
+        if (l->depth == depth && !l->ismoved &&
+            (ResolveDropFn(c, l->typename) >= 0 || c->is_static_mode)) {
+          needs_cleanup = 1;
+          break;
+        }
+      }
+    }
+    if (needs_cleanup) {
+      char rname[64];
+      snprintf(rname, sizeof(rname), "$blk_val_%d_%d", n->line, c->current->localcount);
+      int bslot = CompAddLocal(c, rname, 0);
+      if (bslot >= 0) {
+        ChunkWrite(ch, OPSTORE, n->line);
+        ChunkWriteU16(ch, (uint16_t)bslot, n->line);
+        CompEmitBlockCleanup(c, depth, n->line);
+        ChunkWrite(ch, OPLOAD, n->line);
+        ChunkWriteU16(ch, (uint16_t)bslot, n->line);
+      } else {
+        CompEmitBlockCleanup(c, depth, n->line);
+      }
+    }
     c->current->scopedepth--;
     break;
   }
@@ -1905,6 +1963,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
     char tmpvar[64];
     snprintf(tmpvar, sizeof(tmpvar), "__si_tmp%d", c->current->localcount);
     int tmpslot = CompAddLocal(c, tmpvar, 0);
+    if (tmpslot < 0) {
+      ChunkWrite(ch, OPPUSHNULL, n->line);
+      break;
+    }
 
     if (n->structinit.spread) {
       /* Evaluate the spread (base) expression, clone it */
@@ -1961,17 +2023,32 @@ void CompEmitExpr(Compiler *c, Node *n) {
     }
 
     /* Allocate temp slots for expressions [1 .. cnt-2] (the middle ones). */
-    int *slots = malloc((cnt) * sizeof(int));
+    int *slots = malloc((size_t)cnt * sizeof(int));
+    int *falsejumps = malloc((size_t)(cnt - 1) * sizeof(int));
+    if (!slots || !falsejumps) {
+      free(slots);
+      free(falsejumps);
+      CompError(c, n->line, "Out of memory in chained comparison");
+      ChunkWrite(ch, OPPUSHBOOL, n->line);
+      ChunkWrite(ch, 0, n->line);
+      break;
+    }
+    int slots_ok = 1;
     slots[0] = -1; /* left-most expr evaluated fresh each time */
     for (int i = 1; i < cnt - 1; i++) {
       char sv[64];
       snprintf(sv, sizeof(sv), "__cmp_t%d_%d", n->line, i);
       slots[i] = CompAddLocal(c, sv, 0);
+      if (slots[i] < 0) slots_ok = 0;
     }
     slots[cnt - 1] = -1;
-
-    /* Jump list to short-circuit on false */
-    int *falsejumps = malloc((cnt - 1) * sizeof(int));
+    if (!slots_ok) {
+      free(slots);
+      free(falsejumps);
+      ChunkWrite(ch, OPPUSHBOOL, n->line);
+      ChunkWrite(ch, 0, n->line);
+      break;
+    }
     int falsejumpcnt = 0;
 
     for (int i = 0; i < cnt - 1; i++) {
@@ -2059,8 +2136,7 @@ void CompEmitExpr(Compiler *c, Node *n) {
   }
 }
 
-void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
-                      int *failcount) {
+void EmitPatternCheck(Compiler *c, Node *pat, int valslot, CompJumpVec *fails) {
   Chunk *ch = &c->current->chunk;
   int line = pat->line;
 
@@ -2153,7 +2229,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)enumstr, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
       ChunkWrite(ch, OPLOAD, line);
       ChunkWriteU16(ch, (uint16_t)valslot, line);
@@ -2165,7 +2241,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)varstrid, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
       break;
     }
     if (is_scalar_variant) {
@@ -2174,7 +2250,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHINT, line);
       ChunkWriteI64(ch, scalar_variant_val, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
       break;
     }
     int slot = CompAddLocal(c, pat->sval, 0);
@@ -2196,18 +2272,16 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     ChunkWriteU16(ch, (uint16_t)valslot, line);
     CompEmitExpr(c, pat);
     ChunkWrite(ch, OPEQ, line);
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     break;
   }
   case NORPAT: {
-    int leftfails[256];
-    int leftfailcount = 0;
-    EmitPatternCheck(c, pat->orpat.left, valslot, leftfails, &leftfailcount);
+    CompJumpVec leftfails = {0};
+    EmitPatternCheck(c, pat->orpat.left, valslot, &leftfails);
     int successjump = ChunkEmitJump(ch, OPJUMP, line);
-    for (int j = 0; j < leftfailcount; j++) {
-      ChunkPatchJump(ch, leftfails[j]);
-    }
-    EmitPatternCheck(c, pat->orpat.right, valslot, failjumps, failcount);
+    CompJumpVecPatchAll(ch, &leftfails);
+    CompJumpVecFree(&leftfails);
+    EmitPatternCheck(c, pat->orpat.right, valslot, fails);
     ChunkPatchJump(ch, successjump);
     break;
   }
@@ -2220,7 +2294,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)strid, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     }
     for (int i = 0; i < pat->structpat.count; i++) {
       ChunkWrite(ch, OPLOAD, line);
@@ -2236,8 +2310,9 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
         strcpy(c->current->locals[fieldslot].typename, "any");
         ChunkWrite(ch, OPSTORE, line);
         ChunkWriteU16(ch, (uint16_t)fieldslot, line);
-        EmitPatternCheck(c, pat->structpat.patterns[i], fieldslot, failjumps,
-                         failcount);
+        EmitPatternCheck(c, pat->structpat.patterns[i], fieldslot, fails);
+      } else {
+        ChunkWrite(ch, OPPOP, line);
       }
     }
     break;
@@ -2250,7 +2325,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     ChunkWrite(ch, OPPUSHSTR, line);
     ChunkWriteU16(ch, (uint16_t)strid, line);
     ChunkWrite(ch, OPEQ, line);
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
     ChunkWrite(ch, OPLOAD, line);
     ChunkWriteU16(ch, (uint16_t)valslot, line);
@@ -2269,7 +2344,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     ChunkWrite(ch, OPPUSHINT, line);
     ChunkWriteI64(ch, pat->tuplepat.count, line);
     ChunkWrite(ch, OPEQ, line);
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
     for (int i = 0; i < pat->tuplepat.count; i++) {
       ChunkWrite(ch, OPLOAD, line);
@@ -2285,8 +2360,9 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
         strcpy(c->current->locals[elemslot].typename, "any");
         ChunkWrite(ch, OPSTORE, line);
         ChunkWriteU16(ch, (uint16_t)elemslot, line);
-        EmitPatternCheck(c, pat->tuplepat.patterns[i], elemslot, failjumps,
-                         failcount);
+        EmitPatternCheck(c, pat->tuplepat.patterns[i], elemslot, fails);
+      } else {
+        ChunkWrite(ch, OPPOP, line);
       }
     }
     break;
@@ -2299,7 +2375,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     ChunkWrite(ch, OPPUSHSTR, line);
     ChunkWriteU16(ch, (uint16_t)strid, line);
     ChunkWrite(ch, OPEQ, line);
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
     ChunkWrite(ch, OPLOAD, line);
     ChunkWriteU16(ch, (uint16_t)valslot, line);
@@ -2324,7 +2400,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     } else {
       ChunkWrite(ch, OPEQ, line);
     }
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
     int restidx = pat->arrpat.hasrest ? pat->arrpat.restidx : -1;
     for (int i = 0; i < pat->arrpat.count; i++) {
@@ -2366,8 +2442,9 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
           strcpy(c->current->locals[restslot].typename, "any");
           ChunkWrite(ch, OPSTORE, line);
           ChunkWriteU16(ch, (uint16_t)restslot, line);
-          EmitPatternCheck(c, pat->arrpat.patterns[i], restslot, failjumps,
-                           failcount);
+          EmitPatternCheck(c, pat->arrpat.patterns[i], restslot, fails);
+        } else {
+          ChunkWrite(ch, OPPOP, line);
         }
       } else {
         int elem_idx = (restidx >= 0 && i > restidx) ? i - 1 : i;
@@ -2385,8 +2462,9 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
           strcpy(c->current->locals[elemslot].typename, "any");
           ChunkWrite(ch, OPSTORE, line);
           ChunkWriteU16(ch, (uint16_t)elemslot, line);
-          EmitPatternCheck(c, pat->arrpat.patterns[i], elemslot, failjumps,
-                           failcount);
+          EmitPatternCheck(c, pat->arrpat.patterns[i], elemslot, fails);
+        } else {
+          ChunkWrite(ch, OPPOP, line);
         }
       }
     }
@@ -2416,7 +2494,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)enumstr, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
       ChunkWrite(ch, OPLOAD, line);
       ChunkWriteU16(ch, (uint16_t)valslot, line);
@@ -2428,13 +2506,13 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)varstrid, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     } else {
       ChunkWrite(ch, OPLOAD, line);
       ChunkWriteU16(ch, (uint16_t)valslot, line);
       CompEmitExpr(c, pat);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     }
     break;
   }
@@ -2519,7 +2597,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)enumstr, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
       ChunkWrite(ch, OPLOAD, line);
       ChunkWriteU16(ch, (uint16_t)valslot, line);
@@ -2531,7 +2609,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWrite(ch, OPPUSHSTR, line);
       ChunkWriteU16(ch, (uint16_t)varstrid, line);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
 
       for (int i = 0; i < pat->call.argc; i++) {
         ChunkWrite(ch, OPLOAD, line);
@@ -2551,8 +2629,9 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
           strcpy(c->current->locals[fieldslot].typename, "any");
           ChunkWrite(ch, OPSTORE, line);
           ChunkWriteU16(ch, (uint16_t)fieldslot, line);
-          EmitPatternCheck(c, pat->call.args[i], fieldslot, failjumps,
-                           failcount);
+          EmitPatternCheck(c, pat->call.args[i], fieldslot, fails);
+        } else {
+          ChunkWrite(ch, OPPOP, line);
         }
       }
     } else {
@@ -2560,7 +2639,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
       ChunkWriteU16(ch, (uint16_t)valslot, line);
       CompEmitExpr(c, pat);
       ChunkWrite(ch, OPEQ, line);
-      failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+      CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     }
     break;
   }
@@ -2569,7 +2648,7 @@ void EmitPatternCheck(Compiler *c, Node *pat, int valslot, int *failjumps,
     ChunkWriteU16(ch, (uint16_t)valslot, line);
     CompEmitExpr(c, pat);
     ChunkWrite(ch, OPEQ, line);
-    failjumps[(*failcount)++] = ChunkEmitJump(ch, OPJUMPIFFALSE, line);
+    CompJumpVecPush(fails, ChunkEmitJump(ch, OPJUMPIFFALSE, line));
     break;
   }
   }

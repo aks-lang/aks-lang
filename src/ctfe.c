@@ -1,46 +1,69 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "compiler_internal.h"
 
-Node *CompValToNode(AKSValue val, int line) {
+static Node *CompValToNodeDepth(AKSValue val, int line, int depth) {
+    if (depth > 64) return NodeNew(NNULL, line);
     Node *n = NULL;
     switch (ValKind(val)) {
         case VALINT:
             n = NodeNew(NINT, line);
-            n->ival = ValToInt(val);
+            if (n) n->ival = ValToInt(val);
             break;
         case VALFLOAT:
             n = NodeNew(NFLOAT, line);
-            n->fval = ValToFloat(val);
+            if (n) n->fval = ValToFloat(val);
             break;
         case VALBOOL:
             n = NodeNew(NBOOL, line);
-            n->ival = ValToBool(val);
+            if (n) n->ival = ValToBool(val);
             break;
         case VALNULL:
             n = NodeNew(NNULL, line);
             break;
         case VALSTR:
             n = NodeNew(NSTR, line);
-            n->sval = strdup(ValToStrPtr(val)->data ? ValToStrPtr(val)->data : "");
+            if (n) n->sval = strdup((ValToStrPtr(val) && ValToStrPtr(val)->data) ? ValToStrPtr(val)->data : "");
             break;
         case VALARR: {
+            AKSArray *a = ValToArr(val);
+            if (!a || a->count < 0) return NodeNew(NNULL, line);
             n = NodeNew(NARRLIT, line);
-            n->arrlit.count = ValToArr(val)->count;
-            n->arrlit.elems = malloc(ValToArr(val)->count * sizeof(Node*));
-            n->arrlit.isspread = calloc(ValToArr(val)->count, sizeof(int));
-            for (int i = 0; i < ValToArr(val)->count; i++) {
-                n->arrlit.elems[i] = CompValToNode(ValToArr(val)->items[i], line);
+            if (!n) return NULL;
+            if (a->count > 0) {
+                n->arrlit.elems = malloc((size_t)a->count * sizeof(Node*));
+                n->arrlit.isspread = calloc((size_t)a->count, sizeof(int));
+                if (!n->arrlit.elems || !n->arrlit.isspread) {
+                    free(n->arrlit.elems); free(n->arrlit.isspread);
+                    n->arrlit.elems = NULL; n->arrlit.isspread = NULL;
+                    n->arrlit.count = 0;
+                    return n;
+                }
+                n->arrlit.count = a->count;
+                for (int i = 0; i < a->count; i++) {
+                    n->arrlit.elems[i] = CompValToNodeDepth(a->items[i], line, depth + 1);
+                }
             }
             break;
         }
         case VALSTRUCT: {
+            AKSStruct *s = ValToObj(val);
+            if (!s || s->fieldcount < 0) return NodeNew(NNULL, line);
             n = NodeNew(NMAPLIT, line);
-            n->maplit.count = ValToObj(val)->fieldcount;
-            n->maplit.keys = malloc(ValToObj(val)->fieldcount * sizeof(char*));
-            n->maplit.vals = malloc(ValToObj(val)->fieldcount * sizeof(Node*));
-            for (int i = 0; i < ValToObj(val)->fieldcount; i++) {
-                n->maplit.keys[i] = strdup(ValToObj(val)->fieldnames[i]);
-                n->maplit.vals[i] = CompValToNode(ValToObj(val)->fieldvals[i], line);
+            if (!n) return NULL;
+            if (s->fieldcount > 0) {
+                n->maplit.keys = calloc((size_t)s->fieldcount, sizeof(char*));
+                n->maplit.vals = calloc((size_t)s->fieldcount, sizeof(Node*));
+                if (!n->maplit.keys || !n->maplit.vals) {
+                    free(n->maplit.keys); free(n->maplit.vals);
+                    n->maplit.keys = NULL; n->maplit.vals = NULL;
+                    n->maplit.count = 0;
+                    return n;
+                }
+                n->maplit.count = s->fieldcount;
+                for (int i = 0; i < s->fieldcount; i++) {
+                    n->maplit.keys[i] = strdup(s->fieldnames && s->fieldnames[i] ? s->fieldnames[i] : "");
+                    n->maplit.vals[i] = CompValToNodeDepth(s->fieldvals[i], line, depth + 1);
+                }
             }
             break;
         }
@@ -51,6 +74,10 @@ Node *CompValToNode(AKSValue val, int line) {
     return n;
 }
 
+Node *CompValToNode(AKSValue val, int line) {
+    return CompValToNodeDepth(val, line, 0);
+}
+
 
 void CompRunCTFE(Compiler *c, Node *expr, int line) {
     if (!expr) {
@@ -58,6 +85,11 @@ void CompRunCTFE(Compiler *c, Node *expr, int line) {
         return;
     }
     Compiler *tmpc = CompNew();
+    if (!tmpc) {
+        CompError(c, line, "CTFE: out of memory allocating compiler");
+        ChunkWrite(&c->current->chunk, OPPUSHNULL, line);
+        return;
+    }
     for (int i = 0; i < c->strcount; i++) {
         AddStr(tmpc, c->strpool[i]);
     }
@@ -88,17 +120,40 @@ void CompRunCTFE(Compiler *c, Node *expr, int line) {
     } else {
         CompEmitExpr(tmpc, expr);
     }
+    if (tmpc->haderror) {
+        CompError(c, line, "CTFE compile-time evaluation error");
+        CompFree(tmpc);
+        ChunkWrite(&c->current->chunk, OPPUSHNULL, line);
+        return;
+    }
     ChunkWrite(&tmpc->fns[0]->chunk, OPHALT, expr->line);
     VM *tmpvm = VMNew();
+    if (!tmpvm) {
+        CompError(c, line, "CTFE: out of memory allocating VM");
+        CompFree(tmpc);
+        ChunkWrite(&c->current->chunk, OPPUSHNULL, line);
+        return;
+    }
     VMSync(tmpvm, tmpc, 0);
-    VMRun(tmpvm);
+    int run_ok = VMRun(tmpvm);
+    if (!run_ok || (tmpvm->maintask && tmpvm->maintask->haserror)) {
+        CompError(c, line, "CTFE runtime evaluation failed");
+        VMFree(tmpvm);
+        CompFree(tmpc);
+        ChunkWrite(&c->current->chunk, OPPUSHNULL, line);
+        return;
+    }
     AKSValue ctferes = ValNull();
     if (tmpvm->maintask && tmpvm->maintask->stacktop > 0) {
         ctferes = ValCopy(tmpvm->maintask->stack[tmpvm->maintask->stacktop - 1]);
     }
     Node *constnode = CompValToNode(ctferes, line);
-    CompEmitExpr(c, constnode);
-    NodeFree(constnode);
+    if (constnode) {
+        CompEmitExpr(c, constnode);
+        NodeFree(constnode);
+    } else {
+        ChunkWrite(&c->current->chunk, OPPUSHNULL, line);
+    }
     ValFree(&ctferes);
     VMFree(tmpvm);
     CompFree(tmpc);
@@ -106,22 +161,29 @@ void CompRunCTFE(Compiler *c, Node *expr, int line) {
 
 
 static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
-    if (callnode->call.callee->type != NIDENT) return callnode;
+    if (!callnode || !callnode->call.callee || callnode->call.callee->type != NIDENT) return callnode;
     const char *name = callnode->call.callee->sval;
+    if (!name || !program) return callnode;
+    for (int i = 0; i < callnode->call.argc; i++) {
+        if (callnode->call.isspread && callnode->call.isspread[i]) return callnode;
+    }
     Node *fndecl = NULL;
     if (program->type == NPROGRAM || program->type == NBLOCK) {
         for (int i = 0; i < program->block.count; i++) {
             Node *stmt = program->block.stmts[i];
-            if (stmt && stmt->type == NFNDECL && strcmp(stmt->fn.name, name) == 0) {
+            if (stmt && stmt->type == NFNDECL && stmt->fn.name && strcmp(stmt->fn.name, name) == 0) {
                 fndecl = stmt;
                 break;
             }
         }
     }
-    if (!fndecl) return callnode;
-    if (fndecl->fn.isvariadic || fndecl->fn.req_count > 0 || fndecl->fn.ens_count > 0) return callnode;
+    if (!fndecl || !fndecl->fn.body || fndecl->fn.body->type != NBLOCK) return callnode;
+    if (fndecl->fn.isvariadic || fndecl->fn.tpc > 0 ||
+        fndecl->fn.req_count > 0 || fndecl->fn.ens_count > 0 ||
+        callnode->call.argc > fndecl->fn.pc) return callnode;
     int hasconstant = 0;
     for (int i = 0; i < callnode->call.argc; i++) {
+        if (!callnode->call.args[i]) return callnode;
         NType t = callnode->call.args[i]->type;
         if (t == NINT || t == NFLOAT || t == NBOOL || t == NSTR || t == NNULL) {
             hasconstant = 1;
@@ -130,13 +192,16 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
     }
     if (!hasconstant) return callnode;
     char mangled[512];
-    int len = CompClampPos(0, snprintf(mangled, sizeof(mangled), "%sspec", name), sizeof(mangled));
+    int len = snprintf(mangled, sizeof(mangled), "%sspec", name);
+    if (len < 0 || (size_t)len >= sizeof(mangled)) return callnode;
     for (int i = 0; i < callnode->call.argc; i++) {
         Node *arg = callnode->call.args[i];
         int w = 0;
         if (arg->type == NINT) {
             w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "int%lld", (long long)arg->ival);
         } else if (arg->type == NFLOAT) {
+            uint64_t fbits = 0;
+            memcpy(&fbits, &arg->fval, sizeof(fbits));
             char fltbuf[64];
             snprintf(fltbuf, sizeof(fltbuf), "%g", arg->fval);
             char *p = fltbuf;
@@ -145,7 +210,7 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
                 if (*p == '-') *p = 'n';
                 p++;
             }
-            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "flt%s", fltbuf);
+            w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "flt%s_%llx", fltbuf, (unsigned long long)fbits);
         } else if (arg->type == NBOOL) {
             w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "bool%s", arg->ival ? "t" : "f");
         } else if (arg->type == NSTR) {
@@ -167,14 +232,15 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
         } else {
             w = snprintf(mangled + len, sizeof(mangled) - (size_t)len, "any");
         }
-        len = CompClampPos(len, w, sizeof(mangled));
+        if (w < 0 || (size_t)(len + w) >= sizeof(mangled)) return callnode;
+        len += w;
     }
 
     Node *specfn = NULL;
     if (program->type == NPROGRAM || program->type == NBLOCK) {
         for (int i = 0; i < program->block.count; i++) {
             Node *stmt = program->block.stmts[i];
-            if (stmt && stmt->type == NFNDECL && strcmp(stmt->fn.name, mangled) == 0) {
+            if (stmt && stmt->type == NFNDECL && stmt->fn.name && strcmp(stmt->fn.name, mangled) == 0) {
                 specfn = stmt;
                 break;
             }
@@ -196,11 +262,17 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
                 newpc++;
             }
         }
-        char **newpnames = newpc > 0 ? malloc(newpc * sizeof(char*)) : NULL;
-        char **newptypes = newpc > 0 ? malloc(newpc * sizeof(char*)) : NULL;
-        Node **newpdefaults = newpc > 0 ? malloc(newpc * sizeof(Node*)) : NULL;
+        char **newpnames = newpc > 0 ? calloc((size_t)newpc, sizeof(char*)) : NULL;
+        char **newptypes = newpc > 0 ? calloc((size_t)newpc, sizeof(char*)) : NULL;
+        Node **newpdefaults = newpc > 0 ? calloc((size_t)newpc, sizeof(Node*)) : NULL;
         int constcount = fndecl->fn.pc - newpc;
-        Node **conststmts = constcount > 0 ? malloc((size_t)constcount * sizeof(Node*)) : NULL;
+        Node **conststmts = constcount > 0 ? calloc((size_t)constcount, sizeof(Node*)) : NULL;
+        if ((newpc > 0 && (!newpnames || !newptypes || !newpdefaults)) ||
+            (constcount > 0 && !conststmts)) {
+            free(newpnames); free(newptypes); free(newpdefaults); free(conststmts);
+            NodeFree(NewFn);
+            return callnode;
+        }
         int constidx = 0;
         int pidx = 0;
         for (int i = 0; i < fndecl->fn.pc; i++) {
@@ -224,8 +296,8 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
             }
         }
         for (int i = 0; i < fndecl->fn.pc; i++) {
-            free(NewFn->fn.pnames[i]);
-            free(NewFn->fn.ptypes[i]);
+            if (NewFn->fn.pnames) free(NewFn->fn.pnames[i]);
+            if (NewFn->fn.ptypes) free(NewFn->fn.ptypes[i]);
             if (NewFn->fn.pdefaults && NewFn->fn.pdefaults[i]) NodeFree(NewFn->fn.pdefaults[i]);
         }
         free(NewFn->fn.pnames);
@@ -236,9 +308,22 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
         NewFn->fn.pdefaults = newpdefaults;
         NewFn->fn.pc = newpc;
         Node *oldbody = NewFn->fn.body;
+        int nstmt_cnt = constcount + oldbody->block.count;
         Node *newbody = NodeNew(NBLOCK, oldbody->line);
-        newbody->block.count = constcount + oldbody->block.count;
-        newbody->block.stmts = malloc(newbody->block.count * sizeof(Node*));
+        Node **nstmts = nstmt_cnt > 0 ? calloc((size_t)nstmt_cnt, sizeof(Node*)) : NULL;
+        Node **newprog = realloc(program->block.stmts, (size_t)(program->block.count + 1) * sizeof(Node*));
+        if (!newbody || (nstmt_cnt > 0 && !nstmts) || !newprog) {
+            if (newprog) program->block.stmts = newprog;
+            free(nstmts);
+            if (newbody) { newbody->block.stmts = NULL; newbody->block.count = 0; NodeFree(newbody); }
+            for (int i = 0; i < constidx; i++) NodeFree(conststmts[i]);
+            free(conststmts);
+            NodeFree(NewFn);
+            return callnode;
+        }
+        program->block.stmts = newprog;
+        newbody->block.count = nstmt_cnt;
+        newbody->block.stmts = nstmts;
         for (int i = 0; i < constcount; i++) {
             newbody->block.stmts[i] = conststmts[i];
         }
@@ -248,14 +333,9 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
         NodeFree(oldbody);
         NewFn->fn.body = newbody;
         free(conststmts);
-        int oldcount = program->block.count;
-        program->block.stmts = realloc(program->block.stmts, (oldcount + 1) * sizeof(Node*));
-        program->block.stmts[oldcount] = NewFn;
-        program->block.count = oldcount + 1;
+        program->block.stmts[program->block.count++] = NewFn;
         specfn = NewFn;
     }
-    free(callnode->call.callee->sval);
-    callnode->call.callee->sval = strdup(mangled);
     int newargc = 0;
     for (int i = 0; i < callnode->call.argc; i++) {
         Node *arg = callnode->call.args[i];
@@ -264,19 +344,30 @@ static Node *SpecializeCall(Compiler *c, Node *program, Node *callnode) {
             newargc++;
         }
     }
-    Node **newargs = newargc > 0 ? malloc(newargc * sizeof(Node*)) : NULL;
+    Node **newargs = newargc > 0 ? malloc((size_t)newargc * sizeof(Node*)) : NULL;
+    int *newspread = (newargc > 0 && callnode->call.isspread) ? calloc((size_t)newargc, sizeof(int)) : NULL;
+    char *new_cname = strdup(mangled);
+    if ((newargc > 0 && !newargs) || !new_cname) {
+        free(newargs); free(newspread); free(new_cname);
+        return callnode;
+    }
+    free(callnode->call.callee->sval);
+    callnode->call.callee->sval = new_cname;
     int aidx = 0;
     for (int i = 0; i < callnode->call.argc; i++) {
         Node *arg = callnode->call.args[i];
         NType t = arg->type;
         if (t != NINT && t != NFLOAT && t != NBOOL && t != NSTR && t != NNULL) {
+            if (newspread && callnode->call.isspread) newspread[aidx] = callnode->call.isspread[i];
             newargs[aidx++] = arg;
         } else {
             NodeFree(arg);
         }
     }
     free(callnode->call.args);
+    free(callnode->call.isspread);
     callnode->call.args = newargs;
+    callnode->call.isspread = newspread;
     callnode->call.argc = newargc;
     return callnode;
 }

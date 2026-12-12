@@ -167,6 +167,33 @@ static void AdjustJumps(Chunk *ch, int start, int deletecount) {
             ch->code[i+2] = (uint8_t)((offset >> 16) & 0xFF);
             ch->code[i+3] = (uint8_t)((offset >> 8) & 0xFF);
             ch->code[i+4] = (uint8_t)(offset & 0xFF);
+        } else if (op == OPSELECT && i + 3 < ch->count) {
+            uint16_t sc = (uint16_t)((ch->code[i+1] << 8) | ch->code[i+2]);
+            uint8_t has_def = ch->code[i+3];
+            int total_slots = (int)sc + (has_def ? 1 : 0);
+            for (int k = 0; k < total_slots; k++) {
+                int pos = i + 4 + k * 2;
+                if (pos + 1 >= ch->count) break;
+                int rel = (int)(uint16_t)((ch->code[pos] << 8) | ch->code[pos+1]);
+                if (i < start) {
+                    int old_target = pos + 2 + rel;
+                    if (old_target > start + deletecount) {
+                        rel -= deletecount;
+                    } else if (old_target >= start) {
+                        rel = start - (pos + 2);
+                    }
+                } else {
+                    int old_pos = pos + deletecount;
+                    int old_target = old_pos + 2 + rel;
+                    if (old_target < start) {
+                        rel += deletecount;
+                    } else if (old_target <= start + deletecount) {
+                        rel = start - (pos + 2);
+                    }
+                }
+                ch->code[pos] = (uint8_t)((rel >> 8) & 0xFF);
+                ch->code[pos+1] = (uint8_t)(rel & 0xFF);
+            }
         }
         i += size;
     }
@@ -195,6 +222,17 @@ static int IsJumpTarget(const Chunk *ch, int target_ip) {
                                            ((uint32_t)ch->code[i+3] << 8) |
                                            (uint32_t)ch->code[i+4]);
                 int target = i + 5 + offset;
+                if (target == target_ip) return 1;
+            }
+        } else if (op == OPSELECT && i + 3 < ch->count) {
+            uint16_t sc = (uint16_t)((ch->code[i+1] << 8) | ch->code[i+2]);
+            uint8_t has_def = ch->code[i+3];
+            int total_slots = (int)sc + (has_def ? 1 : 0);
+            for (int k = 0; k < total_slots; k++) {
+                int pos = i + 4 + k * 2;
+                if (pos + 1 >= ch->count) break;
+                int rel = (int)(uint16_t)((ch->code[pos] << 8) | ch->code[pos+1]);
+                int target = pos + 2 + rel;
                 if (target == target_ip) return 1;
             }
         }
@@ -263,12 +301,9 @@ void CompOptBytecode(Chunk *ch) {
             if (i + 1 < ch->count && ch->code[i+1] == OPNOT && !IsJumpTarget(ch, i + 1)) {
                 uint8_t op = ch->code[i];
                 uint8_t inverted = 0;
+                /* Only invert == / !=; ordering ops are not NaN-preserving complements */
                 if (op == OPEQ) inverted = OPNEQ;
                 else if (op == OPNEQ) inverted = OPEQ;
-                else if (op == OPLT) inverted = OPGTE;
-                else if (op == OPGT) inverted = OPLTE;
-                else if (op == OPLTE) inverted = OPGT;
-                else if (op == OPGTE) inverted = OPLT;
 
                 if (inverted != 0) {
                     ch->code[i] = inverted;
@@ -358,35 +393,8 @@ void CompOptBytecode(Chunk *ch) {
                 }
             }
 
-            // 7. Identity operands and INC/DEC reduction
-            if (ch->code[i] == OPPUSHINT && i + 9 < ch->count && !IsJumpTarget(ch, i + 9)) {
-                int64_t val = ReadChunkI64(&ch->code[i + 1]);
-                uint8_t next_op = ch->code[i+9];
-
-                if (val == 0 && (next_op == OPADD || next_op == OPSUB || next_op == OPBITOR ||
-                                 next_op == OPBITXOR || next_op == OPSHL || next_op == OPSHR)) {
-                    CompActChunk(ch, i, 10);
-                    changed = 1;
-                    continue;
-                }
-                if (val == 1 && (next_op == OPMUL || next_op == OPDIV)) {
-                    CompActChunk(ch, i, 10);
-                    changed = 1;
-                    continue;
-                }
-                if (val == 1 && next_op == OPADD) {
-                    ch->code[i] = OPINC;
-                    CompActChunk(ch, i + 1, 9);
-                    changed = 1;
-                    continue;
-                }
-                if (val == 1 && next_op == OPSUB) {
-                    ch->code[i] = OPDEC;
-                    CompActChunk(ch, i + 1, 9);
-                    changed = 1;
-                    continue;
-                }
-            }
+            /* Note: identity / inc-dec rewrites require static int knowledge and are
+               intentionally skipped here so string concat ("x" + 0) & operator overloads remain intact. */
 
             // 8. Jump to next instruction & jump threading
             if (ch->code[i] == OPJUMP && i + 4 < ch->count) {

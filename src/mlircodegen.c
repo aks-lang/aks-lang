@@ -47,10 +47,12 @@ static void EmitMlirBlockArgsForEdge(FILE *out, const MIRFunc *fn, int from_bb, 
     int first = 1;
     for (int i = 0; i < tbb->inst_count; i++) {
         const MIRInst *in = &tbb->insts[i];
-        if (in->op == MIR_NOP) continue;
+        if (in->op == MIR_NOP || in->op == MIR_ASSUME) continue;
         if (in->op != MIR_PHI) break;
-        if (in->dst >= 0 && in->argc > 0) {
-            int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0];
+        if (in->dst >= 0) {
+            int arg_v = (in->argc > 0)
+                ? ((pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx] : in->args[0])
+                : in->dst;
             fprintf(out, "%s%%v%d", first ? "(" : ", ", arg_v);
             first = 0;
         }
@@ -80,6 +82,7 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
     int *vreg_kind = NULL; /* 0=i64, 1=f64, 2=i1, 3=i32 */
     if (fn->next_vreg > 0) {
         vreg_kind = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+        if (!vreg_kind) { ctx->had_error = 1; fprintf(ctx->out, "  }\n"); return; }
         for (int p = 0; p < fn->param_count && p < fn->local_count; p++) {
             int pv = fn->locals[p].alloca_val;
             if (pv >= 0 && pv < fn->next_vreg) {
@@ -171,14 +174,22 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     } else if (lk != 2 && is_bool) {
                         fprintf(ctx->out, "    %%zcast%d = arith.constant 0 : %s\n", in->dst, srcty);
                         fprintf(ctx->out, "    %%v%d = arith.cmpi ne, %%v%d, %%zcast%d : %s\n", in->dst, in->lhs, in->dst, srcty);
-                    } else {
+                    } else if (is_fp) {
+                        fprintf(ctx->out, "    %%zcast%d = arith.constant 0.0 : f64\n", in->dst);
+                        fprintf(ctx->out, "    %%v%d = arith.addf %%v%d, %%zcast%d : f64\n", in->dst, in->lhs, in->dst);
+                    } else if (strcmp(ity, "i64") == 0 || strcmp(ity, "i32") == 0 || strcmp(ity, "i1") == 0) {
                         fprintf(ctx->out, "    %%zcast%d = arith.constant 0 : %s\n", in->dst, ity);
                         fprintf(ctx->out, "    %%v%d = arith.addi %%v%d, %%zcast%d : %s\n", in->dst, in->lhs, in->dst, ity);
+                    } else {
+                        fprintf(ctx->out, "    %%v%d = builtin.unrealized_conversion_cast %%v%d : %s to %s\n",
+                                in->dst, in->lhs, srcty, ity);
                     }
                     break;
                 }
                 case MIR_UNREACHABLE:
-                    fprintf(ctx->out, "    cf.assert %%false_placeholder, \"unreachable\"\n");
+                    fprintf(ctx->out, "    %%unr_false%d_%d = arith.constant 0 : i1\n", b, i);
+                    fprintf(ctx->out, "    cf.assert %%unr_false%d_%d, \"unreachable\"\n", b, i);
+                    fprintf(ctx->out, "    func.return\n");
                     break;
                 case MIR_ADD:
                     fprintf(ctx->out, "    %%v%d = %s %%v%d, %%v%d : %s\n",
@@ -228,7 +239,8 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                     fprintf(ctx->out, "    %%v%d = arith.xori %%v%d, %%one%d : i1\n", in->dst, in->lhs, in->dst);
                     break;
                 case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE: {
-                    int op_fp = (in->lhs >= 0 && in->lhs < fn->next_vreg && vreg_kind && vreg_kind[in->lhs] == 1);
+                    int lk = (in->lhs >= 0 && in->lhs < fn->next_vreg && vreg_kind) ? vreg_kind[in->lhs] : 0;
+                    int op_fp = (lk == 1);
                     const char *pred = "eq";
                     if (op_fp) {
                         switch (in->op) {
@@ -240,19 +252,24 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                         fprintf(ctx->out, "    %%v%d = arith.cmpf %s, %%v%d, %%v%d : f64\n",
                                 in->dst, pred, in->lhs, in->rhs);
                     } else {
+                        const char *cmpty = (lk == 2) ? "i1" : (lk == 3 ? "i32" : "i64");
                         switch (in->op) {
                             case MIR_EQ: pred = "eq"; break; case MIR_NEQ: pred = "ne"; break;
                             case MIR_LT: pred = "slt"; break; case MIR_GT: pred = "sgt"; break;
                             case MIR_LTE: pred = "sle"; break; case MIR_GTE: pred = "sge"; break;
                             default: break;
                         }
-                        fprintf(ctx->out, "    %%v%d = arith.cmpi %s, %%v%d, %%v%d : i64\n",
-                                in->dst, pred, in->lhs, in->rhs);
+                        fprintf(ctx->out, "    %%v%d = arith.cmpi %s, %%v%d, %%v%d : %s\n",
+                                in->dst, pred, in->lhs, in->rhs, cmpty);
                     }
                     break;
                 }
                 case MIR_CALL:
-                    fprintf(ctx->out, "    %%v%d = func.call @%s(", in->dst, in->sval ? in->sval : "unknown");
+                    if (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) {
+                        fprintf(ctx->out, "    %%v%d = func.call @%s(", in->dst, in->sval ? in->sval : "unknown");
+                    } else {
+                        fprintf(ctx->out, "    func.call @%s(", in->sval ? in->sval : "unknown");
+                    }
                     for (int a = 0; a < in->argc; a++) {
                         fprintf(ctx->out, "%s%%v%d", a ? ", " : "", in->args[a]);
                     }
@@ -262,7 +279,8 @@ static void EmitMlirMIRFunc(MLIRCtx *ctx, const MIRFunc *fn) {
                         const char *aty = (ak == 1) ? "f64" : (ak == 2 ? "i1" : (ak == 3 ? "i32" : "i64"));
                         fprintf(ctx->out, "%s%s", a ? ", " : "", aty);
                     }
-                    fprintf(ctx->out, ") -> %s\n", ity);
+                    fprintf(ctx->out, ") -> %s\n",
+                            (in->dst >= 0 && in->ty.kind != MIR_TY_VOID) ? ity : "()");
                     break;
                 case MIR_BR:
                     fprintf(ctx->out, "    cf.br ^bb%d", in->target_bb);

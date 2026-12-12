@@ -79,9 +79,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       Node *cnode = n->selectn.cases[i];
       if (cnode->type == NVARDECL) {
         int slot = CompAddLocal(c, cnode->decl.name, 0);
-        strcpy(c->current->locals[slot].typename, "any");
-        ChunkWrite(ch, OPSTORE, n->line);
-        ChunkWriteU16(ch, (uint16_t)slot, n->line);
+        if (slot >= 0) {
+          strcpy(c->current->locals[slot].typename, "any");
+          ChunkWrite(ch, OPSTORE, n->line);
+          ChunkWriteU16(ch, (uint16_t)slot, n->line);
+        } else {
+          ChunkWrite(ch, OPPOP, n->line);
+        }
       } else {
         ChunkWrite(ch, OPPOP, n->line);
       }
@@ -89,8 +93,14 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       CompEmitNode(c, n->selectn.bodies[i]);
 
       if (end_jumps_count == end_jumps_cap) {
-        end_jumps_cap *= 2;
-        end_jumps = realloc(end_jumps, end_jumps_cap * sizeof(int));
+        int ncap = end_jumps_cap * 2;
+        int *nej = (int *)realloc(end_jumps, (size_t)ncap * sizeof(int));
+        if (!nej) {
+          CompError(c, n->line, "Out of memory in select statement");
+          break;
+        }
+        end_jumps = nej;
+        end_jumps_cap = ncap;
       }
       end_jumps[end_jumps_count++] = ChunkEmitJump(ch, OPJUMP, n->line);
     }
@@ -105,8 +115,14 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       CompEmitNode(c, n->selectn.defaultbody);
 
       if (end_jumps_count == end_jumps_cap) {
-        end_jumps_cap *= 2;
-        end_jumps = realloc(end_jumps, end_jumps_cap * sizeof(int));
+        int ncap = end_jumps_cap * 2;
+        int *nej = (int *)realloc(end_jumps, (size_t)ncap * sizeof(int));
+        if (!nej) {
+          CompError(c, n->line, "Out of memory in select statement");
+          break;
+        }
+        end_jumps = nej;
+        end_jumps_cap = ncap;
       }
       end_jumps[end_jumps_count++] = ChunkEmitJump(ch, OPJUMP, n->line);
     }
@@ -266,24 +282,28 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     char tmpvar[64];
     snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d", c->current->localcount);
     int tmpslot = CompAddLocal(c, tmpvar, 0);
+    if (tmpslot < 0) {
+      ChunkWrite(ch, OPPOP, n->line);
+      break;
+    }
     strcpy(c->current->locals[tmpslot].typename, "any");
     ChunkWrite(ch, OPSTORE, n->line);
     ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
 
     for (int i = 0; i < n->destructarr.count; i++) {
       int varslot = CompAddLocal(c, n->destructarr.names[i], 0);
-      strcpy(c->current->locals[varslot].typename, "any");
-
       ChunkWrite(ch, OPLOAD, n->line);
       ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
-
       ChunkWrite(ch, OPPUSHINT, n->line);
       ChunkWriteI64(ch, i, n->line);
-
       ChunkWrite(ch, OPARRGET, n->line);
-
-      ChunkWrite(ch, OPSTORE, n->line);
-      ChunkWriteU16(ch, (uint16_t)varslot, n->line);
+      if (varslot >= 0) {
+        strcpy(c->current->locals[varslot].typename, "any");
+        ChunkWrite(ch, OPSTORE, n->line);
+        ChunkWriteU16(ch, (uint16_t)varslot, n->line);
+      } else {
+        ChunkWrite(ch, OPPOP, n->line);
+      }
     }
     break;
   }
@@ -293,23 +313,28 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     char tmpvar[64];
     snprintf(tmpvar, sizeof(tmpvar), "destructtmp%d", c->current->localcount);
     int tmpslot = CompAddLocal(c, tmpvar, 0);
+    if (tmpslot < 0) {
+      ChunkWrite(ch, OPPOP, n->line);
+      break;
+    }
     strcpy(c->current->locals[tmpslot].typename, "any");
     ChunkWrite(ch, OPSTORE, n->line);
     ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
 
     for (int i = 0; i < n->destructobj.count; i++) {
       int varslot = CompAddLocal(c, n->destructobj.aliases[i], 0);
-      strcpy(c->current->locals[varslot].typename, "any");
-
       ChunkWrite(ch, OPLOAD, n->line);
       ChunkWriteU16(ch, (uint16_t)tmpslot, n->line);
-
       int fid = AddStr(c, n->destructobj.keys[i]);
       ChunkWrite(ch, OPGETFIELD, n->line);
       ChunkWriteU16(ch, (uint16_t)fid, n->line);
-
-      ChunkWrite(ch, OPSTORE, n->line);
-      ChunkWriteU16(ch, (uint16_t)varslot, n->line);
+      if (varslot >= 0) {
+        strcpy(c->current->locals[varslot].typename, "any");
+        ChunkWrite(ch, OPSTORE, n->line);
+        ChunkWriteU16(ch, (uint16_t)varslot, n->line);
+      } else {
+        ChunkWrite(ch, OPPOP, n->line);
+      }
     }
     break;
   }
@@ -319,33 +344,8 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     if (n->type == NVARDECL && gImmutableByDefault) {
       isconst = 1;
     }
-    if (isconst && n->decl.name && c->const_global_count < 512) {
-      int cgi = c->const_global_count;
-      strncpy(c->const_globals[cgi], n->decl.name, 127);
-      c->const_globals[cgi][127] = '\0';
-      c->const_vals[cgi].kind = 0;
-      c->const_vals[cgi].ival = 0;
-      c->const_vals[cgi].fval = 0.0;
-      c->const_vals[cgi].sval[0] = '\0';
-      if (n->decl.init) {
-        if (n->decl.init->type == NINT) {
-          c->const_vals[cgi].kind = 1;
-          c->const_vals[cgi].ival = n->decl.init->ival;
-        } else if (n->decl.init->type == NFLOAT) {
-          c->const_vals[cgi].kind = 2;
-          c->const_vals[cgi].fval = n->decl.init->fval;
-        } else if (n->decl.init->type == NSTR && n->decl.init->sval) {
-          c->const_vals[cgi].kind = 3;
-          strncpy(c->const_vals[cgi].sval, n->decl.init->sval, 127);
-          c->const_vals[cgi].sval[127] = '\0';
-        } else if (n->decl.init->type == NBOOL) {
-          c->const_vals[cgi].kind = 4;
-          c->const_vals[cgi].ival = n->decl.init->ival ? 1 : 0;
-        } else if (n->decl.init->type == NNULL) {
-          c->const_vals[cgi].kind = 5;
-        }
-      }
-      c->const_global_count++;
+    if (isconst && n->decl.name) {
+      CompAddConstGlobal(c, n->decl.name, n->decl.init);
     }
     const char *expectedtype =
         (n->decl.tname && n->decl.tname[0]) ? n->decl.tname : "any";
@@ -406,15 +406,19 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         }
       }
     }
-    ChunkWrite(ch, OPSTORE, n->line);
-    ChunkWriteU16(ch, (uint16_t)slot, n->line);
-    if (c->current == c->fns[0] && c->current->scopedepth == 0 &&
-        n->decl.name) {
-      ChunkWrite(ch, OPLOAD, n->line);
+    if (slot >= 0) {
+      ChunkWrite(ch, OPSTORE, n->line);
       ChunkWriteU16(ch, (uint16_t)slot, n->line);
-      ChunkWrite(ch, OPSTOREGLOBAL, n->line);
-      int gsid = AddStr(c, n->decl.name);
-      ChunkWriteU16(ch, (uint16_t)gsid, n->line);
+      if (c->current == c->fns[0] && c->current->scopedepth == 0 &&
+          n->decl.name) {
+        ChunkWrite(ch, OPLOAD, n->line);
+        ChunkWriteU16(ch, (uint16_t)slot, n->line);
+        ChunkWrite(ch, OPSTOREGLOBAL, n->line);
+        int gsid = AddStr(c, n->decl.name);
+        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
+      }
+    } else {
+      ChunkWrite(ch, OPPOP, n->line);
     }
     break;
   }
@@ -496,7 +500,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     break;
   }
   case NWHILE: {
-    COMP_ENSURE_CAP(c->loops, c->loopdepth, c->loopcap, CompLoopFrame);
+    COMP_ENSURE_CAP_OR(c->loops, c->loopdepth, c->loopcap, CompLoopFrame, {
+      CompError(c, n->line, "Out of memory allocating loop frame");
+      break;
+    });
     int l_idx = c->loopdepth++;
     c->loops[l_idx].start = ch->count;
     c->loops[l_idx].breakcount = 0;
@@ -539,7 +546,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     if (n->forn.init)
       CompEmitNode(c, n->forn.init);
 
-    COMP_ENSURE_CAP(c->loops, c->loopdepth, c->loopcap, CompLoopFrame);
+    COMP_ENSURE_CAP_OR(c->loops, c->loopdepth, c->loopcap, CompLoopFrame, {
+      CompError(c, n->line, "Out of memory allocating loop frame");
+      c->current->scopedepth--;
+      break;
+    });
     int l_idx = c->loopdepth++;
     c->loops[l_idx].start = ch->count;
     c->loops[l_idx].breakcount = 0;
@@ -585,6 +596,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       ChunkPatchJump(ch, c->loops[l_idx].breaks[i]);
     }
     c->loopdepth--;
+    CompEmitScopeDrops(c, c->current->scopedepth, c->current->scopedepth, -1, 1, n->line);
     c->current->scopedepth--;
     break;
   }
@@ -623,7 +635,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         }
       }
       int offset = ChunkEmitJump(ch, OPJUMP, n->line);
-      COMP_ENSURE_CAP(lf->breaks, lf->breakcount, lf->breakcap, int);
+      COMP_ENSURE_CAP_OR(lf->breaks, lf->breakcount, lf->breakcap, int, {
+        CompError(c, n->line, "Out of memory recording break target");
+        break;
+      });
       lf->breaks[lf->breakcount++] = offset;
     } else {
       CompError(c, n->line, "break statement outside of loop");
@@ -665,7 +680,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         }
       }
       int offset = ChunkEmitJump(ch, OPJUMP, n->line);
-      COMP_ENSURE_CAP(lf->continues, lf->continuecount, lf->continuecap, int);
+      COMP_ENSURE_CAP_OR(lf->continues, lf->continuecount, lf->continuecap, int, {
+        CompError(c, n->line, "Out of memory recording continue target");
+        break;
+      });
       lf->continues[lf->continuecount++] = offset;
     } else {
       CompError(c, n->line, "continue statement outside of loop");
@@ -693,29 +711,31 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                  fn_ast->fn.name);
         CompileContractCheck(c, fn_ast->fn.ensures[i], err_msg, n->line);
       }
+      if (c->current->errdefer_count > 0 && res_slot >= 0) {
+        ChunkWrite(ch, OPLOAD, n->line);
+        ChunkWriteU16(ch, (uint16_t)res_slot, n->line);
+        ChunkWrite(ch, OPISERR, n->line);
+        int skip_err = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
+        for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+          CompEmitNode(c, c->current->errdefers[i]);
+        }
+        ChunkPatchJump(ch, skip_err);
+      } else {
+        for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
+          ChunkWrite(ch, OPDEFERPOP, n->line);
+        }
+      }
+      for (int i = c->current->defer_count - 1; i >= 0; i--) {
+        ChunkWrite(ch, OPDEFERPOP, n->line);
+        CompEmitNode(c, c->current->defers[i]);
+      }
+      CompEmitScopeDrops(c, 0, c->current->scopedepth, res_slot, 0, n->line);
       if (res_slot >= 0) {
         ChunkWrite(ch, OPLOAD, n->line);
         ChunkWriteU16(ch, (uint16_t)res_slot, n->line);
       } else {
         ChunkWrite(ch, OPPUSHNULL, n->line);
-      }
-      for (int d = c->current->scopedepth; d >= 0; d--) {
-        for (int i = 0; i < c->current->localcount; i++) {
-          Local *l = &c->current->locals[i];
-          if (l->depth == d && !l->ismoved && strcmp(l->name, "result") != 0) {
-            char dropname[256];
-            snprintf(dropname, sizeof(dropname), "%s.drop", l->typename);
-            int fnid = CompResolveGlobal(c, dropname, 0);
-            if (fnid >= 0) {
-              ChunkWrite(ch, OPLOAD, n->line);
-              ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
-              ChunkWrite(ch, OPCALL, n->line);
-              ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-              ChunkWrite(ch, 1, n->line);
-              ChunkWrite(ch, OPPOP, n->line);
-            }
-          }
-        }
       }
       ChunkWrite(ch, OPRETURNVAL, n->line);
       break;
@@ -812,13 +832,14 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       int has_defer =
           (c->current->defer_count > 0 || c->current->errdefer_count > 0);
       if (has_defer) {
-        int ret_slot = c->current->localcount;
-        if (FnEnsureLocals(c->current, ret_slot + 1)) {
-          c->current->locals[ret_slot].slot = ret_slot;
-          snprintf(c->current->locals[ret_slot].name, 64, "$ret_def_%d",
-                   n->line);
-          c->current->locals[ret_slot].depth = c->current->scopedepth;
-          c->current->localcount++;
+        char retname[64];
+        snprintf(retname, sizeof(retname), "$ret_def_%d_%d", n->line, c->current->localcount);
+        int ret_slot = CompAddLocal(c, retname, 0);
+        if (ret_slot < 0) {
+          ChunkWrite(ch, OPPOP, n->line);
+          ChunkWrite(ch, OPPUSHNULL, n->line);
+          ChunkWrite(ch, OPRETURNVAL, n->line);
+          break;
         }
         ChunkWrite(ch, OPSTORE, n->line);
         ChunkWriteU16(ch, (uint16_t)ret_slot, n->line);
@@ -908,39 +929,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     c->current->scopedepth++;
     for (int i = 0; i < n->block.count; i++)
       CompEmitNode(c, n->block.stmts[i]);
-    while (c->current->defer_count > 0 &&
-           c->current->defer_depths[c->current->defer_count - 1] ==
-               c->current->scopedepth) {
-      c->current->defer_count--;
-      ChunkWrite(ch, OPDEFERPOP, n->line);
-      CompEmitNode(c, c->current->defers[c->current->defer_count]);
-    }
-    for (int i = c->current->localcount - 1; i >= 0; i--) {
-      Local *l = &c->current->locals[i];
-      if (l->depth == c->current->scopedepth && !l->ismoved) {
-        int fnid = ResolveDropFn(c, l->typename);
-        if (fnid >= 0) {
-          ChunkWrite(ch, OPLOAD, n->line);
-          ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
-          ChunkWrite(ch, OPCALL, n->line);
-          ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-          ChunkWrite(ch, 1, n->line);
-          ChunkWrite(ch, OPPOP, n->line);
-          l->ismoved = 1;
-        } else if (c->is_static_mode) {
-          ChunkWrite(ch, OPLOAD, n->line);
-          ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
-          ChunkWrite(ch, OP_STATIC_RELEASE, n->line);
-          l->ismoved = 1;
-        }
-      }
-    }
-    while (c->current->errdefer_count > 0 &&
-           c->current->errdefer_depths[c->current->errdefer_count - 1] ==
-               c->current->scopedepth) {
-      c->current->errdefer_count--;
-      ChunkWrite(ch, OPDEFERPOP, n->line);
-    }
+    CompEmitBlockCleanup(c, c->current->scopedepth, n->line);
     c->current->scopedepth--;
     break;
   }
@@ -1027,12 +1016,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       }
     }
     if (n->fn.tpc > 0) {
-      if (c->templatecount >= 128) {
-        CompError(c, n->line, "Too many templates registered");
+      COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                         TemplateDecl, {
+        CompError(c, n->line, "Out of memory registering template");
         break;
-      }
-      COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                      TemplateDecl);
+      });
       TemplateDecl *t = &c->templates[c->templatecount++];
       strncpy(t->name, n->fn.name, 127);
       t->ast = NodeCopy(n);
@@ -1115,9 +1103,15 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       strncpy(fn->rettype, n->fn.ret, 63);
     else
       strcpy(fn->rettype, "any");
-    for (int i = 0; i < n->fn.pc; i++) {
-      if (n->fn.ptypes[i])
-        strncpy(fn->paramtypes[i], n->fn.ptypes[i], 63);
+    int pcnt = n->fn.pc;
+    if (pcnt > 32) {
+      CompError(c, n->line, "Function exceeds maximum parameter count (32)");
+      pcnt = 32;
+    }
+    fn->paramcount = pcnt;
+    for (int i = 0; i < pcnt; i++) {
+      if (n->fn.ptypes && n->fn.ptypes[i])
+        CompSafeCopy(fn->paramtypes[i], sizeof(fn->paramtypes[i]), n->fn.ptypes[i]);
       else if (i == 0 && strcmp(n->fn.pnames[i], "self") == 0 &&
                strchr(n->fn.name, '.')) {
         const char *dot = strchr(n->fn.name, '.');
@@ -1225,14 +1219,12 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       }
     }
     if (!found) {
-      if (c->aliascount >= 512) {
-        CompError(c, n->line, "Too many type aliases registered");
-        if (mangled)
-          free(mangled);
+      COMP_ENSURE_CAP_OR(c->aliases, c->aliascount, c->aliascap,
+                         CompilerTypeAlias, {
+        CompError(c, n->line, "Out of memory registering type alias");
+        if (mangled) free(mangled);
         break;
-      }
-      COMP_ENSURE_CAP(c->aliases, c->aliascount, c->aliascap,
-                      CompilerTypeAlias);
+      });
       CompilerTypeAlias *a = &c->aliases[c->aliascount++];
       strncpy(a->name, alias_reg_name, 127);
       strncpy(a->target, n->typealias.target, 255);
@@ -1255,9 +1247,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
           break;
         }
       }
-      if (!unfound && c->aliascount < 512) {
-        COMP_ENSURE_CAP(c->aliases, c->aliascount, c->aliascap,
-                        CompilerTypeAlias);
+      if (!unfound) {
+        COMP_ENSURE_CAP_OR(c->aliases, c->aliascount, c->aliascap,
+                           CompilerTypeAlias, {
+          CompError(c, n->line, "Out of memory registering type alias");
+          free(mangled);
+          break;
+        });
         CompilerTypeAlias *a = &c->aliases[c->aliascount++];
         strncpy(a->name, n->typealias.name, 127);
         strncpy(a->target, n->typealias.target, 255);
@@ -1288,14 +1284,12 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         }
       }
       if (!found) {
-        if (c->templatecount >= 512) {
-          CompError(c, n->line, "Too many struct templates registered");
-          if (mangled)
-            free(mangled);
+        COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                           TemplateDecl, {
+          CompError(c, n->line, "Out of memory registering struct template");
+          if (mangled) free(mangled);
           break;
-        }
-        COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                        TemplateDecl);
+        });
         TemplateDecl *t = &c->templates[c->templatecount++];
         strncpy(t->name, struct_reg_name, 127);
         t->ast = NodeCopy(n);
@@ -1321,9 +1315,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             break;
           }
         }
-        if (!unfound && c->templatecount < 512) {
-          COMP_ENSURE_CAP(c->templates, c->templatecount, c->templatecap,
-                          TemplateDecl);
+        if (!unfound) {
+          COMP_ENSURE_CAP_OR(c->templates, c->templatecount, c->templatecap,
+                             TemplateDecl, {
+            CompError(c, n->line, "Out of memory registering struct template");
+            free(mangled);
+            break;
+          });
           TemplateDecl *t = &c->templates[c->templatecount++];
           strncpy(t->name, n->strct.name, 127);
           t->ast = NodeCopy(n);
@@ -1353,12 +1351,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       }
       CompilerStruct *s;
       if (structidx < 0) {
-        if (c->structcount >= 512) {
-          CompError(c, n->line, "Too many structs registered");
+        COMP_ENSURE_CAP_OR(c->structs, c->structcount, c->structcap,
+                           CompilerStruct, {
+          CompError(c, n->line, "Out of memory registering struct");
           break;
-        }
-        COMP_ENSURE_CAP(c->structs, c->structcount, c->structcap,
-                        CompilerStruct);
+        });
         s = &c->structs[c->structcount++];
         strncpy(s->name, n->strct.name, 127);
         s->fc = n->strct.fc;
@@ -1407,11 +1404,16 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                          inf->fnames[j]);
                 FnProto *fn = CompNewFn(c, defaultfnname);
                 if (fn) {
-                  fn->paramcount = inf->paramcounts[j];
+                  int pc_def = inf->paramcounts[j];
+                  if (pc_def > 32) {
+                    CompError(c, n->line, "Trait method exceeds maximum parameter count (32)");
+                    pc_def = 32;
+                  }
+                  fn->paramcount = pc_def;
                   fn->isasync = 0;
-                  strncpy(fn->rettype, inf->rettypes[j], 63);
-                  for (int k = 0; k < fn->paramcount; k++) {
-                    strncpy(fn->paramtypes[k], inf->paramtypes[j][k], 63);
+                  CompSafeCopy(fn->rettype, sizeof(fn->rettype), inf->rettypes[j]);
+                  for (int k = 0; k < pc_def; k++) {
+                    CompSafeCopy(fn->paramtypes[k], sizeof(fn->paramtypes[k]), inf->paramtypes[j][k]);
                   }
                   FnProto *parent = c->current;
                   c->current = fn;
@@ -1465,34 +1467,38 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     }
     CompilerStruct *s = NULL;
     if (structidx < 0) {
-      if (c->structcount < 512) {
-        COMP_ENSURE_CAP(c->structs, c->structcount, c->structcap,
-                        CompilerStruct);
-        s = &c->structs[c->structcount++];
-        strncpy(s->name, n->actordecl.name, 127);
-        s->fc = n->actordecl.fc;
-        s->fnames = malloc(s->fc * sizeof(char *));
-        s->ftypes = malloc(s->fc * sizeof(char *));
-        for (int i = 0; i < s->fc; i++) {
-          s->fnames[i] = strdup(n->actordecl.fnames[i]);
-          s->ftypes[i] =
-              strdup(n->actordecl.ftypes[i] ? n->actordecl.ftypes[i] : "any");
-        }
-        s->ic = 0;
-        s->interfaces = NULL;
-      } else {
-        CompError(c, n->line, "Too many structs registered (limit 512)");
+      COMP_ENSURE_CAP_OR(c->structs, c->structcount, c->structcap,
+                         CompilerStruct, {
+        CompError(c, n->line, "Out of memory registering actor struct");
         break;
+      });
+      s = &c->structs[c->structcount++];
+      CompSafeCopy(s->name, sizeof(s->name), n->actordecl.name);
+      s->fc = n->actordecl.fc;
+      s->fnames = s->fc > 0 ? malloc((size_t)s->fc * sizeof(char *)) : NULL;
+      s->ftypes = s->fc > 0 ? malloc((size_t)s->fc * sizeof(char *)) : NULL;
+      for (int i = 0; i < s->fc; i++) {
+        s->fnames[i] = strdup(n->actordecl.fnames[i]);
+        s->ftypes[i] =
+            strdup(n->actordecl.ftypes[i] ? n->actordecl.ftypes[i] : "any");
       }
+      s->ic = 0;
+      s->interfaces = NULL;
     }
     for (int i = 0; i < n->actordecl.mc; i++) {
       CompEmitNode(c, n->actordecl.methods[i]);
     }
     FnProto *fn = CompNewFn(c, n->actordecl.name);
-    fn->paramcount = n->actordecl.fc;
-    for (int i = 0; i < n->actordecl.fc; i++) {
+    if (!fn) break;
+    int apc = n->actordecl.fc;
+    if (apc > 32) {
+      CompError(c, n->line, "Actor exceeds maximum field parameter count (32)");
+      apc = 32;
+    }
+    fn->paramcount = apc;
+    for (int i = 0; i < apc; i++) {
       if (n->actordecl.ftypes && n->actordecl.ftypes[i])
-        strncpy(fn->paramtypes[i], n->actordecl.ftypes[i], 63);
+        CompSafeCopy(fn->paramtypes[i], sizeof(fn->paramtypes[i]), n->actordecl.ftypes[i]);
       else
         strcpy(fn->paramtypes[i], "any");
     }
@@ -1517,6 +1523,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       ChunkWriteU16(&fn->chunk, (uint16_t)fid, n->line);
     }
     int fn_hmap_slot = CompAddLocal(c, "fn_hmap", 0);
+    if (fn_hmap_slot < 0) { c->current = parent; break; }
     int obj_tid = AddStr(c, "Object");
     ChunkWrite(&fn->chunk, OPNEWSTRUCT, n->line);
     ChunkWriteU16(&fn->chunk, (uint16_t)obj_tid, n->line);
@@ -1556,6 +1563,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     char spawn_name[256];
     snprintf(spawn_name, sizeof(spawn_name), "%s.Spawn", n->actordecl.name);
     FnProto *sfn = CompNewFn(c, spawn_name);
+    if (!sfn) { c->current = parent; break; }
     sfn->paramcount = 1;
     strcpy(sfn->paramtypes[0], "any");
     c->current = sfn;
@@ -1565,6 +1573,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     ChunkWriteU16(&sfn->chunk, 0, n->line);
 
     int sfn_hmap_slot = CompAddLocal(c, "sfn_hmap", 0);
+    if (sfn_hmap_slot < 0) { c->current = parent; break; }
     ChunkWrite(&sfn->chunk, OPNEWSTRUCT, n->line);
     ChunkWriteU16(&sfn->chunk, (uint16_t)obj_tid, n->line);
     ChunkWrite(&sfn->chunk, OPSTORE, n->line);
@@ -1610,12 +1619,11 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
       }
     }
     if (!found) {
-      if (c->interfacecount >= 512) {
-        CompError(c, n->line, "Too many interfaces registered (limit 512)");
+      COMP_ENSURE_CAP_OR(c->interfaces, c->interfacecount, c->interfacecap,
+                         CompilerInterface, {
+        CompError(c, n->line, "Out of memory registering interface");
         break;
-      }
-      COMP_ENSURE_CAP(c->interfaces, c->interfacecount, c->interfacecap,
-                      CompilerInterface);
+      });
       CompilerInterface *inf = &c->interfaces[c->interfacecount++];
       strncpy(inf->name, n->interfacedecl.name, 127);
       inf->count = n->interfacedecl.count;
@@ -1671,11 +1679,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     }
     CompilerEnum *en;
     if (enumidx < 0) {
-      if (c->enumcount >= 512) {
-        CompError(c, n->line, "Too many enums registered (limit 512)");
+      COMP_ENSURE_CAP_OR(c->enums, c->enumcount, c->enumcap, CompilerEnum, {
+        CompError(c, n->line, "Out of memory registering enum");
         break;
-      }
-      COMP_ENSURE_CAP(c->enums, c->enumcount, c->enumcap, CompilerEnum);
+      });
       en = &c->enums[c->enumcount++];
       strncpy(en->name, n->enumdecl.name, 127);
       en->count = n->enumdecl.count;
@@ -1890,8 +1897,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
           int variantmismatchjump = ChunkEmitJump(cheq, OPJUMPIFFALSE, line);
 
           int paramcount = n->enumdecl.membertypecounts[i];
-          int fieldmismatchjumps[128];
-          int mismatchcount = 0;
+          CompJumpVec fieldfails = {0};
 
           for (int p = 0; p < paramcount; p++) {
             char fieldname[32];
@@ -1909,17 +1915,15 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             ChunkWriteU16(cheq, (uint16_t)fid, line);
 
             ChunkWrite(cheq, OPEQ, line);
-            fieldmismatchjumps[mismatchcount++] =
-                ChunkEmitJump(cheq, OPJUMPIFFALSE, line);
+            CompJumpVecPush(&fieldfails, ChunkEmitJump(cheq, OPJUMPIFFALSE, line));
           }
 
           ChunkWrite(cheq, OPPUSHBOOL, line);
           ChunkWrite(cheq, 1, line);
           ChunkWrite(cheq, OPRETURNVAL, line);
 
-          for (int m = 0; m < mismatchcount; m++) {
-            ChunkPatchJump(cheq, fieldmismatchjumps[m]);
-          }
+          CompJumpVecPatchAll(cheq, &fieldfails);
+          CompJumpVecFree(&fieldfails);
 
           ChunkPatchJump(cheq, variantmismatchjump);
         }
@@ -2352,6 +2356,12 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     break;
   }
   case NTRYCATCH: {
+    Node *fin = n->trycatch.finallyblock;
+    int fin_trypush = -1;
+    if (fin) {
+      c->trydepth++;
+      fin_trypush = ChunkEmitJump(ch, OPTRYPUSH, n->line);
+    }
     c->trydepth++;
     int trypushoffset = ChunkEmitJump(ch, OPTRYPUSH, n->line);
     CompEmitNode(c, n->trycatch.tryblock);
@@ -2360,25 +2370,60 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     int skipcatchjump = ChunkEmitJump(ch, OPJUMP, n->line);
     ChunkPatchJump(ch, trypushoffset);
     c->current->scopedepth++;
-    int errslot = CompAddLocal(c, n->trycatch.errvar, 0);
-    ChunkWrite(ch, OPSTORE, n->line);
-    ChunkWriteU16(ch, (uint16_t)errslot, n->line);
-    CompEmitNode(c, n->trycatch.catchblock);
+    const char *evname = (n->trycatch.errvar && n->trycatch.errvar[0])
+                             ? n->trycatch.errvar
+                             : "__err";
+    int errslot = CompAddLocal(c, evname, 0);
+    if (errslot >= 0) {
+      ChunkWrite(ch, OPSTORE, n->line);
+      ChunkWriteU16(ch, (uint16_t)errslot, n->line);
+    } else {
+      ChunkWrite(ch, OPPOP, n->line);
+    }
+    if (n->trycatch.catchblock) {
+      CompEmitNode(c, n->trycatch.catchblock);
+    } else {
+      /* finally-only try block: rethrow uncaught error after finally runs */
+      if (errslot >= 0) {
+        ChunkWrite(ch, OPLOAD, n->line);
+        ChunkWriteU16(ch, (uint16_t)errslot, n->line);
+      } else {
+        ChunkWrite(ch, OPPUSHNULL, n->line);
+      }
+      ChunkWrite(ch, OPTHROW, n->line);
+    }
     c->current->scopedepth--;
     ChunkPatchJump(ch, skipcatchjump);
+    if (fin) {
+      c->trydepth--;
+      ChunkWrite(ch, OPTRYPOP, n->line);
+      CompEmitNode(c, fin);
+      int skipfinrethrow = ChunkEmitJump(ch, OPJUMP, n->line);
+      ChunkPatchJump(ch, fin_trypush);
+      c->current->scopedepth++;
+      char ferrname[64];
+      snprintf(ferrname, sizeof(ferrname), "__fin_err_%d", c->current->localcount);
+      int ferrslot = CompAddLocal(c, ferrname, 0);
+      if (ferrslot >= 0) {
+        ChunkWrite(ch, OPSTORE, n->line);
+        ChunkWriteU16(ch, (uint16_t)ferrslot, n->line);
+      } else {
+        ChunkWrite(ch, OPPOP, n->line);
+      }
+      CompEmitNode(c, fin);
+      if (ferrslot >= 0) {
+        ChunkWrite(ch, OPLOAD, n->line);
+        ChunkWriteU16(ch, (uint16_t)ferrslot, n->line);
+      } else {
+        ChunkWrite(ch, OPPUSHNULL, n->line);
+      }
+      ChunkWrite(ch, OPTHROW, n->line);
+      c->current->scopedepth--;
+      ChunkPatchJump(ch, skipfinrethrow);
+    }
     break;
   }
   case NTHROW: {
-    if (c->current) {
-      for (int i = c->current->errdefer_count - 1; i >= 0; i--) {
-        ChunkWrite(ch, OPDEFERPOP, n->line);
-        CompEmitNode(c, c->current->errdefers[i]);
-      }
-      for (int i = c->current->defer_count - 1; i >= 0; i--) {
-        ChunkWrite(ch, OPDEFERPOP, n->line);
-        CompEmitNode(c, c->current->defers[i]);
-      }
-    }
     CompEmitExpr(c, n->throwstmt.expr);
     ChunkWrite(ch, OPTHROW, n->line);
     break;
@@ -2610,16 +2655,13 @@ static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
     c->current->scopedepth++;
     int localstart = c->current->localcount;
 
-    int armfails[256];
-    int armfailcount = 0;
+    CompJumpVec armfails = {0};
 
-    EmitPatternCheck(c, n->match.patterns[i], tmpslot, armfails, &armfailcount);
+    EmitPatternCheck(c, n->match.patterns[i], tmpslot, &armfails);
 
     if (n->match.guards[i]) {
       CompEmitExpr(c, n->match.guards[i]);
-      if (armfailcount < 256) {
-        armfails[armfailcount++] = ChunkEmitJump(ch, OPJUMPIFFALSE, n->line);
-      }
+      CompJumpVecPush(&armfails, ChunkEmitJump(ch, OPJUMPIFFALSE, n->line));
     }
 
     Node *bnode = n->match.bodies[i];
@@ -2631,9 +2673,8 @@ static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
 
     endjumps[endjumpcount++] = ChunkEmitJump(ch, OPJUMP, n->line);
 
-    for (int j = 0; j < armfailcount; j++) {
-      ChunkPatchJump(ch, armfails[j]);
-    }
+    CompJumpVecPatchAll(ch, &armfails);
+    CompJumpVecFree(&armfails);
 
     c->current->scopedepth--;
     c->current->localcount = localstart;

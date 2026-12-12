@@ -17,9 +17,27 @@ typedef struct {
 } VarInterval;
 
 typedef struct {
-  VarInterval vars[256];
+  VarInterval *vars;
   int count;
+  int cap;
 } VerifyEnv;
+
+static void VerifyEnvInit(VerifyEnv *env) {
+  if (!env)
+    return;
+  env->vars = NULL;
+  env->count = 0;
+  env->cap = 0;
+}
+
+static void VerifyEnvFree(VerifyEnv *env) {
+  if (!env)
+    return;
+  free(env->vars);
+  env->vars = NULL;
+  env->count = 0;
+  env->cap = 0;
+}
 
 static Interval IvAny(void) {
   Interval iv = {INT64_MIN / 4, INT64_MAX / 4, 0};
@@ -38,21 +56,42 @@ static int IvContainsZero(Interval iv) {
   return (iv.lo <= 0 && iv.hi >= 0);
 }
 
-static void VerifySet(VerifyEnv *env, const char *name, Interval iv) {
-  if (!name || !name[0])
-    return;
+static int VerifySet(VerifyEnv *env, const char *name, Interval iv) {
+  if (!env || !name || !name[0])
+    return 1;
   for (int i = 0; i < env->count; i++) {
     if (strcmp(env->vars[i].name, name) == 0) {
       env->vars[i].iv = iv;
-      return;
+      return 1;
     }
   }
-  if (env->count < 256) {
-    CompSafeCopy(env->vars[env->count].name, sizeof(env->vars[env->count].name),
-                 name);
-    env->vars[env->count].iv = iv;
-    env->count++;
+  if (env->count >= env->cap) {
+    int ncap = env->cap > 0 ? env->cap * 2 : 32;
+    VarInterval *nv =
+        (VarInterval *)realloc(env->vars, (size_t)ncap * sizeof(VarInterval));
+    if (!nv)
+      return 0;
+    env->vars = nv;
+    env->cap = ncap;
   }
+  CompSafeCopy(env->vars[env->count].name, sizeof(env->vars[env->count].name),
+               name);
+  env->vars[env->count].iv = iv;
+  env->count++;
+  return 1;
+}
+
+static int VerifyEnvCopy(VerifyEnv *dst, const VerifyEnv *src) {
+  VerifyEnvInit(dst);
+  if (!src || src->count == 0)
+    return 1;
+  dst->vars = (VarInterval *)malloc((size_t)src->count * sizeof(VarInterval));
+  if (!dst->vars)
+    return 0;
+  memcpy(dst->vars, src->vars, (size_t)src->count * sizeof(VarInterval));
+  dst->count = src->count;
+  dst->cap = src->count;
+  return 1;
 }
 
 static Interval VerifyGet(const VerifyEnv *env, const char *name) {
@@ -193,6 +232,11 @@ static Interval EvalIv(const VerifyEnv *env, Node *n) {
       if (a.hi < b.lo)
         return IvConst(0);
     }
+    if (strcmp(op, "==") == 0 || strcmp(op, "!=") == 0 ||
+        strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
+        strcmp(op, ">") == 0 || strcmp(op, ">=") == 0) {
+      return (Interval){0, 1, 0};
+    }
   }
   return IvAny();
 }
@@ -259,8 +303,8 @@ static void VerifyJoinEnv(VerifyEnv *dst, const VerifyEnv *a,
   if (!dst || !a || !b)
     return;
   VerifyEnv res;
-  res.count = 0;
-  for (int i = 0; i < a->count && res.count < 256; i++) {
+  VerifyEnvInit(&res);
+  for (int i = 0; i < a->count; i++) {
     Interval ia = a->vars[i].iv;
     Interval ib = VerifyGet(b, a->vars[i].name);
     Interval joined;
@@ -269,7 +313,7 @@ static void VerifyJoinEnv(VerifyEnv *dst, const VerifyEnv *a,
     joined.non_zero = (ia.non_zero && ib.non_zero) ? 1 : 0;
     VerifySet(&res, a->vars[i].name, joined);
   }
-  for (int i = 0; i < b->count && res.count < 256; i++) {
+  for (int i = 0; i < b->count; i++) {
     int seen = 0;
     for (int j = 0; j < res.count; j++) {
       if (strcmp(res.vars[j].name, b->vars[i].name) == 0) {
@@ -280,6 +324,7 @@ static void VerifyJoinEnv(VerifyEnv *dst, const VerifyEnv *a,
     if (!seen)
       VerifySet(&res, b->vars[i].name, IvAny());
   }
+  VerifyEnvFree(dst);
   *dst = res;
 }
 
@@ -317,8 +362,68 @@ static void WidenLoopModifiedVars(VerifyEnv *env, Node *n) {
     WidenLoopModifiedVars(env, n->forn.post);
     WidenLoopModifiedVars(env, n->forn.body);
     break;
+  case NFORIN:
+    if (n->forin.var)
+      VerifySet(env, n->forin.var, IvAny());
+    WidenLoopModifiedVars(env, n->forin.iter);
+    WidenLoopModifiedVars(env, n->forin.body);
+    break;
+  case NTRYCATCH:
+    if (n->trycatch.errvar)
+      VerifySet(env, n->trycatch.errvar, IvAny());
+    WidenLoopModifiedVars(env, n->trycatch.tryblock);
+    WidenLoopModifiedVars(env, n->trycatch.catchblock);
+    WidenLoopModifiedVars(env, n->trycatch.finallyblock);
+    break;
+  case NMATCH:
+    WidenLoopModifiedVars(env, n->match.expr);
+    for (int i = 0; i < n->match.count; i++) {
+      WidenLoopModifiedVars(env, n->match.guards[i]);
+      WidenLoopModifiedVars(env, n->match.bodies[i]);
+    }
+    break;
+  case NUNSAFE:
+  case NEXPRSTMT:
+    WidenLoopModifiedVars(env, n->single.expr);
+    break;
+  case NREGION:
+    WidenLoopModifiedVars(env, n->region.body);
+    break;
+  case NNURSERY:
+    WidenLoopModifiedVars(env, n->nursery.body);
+    break;
+  case NATOMIC:
+    WidenLoopModifiedVars(env, n->atomicn.body);
+    break;
+  case NTERNARY:
+    WidenLoopModifiedVars(env, n->ternary.cond);
+    WidenLoopModifiedVars(env, n->ternary.tval);
+    WidenLoopModifiedVars(env, n->ternary.fval);
+    break;
   default:
     break;
+  }
+}
+
+static int VerifyStmtAlwaysReturns(Node *n) {
+  if (!n)
+    return 0;
+  switch (n->type) {
+  case NRETURN:
+  case NTHROW:
+    return 1;
+  case NBLOCK:
+  case NPROGRAM:
+    for (int i = 0; i < n->block.count; i++) {
+      if (VerifyStmtAlwaysReturns(n->block.stmts[i]))
+        return 1;
+    }
+    return 0;
+  case NIF:
+    return VerifyStmtAlwaysReturns(n->ifn.then) &&
+           VerifyStmtAlwaysReturns(n->ifn.els);
+  default:
+    return 0;
   }
 }
 
@@ -358,26 +463,33 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     break;
   case NIF: {
     VerifyNode(c, env, n->ifn.cond, current_fn);
-    VerifyEnv pre_env = *env;
-    VerifyEnv then_env = *env;
+    VerifyEnv pre_env, then_env;
+    VerifyEnvCopy(&pre_env, env);
+    VerifyEnvCopy(&then_env, env);
     AssumeCond(&then_env, n->ifn.cond, 1);
     VerifyNode(c, &then_env, n->ifn.then, current_fn);
     if (n->ifn.els) {
-      VerifyEnv else_env = pre_env;
+      VerifyEnv else_env;
+      VerifyEnvCopy(&else_env, &pre_env);
       AssumeCond(&else_env, n->ifn.cond, 0);
       VerifyNode(c, &else_env, n->ifn.els, current_fn);
       VerifyJoinEnv(env, &then_env, &else_env);
+      VerifyEnvFree(&else_env);
     } else {
       VerifyJoinEnv(env, &then_env, &pre_env);
     }
+    VerifyEnvFree(&pre_env);
+    VerifyEnvFree(&then_env);
     break;
   }
   case NRETURN:
     VerifyNode(c, env, n->single.expr, current_fn);
     if (current_fn && current_fn->fn.is_verified &&
-        current_fn->fn.ens_count > 0 && n->single.expr) {
-      VerifyEnv ret_env = *env;
-      VerifySet(&ret_env, "result", EvalIv(env, n->single.expr));
+        current_fn->fn.ens_count > 0) {
+      VerifyEnv ret_env;
+      VerifyEnvCopy(&ret_env, env);
+      VerifySet(&ret_env, "result",
+                n->single.expr ? EvalIv(env, n->single.expr) : IvAny());
       for (int e = 0; e < current_fn->fn.ens_count; e++) {
         Interval ev = EvalIv(&ret_env, current_fn->fn.ensures[e]);
         /* Reject both definitely-false [0, 0] and unproven/inconclusive [0, 1]
@@ -391,6 +503,7 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
           CompError(c, n->line, msg);
         }
       }
+      VerifyEnvFree(&ret_env);
     }
     break;
   case NCALL: {
@@ -404,7 +517,7 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
         if (fdecl->type == NFNDECL && fdecl->fn.is_verified &&
             fdecl->fn.req_count > 0) {
           VerifyEnv call_env;
-          call_env.count = 0;
+          VerifyEnvInit(&call_env);
           for (int p = 0; p < fdecl->fn.pc && p < n->call.argc; p++) {
             VerifySet(&call_env, fdecl->fn.pnames[p],
                       EvalIv(env, n->call.args[p]));
@@ -420,6 +533,7 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
               CompError(c, n->line, msg);
             }
           }
+          VerifyEnvFree(&call_env);
         }
       }
     }
@@ -427,24 +541,139 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
   }
   case NFNDECL: {
     VerifyEnv fn_env;
-    fn_env.count = 0;
+    VerifyEnvInit(&fn_env);
     for (int p = 0; p < n->fn.pc; p++)
       VerifySet(&fn_env, n->fn.pnames[p], IvAny());
     for (int r = 0; r < n->fn.req_count; r++)
       AssumeCond(&fn_env, n->fn.requires[r], 1);
     VerifyNode(c, &fn_env, n->fn.body, n);
+    if (n->fn.is_verified && n->fn.ens_count > 0 &&
+        !VerifyStmtAlwaysReturns(n->fn.body)) {
+      VerifySet(&fn_env, "result", IvAny());
+      for (int e = 0; e < n->fn.ens_count; e++) {
+        Interval ev = EvalIv(&fn_env, n->fn.ensures[e]);
+        if (ev.lo == 0 && ev.hi <= 1) {
+          char msg[256];
+          snprintf(msg, sizeof(msg),
+                   "VerificationError: postcondition violated or unproven on "
+                   "implicit return in '%s'",
+                   n->fn.name);
+          CompError(c, n->line, msg);
+        }
+      }
+    }
+    VerifyEnvFree(&fn_env);
     break;
   }
   case NEXPRSTMT:
   case NPRINT:
+  case NUNSAFE:
     VerifyNode(c, env, n->single.expr, current_fn);
     break;
+  case NUNOP:
+    VerifyNode(c, env, n->unop.operand, current_fn);
+    break;
+  case NTHROW:
+    VerifyNode(c, env, n->throwstmt.expr, current_fn);
+    break;
+  case NINC:
+  case NDEC:
+    VerifyNode(c, env, n->incdec.expr, current_fn);
+    break;
+  case NCAST:
+    VerifyNode(c, env, n->cast.expr, current_fn);
+    break;
+  case NMEMBER:
+    VerifyNode(c, env, n->member.obj, current_fn);
+    break;
+  case NOPTCHAIN:
+    VerifyNode(c, env, n->optchain.obj, current_fn);
+    VerifyNode(c, env, n->optchain.idx, current_fn);
+    break;
+  case NREF:
+  case NMUTREF:
+    VerifyNode(c, env, n->refnode.expr, current_fn);
+    break;
+  case NCOALESCE:
+    VerifyNode(c, env, n->coalesce.left, current_fn);
+    VerifyNode(c, env, n->coalesce.right, current_fn);
+    break;
+  case NINDEX:
+    VerifyNode(c, env, n->index.arr, current_fn);
+    VerifyNode(c, env, n->index.idx, current_fn);
+    break;
+  case NTERNARY: {
+    VerifyNode(c, env, n->ternary.cond, current_fn);
+    VerifyEnv then_env, else_env;
+    VerifyEnvCopy(&then_env, env);
+    VerifyEnvCopy(&else_env, env);
+    AssumeCond(&then_env, n->ternary.cond, 1);
+    VerifyNode(c, &then_env, n->ternary.tval, current_fn);
+    AssumeCond(&else_env, n->ternary.cond, 0);
+    VerifyNode(c, &else_env, n->ternary.fval, current_fn);
+    VerifyEnvFree(&then_env);
+    VerifyEnvFree(&else_env);
+    break;
+  }
+  case NARRLIT:
+    for (int i = 0; i < n->arrlit.count; i++)
+      VerifyNode(c, env, n->arrlit.elems[i], current_fn);
+    break;
+  case NTUPLE:
+    for (int i = 0; i < n->tuple.count; i++)
+      VerifyNode(c, env, n->tuple.elems[i], current_fn);
+    break;
+  case NMAPLIT:
+    for (int i = 0; i < n->maplit.count; i++)
+      VerifyNode(c, env, n->maplit.vals[i], current_fn);
+    break;
+  case NSTRUCTINIT:
+    VerifyNode(c, env, n->structinit.spread, current_fn);
+    for (int i = 0; i < n->structinit.fc; i++)
+      VerifyNode(c, env, n->structinit.fvals[i], current_fn);
+    break;
+  case NREGION:
+    VerifyNode(c, env, n->region.body, current_fn);
+    break;
+  case NNURSERY:
+    VerifyNode(c, env, n->nursery.body, current_fn);
+    break;
+  case NATOMIC:
+    VerifyNode(c, env, n->atomicn.body, current_fn);
+    break;
+  case NMATCH: {
+    VerifyNode(c, env, n->match.expr, current_fn);
+    for (int i = 0; i < n->match.count; i++) {
+      VerifyEnv arm_env;
+      VerifyEnvCopy(&arm_env, env);
+      VerifyNode(c, &arm_env, n->match.guards[i], current_fn);
+      VerifyNode(c, &arm_env, n->match.bodies[i], current_fn);
+      VerifyEnvFree(&arm_env);
+    }
+    break;
+  }
+  case NTRYCATCH: {
+    VerifyEnv try_env, catch_env;
+    VerifyEnvCopy(&try_env, env);
+    VerifyNode(c, &try_env, n->trycatch.tryblock, current_fn);
+    VerifyEnvCopy(&catch_env, env);
+    if (n->trycatch.errvar)
+      VerifySet(&catch_env, n->trycatch.errvar, IvAny());
+    VerifyNode(c, &catch_env, n->trycatch.catchblock, current_fn);
+    VerifyJoinEnv(env, &try_env, &catch_env);
+    VerifyEnvFree(&try_env);
+    VerifyEnvFree(&catch_env);
+    VerifyNode(c, env, n->trycatch.finallyblock, current_fn);
+    break;
+  }
   case NWHILE: {
     WidenLoopModifiedVars(env, n->whilen.body);
     VerifyNode(c, env, n->whilen.cond, current_fn);
-    VerifyEnv body_env = *env;
+    VerifyEnv body_env;
+    VerifyEnvCopy(&body_env, env);
     AssumeCond(&body_env, n->whilen.cond, 1);
     VerifyNode(c, &body_env, n->whilen.body, current_fn);
+    VerifyEnvFree(&body_env);
     WidenLoopModifiedVars(env, n->whilen.body);
     AssumeCond(env, n->whilen.cond, 0);
     break;
@@ -454,13 +683,27 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     WidenLoopModifiedVars(env, n->forn.body);
     WidenLoopModifiedVars(env, n->forn.post);
     VerifyNode(c, env, n->forn.cond, current_fn);
-    VerifyEnv body_env = *env;
+    VerifyEnv body_env;
+    VerifyEnvCopy(&body_env, env);
     AssumeCond(&body_env, n->forn.cond, 1);
     VerifyNode(c, &body_env, n->forn.body, current_fn);
     VerifyNode(c, &body_env, n->forn.post, current_fn);
+    VerifyEnvFree(&body_env);
     WidenLoopModifiedVars(env, n->forn.body);
     WidenLoopModifiedVars(env, n->forn.post);
     AssumeCond(env, n->forn.cond, 0);
+    break;
+  }
+  case NFORIN: {
+    VerifyNode(c, env, n->forin.iter, current_fn);
+    WidenLoopModifiedVars(env, n->forin.body);
+    VerifyEnv body_env;
+    VerifyEnvCopy(&body_env, env);
+    if (n->forin.var)
+      VerifySet(&body_env, n->forin.var, IvAny());
+    VerifyNode(c, &body_env, n->forin.body, current_fn);
+    VerifyEnvFree(&body_env);
+    WidenLoopModifiedVars(env, n->forin.body);
     break;
   }
   default:
@@ -472,6 +715,7 @@ void VerifierCheckProgram(Compiler *c, Node *program) {
   if (!c || !program)
     return;
   VerifyEnv root;
-  root.count = 0;
+  VerifyEnvInit(&root);
   VerifyNode(c, &root, program, NULL);
+  VerifyEnvFree(&root);
 }

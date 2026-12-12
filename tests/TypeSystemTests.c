@@ -5,7 +5,16 @@
 
 #include "ast.h"
 #include "compiler.h"
+#include "compiler_internal.h"
+#include "aksmir.h"
+#include "staticcodegen.h"
+#include "wasmcodegen.h"
+#include "nostdcodegen.h"
+#include "spirvcodegen.h"
+#include "mlircodegen.h"
+#include "direct_linker.h"
 #include "parser.h"
+#include "opcode.h"
 
 char *gProgramName = "type_system_tests";
 
@@ -116,6 +125,174 @@ int main(void) {
     assert_compile_success("Fixed-size dependent array type",
         "fn process_buf(buf: [int; 5]) -> int { return buf[0]; }\n"
         "fn main() {} main();\n");
+
+    /* Batch 3C-1: AOT instruction lengths, scalar MIR filtering & C code emission */
+    {
+        uint8_t ip_tup[4] = {OPNEWTUPLE, 0, 2, 0};
+        uint8_t ip_ref[4] = {OPPUSHREF, 0, 1, 0};
+        uint8_t ip_cast[4] = {OPCASTINT, 0, 0, 0};
+        uint8_t ip_eff[4] = {OP_EFFECT_PERFORM, 0, 1, 2};
+        int lens_ok = (AotGetInstrLen(OPNEWTUPLE, ip_tup) == 3 &&
+                       AotGetInstrLen(OPPUSHREF, ip_ref) == 3 &&
+                       AotGetInstrLen(OPCASTINT, ip_cast) == 1 &&
+                       AotGetInstrLen(OP_EFFECT_PERFORM, ip_eff) == 4);
+        int pe = 0;
+        Node *pa = Parse("fn f(x: int): int { return x + 1; }\nlet s = \"q\\n\";\ntry { let v = \"abc\"; throw v; } catch (e) { print(e); }\n", &pe);
+        Compiler *ca = CompNew();
+        ca->type_checking_enabled = 0;
+        int cok = (!pe && pa && CompCompile(ca, pa) && CompAot(ca, "test_b3_aot.c"));
+        FILE *af = cok ? fopen("test_b3_aot.c", "rb") : NULL;
+        int has_store_clear = 0, has_dyn_glob = 0;
+        if (af) {
+            fseek(af, 0, SEEK_END); long sz = ftell(af); fseek(af, 0, SEEK_SET);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 1) + 1);
+            if (buf && sz > 0) {
+                size_t rd = fread(buf, 1, (size_t)sz, af); buf[rd] = '\0';
+                has_store_clear = (strstr(buf, "r0 = valnull();") != NULL);
+                has_dyn_glob = (strstr(buf, "GlobalVar *globals = NULL;") != NULL);
+            }
+            free(buf); fclose(af);
+        }
+        remove("test_b3_aot.c");
+        if (pa) NodeFree(pa);
+        CompFree(ca);
+        if (lens_ok && cok && has_store_clear && has_dyn_glob) {
+            printf("PASS: [Batch 3C AOT/MIR: instr lens, dynamic globals, zeroed moved regs on OPTRYPUSH]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Batch 3C AOT/MIR] lens=%d cok=%d clr=%d glob=%d\n",
+                   lens_ok, cok, has_store_clear, has_dyn_glob);
+            g_fail_count++;
+        }
+    }
+
+    /* Batch 3C-2: Static LLVM escaping/ternary/struct malloc + Binary WASM floats & void if */
+    {
+        int pe = 0;
+        Node *ps = Parse(
+            "struct Pt { x: int; y: int; }\n"
+            "fn mks(a: int): int { let p = Pt { x: a, y: 2 }; return p.x + p.y; }\n"
+            "let t = (1 > 0) ? (\"a\n\" + \"b\") : \"c\";\n", &pe);
+        Compiler *cs = CompNew(); cs->type_checking_enabled = 0;
+        int ll_ok = (!pe && ps && StaticCodeGenEmit(cs, ps, "test_b3_scg.ll"));
+        FILE *lf = ll_ok ? fopen("test_b3_scg.ll", "rb") : NULL;
+        int has_hex = 0, has_malloc = 0;
+        if (lf) {
+            fseek(lf, 0, SEEK_END); long sz = ftell(lf); fseek(lf, 0, SEEK_SET);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 1) + 1);
+            if (buf && sz > 0) {
+                size_t rd = fread(buf, 1, (size_t)sz, lf); buf[rd] = '\0';
+                has_hex = (strstr(buf, "\\0A") != NULL);
+                has_malloc = (strstr(buf, "call i8* @malloc") != NULL);
+            }
+            free(buf); fclose(lf);
+        }
+        remove("test_b3_scg.ll");
+        if (ps) NodeFree(ps);
+        CompFree(cs);
+
+        int pew = 0;
+        Node *pw = Parse("fn wf(x: float): float { if (x > 0.0) { let y = x + 1.5; } return x * 2.0; }\n", &pew);
+        Compiler *cw = CompNew(); cw->type_checking_enabled = 0;
+        int wasm_ok = (!pew && pw && EmitWasmModule(cw, pw, "test_b3.wasm"));
+        FILE *wf = wasm_ok ? fopen("test_b3.wasm", "rb") : NULL;
+        uint8_t magic[4] = {0};
+        if (wf) { if (fread(magic, 1, 4, wf) != 4) memset(magic, 0, 4); fclose(wf); }
+        remove("test_b3.wasm");
+        if (pw) NodeFree(pw);
+        CompFree(cw);
+
+        if (ll_ok && has_hex && has_malloc && wasm_ok &&
+            magic[0] == 0x00 && magic[1] == 0x61 && magic[2] == 0x73 && magic[3] == 0x6d) {
+            printf("PASS: [Batch 3C LLVM+WASM: escaped strings, heap structs, valid WASM float+void-if binary]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Batch 3C LLVM+WASM] ll=%d hex=%d mal=%d wasm=%d\n",
+                   ll_ok, has_hex, has_malloc, wasm_ok);
+            g_fail_count++;
+        }
+    }
+
+    /* Batch 3C-3: NoStd, SPIR-V, MLIR, DirectLinker, CTFE regressions */
+    {
+        int pe1 = 0;
+        Node *pn = Parse("fn f1(x: float): int { match (x) { case _ => { return 0; } case 1.5 => { return 1; } } return 2; }\n", &pe1);
+        Compiler *cn = CompNew(); cn->type_checking_enabled = 0;
+        int nok = (!pe1 && pn && EmitNoStdCModule(cn, pn, "test_b3_ns.c"));
+        FILE *nf = nok ? fopen("test_b3_ns.c", "rb") : NULL;
+        int no_bad_case = 1;
+        if (nf) {
+            fseek(nf, 0, SEEK_END); long sz = ftell(nf); fseek(nf, 0, SEEK_SET);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 1) + 1);
+            if (buf && sz > 0) {
+                size_t rd = fread(buf, 1, (size_t)sz, nf); buf[rd] = '\0';
+                if (strstr(buf, "case 1.5") != NULL) no_bad_case = 0;
+            }
+            free(buf); fclose(nf);
+        }
+        remove("test_b3_ns.c");
+        if (pn) NodeFree(pn);
+        CompFree(cn);
+
+        int pe2 = 0;
+        Node *psp = Parse("fn main(n: int): int { return n + 42; }\n", &pe2);
+        Compiler *csp = CompNew(); csp->type_checking_enabled = 0;
+        int sok = (!pe2 && psp && SpirvCodeGenEmit(csp, psp, "test_b3.spvasm"));
+        FILE *sf = sok ? fopen("test_b3.spvasm", "rb") : NULL;
+        int const_before_fn = 0;
+        if (sf) {
+            fseek(sf, 0, SEEK_END); long sz = ftell(sf); fseek(sf, 0, SEEK_SET);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 1) + 1);
+            if (buf && sz > 0) {
+                size_t rd = fread(buf, 1, (size_t)sz, sf); buf[rd] = '\0';
+                char *pc = strstr(buf, "OpConstant"); char *pf = strstr(buf, "OpFunction");
+                const_before_fn = (pc && pf && pc < pf);
+            }
+            free(buf); fclose(sf);
+        }
+        remove("test_b3.spvasm");
+        if (psp) NodeFree(psp);
+        CompFree(csp);
+
+        int pe3 = 0;
+        Node *pml = Parse("fn vfn() { let mut x = 1; x = x + 2; }\nfn caller(): int { vfn(); return 7; }\n", &pe3);
+        Compiler *cml = CompNew(); cml->type_checking_enabled = 0;
+        int mok = (!pe3 && pml && EmitMlirModule(cml, pml, "test_b3.mlir", NULL));
+        FILE *mf = mok ? fopen("test_b3.mlir", "rb") : NULL;
+        int mlir_clean = 1;
+        if (mf) {
+            fseek(mf, 0, SEEK_END); long sz = ftell(mf); fseek(mf, 0, SEEK_SET);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 1) + 1);
+            if (buf && sz > 0) {
+                size_t rd = fread(buf, 1, (size_t)sz, mf); buf[rd] = '\0';
+                if (strstr(buf, "%v-1") != NULL || strstr(buf, "-> none") != NULL) mlir_clean = 0;
+            }
+            free(buf); fclose(mf);
+        }
+        remove("test_b3.mlir");
+        if (pml) NodeFree(pml);
+        CompFree(cml);
+
+        int dl_fail = (CreateDirectExecutable("test_b3___missing_aks_src__.aks", "test_b3___no_out__.exe") == 0);
+
+        int pe4 = 0;
+        Node *pct = Parse(
+            "fn fflt(x: float, y: float): float { return x + y; }\n"
+            "fn main(): float { return fflt(1.0, 2.0) + fflt(1.0000001, 2.0); }\n", &pe4);
+        Compiler *cct = CompNew(); cct->type_checking_enabled = 0;
+        int ctok = (!pe4 && pct && CompCompile(cct, pct));
+        if (pct) NodeFree(pct);
+        CompFree(cct);
+
+        if (nok && no_bad_case && sok && const_before_fn && mok && mlir_clean && dl_fail && ctok) {
+            printf("PASS: [Batch 3C NoStd/SPIR-V/MLIR/Linker/CTFE: match order, OpConstant order, void call, float spec]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Batch 3C Backends] nok=%d nb=%d sok=%d cbf=%d mok=%d mc=%d dl=%d ct=%d\n",
+                   nok, no_bad_case, sok, const_before_fn, mok, mlir_clean, dl_fail, ctok);
+            g_fail_count++;
+        }
+    }
 
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;

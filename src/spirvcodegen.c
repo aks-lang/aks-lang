@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 typedef struct {
   FILE *out;
@@ -42,14 +43,41 @@ typedef struct {
     int  local_count;
     int  has_storage_buf;
     int  has_simd_vec;
+    int  failed;
+    char *const_text;
+    size_t const_len;
+    size_t const_cap;
+    char *fn_text;
+    size_t fn_txt_len;
+    size_t fn_txt_cap;
 } SpirvCtx;
+
+static int g_spv_oom = 0;
+
+static void SpvAppendText(char **buf, size_t *len, size_t *cap, SpirvCtx *ctx, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int need = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+  if (need < 0) return;
+  if (*len + (size_t)need + 1 > *cap) {
+    size_t nc = *cap ? *cap * 2 : 512;
+    while (nc < *len + (size_t)need + 1) nc *= 2;
+    char *nb = (char *)realloc(*buf, nc);
+    if (!nb) { ctx->failed = 1; return; }
+    *buf = nb; *cap = nc;
+  }
+  va_start(ap, fmt);
+  vsnprintf(*buf + *len, *cap - *len, fmt, ap);
+  va_end(ap);
+  *len += (size_t)need;
+}
 
 static void PushWord(uint32_t **arr, size_t *cnt, size_t *cap, uint32_t w) {
   if (*cnt >= *cap) {
     size_t ncap = (*cap == 0) ? 256 : (*cap * 2);
     uint32_t *np = (uint32_t *)realloc(*arr, ncap * sizeof(uint32_t));
-    if (!np)
-      return;
+    if (!np) { g_spv_oom = 1; return; }
     *arr = np;
     *cap = ncap;
   }
@@ -107,6 +135,7 @@ enum {
     SPV_OP_CONVERT_FTOS        = 110,
     SPV_OP_CONVERT_STOF        = 111,
     SPV_OP_SNEGATE             = 126,
+    SPV_OP_FNEGATE             = 127,
     SPV_OP_IADD                = 128,
     SPV_OP_FADD                = 129,
     SPV_OP_ISUB                = 130,
@@ -116,15 +145,23 @@ enum {
     SPV_OP_SDIV                = 135,
     SPV_OP_FDIV                = 136,
     SPV_OP_SMOD                = 139,
+    SPV_OP_FMOD                = 141,
+    SPV_OP_LOGICAL_EQUAL       = 164,
+    SPV_OP_LOGICAL_OR          = 166,
+    SPV_OP_LOGICAL_AND         = 167,
+    SPV_OP_LOGICAL_NOT         = 168,
     SPV_OP_IEQUAL              = 170,
     SPV_OP_NOT_EQUAL           = 171,
+    SPV_OP_SGREATER_THAN       = 173,
+    SPV_OP_SGREATER_THAN_EQUAL = 175,
     SPV_OP_SLESS_THAN          = 177,
-    SPV_OP_SLESS_THAN_EQUAL    = 178,
-    SPV_OP_SGREATER_THAN       = 179,
-    SPV_OP_SGREATER_THAN_EQUAL = 180,
+    SPV_OP_SLESS_THAN_EQUAL    = 179,
     SPV_OP_FORD_EQUAL          = 180,
+    SPV_OP_FORD_NOT_EQUAL      = 182,
     SPV_OP_FORD_LESS_THAN      = 184,
     SPV_OP_FORD_GREATER_THAN   = 186,
+    SPV_OP_FORD_LESS_THAN_EQUAL    = 188,
+    SPV_OP_FORD_GREATER_THAN_EQUAL = 190,
     SPV_OP_SHIFT_RIGHT_ARITH   = 195,
     SPV_OP_SHIFT_LEFT_LOGICAL  = 196,
     SPV_OP_BITWISE_OR          = 197,
@@ -195,7 +232,7 @@ static void SpvEmitAstVarDecl(SpirvCtx *ctx, const char *name, int is_fp) {
         uint32_t vops[3] = { (uint32_t)ptr_ty, (uint32_t)var_id, 7u /* Function */ };
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_VARIABLE, vops, 3);
     } else {
-        fprintf(ctx->out, "%%%d = OpVariable %%%d Function\n", var_id, ptr_ty);
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpVariable %%%d Function\n", var_id, ptr_ty);
     }
     strncpy(ctx->locals[ctx->local_count], name, 63);
     ctx->locals[ctx->local_count][63] = '\0';
@@ -237,7 +274,7 @@ static int SpvConstI32(SpirvCtx *ctx, int32_t v) {
     EmitBinOpWords(&ctx->hdr_words, &ctx->hdr_count, &ctx->hdr_cap,
                    SPV_OP_CONSTANT, ops, 3);
   } else {
-    fprintf(ctx->out, "%%%d = OpConstant %%%d %d\n", id, ctx->t_i32, (int)v);
+    SpvAppendText(&ctx->const_text, &ctx->const_len, &ctx->const_cap, ctx, "%%%d = OpConstant %%%d %d\n", id, ctx->t_i32, (int)v);
   }
   return id;
 }
@@ -258,7 +295,7 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->hdr_words, &ctx->hdr_count, &ctx->hdr_cap,
                      SPV_OP_CONSTANT, ops, 3);
     } else {
-      fprintf(ctx->out, "%%%d = OpConstant %%%d %g\n", id, ctx->t_f32, n->fval);
+      SpvAppendText(&ctx->const_text, &ctx->const_len, &ctx->const_cap, ctx, "%%%d = OpConstant %%%d %g\n", id, ctx->t_f32, n->fval);
     }
     return id;
   }
@@ -274,7 +311,7 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                        SPV_OP_LOAD, ld_ops, 3);
       } else {
-        fprintf(ctx->out, "%%%d = OpLoad %%%d %%%d\n", val_id, ty_id, ptr_id);
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpLoad %%%d %%%d\n", val_id, ty_id, ptr_id);
       }
       return val_id;
     }
@@ -296,9 +333,9 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_LOAD,
                      ld_ops, 3);
     } else {
-      fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n", ptr_id,
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n", ptr_id,
               ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id, idx_id);
-      fprintf(ctx->out, "%%%d = OpLoad %%%d %%%d\n", val_id, ctx->t_i32,
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpLoad %%%d %%%d\n", val_id, ctx->t_i32,
               ptr_id);
     }
     return val_id;
@@ -316,7 +353,7 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                        SPV_OP_CONVERT_STOF, c_ops, 3);
       } else {
-        fprintf(ctx->out, "%%%d = OpConvertSToF %%%d %%%d\n", cvt, ctx->t_f32,
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpConvertSToF %%%d %%%d\n", cvt, ctx->t_f32,
                 l);
       }
       l = cvt;
@@ -328,7 +365,7 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                        SPV_OP_CONVERT_STOF, c_ops, 3);
       } else {
-        fprintf(ctx->out, "%%%d = OpConvertSToF %%%d %%%d\n", cvt, ctx->t_f32,
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpConvertSToF %%%d %%%d\n", cvt, ctx->t_f32,
                 r);
       }
       r = cvt;
@@ -358,9 +395,24 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
       spv_op = is_fp ? SPV_OP_FORD_GREATER_THAN : SPV_OP_SGREATER_THAN;
       op_str = is_fp ? "OpFOrdGreaterThan" : "OpSGreaterThan";
       res_type = ctx->t_bool;
+    } else if (strcmp(op, "%") == 0) {
+      spv_op = is_fp ? SPV_OP_FMOD : SPV_OP_SMOD;
+      op_str = is_fp ? "OpFMod" : "OpSMod";
+    } else if (strcmp(op, "<=") == 0) {
+      spv_op = is_fp ? SPV_OP_FORD_LESS_THAN_EQUAL : SPV_OP_SLESS_THAN_EQUAL;
+      op_str = is_fp ? "OpFOrdLessThanEqual" : "OpSLessThanEqual";
+      res_type = ctx->t_bool;
+    } else if (strcmp(op, ">=") == 0) {
+      spv_op = is_fp ? SPV_OP_FORD_GREATER_THAN_EQUAL : SPV_OP_SGREATER_THAN_EQUAL;
+      op_str = is_fp ? "OpFOrdGreaterThanEqual" : "OpSGreaterThanEqual";
+      res_type = ctx->t_bool;
     } else if (strcmp(op, "==") == 0) {
       spv_op = is_fp ? SPV_OP_FORD_EQUAL : SPV_OP_IEQUAL;
       op_str = is_fp ? "OpFOrdEqual" : "OpIEqual";
+      res_type = ctx->t_bool;
+    } else if (strcmp(op, "!=") == 0) {
+      spv_op = is_fp ? SPV_OP_FORD_NOT_EQUAL : SPV_OP_NOT_EQUAL;
+      op_str = is_fp ? "OpFOrdNotEqual" : "OpINotEqual";
       res_type = ctx->t_bool;
     }
     if (ctx->is_binary) {
@@ -369,7 +421,7 @@ static int EmitSpvExpr(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, spv_op, ops,
                      4);
     } else {
-      fprintf(ctx->out, "%%%d = %s %%%d %%%d %%%d\n", id, op_str, res_type, l,
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = %s %%%d %%%d %%%d\n", id, op_str, res_type, l,
               r);
     }
     return id;
@@ -383,7 +435,7 @@ static void EmitSpvLabel(SpirvCtx *ctx, int lbl_id) {
     EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_LABEL,
                    &op, 1);
   } else {
-    fprintf(ctx->out, "%%%d = OpLabel\n", lbl_id);
+    SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpLabel\n", lbl_id);
   }
 }
 
@@ -407,10 +459,19 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
           EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                          SPV_OP_STORE, st_ops, 2);
         } else {
-          fprintf(ctx->out, "OpStore %%%d %%%d\n", ptr_id, val);
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", ptr_id, val);
         }
       } else {
-        SpvBindLocal(ctx, n->decl.name, val);
+        SpvEmitAstVarDecl(ctx, n->decl.name, SpvAstExprIsFloat(ctx, n->decl.init));
+        int pid = SpvLookupLocal(ctx, n->decl.name);
+        if (pid > 0) {
+          if (ctx->is_binary) {
+            uint32_t st_ops[2] = {(uint32_t)pid, (uint32_t)val};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_STORE, st_ops, 2);
+          } else {
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", pid, val);
+          }
+        }
       }
     }
     break;
@@ -425,10 +486,19 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
           EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                          SPV_OP_STORE, st_ops, 2);
         } else {
-          fprintf(ctx->out, "OpStore %%%d %%%d\n", ptr_id, val);
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", ptr_id, val);
         }
       } else {
-        SpvBindLocal(ctx, n->assign.target->sval, val);
+        SpvEmitAstVarDecl(ctx, n->assign.target->sval, SpvAstExprIsFloat(ctx, n->assign.value));
+        int pid = SpvLookupLocal(ctx, n->assign.target->sval);
+        if (pid > 0) {
+          if (ctx->is_binary) {
+            uint32_t st_ops[2] = {(uint32_t)pid, (uint32_t)val};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_STORE, st_ops, 2);
+          } else {
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", pid, val);
+          }
+        }
       }
     } else if (n->assign.target && n->assign.target->type == NINDEX &&
                ctx->has_storage_buf && ctx->buf_var_id > 0) {
@@ -446,9 +516,9 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                        SPV_OP_STORE, st_ops, 2);
       } else {
-        fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n", ptr_id,
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n", ptr_id,
                 ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id, idx_id);
-        fprintf(ctx->out, "OpStore %%%d %%%d\n", ptr_id, val_id);
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", ptr_id, val_id);
       }
     }
     break;
@@ -467,8 +537,8 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH_CONDITIONAL, bc_ops, 3);
     } else {
-      fprintf(ctx->out, "OpSelectionMerge %%%d None\n", l_merge);
-      fprintf(ctx->out, "OpBranchConditional %%%d %%%d %%%d\n", cond, l_then,
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpSelectionMerge %%%d None\n", l_merge);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranchConditional %%%d %%%d %%%d\n", cond, l_then,
               false_lbl);
     }
     EmitSpvLabel(ctx, l_then);
@@ -478,7 +548,7 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH, &br, 1);
     } else {
-      fprintf(ctx->out, "OpBranch %%%d\n", l_merge);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", l_merge);
     }
     if (n->ifn.els) {
       EmitSpvLabel(ctx, l_else);
@@ -488,7 +558,7 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
         EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                        SPV_OP_BRANCH, &br, 1);
       } else {
-        fprintf(ctx->out, "OpBranch %%%d\n", l_merge);
+        SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", l_merge);
       }
     }
     EmitSpvLabel(ctx, l_merge);
@@ -504,7 +574,7 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH, &br, 1);
     } else {
-      fprintf(ctx->out, "OpBranch %%%d\n", l_hdr);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", l_hdr);
     }
     EmitSpvLabel(ctx, l_hdr);
     int cond = EmitSpvExpr(ctx, n->whilen.cond);
@@ -517,8 +587,8 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH_CONDITIONAL, bc_ops, 3);
     } else {
-      fprintf(ctx->out, "OpLoopMerge %%%d %%%d None\n", l_merge, l_cont);
-      fprintf(ctx->out, "OpBranchConditional %%%d %%%d %%%d\n", cond, l_body,
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpLoopMerge %%%d %%%d None\n", l_merge, l_cont);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranchConditional %%%d %%%d %%%d\n", cond, l_body,
               l_merge);
     }
     EmitSpvLabel(ctx, l_body);
@@ -528,7 +598,7 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH, &br, 1);
     } else {
-      fprintf(ctx->out, "OpBranch %%%d\n", l_cont);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", l_cont);
     }
     EmitSpvLabel(ctx, l_cont);
     if (ctx->is_binary) {
@@ -536,7 +606,7 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
       EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                      SPV_OP_BRANCH, &br, 1);
     } else {
-      fprintf(ctx->out, "OpBranch %%%d\n", l_hdr);
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", l_hdr);
     }
     EmitSpvLabel(ctx, l_merge);
     break;
@@ -544,6 +614,10 @@ static void EmitSpvStmt(SpirvCtx *ctx, Node *n) {
   case NRETURN:
     if (n->single.expr)
       (void)EmitSpvExpr(ctx, n->single.expr);
+    if (ctx->is_binary)
+      EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN, NULL, 0);
+    else
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpReturn\n");
     break;
   case NEXPRSTMT:
     (void)EmitSpvExpr(ctx, n->single.expr);
@@ -562,10 +636,35 @@ static int SpvConstF32(SpirvCtx *ctx, float fv) {
     EmitBinOpWords(&ctx->hdr_words, &ctx->hdr_count, &ctx->hdr_cap,
                    SPV_OP_CONSTANT, ops, 3);
   } else {
-    fprintf(ctx->out, "%%%d = OpConstant %%%d %g\n", id, ctx->t_f32,
+    SpvAppendText(&ctx->const_text, &ctx->const_len, &ctx->const_cap, ctx, "%%%d = OpConstant %%%d %g\n", id, ctx->t_f32,
             (double)fv);
   }
   return id;
+}
+
+static int SpvMirOpsSupported(const MIRFunc *mfn) {
+  if (!mfn || mfn->block_count <= 0 || mfn->unsupported_nodes) return 0;
+  for (int b = 0; b < mfn->block_count; b++) {
+    const MIRBlock *bb = &mfn->blocks[b];
+    for (int i = 0; i < bb->inst_count; i++) {
+      MIROp op = bb->insts[i].op;
+      switch (op) {
+      case MIR_NOP: case MIR_ASSUME: case MIR_PHI:
+      case MIR_CONST_INT: case MIR_CONST_BOOL: case MIR_CONST_FLOAT:
+      case MIR_CONST_NULL: case MIR_CONST_STR:
+      case MIR_ALLOCA: case MIR_LOAD: case MIR_STORE: case MIR_GEP_INDEX: case MIR_INDEX_STORE:
+      case MIR_ADD: case MIR_SUB: case MIR_MUL: case MIR_DIV: case MIR_MOD:
+      case MIR_SHL: case MIR_SHR: case MIR_AND: case MIR_OR: case MIR_XOR:
+      case MIR_EQ: case MIR_NEQ: case MIR_LT: case MIR_GT: case MIR_LTE: case MIR_GTE:
+      case MIR_LOG_AND: case MIR_LOG_OR:
+      case MIR_NEG: case MIR_NOT: case MIR_CAST: case MIR_BR: case MIR_CONDBR: case MIR_RET:
+        break;
+      default:
+        return 0;
+      }
+    }
+  }
+  return 1;
 }
 
 static const MIRFunc *SpvSelectKernelMIR(const MIRModule *mir,
@@ -579,14 +678,14 @@ static const MIRFunc *SpvSelectKernelMIR(const MIRModule *mir,
   if (kname) {
     for (int i = 0; i < mir->func_count; i++) {
       if (mir->funcs[i].name && strcmp(mir->funcs[i].name, kname) == 0 &&
-          mir->funcs[i].block_count > 0 && !mir->funcs[i].unsupported_nodes) {
+          SpvMirOpsSupported(&mir->funcs[i])) {
         return &mir->funcs[i];
       }
     }
   }
   for (int i = 0; i < mir->func_count; i++) {
     if ((mir->funcs[i].is_gpu || mir->funcs[i].is_simd) &&
-        mir->funcs[i].block_count > 0 && !mir->funcs[i].unsupported_nodes) {
+        SpvMirOpsSupported(&mir->funcs[i])) {
       return &mir->funcs[i];
     }
   }
@@ -613,10 +712,12 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
   int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
   int *spv_id = (int *)calloc((size_t)nv, sizeof(int));
   MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
+  uint8_t *is_alloca = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
   int *blk_lbl = (int *)calloc((size_t)mfn->block_count, sizeof(int));
-  if (!spv_id || !vty || !blk_lbl) {
+  if (!spv_id || !vty || !is_alloca || !blk_lbl) {
     free(spv_id);
     free(vty);
+    free(is_alloca);
     free(blk_lbl);
     return 0;
   }
@@ -629,10 +730,14 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
       const MIRInst *in = &bb->insts[i];
       if (in->op != MIR_NOP && in->dst >= 0 && in->dst < nv) {
         vty[in->dst] = in->ty.kind;
+        if (in->op == MIR_ALLOCA)
+          is_alloca[in->dst] = 1;
         if (in->op != MIR_CONST_INT && in->op != MIR_CONST_BOOL &&
             in->op != MIR_CONST_FLOAT && in->op != MIR_CONST_NULL &&
-            in->op != MIR_CONST_STR) {
-          spv_id[in->dst] = SpvId(ctx);
+            in->op != MIR_CONST_STR &&
+            !(in->op == MIR_GEP_INDEX && !(ctx->has_storage_buf && ctx->buf_var_id > 0))) {
+          if (spv_id[in->dst] == 0)
+            spv_id[in->dst] = SpvId(ctx);
         }
       }
     }
@@ -644,6 +749,18 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
     EmitSpvLabel(ctx, blk_lbl[b]);
 
     if (b == 0) {
+      for (int v = 0; v < nv; v++) {
+        if (is_alloca[v] && spv_id[v] > 0) {
+          int pty = (vty[v] == MIR_TY_F64) ? ctx->t_ptr_fn_f32 : ctx->t_ptr_fn_i32;
+          if (ctx->is_binary) {
+            uint32_t ops[3] = {(uint32_t)pty, (uint32_t)spv_id[v], 7u /* Function */};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_VARIABLE, ops, 3);
+          } else {
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx,
+                          "%%%d = OpVariable %%%d Function\n", spv_id[v], pty);
+          }
+        }
+      }
       for (int cb = 0; cb < mfn->block_count; cb++) {
         const MIRBlock *cbb = &mfn->blocks[cb];
         for (int ci = 0; ci < cbb->inst_count; ci++) {
@@ -688,7 +805,7 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
           EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                          SPV_OP_PHI, ops, nops);
         } else {
-          fprintf(ctx->out, "%%%d = OpPhi %%%d", spv_id[in->dst], ty_id);
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpPhi %%%d", spv_id[in->dst], ty_id);
           for (int p = 0; p < in->argc && p < bb->pred_count; p++) {
             int p_blk_lbl = blk_lbl[0];
             for (int pb = 0; pb < mfn->block_count; pb++) {
@@ -697,10 +814,10 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
                 break;
               }
             }
-            fprintf(ctx->out, " %%%d %%%d",
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, " %%%d %%%d",
                     SpvGetVal(ctx, spv_id, nv, in->args[p]), p_blk_lbl);
           }
-          fprintf(ctx->out, "\n");
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "\n");
         }
       }
     }
@@ -714,8 +831,48 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
         continue;
       switch (in->op) {
       case MIR_ALLOCA:
-        if (in->dst >= 0 && in->dst < nv)
-          spv_id[in->dst] = SpvConstI32(ctx, 0);
+        break;
+      case MIR_LOAD:
+        if (in->dst >= 0 && in->dst < nv && spv_id[in->dst] > 0) {
+          if (in->lhs >= 0 && in->lhs < nv && is_alloca[in->lhs] && spv_id[in->lhs] > 0) {
+            int is_fp = (vty[in->lhs] == MIR_TY_F64);
+            int res_ty = is_fp ? ctx->t_f32 : ctx->t_i32;
+            vty[in->dst] = is_fp ? MIR_TY_F64 : MIR_TY_I32;
+            if (ctx->is_binary) {
+              uint32_t ops[3] = {(uint32_t)res_ty, (uint32_t)spv_id[in->dst], (uint32_t)spv_id[in->lhs]};
+              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_LOAD, ops, 3);
+            } else {
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx,
+                            "%%%d = OpLoad %%%d %%%d\n", spv_id[in->dst], res_ty, spv_id[in->lhs]);
+            }
+          } else {
+            spv_id[in->dst] = SpvGetVal(ctx, spv_id, nv, in->lhs);
+          }
+        }
+        break;
+      case MIR_STORE:
+        if (in->lhs >= 0 && in->lhs < nv && is_alloca[in->lhs] && spv_id[in->lhs] > 0) {
+          int val_id = SpvGetVal(ctx, spv_id, nv, in->rhs);
+          if (ctx->is_binary) {
+            uint32_t ops[2] = {(uint32_t)spv_id[in->lhs], (uint32_t)val_id};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_STORE, ops, 2);
+          } else {
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx,
+                          "OpStore %%%d %%%d\n", spv_id[in->lhs], val_id);
+          }
+        }
+        break;
+      case MIR_NOT:
+        if (in->dst >= 0 && in->dst < nv && spv_id[in->dst] > 0) {
+          int x = SpvGetVal(ctx, spv_id, nv, in->lhs);
+          if (ctx->is_binary) {
+            uint32_t ops[3] = {(uint32_t)ctx->t_bool, (uint32_t)spv_id[in->dst], (uint32_t)x};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_LOGICAL_NOT, ops, 3);
+          } else {
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx,
+                          "%%%d = OpLogicalNot %%%d %%%d\n", spv_id[in->dst], ctx->t_bool, x);
+          }
+        }
         break;
       case MIR_GEP_INDEX:
         if (in->dst >= 0 && in->dst < nv) {
@@ -735,10 +892,10 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
               EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                              SPV_OP_LOAD, ld_ops, 3);
             } else {
-              fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
                       ptr_id, ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id,
                       idx_id);
-              fprintf(ctx->out, "%%%d = OpLoad %%%d %%%d\n", val_id, ctx->t_i32,
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpLoad %%%d %%%d\n", val_id, ctx->t_i32,
                       ptr_id);
             }
           } else {
@@ -762,10 +919,10 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
             EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
                            SPV_OP_STORE, st_ops, 2);
           } else {
-            fprintf(ctx->out, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpAccessChain %%%d %%%d %%%d %%%d\n",
                     ptr_id, ctx->t_ptr_buf_i32, ctx->buf_var_id, zero_id,
                     idx_id);
-            fprintf(ctx->out, "OpStore %%%d %%%d\n", ptr_id, val_id);
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpStore %%%d %%%d\n", ptr_id, val_id);
           }
         }
         break;
@@ -790,53 +947,58 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
         int l = SpvGetVal(ctx, spv_id, nv, in->lhs);
         int r = SpvGetVal(ctx, spv_id, nv, in->rhs);
         int id = (in->dst >= 0 && in->dst < nv) ? spv_id[in->dst] : SpvId(ctx);
-        int is_cmp =
-            (in->op == MIR_EQ || in->op == MIR_NEQ || in->op == MIR_LT ||
-             in->op == MIR_GT || in->op == MIR_LTE || in->op == MIR_GTE ||
-             in->op == MIR_LOG_AND || in->op == MIR_LOG_OR);
-        int res_ty = is_cmp ? ctx->t_bool : ctx->t_i32;
-        uint16_t spv_op =
-            (in->op == MIR_ADD)   ? SPV_OP_IADD
-            : (in->op == MIR_SUB) ? SPV_OP_ISUB
-            : (in->op == MIR_MUL) ? SPV_OP_IMUL
-            : (in->op == MIR_DIV) ? SPV_OP_SDIV
-            : (in->op == MIR_MOD) ? SPV_OP_SMOD
-            : (in->op == MIR_SHL) ? SPV_OP_SHIFT_LEFT_LOGICAL
-            : (in->op == MIR_SHR) ? SPV_OP_SHIFT_RIGHT_ARITH
-            : (in->op == MIR_AND || in->op == MIR_LOG_AND) ? SPV_OP_BITWISE_AND
-            : (in->op == MIR_OR || in->op == MIR_LOG_OR)   ? SPV_OP_BITWISE_OR
-            : (in->op == MIR_XOR)                          ? SPV_OP_BITWISE_XOR
-            : (in->op == MIR_EQ)                           ? SPV_OP_IEQUAL
-            : (in->op == MIR_NEQ)                          ? SPV_OP_NOT_EQUAL
-            : (in->op == MIR_LT)                           ? SPV_OP_SLESS_THAN
-            : (in->op == MIR_LTE) ? SPV_OP_SLESS_THAN_EQUAL
-            : (in->op == MIR_GT)  ? SPV_OP_SGREATER_THAN
-                                  : SPV_OP_SGREATER_THAN_EQUAL;
-        const char *op_str =
-            (in->op == MIR_ADD)   ? "OpIAdd"
-            : (in->op == MIR_SUB) ? "OpISub"
-            : (in->op == MIR_MUL) ? "OpIMul"
-            : (in->op == MIR_DIV) ? "OpSDiv"
-            : (in->op == MIR_MOD) ? "OpSMod"
-            : (in->op == MIR_SHL) ? "OpShiftLeftLogical"
-            : (in->op == MIR_SHR) ? "OpShiftRightArithmetic"
-            : (in->op == MIR_AND || in->op == MIR_LOG_AND) ? "OpBitwiseAnd"
-            : (in->op == MIR_OR || in->op == MIR_LOG_OR)   ? "OpBitwiseOr"
-            : (in->op == MIR_XOR)                          ? "OpBitwiseXor"
-            : (in->op == MIR_EQ)                           ? "OpIEqual"
-            : (in->op == MIR_NEQ)                          ? "OpINotEqual"
-            : (in->op == MIR_LT)                           ? "OpSLessThan"
-            : (in->op == MIR_LTE)                          ? "OpSLessThanEqual"
-            : (in->op == MIR_GT)                           ? "OpSGreaterThan"
-                                 : "OpSGreaterThanEqual";
-        if (ctx->is_binary) {
-          uint32_t ops[4] = {(uint32_t)res_ty, (uint32_t)id, (uint32_t)l,
-                             (uint32_t)r};
-          EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, spv_op,
-                         ops, 4);
+        MIRTypeKind lk = (in->lhs >= 0 && in->lhs < nv) ? vty[in->lhs] : MIR_TY_I32;
+        MIRTypeKind rk = (in->rhs >= 0 && in->rhs < nv) ? vty[in->rhs] : MIR_TY_I32;
+        int is_fp = (lk == MIR_TY_F64 || rk == MIR_TY_F64 || in->ty.kind == MIR_TY_F64);
+        int is_cmp = (in->op == MIR_EQ || in->op == MIR_NEQ || in->op == MIR_LT ||
+                      in->op == MIR_GT || in->op == MIR_LTE || in->op == MIR_GTE ||
+                      in->op == MIR_LOG_AND || in->op == MIR_LOG_OR);
+        int res_ty = is_cmp ? ctx->t_bool : (is_fp ? ctx->t_f32 : ctx->t_i32);
+        uint16_t spv_op = SPV_OP_IADD;
+        const char *op_str = "OpIAdd";
+        if (in->op == MIR_LOG_AND) { spv_op = SPV_OP_LOGICAL_AND; op_str = "OpLogicalAnd"; }
+        else if (in->op == MIR_LOG_OR) { spv_op = SPV_OP_LOGICAL_OR; op_str = "OpLogicalOr"; }
+        else if (is_fp) {
+          switch (in->op) {
+          case MIR_ADD: spv_op = SPV_OP_FADD; op_str = "OpFAdd"; break;
+          case MIR_SUB: spv_op = SPV_OP_FSUB; op_str = "OpFSub"; break;
+          case MIR_MUL: spv_op = SPV_OP_FMUL; op_str = "OpFMul"; break;
+          case MIR_DIV: spv_op = SPV_OP_FDIV; op_str = "OpFDiv"; break;
+          case MIR_MOD: spv_op = SPV_OP_FMOD; op_str = "OpFMod"; break;
+          case MIR_EQ:  spv_op = SPV_OP_FORD_EQUAL; op_str = "OpFOrdEqual"; break;
+          case MIR_NEQ: spv_op = SPV_OP_FORD_NOT_EQUAL; op_str = "OpFOrdNotEqual"; break;
+          case MIR_LT:  spv_op = SPV_OP_FORD_LESS_THAN; op_str = "OpFOrdLessThan"; break;
+          case MIR_LTE: spv_op = SPV_OP_FORD_LESS_THAN_EQUAL; op_str = "OpFOrdLessThanEqual"; break;
+          case MIR_GT:  spv_op = SPV_OP_FORD_GREATER_THAN; op_str = "OpFOrdGreaterThan"; break;
+          case MIR_GTE: spv_op = SPV_OP_FORD_GREATER_THAN_EQUAL; op_str = "OpFOrdGreaterThanEqual"; break;
+          default: break;
+          }
         } else {
-          fprintf(ctx->out, "%%%d = %s %%%d %%%d %%%d\n", id, op_str, res_ty, l,
-                  r);
+          switch (in->op) {
+          case MIR_ADD: spv_op = SPV_OP_IADD; op_str = "OpIAdd"; break;
+          case MIR_SUB: spv_op = SPV_OP_ISUB; op_str = "OpISub"; break;
+          case MIR_MUL: spv_op = SPV_OP_IMUL; op_str = "OpIMul"; break;
+          case MIR_DIV: spv_op = SPV_OP_SDIV; op_str = "OpSDiv"; break;
+          case MIR_MOD: spv_op = SPV_OP_SMOD; op_str = "OpSMod"; break;
+          case MIR_SHL: spv_op = SPV_OP_SHIFT_LEFT_LOGICAL; op_str = "OpShiftLeftLogical"; break;
+          case MIR_SHR: spv_op = SPV_OP_SHIFT_RIGHT_ARITH; op_str = "OpShiftRightArithmetic"; break;
+          case MIR_AND: spv_op = SPV_OP_BITWISE_AND; op_str = "OpBitwiseAnd"; break;
+          case MIR_OR:  spv_op = SPV_OP_BITWISE_OR; op_str = "OpBitwiseOr"; break;
+          case MIR_XOR: spv_op = SPV_OP_BITWISE_XOR; op_str = "OpBitwiseXor"; break;
+          case MIR_EQ:  spv_op = SPV_OP_IEQUAL; op_str = "OpIEqual"; break;
+          case MIR_NEQ: spv_op = SPV_OP_NOT_EQUAL; op_str = "OpINotEqual"; break;
+          case MIR_LT:  spv_op = SPV_OP_SLESS_THAN; op_str = "OpSLessThan"; break;
+          case MIR_LTE: spv_op = SPV_OP_SLESS_THAN_EQUAL; op_str = "OpSLessThanEqual"; break;
+          case MIR_GT:  spv_op = SPV_OP_SGREATER_THAN; op_str = "OpSGreaterThan"; break;
+          case MIR_GTE: spv_op = SPV_OP_SGREATER_THAN_EQUAL; op_str = "OpSGreaterThanEqual"; break;
+          default: break;
+          }
+        }
+        if (ctx->is_binary) {
+          uint32_t ops[4] = {(uint32_t)res_ty, (uint32_t)id, (uint32_t)l, (uint32_t)r};
+          EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, spv_op, ops, 4);
+        } else {
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = %s %%%d %%%d %%%d\n", id, op_str, res_ty, l, r);
         }
         break;
       }
@@ -844,13 +1006,13 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
         if (in->dst >= 0 && in->dst < nv) {
           int id = spv_id[in->dst];
           int x = SpvGetVal(ctx, spv_id, nv, in->lhs);
+          int is_fp = (vty[in->dst] == MIR_TY_F64);
+          int nty = is_fp ? ctx->t_f32 : ctx->t_i32;
           if (ctx->is_binary) {
-            uint32_t ops[3] = {(uint32_t)ctx->t_i32, (uint32_t)id, (uint32_t)x};
-            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                           SPV_OP_SNEGATE, ops, 3);
+            uint32_t ops[3] = {(uint32_t)nty, (uint32_t)id, (uint32_t)x};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, is_fp ? SPV_OP_FNEGATE : SPV_OP_SNEGATE, ops, 3);
           } else {
-            fprintf(ctx->out, "%%%d = OpSNegate %%%d %%%d\n", id, ctx->t_i32,
-                    x);
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = %s %%%d %%%d\n", id, is_fp ? "OpFNegate" : "OpSNegate", nty, x);
           }
         }
         break;
@@ -862,26 +1024,27 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
               (in->lhs >= 0 && in->lhs < nv) ? vty[in->lhs] : MIR_TY_I32;
           if (in->ty.kind == MIR_TY_F64 && fk != MIR_TY_F64) {
             if (ctx->is_binary) {
-              uint32_t ops[3] = {(uint32_t)ctx->t_f32, (uint32_t)id,
-                                 (uint32_t)x};
-              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                             SPV_OP_CONVERT_STOF, ops, 3);
+              uint32_t ops[3] = {(uint32_t)ctx->t_f32, (uint32_t)id, (uint32_t)x};
+              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_CONVERT_STOF, ops, 3);
             } else {
-              fprintf(ctx->out, "%%%d = OpConvertSToF %%%d %%%d\n", id,
-                      ctx->t_f32, x);
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpConvertSToF %%%d %%%d\n", id, ctx->t_f32, x);
             }
           } else if (in->ty.kind != MIR_TY_F64 && fk == MIR_TY_F64) {
             if (ctx->is_binary) {
-              uint32_t ops[3] = {(uint32_t)ctx->t_i32, (uint32_t)id,
-                                 (uint32_t)x};
-              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                             SPV_OP_CONVERT_FTOS, ops, 3);
+              uint32_t ops[3] = {(uint32_t)ctx->t_i32, (uint32_t)id, (uint32_t)x};
+              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_CONVERT_FTOS, ops, 3);
             } else {
-              fprintf(ctx->out, "%%%d = OpConvertFToS %%%d %%%d\n", id,
-                      ctx->t_i32, x);
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = OpConvertFToS %%%d %%%d\n", id, ctx->t_i32, x);
             }
           } else {
-            spv_id[in->dst] = x;
+            int cty = SpvTyId(ctx, vty[in->dst]);
+            int zero = (vty[in->dst] == MIR_TY_F64) ? SpvConstF32(ctx, 0.0f) : SpvConstI32(ctx, 0);
+            if (ctx->is_binary) {
+              uint32_t ops[4] = {(uint32_t)cty, (uint32_t)id, (uint32_t)x, (uint32_t)zero};
+              EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, (vty[in->dst] == MIR_TY_F64) ? SPV_OP_FADD : SPV_OP_IADD, ops, 4);
+            } else {
+              SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "%%%d = %s %%%d %%%d %%%d\n", id, (vty[in->dst] == MIR_TY_F64) ? "OpFAdd" : "OpIAdd", cty, x, zero);
+            }
           }
         }
         break;
@@ -889,11 +1052,11 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
         if (in->target_bb >= 0 && in->target_bb < mfn->block_count) {
           if (ctx->is_binary) {
             uint32_t br = (uint32_t)blk_lbl[in->target_bb];
-            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                           SPV_OP_BRANCH, &br, 1);
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_BRANCH, &br, 1);
           } else {
-            fprintf(ctx->out, "OpBranch %%%d\n", blk_lbl[in->target_bb]);
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranch %%%d\n", blk_lbl[in->target_bb]);
           }
+          if (b + 1 == mfn->block_count) returned = 1;
         }
         break;
       case MIR_CONDBR:
@@ -901,25 +1064,21 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
             in->else_bb >= 0 && in->else_bb < mfn->block_count) {
           int cond = SpvGetVal(ctx, spv_id, nv, in->cond);
           if (ctx->is_binary) {
-            uint32_t bc_ops[3] = {(uint32_t)cond,
-                                  (uint32_t)blk_lbl[in->target_bb],
-                                  (uint32_t)blk_lbl[in->else_bb]};
-            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                           SPV_OP_BRANCH_CONDITIONAL, bc_ops, 3);
+            uint32_t bc_ops[3] = {(uint32_t)cond, (uint32_t)blk_lbl[in->target_bb], (uint32_t)blk_lbl[in->else_bb]};
+            EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_BRANCH_CONDITIONAL, bc_ops, 3);
           } else {
-            fprintf(ctx->out, "OpBranchConditional %%%d %%%d %%%d\n", cond,
-                    blk_lbl[in->target_bb], blk_lbl[in->else_bb]);
+            SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpBranchConditional %%%d %%%d %%%d\n", cond,
+                          blk_lbl[in->target_bb], blk_lbl[in->else_bb]);
           }
+          if (b + 1 == mfn->block_count) returned = 1;
         }
         break;
       case MIR_RET:
         if (ctx->is_binary)
-          EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap,
-                         SPV_OP_RETURN, NULL, 0);
+          EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN, NULL, 0);
         else
-          fprintf(ctx->out, "OpReturn\n");
-        if (b + 1 == mfn->block_count)
-          returned = 1;
+          SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpReturn\n");
+        if (b + 1 == mfn->block_count) returned = 1;
         break;
       default:
         break;
@@ -927,14 +1086,14 @@ static int SpvEmitMIRFunc(SpirvCtx *ctx, const MIRFunc *mfn, int entry_lbl) {
     }
   }
   if (!returned) {
-  if (ctx->is_binary)
-    EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN,
-                   NULL, 0);
-  else
-    fprintf(ctx->out, "OpReturn\n");
-}
+    if (ctx->is_binary)
+      EmitBinOpWords(&ctx->fn_words, &ctx->fn_count, &ctx->fn_cap, SPV_OP_RETURN, NULL, 0);
+    else
+      SpvAppendText(&ctx->fn_text, &ctx->fn_txt_len, &ctx->fn_txt_cap, ctx, "OpReturn\n");
+  }
 free(spv_id);
 free(vty);
+free(is_alloca);
 free(blk_lbl);
 return 1;
 }
@@ -962,7 +1121,7 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
       Node *s = program->block.stmts[i];
       if (s && (s->type == NGPUFN ||
                 (s->type == NFNDECL &&
-                 (s->fn.is_simd || strcmp(s->fn.name, "main") == 0)))) {
+                 (s->fn.is_simd || (s->fn.name && strcmp(s->fn.name, "main") == 0))))) {
         kernel = s;
         if (s->fn.pc > 0)
           ctx.has_storage_buf = 1;
@@ -1040,10 +1199,8 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
               ctx.t_ptr_storage_buf);
     }
     int lbl = SpvId(&ctx);
-    fprintf(out, "; aksmir SSA lowered: %d function(s)\n",
-            mir ? mir->func_count : 0);
-    fprintf(out, "%%%d = OpFunction %%%d None %%%d\n", entry_id, ctx.t_void,
-            ctx.t_fn_void);
+    SpvAppendText(&ctx.fn_text, &ctx.fn_txt_len, &ctx.fn_txt_cap, &ctx,
+                  "%%%d = OpFunction %%%d None %%%d\n", entry_id, ctx.t_void, ctx.t_fn_void);
     if (mir_kernel && SpvEmitMIRFunc(&ctx, mir_kernel, lbl)) {
       /* emitted from aksmir CFG */
     } else {
@@ -1051,15 +1208,20 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
           (kernel && (kernel->type == NFNDECL || kernel->type == NGPUFN))
               ? kernel->fn.body
               : program;
-      fprintf(out, "%%%d = OpLabel\n", lbl);
+      SpvAppendText(&ctx.fn_text, &ctx.fn_txt_len, &ctx.fn_txt_cap, &ctx, "%%%d = OpLabel\n", lbl);
       PredeclareSpvAstVars(&ctx, ast_body);
       EmitSpvStmt(&ctx, ast_body);
-      fprintf(out, "OpReturn\n");
+      SpvAppendText(&ctx.fn_text, &ctx.fn_txt_len, &ctx.fn_txt_cap, &ctx, "OpReturn\n");
     }
-    fprintf(out, "OpFunctionEnd\n");
+    SpvAppendText(&ctx.fn_text, &ctx.fn_txt_len, &ctx.fn_txt_cap, &ctx, "OpFunctionEnd\n");
+    fprintf(out, "; aksmir SSA lowered: %d function(s)\n", mir ? mir->func_count : 0);
+    if (ctx.const_text) fputs(ctx.const_text, out);
+    if (ctx.fn_text) fputs(ctx.fn_text, out);
+    free(ctx.const_text);
+    free(ctx.fn_text);
     MIRFreeModule(mir);
     fclose(out);
-    return 1;
+    return ctx.failed ? 0 : 1;
   }
 
   /* Binary SPIR-V 1.3 stream emission */
@@ -1176,15 +1338,17 @@ int SpirvCodeGenEmit(Compiler *c, Node *program, const char *outpath) {
 
   /* Write SPIR-V binary header (magic, version 1.3, generator, bound, schema)
    */
+  int spv_ok = !g_spv_oom && !ctx.failed;
+  g_spv_oom = 0;
   uint32_t spv_hdr[5] = {0x07230203u, 0x00010300u, 0x00000000u,
                          (uint32_t)ctx.next_id, 0x00000000u};
-  fwrite(spv_hdr, sizeof(uint32_t), 5, out);
-  if (ctx.hdr_count > 0)
-    fwrite(ctx.hdr_words, sizeof(uint32_t), ctx.hdr_count, out);
-  if (ctx.fn_count > 0)
-    fwrite(ctx.fn_words, sizeof(uint32_t), ctx.fn_count, out);
+  if (spv_ok) {
+    if (fwrite(spv_hdr, sizeof(uint32_t), 5, out) != 5) spv_ok = 0;
+    if (spv_ok && ctx.hdr_count > 0 && fwrite(ctx.hdr_words, sizeof(uint32_t), ctx.hdr_count, out) != ctx.hdr_count) spv_ok = 0;
+    if (spv_ok && ctx.fn_count > 0 && fwrite(ctx.fn_words, sizeof(uint32_t), ctx.fn_count, out) != ctx.fn_count) spv_ok = 0;
+  }
   free(ctx.hdr_words);
   free(ctx.fn_words);
-  fclose(out);
-  return 1;
+  if (fclose(out) != 0) spv_ok = 0;
+  return spv_ok ? 1 : 0;
 }

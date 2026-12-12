@@ -6,27 +6,90 @@
 #include <string.h>
 #include <stdio.h>
 
-static void CollectWasmLocals(Node *n, char **locals, int *count, int max) {
-    if (!n || *count >= max) return;
-    if ((n->type == NVARDECL || n->type == NCONSTDECL) && n->decl.name) {
-        int exists = 0;
-        for (int i = 0; i < *count; i++) {
-            if (strcmp(locals[i], n->decl.name) == 0) { exists = 1; break; }
-        }
-        if (!exists && *count < max) {
-            locals[(*count)++] = n->decl.name;
-        }
+static int WasmExprIsFloat(const Node *n) {
+    if (!n) return 0;
+    if (n->type == NFLOAT) return 1;
+    if (n->stype && (n->stype->kind == STYPE_FLOAT ||
+        (n->stype->name[0] && (strcmp(n->stype->name, "float") == 0 ||
+         strcmp(n->stype->name, "double") == 0 || strcmp(n->stype->name, "f64") == 0))))
+        return 1;
+    if (n->type == NBINOP) {
+        return WasmExprIsFloat(n->binop.left) || WasmExprIsFloat(n->binop.right);
     }
-    if (n->type == NBLOCK || n->type == NPROGRAM) {
-        for (int i = 0; i < n->block.count; i++) CollectWasmLocals(n->block.stmts[i], locals, count, max);
-    } else if (n->type == NIF) {
-        CollectWasmLocals(n->ifn.then, locals, count, max);
-        CollectWasmLocals(n->ifn.els, locals, count, max);
-    } else if (n->type == NFOR) {
-        CollectWasmLocals(n->forn.init, locals, count, max);
-        CollectWasmLocals(n->forn.body, locals, count, max);
-    } else if (n->type == NWHILE) {
-        CollectWasmLocals(n->whilen.body, locals, count, max);
+    return 0;
+}
+
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+    int failed;
+} WasmNameVec;
+
+static void WasmNameVecAdd(WasmNameVec *v, const char *name) {
+    if (!v || !name || v->failed) return;
+    for (int i = 0; i < v->count; i++) {
+        if (strcmp(v->items[i], name) == 0) return;
+    }
+    if (v->count >= v->cap) {
+        int nc = v->cap ? v->cap * 2 : 32;
+        char **na = (char **)realloc(v->items, (size_t)nc * sizeof(char *));
+        if (!na) { v->failed = 1; return; }
+        v->items = na;
+        v->cap = nc;
+    }
+    v->items[v->count++] = (char *)name;
+}
+
+static void CollectWasmLocalsDyn(Node *n, WasmNameVec *v) {
+    if (!n || !v || v->failed) return;
+    if ((n->type == NVARDECL || n->type == NCONSTDECL) && n->decl.name) {
+        WasmNameVecAdd(v, n->decl.name);
+    }
+    switch (n->type) {
+    case NBLOCK: case NPROGRAM:
+        for (int i = 0; i < n->block.count; i++) CollectWasmLocalsDyn(n->block.stmts[i], v);
+        break;
+    case NIF:
+        CollectWasmLocalsDyn(n->ifn.then, v);
+        CollectWasmLocalsDyn(n->ifn.els, v);
+        break;
+    case NFOR:
+        CollectWasmLocalsDyn(n->forn.init, v);
+        CollectWasmLocalsDyn(n->forn.body, v);
+        break;
+    case NWHILE:
+        CollectWasmLocalsDyn(n->whilen.body, v);
+        break;
+    case NFORIN:
+        if (n->forin.var) WasmNameVecAdd(v, n->forin.var);
+        CollectWasmLocalsDyn(n->forin.body, v);
+        break;
+    case NMATCH:
+        for (int i = 0; i < n->match.count; i++) {
+            CollectWasmLocalsDyn(n->match.bodies ? n->match.bodies[i] : NULL, v);
+        }
+        break;
+    case NTRYCATCH:
+        if (n->trycatch.errvar) WasmNameVecAdd(v, n->trycatch.errvar);
+        CollectWasmLocalsDyn(n->trycatch.tryblock, v);
+        CollectWasmLocalsDyn(n->trycatch.catchblock, v);
+        CollectWasmLocalsDyn(n->trycatch.finallyblock, v);
+        break;
+    case NUNSAFE:
+        CollectWasmLocalsDyn(n->single.expr, v);
+        break;
+    case NREGION:
+        CollectWasmLocalsDyn(n->region.body, v);
+        break;
+    case NNURSERY:
+        CollectWasmLocalsDyn(n->nursery.body, v);
+        break;
+    case NATOMIC:
+        CollectWasmLocalsDyn(n->atomicn.body, v);
+        break;
+    default:
+        break;
     }
 }
 
@@ -61,9 +124,29 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
             }
         }
         break;
-    case NBINOP:
+    case NBINOP: {
+        int lflt = WasmExprIsFloat(node->binop.left);
+        int rflt = WasmExprIsFloat(node->binop.right);
         EmitWasmNode(ctx, node->binop.left);
         EmitWasmNode(ctx, node->binop.right);
+        if (lflt || rflt) {
+            fprintf(ctx->out, "    local.set $__itmp\n");
+            fprintf(ctx->out, "    %s\n", lflt ? "f64.reinterpret_i64" : "f64.convert_i64_s");
+            fprintf(ctx->out, "    local.get $__itmp\n");
+            fprintf(ctx->out, "    %s\n", rflt ? "f64.reinterpret_i64" : "f64.convert_i64_s");
+            if (strcmp(node->binop.op, "+") == 0) fprintf(ctx->out, "    f64.add\n    i64.reinterpret_f64\n");
+            else if (strcmp(node->binop.op, "-") == 0) fprintf(ctx->out, "    f64.sub\n    i64.reinterpret_f64\n");
+            else if (strcmp(node->binop.op, "*") == 0) fprintf(ctx->out, "    f64.mul\n    i64.reinterpret_f64\n");
+            else if (strcmp(node->binop.op, "/") == 0) fprintf(ctx->out, "    f64.div\n    i64.reinterpret_f64\n");
+            else if (strcmp(node->binop.op, "<") == 0) fprintf(ctx->out, "    f64.lt\n    i64.extend_i32_u\n");
+            else if (strcmp(node->binop.op, ">") == 0) fprintf(ctx->out, "    f64.gt\n    i64.extend_i32_u\n");
+            else if (strcmp(node->binop.op, "<=") == 0) fprintf(ctx->out, "    f64.le\n    i64.extend_i32_u\n");
+            else if (strcmp(node->binop.op, ">=") == 0) fprintf(ctx->out, "    f64.ge\n    i64.extend_i32_u\n");
+            else if (strcmp(node->binop.op, "==") == 0) fprintf(ctx->out, "    f64.eq\n    i64.extend_i32_u\n");
+            else if (strcmp(node->binop.op, "!=") == 0) fprintf(ctx->out, "    f64.ne\n    i64.extend_i32_u\n");
+            else fprintf(ctx->out, "    drop\n    drop\n    i64.const 0\n");
+            break;
+        }
         if (strcmp(node->binop.op, "+") == 0) {
             fprintf(ctx->out, "    i64.add\n");
         } else if (strcmp(node->binop.op, "-") == 0) {
@@ -98,6 +181,7 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
             fprintf(ctx->out, "    i64.shr_s\n");
         }
         break;
+    }
     case NIF:
         EmitWasmNode(ctx, node->ifn.cond);
         fprintf(ctx->out, "    i64.const 0\n    i64.ne\n    if\n");
@@ -147,8 +231,12 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
         break;
     case NEXPRSTMT:
         if (node->single.expr) {
+            NType et = node->single.expr->type;
             EmitWasmNode(ctx, node->single.expr);
-            fprintf(ctx->out, "    drop\n");
+            if (et != NASSIGN && et != NVARDECL && et != NCONSTDECL &&
+                et != NIF && et != NWHILE && et != NFOR && et != NBLOCK) {
+                fprintf(ctx->out, "    drop\n");
+            }
         }
         break;
     case NBLOCK:
@@ -164,18 +252,20 @@ static void EmitWasmNode(WasmCtx *ctx, Node *node) {
         }
         fprintf(ctx->out, " (result i64)\n");
 
-        char *locals[64];
-        int lcount = 0;
-        CollectWasmLocals(node->fn.body, locals, &lcount, 64);
-        for (int i = 0; i < lcount; i++) {
+        fprintf(ctx->out, "    (local $__itmp i64)\n");
+        WasmNameVec locals = {NULL, 0, 0, 0};
+        CollectWasmLocalsDyn(node->fn.body, &locals);
+        for (int i = 0; i < locals.count; i++) {
             int is_param = 0;
             for (int p = 0; p < node->fn.pc; p++) {
-                if (strcmp(node->fn.pnames[p], locals[i]) == 0) { is_param = 1; break; }
+                if (strcmp(node->fn.pnames[p], locals.items[i]) == 0) { is_param = 1; break; }
             }
             if (!is_param) {
-                fprintf(ctx->out, "    (local $%s i64)\n", locals[i]);
+                fprintf(ctx->out, "    (local $%s i64)\n", locals.items[i]);
             }
         }
+        free(locals.items);
+        if (locals.failed) ctx->had_error = 1;
         if (node->fn.body) EmitWasmNode(ctx, node->fn.body);
         fprintf(ctx->out, "    i64.const 0\n  )\n");
         break;
@@ -238,24 +328,31 @@ typedef struct {
     uint8_t *data;
     size_t size;
     size_t capacity;
+    int failed;
 } WasmBinBuf;
 
 static void WbbInit(WasmBinBuf *b) {
     b->size = 0;
     b->capacity = 256;
     b->data = (uint8_t*)malloc(b->capacity);
+    b->failed = (b->data == NULL) ? 1 : 0;
 }
 
 static void WbbFree(WasmBinBuf *b) {
     if (b->data) free(b->data);
     b->data = NULL;
     b->size = b->capacity = 0;
+    b->failed = 0;
 }
 
 static void WbbWriteByte(WasmBinBuf *b, uint8_t byte) {
+    if (b->failed) return;
     if (b->size >= b->capacity) {
-        b->capacity = b->capacity ? b->capacity * 2 : 256;
-        b->data = (uint8_t*)realloc(b->data, b->capacity);
+        size_t ncap = b->capacity ? b->capacity * 2 : 256;
+        uint8_t *nd = (uint8_t*)realloc(b->data, ncap);
+        if (!nd) { b->failed = 1; return; }
+        b->data = nd;
+        b->capacity = ncap;
     }
     b->data[b->size++] = byte;
 }
@@ -330,9 +427,10 @@ static void WbbWriteSection(FILE *f, uint8_t sec_id, WasmBinBuf *payload) {
 typedef struct {
     char name[128];
     int pc;
-    char pnames[32][64];
-    char locals[64][64];
+    char **pnames;
+    char **locals;
     int local_count;
+    int ftmp_local;
     Node *body;
     int is_main;
 } WasmBinFn;
@@ -356,8 +454,8 @@ static int WbbFindFunc(WasmBinFn *fns, int fn_count, const char *name) {
     return -1;
 }
 
-static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmBinFn *all_fns, int fn_count) {
-    if (!node) return;
+static void EmitWasmBinNodeLoop(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmBinFn *all_fns, int fn_count, int br_depth, int cont_depth) {
+    if (!node || bb->failed) return;
     switch (node->type) {
     case NINT:
         WbbWriteByte(bb, 0x42); // i64.const
@@ -366,10 +464,16 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
     case NFLOAT:
         WbbWriteByte(bb, 0x44); // f64.const
         WbbWriteF64(bb, node->fval);
+        WbbWriteByte(bb, 0xBD); // i64.reinterpret_f64 (canonical i64 stack slot)
         break;
     case NBOOL:
-        WbbWriteByte(bb, 0x41); // i32.const
-        WbbWriteI32(bb, node->ival ? 1 : 0);
+        WbbWriteByte(bb, 0x42); // i64.const
+        WbbWriteI64(bb, node->ival ? 1 : 0);
+        break;
+    case NSTR:
+    case NNULL:
+        WbbWriteByte(bb, 0x42);
+        WbbWriteI64(bb, 0);
         break;
     case NIDENT: {
         const char *id = node->sval ? node->sval : "v";
@@ -386,60 +490,114 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
     case NVARDECL:
     case NCONSTDECL:
         if (node->decl.init) {
-            EmitWasmBinNode(bb, node->decl.init, cur_fn, all_fns, fn_count);
+            EmitWasmBinNodeLoop(bb, node->decl.init, cur_fn, all_fns, fn_count, br_depth, cont_depth);
             int idx = WbbFindLocal(cur_fn, node->decl.name);
-            if (idx >= 0) {
-                WbbWriteByte(bb, 0x21); // local.set
-                WbbWriteU32(bb, (uint32_t)idx);
-            }
+            if (idx >= 0) { WbbWriteByte(bb, 0x21); WbbWriteU32(bb, (uint32_t)idx); }
+            else WbbWriteByte(bb, 0x1A);
         }
         break;
     case NASSIGN:
         if (node->assign.value) {
-            EmitWasmBinNode(bb, node->assign.value, cur_fn, all_fns, fn_count);
+            EmitWasmBinNodeLoop(bb, node->assign.value, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+            int stored = 0;
             if (node->assign.target && node->assign.target->type == NIDENT) {
                 const char *id = node->assign.target->sval ? node->assign.target->sval : "v";
                 int idx = WbbFindLocal(cur_fn, id);
-                if (idx >= 0) {
-                    WbbWriteByte(bb, 0x21); // local.set
-                    WbbWriteU32(bb, (uint32_t)idx);
-                }
+                if (idx >= 0) { WbbWriteByte(bb, 0x21); WbbWriteU32(bb, (uint32_t)idx); stored = 1; }
             }
+            if (!stored) WbbWriteByte(bb, 0x1A);
         }
         break;
-    case NBINOP:
-        EmitWasmBinNode(bb, node->binop.left, cur_fn, all_fns, fn_count);
-        EmitWasmBinNode(bb, node->binop.right, cur_fn, all_fns, fn_count);
-        if (strcmp(node->binop.op, "+") == 0) WbbWriteByte(bb, 0x7C);
-        else if (strcmp(node->binop.op, "-") == 0) WbbWriteByte(bb, 0x7D);
-        else if (strcmp(node->binop.op, "*") == 0) WbbWriteByte(bb, 0x7E);
-        else if (strcmp(node->binop.op, "/") == 0) WbbWriteByte(bb, 0x7F);
-        else if (strcmp(node->binop.op, "%") == 0) WbbWriteByte(bb, 0x81);
-        else if (strcmp(node->binop.op, "<") == 0) { WbbWriteByte(bb, 0x53); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, "<=") == 0) { WbbWriteByte(bb, 0x57); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, ">") == 0) { WbbWriteByte(bb, 0x55); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, ">=") == 0) { WbbWriteByte(bb, 0x59); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, "==") == 0) { WbbWriteByte(bb, 0x51); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, "!=") == 0) { WbbWriteByte(bb, 0x52); WbbWriteByte(bb, 0xAD); }
-        else if (strcmp(node->binop.op, "&") == 0) WbbWriteByte(bb, 0x83);
-        else if (strcmp(node->binop.op, "|") == 0) WbbWriteByte(bb, 0x84);
-        else if (strcmp(node->binop.op, "^") == 0) WbbWriteByte(bb, 0x85);
-        else if (strcmp(node->binop.op, "<<") == 0) WbbWriteByte(bb, 0x86);
-        else if (strcmp(node->binop.op, ">>") == 0) WbbWriteByte(bb, 0x87);
+    case NUNOP:
+        if (node->unop.operand) {
+            const char *uop = node->unop.op ? node->unop.op : "";
+            EmitWasmBinNodeLoop(bb, node->unop.operand, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+            if (strcmp(uop, "!") == 0) {
+                WbbWriteByte(bb, 0x50); // i64.eqz
+                WbbWriteByte(bb, 0xAD); // i64.extend_i32_u
+            } else if (strcmp(uop, "-") == 0) {
+                if (WasmExprIsFloat(node->unop.operand)) {
+                    WbbWriteByte(bb, 0xBF); // f64.reinterpret_i64
+                    WbbWriteByte(bb, 0x9A); // f64.neg
+                    WbbWriteByte(bb, 0xBD); // i64.reinterpret_f64
+                } else {
+                    WbbWriteByte(bb, 0x21); WbbWriteU32(bb, (uint32_t)cur_fn->ftmp_local);
+                    WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0);
+                    WbbWriteByte(bb, 0x20); WbbWriteU32(bb, (uint32_t)cur_fn->ftmp_local);
+                    WbbWriteByte(bb, 0x7D); // i64.sub
+                }
+            } else if (strcmp(uop, "~") == 0) {
+                WbbWriteByte(bb, 0x42); WbbWriteI64(bb, -1);
+                WbbWriteByte(bb, 0x85); // i64.xor
+            }
+        } else {
+            WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0);
+        }
+        break;
+    case NBINOP: {
+        int lflt = WasmExprIsFloat(node->binop.left);
+        int rflt = WasmExprIsFloat(node->binop.right);
+        EmitWasmBinNodeLoop(bb, node->binop.left, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        EmitWasmBinNodeLoop(bb, node->binop.right, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        if (lflt || rflt) {
+            WbbWriteByte(bb, 0x21); WbbWriteU32(bb, (uint32_t)cur_fn->ftmp_local);
+            WbbWriteByte(bb, lflt ? 0xBF : 0xB9);
+            WbbWriteByte(bb, 0x20); WbbWriteU32(bb, (uint32_t)cur_fn->ftmp_local);
+            WbbWriteByte(bb, rflt ? 0xBF : 0xB9);
+            if (strcmp(node->binop.op, "+") == 0) { WbbWriteByte(bb, 0xA0); WbbWriteByte(bb, 0xBD); }
+            else if (strcmp(node->binop.op, "-") == 0) { WbbWriteByte(bb, 0xA1); WbbWriteByte(bb, 0xBD); }
+            else if (strcmp(node->binop.op, "*") == 0) { WbbWriteByte(bb, 0xA2); WbbWriteByte(bb, 0xBD); }
+            else if (strcmp(node->binop.op, "/") == 0) { WbbWriteByte(bb, 0xA3); WbbWriteByte(bb, 0xBD); }
+            else if (strcmp(node->binop.op, "==") == 0) { WbbWriteByte(bb, 0x61); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "!=") == 0) { WbbWriteByte(bb, 0x62); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "<") == 0) { WbbWriteByte(bb, 0x63); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, ">") == 0) { WbbWriteByte(bb, 0x64); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "<=") == 0) { WbbWriteByte(bb, 0x65); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, ">=") == 0) { WbbWriteByte(bb, 0x66); WbbWriteByte(bb, 0xAD); }
+            else { WbbWriteByte(bb, 0x1A); WbbWriteByte(bb, 0x1A); WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0); }
+        } else {
+            if (strcmp(node->binop.op, "+") == 0) WbbWriteByte(bb, 0x7C);
+            else if (strcmp(node->binop.op, "-") == 0) WbbWriteByte(bb, 0x7D);
+            else if (strcmp(node->binop.op, "*") == 0) WbbWriteByte(bb, 0x7E);
+            else if (strcmp(node->binop.op, "/") == 0) WbbWriteByte(bb, 0x7F);
+            else if (strcmp(node->binop.op, "%") == 0) WbbWriteByte(bb, 0x81);
+            else if (strcmp(node->binop.op, "<") == 0) { WbbWriteByte(bb, 0x53); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "<=") == 0) { WbbWriteByte(bb, 0x57); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, ">") == 0) { WbbWriteByte(bb, 0x55); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, ">=") == 0) { WbbWriteByte(bb, 0x59); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "==") == 0) { WbbWriteByte(bb, 0x51); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "!=") == 0) { WbbWriteByte(bb, 0x52); WbbWriteByte(bb, 0xAD); }
+            else if (strcmp(node->binop.op, "&") == 0) WbbWriteByte(bb, 0x83);
+            else if (strcmp(node->binop.op, "|") == 0) WbbWriteByte(bb, 0x84);
+            else if (strcmp(node->binop.op, "^") == 0) WbbWriteByte(bb, 0x85);
+            else if (strcmp(node->binop.op, "<<") == 0) WbbWriteByte(bb, 0x86);
+            else if (strcmp(node->binop.op, ">>") == 0) WbbWriteByte(bb, 0x87);
+            else if (strcmp(node->binop.op, "&&") == 0) WbbWriteByte(bb, 0x83);
+            else if (strcmp(node->binop.op, "||") == 0) WbbWriteByte(bb, 0x84);
+            else { WbbWriteByte(bb, 0x1A); WbbWriteByte(bb, 0x1A); WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0); }
+        }
+        break;
+    }
+    case NTERNARY:
+        EmitWasmBinNodeLoop(bb, node->ternary.cond, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0);
+        WbbWriteByte(bb, 0x52); // i64.ne
+        WbbWriteByte(bb, 0x04); WbbWriteByte(bb, 0x7E); // if (result i64)
+        EmitWasmBinNodeLoop(bb, node->ternary.tval, cur_fn, all_fns, fn_count, br_depth + 1, cont_depth + 1);
+        WbbWriteByte(bb, 0x05);
+        EmitWasmBinNodeLoop(bb, node->ternary.fval, cur_fn, all_fns, fn_count, br_depth + 1, cont_depth + 1);
+        WbbWriteByte(bb, 0x0B);
         break;
     case NIF:
-        EmitWasmBinNode(bb, node->ifn.cond, cur_fn, all_fns, fn_count);
-        WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0); // i64.const 0
-        WbbWriteByte(bb, 0x52); // i64.ne (produces i32 bool)
+        EmitWasmBinNodeLoop(bb, node->ifn.cond, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0);
+        WbbWriteByte(bb, 0x52); // i64.ne
         WbbWriteByte(bb, 0x04); // if
-        WbbWriteByte(bb, 0x7E); // result i64
-        if (node->ifn.then) EmitWasmBinNode(bb, node->ifn.then, cur_fn, all_fns, fn_count);
-        WbbWriteByte(bb, 0x05); // else
+        WbbWriteByte(bb, 0x40); // void block result (statements never leave values)
+        if (node->ifn.then) EmitWasmBinNodeLoop(bb, node->ifn.then, cur_fn, all_fns, fn_count, br_depth + 1, cont_depth + 1);
         if (node->ifn.els) {
-            EmitWasmBinNode(bb, node->ifn.els, cur_fn, all_fns, fn_count);
-        } else {
-            WbbWriteByte(bb, 0x42); // i64.const 0
-            WbbWriteI64(bb, 0);
+            WbbWriteByte(bb, 0x05);
+            EmitWasmBinNodeLoop(bb, node->ifn.els, cur_fn, all_fns, fn_count, br_depth + 1, cont_depth + 1);
         }
         WbbWriteByte(bb, 0x0B); // end
         break;
@@ -447,28 +605,29 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
         WbbWriteByte(bb, 0x02); WbbWriteByte(bb, 0x40); // block
         WbbWriteByte(bb, 0x03); WbbWriteByte(bb, 0x40); // loop
         if (node->whilen.cond) {
-            EmitWasmBinNode(bb, node->whilen.cond, cur_fn, all_fns, fn_count);
+            EmitWasmBinNodeLoop(bb, node->whilen.cond, cur_fn, all_fns, fn_count, 1, 0);
             WbbWriteByte(bb, 0x50); // i64.eqz
             WbbWriteByte(bb, 0x0D); WbbWriteU32(bb, 1); // br_if 1
         }
-        if (node->whilen.body) EmitWasmBinNode(bb, node->whilen.body, cur_fn, all_fns, fn_count);
+        if (node->whilen.body) EmitWasmBinNodeLoop(bb, node->whilen.body, cur_fn, all_fns, fn_count, 1, 0);
         WbbWriteByte(bb, 0x0C); WbbWriteU32(bb, 0); // br 0
         WbbWriteByte(bb, 0x0B); // end loop
         WbbWriteByte(bb, 0x0B); // end block
         break;
     case NFOR:
-        if (node->forn.init) EmitWasmBinNode(bb, node->forn.init, cur_fn, all_fns, fn_count);
+        if (node->forn.init) EmitWasmBinNodeLoop(bb, node->forn.init, cur_fn, all_fns, fn_count, br_depth, cont_depth);
         WbbWriteByte(bb, 0x02); WbbWriteByte(bb, 0x40); // block
         WbbWriteByte(bb, 0x03); WbbWriteByte(bb, 0x40); // loop
         if (node->forn.cond) {
-            EmitWasmBinNode(bb, node->forn.cond, cur_fn, all_fns, fn_count);
+            EmitWasmBinNodeLoop(bb, node->forn.cond, cur_fn, all_fns, fn_count, 1, 0);
             WbbWriteByte(bb, 0x50); // i64.eqz
             WbbWriteByte(bb, 0x0D); WbbWriteU32(bb, 1); // br_if 1
         }
-        if (node->forn.body) EmitWasmBinNode(bb, node->forn.body, cur_fn, all_fns, fn_count);
+        if (node->forn.body) EmitWasmBinNodeLoop(bb, node->forn.body, cur_fn, all_fns, fn_count, 1, 0);
         if (node->forn.post) {
-            EmitWasmBinNode(bb, node->forn.post, cur_fn, all_fns, fn_count);
-            if (node->forn.post->type != NASSIGN && node->forn.post->type != NVARDECL) {
+            NType pt = node->forn.post->type;
+            EmitWasmBinNodeLoop(bb, node->forn.post, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+            if (pt != NASSIGN && pt != NVARDECL && pt != NCONSTDECL) {
                 WbbWriteByte(bb, 0x1A); // drop
             }
         }
@@ -476,9 +635,27 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
         WbbWriteByte(bb, 0x0B); // end loop
         WbbWriteByte(bb, 0x0B); // end block
         break;
+    case NBREAK:
+        if (br_depth >= 0) { WbbWriteByte(bb, 0x0C); WbbWriteU32(bb, (uint32_t)br_depth); }
+        break;
+    case NCONTINUE:
+        if (cont_depth >= 0) { WbbWriteByte(bb, 0x0C); WbbWriteU32(bb, (uint32_t)cont_depth); }
+        break;
+    case NUNSAFE:
+        if (node->single.expr) EmitWasmBinNodeLoop(bb, node->single.expr, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        break;
+    case NREGION:
+        if (node->region.body) EmitWasmBinNodeLoop(bb, node->region.body, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        break;
+    case NATOMIC:
+        if (node->atomicn.body) EmitWasmBinNodeLoop(bb, node->atomicn.body, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        break;
+    case NTHROW:
+        WbbWriteByte(bb, 0x00); // unreachable
+        break;
     case NCALL: {
         for (int i = 0; i < node->call.argc; i++) {
-            EmitWasmBinNode(bb, node->call.args[i], cur_fn, all_fns, fn_count);
+            EmitWasmBinNodeLoop(bb, node->call.args[i], cur_fn, all_fns, fn_count, br_depth, cont_depth);
         }
         const char *target_name = NULL;
         if (node->call.callee && node->call.callee->type == NIDENT) {
@@ -489,24 +666,25 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
             WbbWriteByte(bb, 0x10); // call
             WbbWriteU32(bb, (uint32_t)fidx);
         } else {
+            for (int i = 0; i < node->call.argc; i++) WbbWriteByte(bb, 0x1A);
             WbbWriteByte(bb, 0x42); // i64.const 0
             WbbWriteI64(bb, 0);
         }
         break;
     }
     case NRETURN:
-        if (node->single.expr) EmitWasmBinNode(bb, node->single.expr, cur_fn, all_fns, fn_count);
-        else if (node->binop.left) EmitWasmBinNode(bb, node->binop.left, cur_fn, all_fns, fn_count);
-        else {
-            WbbWriteByte(bb, 0x42); // i64.const 0
-            WbbWriteI64(bb, 0);
-        }
+        if (node->single.expr) EmitWasmBinNodeLoop(bb, node->single.expr, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        else if (node->binop.left) EmitWasmBinNodeLoop(bb, node->binop.left, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+        else { WbbWriteByte(bb, 0x42); WbbWriteI64(bb, 0); }
         WbbWriteByte(bb, 0x0F); // return
         break;
     case NEXPRSTMT:
         if (node->single.expr) {
-            EmitWasmBinNode(bb, node->single.expr, cur_fn, all_fns, fn_count);
-            if (node->single.expr->type != NASSIGN && node->single.expr->type != NVARDECL && node->single.expr->type != NCONSTDECL) {
+            NType et = node->single.expr->type;
+            EmitWasmBinNodeLoop(bb, node->single.expr, cur_fn, all_fns, fn_count, br_depth, cont_depth);
+            if (et != NASSIGN && et != NVARDECL && et != NCONSTDECL &&
+                et != NIF && et != NWHILE && et != NFOR && et != NBLOCK &&
+                et != NBREAK && et != NCONTINUE && et != NUNSAFE && et != NATOMIC && et != NREGION) {
                 WbbWriteByte(bb, 0x1A); // drop
             }
         }
@@ -514,14 +692,18 @@ static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmB
     case NBLOCK:
     case NPROGRAM:
         for (int i = 0; i < node->block.count; i++) {
-            if (node->block.stmts[i]->type != NFNDECL) {
-                EmitWasmBinNode(bb, node->block.stmts[i], cur_fn, all_fns, fn_count);
+            if (node->block.stmts[i] && node->block.stmts[i]->type != NFNDECL) {
+                EmitWasmBinNodeLoop(bb, node->block.stmts[i], cur_fn, all_fns, fn_count, br_depth, cont_depth);
             }
         }
         break;
     default:
         break;
     }
+}
+
+static void EmitWasmBinNode(WasmBinBuf *bb, Node *node, WasmBinFn *cur_fn, WasmBinFn *all_fns, int fn_count) {
+    EmitWasmBinNodeLoop(bb, node, cur_fn, all_fns, fn_count, -1, -1);
 }
 
 static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
@@ -536,62 +718,77 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     const uint8_t ver[4] = { 0x01, 0x00, 0x00, 0x00 };
     fwrite(ver, 1, 4, f);
 
-    // Collect functions
-    static WasmBinFn fns[128];
-    int fn_count = 0;
-    memset(fns, 0, sizeof(fns));
+    // Collect functions dynamically
+    int fn_cap = 32, fn_count = 0, bin_ok = 1;
+    WasmBinFn *fns = (WasmBinFn *)calloc((size_t)fn_cap, sizeof(WasmBinFn));
+    if (!fns) { fclose(f); return 0; }
 
     int has_main_stmts = 0;
     if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
         for (int i = 0; i < ast_root->block.count; i++) {
-            if (ast_root->block.stmts[i]->type != NFNDECL) {
-                has_main_stmts++;
-            }
+            if (ast_root->block.stmts[i]->type != NFNDECL) has_main_stmts++;
         }
     }
 
     if (ast_root && (ast_root->type == NPROGRAM || ast_root->type == NBLOCK)) {
-        for (int i = 0; i < ast_root->block.count && fn_count < 120; i++) {
+        for (int i = 0; i < ast_root->block.count; i++) {
             Node *st = ast_root->block.stmts[i];
             if (st->type == NFNDECL && st->fn.name) {
+                if (fn_count >= fn_cap) {
+                    int nc = fn_cap * 2;
+                    WasmBinFn *nf = (WasmBinFn *)realloc(fns, (size_t)nc * sizeof(WasmBinFn));
+                    if (!nf) { bin_ok = 0; break; }
+                    memset(nf + fn_cap, 0, (size_t)(nc - fn_cap) * sizeof(WasmBinFn));
+                    fns = nf; fn_cap = nc;
+                }
                 WasmBinFn *wfn = &fns[fn_count++];
                 snprintf(wfn->name, sizeof(wfn->name), "%s", st->fn.name);
                 wfn->pc = st->fn.pc;
-                for (int p = 0; p < st->fn.pc && p < 32; p++) {
-                    snprintf(wfn->pnames[p], sizeof(wfn->pnames[p]), "%s", st->fn.pnames[p]);
-                }
-                char *raw_locals[64];
-                int lcount = 0;
-                CollectWasmLocals(st->fn.body, raw_locals, &lcount, 64);
+                wfn->pnames = st->fn.pnames;
+                WasmNameVec lv = {NULL, 0, 0, 0};
+                CollectWasmLocalsDyn(st->fn.body, &lv);
+                wfn->locals = lv.items;
                 wfn->local_count = 0;
-                for (int l = 0; l < lcount && wfn->local_count < 64; l++) {
+                for (int l = 0; l < lv.count; l++) {
                     int is_param = 0;
                     for (int p = 0; p < st->fn.pc; p++) {
-                        if (strcmp(st->fn.pnames[p], raw_locals[l]) == 0) { is_param = 1; break; }
+                        if (strcmp(st->fn.pnames[p], lv.items[l]) == 0) { is_param = 1; break; }
                     }
-                    if (!is_param) {
-                        snprintf(wfn->locals[wfn->local_count++], 64, "%s", raw_locals[l]);
-                    }
+                    if (!is_param) lv.items[wfn->local_count++] = lv.items[l];
                 }
+                wfn->ftmp_local = wfn->pc + wfn->local_count;
                 wfn->body = st->fn.body;
                 wfn->is_main = 0;
+                if (lv.failed) bin_ok = 0;
             }
         }
     }
 
-    if (has_main_stmts && fn_count < 128) {
-        WasmBinFn *wfn = &fns[fn_count++];
-        snprintf(wfn->name, sizeof(wfn->name), "main");
-        wfn->pc = 0;
-        char *raw_locals[64];
-        int lcount = 0;
-        CollectWasmLocals(ast_root, raw_locals, &lcount, 64);
-        wfn->local_count = 0;
-        for (int l = 0; l < lcount && wfn->local_count < 64; l++) {
-            snprintf(wfn->locals[wfn->local_count++], 64, "%s", raw_locals[l]);
+    if (has_main_stmts && bin_ok) {
+        if (fn_count >= fn_cap) {
+            int nc = fn_cap * 2;
+            WasmBinFn *nf = (WasmBinFn *)realloc(fns, (size_t)nc * sizeof(WasmBinFn));
+            if (!nf) bin_ok = 0;
+            else { memset(nf + fn_cap, 0, (size_t)(nc - fn_cap) * sizeof(WasmBinFn)); fns = nf; fn_cap = nc; }
         }
-        wfn->body = ast_root;
-        wfn->is_main = 1;
+        if (bin_ok) {
+            WasmBinFn *wfn = &fns[fn_count++];
+            snprintf(wfn->name, sizeof(wfn->name), "main");
+            wfn->pc = 0;
+            WasmNameVec lv = {NULL, 0, 0, 0};
+            CollectWasmLocalsDyn(ast_root, &lv);
+            wfn->locals = lv.items;
+            wfn->local_count = lv.count;
+            wfn->ftmp_local = lv.count;
+            wfn->body = ast_root;
+            wfn->is_main = 1;
+            if (lv.failed) bin_ok = 0;
+        }
+    }
+
+    if (!bin_ok) {
+        for (int i = 0; i < fn_count; i++) free(fns[i].locals);
+        free(fns); fclose(f); return 0;
     }
 
     // Section 1: Type Section
@@ -607,6 +804,7 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
         WbbWriteU32(&type_sec, 1); // 1 result
         WbbWriteByte(&type_sec, 0x7E); // i64
     }
+    if (type_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 1, &type_sec);
     WbbFree(&type_sec);
 
@@ -617,6 +815,7 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     for (int i = 0; i < fn_count; i++) {
         WbbWriteU32(&func_sec, (uint32_t)i); // type index i
     }
+    if (func_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 3, &func_sec);
     WbbFree(&func_sec);
 
@@ -626,6 +825,7 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     WbbWriteU32(&mem_sec, 1); // 1 memory
     WbbWriteByte(&mem_sec, 0x00); // min only
     WbbWriteU32(&mem_sec, 1); // min 1 page
+    if (mem_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 5, &mem_sec);
     WbbFree(&mem_sec);
 
@@ -641,6 +841,7 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     WbbWriteString(&exp_sec, "memory");
     WbbWriteByte(&exp_sec, 0x02); // memory
     WbbWriteU32(&exp_sec, 0);
+    if (exp_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 7, &exp_sec);
     WbbFree(&exp_sec);
 
@@ -651,26 +852,21 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     for (int i = 0; i < fn_count; i++) {
         WasmBinBuf body;
         WbbInit(&body);
-        if (fns[i].local_count > 0) {
-            WbbWriteU32(&body, 1); // 1 local group
-            WbbWriteU32(&body, (uint32_t)fns[i].local_count);
-            WbbWriteByte(&body, 0x7E); // i64
-        } else {
-            WbbWriteU32(&body, 0);
-        }
+        WbbWriteU32(&body, 1); // 1 i64 local group (locals + $__itmp scratch)
+        WbbWriteU32(&body, (uint32_t)(fns[i].local_count + 1));
+        WbbWriteByte(&body, 0x7E); // i64
         if (fns[i].body) {
             EmitWasmBinNode(&body, fns[i].body, &fns[i], fns, fn_count);
         }
-        // Ensure stack has return value
         WbbWriteByte(&body, 0x42); // i64.const 0
         WbbWriteI64(&body, 0);
         WbbWriteByte(&body, 0x0B); // end
-
-        // Write func size + body into code_sec
+        if (body.failed) bin_ok = 0;
         WbbWriteU32(&code_sec, (uint32_t)body.size);
         WbbWriteBytes(&code_sec, body.data, body.size);
         WbbFree(&body);
     }
+    if (code_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 10, &code_sec);
     WbbFree(&code_sec);
 
@@ -689,11 +885,14 @@ static int EmitWasmBinaryModule(Compiler *comp, Node *ast_root, const char *out_
     }
     strncat(wit_desc, "}\n", sizeof(wit_desc) - strlen(wit_desc) - 1);
     WbbWriteBytes(&custom_sec, (const uint8_t *)wit_desc, strlen(wit_desc));
+    if (custom_sec.failed) bin_ok = 0;
     WbbWriteSection(f, 0, &custom_sec);
     WbbFree(&custom_sec);
 
-    fclose(f);
-    return 1;
+    for (int i = 0; i < fn_count; i++) free(fns[i].locals);
+    free(fns);
+    if (fclose(f) != 0) bin_ok = 0;
+    return bin_ok ? 1 : 0;
 }
 
 static const MIRFunc *WasmFindMIRFunc(const MIRModule *mir, const char *name) {
@@ -726,7 +925,15 @@ static int WasmCanEmitMIRFunc(const MIRFunc *fn) {
     for (int b = 0; b < fn->block_count; b++) {
         const MIRBlock *bb = &fn->blocks[b];
         for (int i = 0; i < bb->inst_count; i++) {
-            if (!WasmIsSupportedMIRTy(bb->insts[i].ty.kind, 1)) return 0;
+            const MIRInst *in = &bb->insts[i];
+            if (!WasmIsSupportedMIRTy(in->ty.kind, 1)) return 0;
+            if (in->op == MIR_HANDLE || in->op == MIR_SPAWN ||
+                in->op == MIR_AWAIT || in->op == MIR_PERFORM ||
+                in->op == MIR_RESUME ||
+                (in->op == MIR_CLOSURE && in->argc > 0) ||
+                (in->op == MIR_CALL_INDIRECT && in->argc > 4)) {
+                return 0;
+            }
         }
     }
     return 1;
@@ -761,6 +968,7 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int ta
     MIRTypeKind *vty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
     MIRTypeKind *alloc_ty = (MIRTypeKind *)calloc((size_t)nv, sizeof(MIRTypeKind));
     uint8_t *is_addr = (uint8_t *)calloc((size_t)nv, sizeof(uint8_t));
+    if (!vty || !alloc_ty || !is_addr) { free(vty); free(alloc_ty); free(is_addr); return; }
     for (int v = 0; v < nv; v++) { vty[v] = MIR_TY_I64; alloc_ty[v] = MIR_TY_I64; }
     for (int b = 0; b < fn->block_count; b++) {
         const MIRBlock *bb = &fn->blocks[b];
@@ -1270,12 +1478,14 @@ int EmitWasmModule(Compiler *comp, Node *ast_root, const char *out_filepath) {
 
     if (has_main_stmts) {
         fprintf(ctx.out, "  (func $main (export \"main\") (result i64)\n");
-        char *locals[64];
-        int lcount = 0;
-        CollectWasmLocals(ast_root, locals, &lcount, 64);
-        for (int i = 0; i < lcount; i++) {
-            fprintf(ctx.out, "    (local $%s i64)\n", locals[i]);
+        fprintf(ctx.out, "    (local $__itmp i64)\n");
+        WasmNameVec mlocals = {NULL, 0, 0, 0};
+        CollectWasmLocalsDyn(ast_root, &mlocals);
+        for (int i = 0; i < mlocals.count; i++) {
+            fprintf(ctx.out, "    (local $%s i64)\n", mlocals.items[i]);
         }
+        free(mlocals.items);
+        if (mlocals.failed) ctx.had_error = 1;
         for (int i = 0; i < ast_root->block.count; i++) {
             if (!WasmIsDeclNode(ast_root->block.stmts[i])) {
                 EmitWasmNode(&ctx, ast_root->block.stmts[i]);

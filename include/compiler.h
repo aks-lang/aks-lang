@@ -356,6 +356,14 @@ typedef struct {
 } CompLoopFrame;
 
 typedef struct {
+    char name[128];
+    int kind; // 0=none, 1=int, 2=float, 3=str, 4=bool, 5=null
+    int64_t ival;
+    double fval;
+    char sval[128];
+} CompConstGlobal;
+
+typedef struct {
     char **strpool;
     int strcount;
     int strcap;
@@ -458,14 +466,9 @@ typedef struct {
     int debug_build;
     int is_prelude_compile;
     /* Const variable tracking for immutability enforcement and constant folding */
-    char const_globals[512][128];
-    struct {
-        int kind; // 0=none, 1=int, 2=float, 3=str, 4=bool, 5=null
-        int64_t ival;
-        double fval;
-        char sval[128];
-    } const_vals[512];
-    int  const_global_count;
+    CompConstGlobal *const_globals;
+    int const_global_count;
+    int const_global_cap;
 } Compiler;
 
 struct Node; // forward declare Node from ast.h

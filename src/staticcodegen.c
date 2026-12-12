@@ -83,19 +83,44 @@ static int ScgLbl(SCGCtx *ctx) { return ctx->label++; }
 static void ScgAddStrDecl(SCGCtx *ctx, int id, const char *s) {
     if (!s) s = "";
     int slen = (int)strlen(s);
-    size_t sz = (size_t)slen + 128;
+    size_t sz = (size_t)slen * 3 + 128;
     char *decl = (char *)malloc(sz);
-    if (!decl) return;
-    snprintf(decl, sz, "@.str%d = private unnamed_addr constant [%d x i8] c\"%s\\00\"",
-             id, slen + 1, s);
+    if (!decl) { ctx->had_error = 1; return; }
+    int pos = snprintf(decl, sz, "@.str%d = private unnamed_addr constant [%d x i8] c\"",
+                       id, slen + 1);
+    for (int i = 0; i < slen && (size_t)(pos + 8) < sz; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\\' || c == '"' || c < 32 || c >= 127) {
+            pos += snprintf(decl + pos, sz - (size_t)pos, "\\%02X", c);
+        } else {
+            decl[pos++] = (char)c;
+        }
+    }
+    snprintf(decl + pos, sz - (size_t)pos, "\\00\"");
     if (ctx->str_decl_count >= ctx->str_decl_cap) {
         int nc = ctx->str_decl_cap ? ctx->str_decl_cap * 2 : 32;
         char **na = (char **)realloc(ctx->str_decls, (size_t)nc * sizeof(char *));
-        if (!na) { free(decl); return; }
+        if (!na) { free(decl); ctx->had_error = 1; return; }
         ctx->str_decls = na;
         ctx->str_decl_cap = nc;
     }
     ctx->str_decls[ctx->str_decl_count++] = decl;
+}
+
+static void ScgPushLoopMeta(SCGCtx *ctx, const char *meta) {
+    if (!ctx || !meta) return;
+    if (ctx->loop_meta_count >= ctx->loop_meta_cap) {
+        int nc = ctx->loop_meta_cap ? ctx->loop_meta_cap * 2 : 64;
+        char **na = (char **)realloc(ctx->loop_metas, (size_t)nc * sizeof(char *));
+        if (!na) { ctx->had_error = 1; return; }
+        ctx->loop_metas = na;
+        ctx->loop_meta_cap = nc;
+    }
+    size_t mlen = strlen(meta) + 1;
+    char *cp = (char *)malloc(mlen);
+    if (!cp) { ctx->had_error = 1; return; }
+    memcpy(cp, meta, mlen);
+    ctx->loop_metas[ctx->loop_meta_count++] = cp;
 }
 
 static const char *EmitIncDec(SCGCtx *ctx, Node *n, char *out_reg, int out_reg_len, int is_inc, int is_prefix) {
@@ -165,19 +190,28 @@ static const char *EmitIncDec(SCGCtx *ctx, Node *n, char *out_reg, int out_reg_l
 }
 
 static void ScgRegisterFnSig(SCGCtx *ctx, Node *fn) {
-    if (!ctx || !fn || fn->type != NFNDECL || !fn->fn.name || ctx->fn_sig_count >= 256) return;
+    if (!ctx || !fn || fn->type != NFNDECL || !fn->fn.name) return;
     for (int i = 0; i < ctx->fn_sig_count; i++) {
         if (strcmp(ctx->fn_sigs[i].name, fn->fn.name) == 0) return;
     }
+    if (ctx->fn_sig_count >= ctx->fn_sig_cap) {
+        int nc = ctx->fn_sig_cap ? ctx->fn_sig_cap * 2 : 64;
+        ScgFnSig *na = (ScgFnSig *)realloc(ctx->fn_sigs, (size_t)nc * sizeof(ScgFnSig));
+        if (!na) { ctx->had_error = 1; return; }
+        ctx->fn_sigs = na;
+        ctx->fn_sig_cap = nc;
+    }
     ScgFnSig *sig = &ctx->fn_sigs[ctx->fn_sig_count++];
-    strncpy(sig->name, fn->fn.name, sizeof(sig->name) - 1);
+    memset(sig, 0, sizeof(*sig));
+    snprintf(sig->name, sizeof(sig->name), "%s", fn->fn.name);
     SType *ret_t = fn->fn.ret
         ? TyperResolveName(ctx->comp, fn->fn.ret)
         : ((fn->stype && fn->stype->kind == STYPE_FN && fn->stype->ret && fn->stype->ret->kind != STYPE_UNKNOWN)
             ? fn->stype->ret
             : StypeInternGet(ctx->comp, STYPE_VOID, "void"));
-    strncpy(sig->ret_type, LLVMType(ret_t), sizeof(sig->ret_type) - 1);
-    sig->param_count = fn->fn.pc < 16 ? fn->fn.pc : 16;
+    snprintf(sig->ret_type, sizeof(sig->ret_type), "%s", LLVMType(ret_t));
+    if (fn->fn.pc > 64) ctx->had_error = 1;
+    sig->param_count = fn->fn.pc < 64 ? fn->fn.pc : 64;
     for (int i = 0; i < sig->param_count; i++) {
         const char *pt = "i64";
         SType *ps_t = NULL;
@@ -203,9 +237,16 @@ static ScgFnSig *ScgLookupFnSig(SCGCtx *ctx, const char *name) {
 }
 
 static void ScgRegisterStruct(SCGCtx *ctx, Node *st) {
-    if (!ctx || !st || st->type != NSTRUCTDECL || !st->strct.name || ctx->struct_count >= 64) return;
+    if (!ctx || !st || st->type != NSTRUCTDECL || !st->strct.name) return;
     for (int i = 0; i < ctx->struct_count; i++) {
         if (strcmp(ctx->structs[i].name, st->strct.name) == 0) return;
+    }
+    if (ctx->struct_count >= ctx->struct_cap) {
+        int nc = ctx->struct_cap ? ctx->struct_cap * 2 : 32;
+        ScgStructDef *na = (ScgStructDef *)realloc(ctx->structs, (size_t)nc * sizeof(ScgStructDef));
+        if (!na) { ctx->had_error = 1; return; }
+        ctx->structs = na;
+        ctx->struct_cap = nc;
     }
     ScgStructDef *sd = &ctx->structs[ctx->struct_count++];
     memset(sd, 0, sizeof(*sd));
@@ -662,9 +703,7 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
             fprintf(ctx->out, "tern_t%d:\n", then_l);
             char tr[64], er[64];
             const char *tlt = EmitExprLLVM(ctx, n->ternary.tval, tr, sizeof(tr));
-            int from_t = then_l;
-            (void)from_t;
-            fprintf(ctx->out, "  br label %%tern_end%d\n", end_l);
+            fprintf(ctx->out, "  br label %%tern_tj%d\ntern_tj%d:\n  br label %%tern_end%d\n", then_l, then_l, end_l);
             fprintf(ctx->out, "tern_e%d:\n", else_l);
             const char *elt = EmitExprLLVM(ctx, n->ternary.fval, er, sizeof(er));
             if (strcmp(tlt, elt) != 0) {
@@ -672,10 +711,10 @@ static const char *EmitExprLLVM(SCGCtx *ctx, Node *n, char *out_reg, int out_reg
                 ScgCoerceValueLLVM(ctx, er, elt, tlt, coerced_er, sizeof(coerced_er));
                 snprintf(er, sizeof(er), "%s", coerced_er);
             }
-            fprintf(ctx->out, "  br label %%tern_end%d\n", end_l);
+            fprintf(ctx->out, "  br label %%tern_ej%d\ntern_ej%d:\n  br label %%tern_end%d\n", else_l, else_l, end_l);
             fprintf(ctx->out, "tern_end%d:\n", end_l);
             int phi_id = ScgTmp(ctx);
-            fprintf(ctx->out, "  %%%d = phi %s [ %s, %%tern_t%d ], [ %s, %%tern_e%d ]\n",
+            fprintf(ctx->out, "  %%%d = phi %s [ %s, %%tern_tj%d ], [ %s, %%tern_ej%d ]\n",
                     phi_id, tlt, tr, then_l, er, else_l);
             snprintf(out_reg, out_reg_len, "%%%d", phi_id);
             return tlt;
@@ -1134,21 +1173,27 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             }
             break;
         }
-        case NDEFER:
-        case NERRDEFER: {
-            if (ctx->defer_count < 64 && n->single.expr) {
+        case NDEFER: {
+            if (n->single.expr) {
+                if (ctx->defer_count >= ctx->defer_cap) {
+                    int nc = ctx->defer_cap ? ctx->defer_cap * 2 : 32;
+                    Node **na = (Node **)realloc(ctx->defer_stack, (size_t)nc * sizeof(Node *));
+                    if (!na) { ctx->had_error = 1; break; }
+                    ctx->defer_stack = na;
+                    ctx->defer_cap = nc;
+                }
                 ctx->defer_stack[ctx->defer_count++] = n->single.expr;
             }
             break;
         }
+        case NERRDEFER:
+            /* Static mode aborts directly on panic; errdefer does not run on normal exit */
+            break;
         case NBLOCK: {
             int saved_defers = ctx->defer_count;
             for (int i = 0; i < n->block.count; i++) EmitStmt(ctx, n->block.stmts[i]);
-            int ends_ret = (n->block.count > 0 && n->block.stmts[n->block.count - 1] && n->block.stmts[n->block.count - 1]->type == NRETURN);
-            if (!ends_ret) {
-                for (int di = ctx->defer_count - 1; di >= saved_defers; di--) {
-                    EmitStmt(ctx, ctx->defer_stack[di]);
-                }
+            for (int di = ctx->defer_count - 1; di >= saved_defers; di--) {
+                EmitStmt(ctx, ctx->defer_stack[di]);
             }
             ctx->defer_count = saved_defers;
             break;
@@ -1194,6 +1239,8 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             /* Assign loop metadata ID for vectorization/unrolling hints */
             int lmid = ctx->loop_meta_id++;
             char saved_break[64], saved_cont[64];
+            int saved_loop_defer = ctx->cur_loop_defer_base;
+            ctx->cur_loop_defer_base = ctx->defer_count;
             snprintf(saved_break, sizeof(saved_break), "%s", ctx->cur_break_target);
             snprintf(saved_cont, sizeof(saved_cont), "%s", ctx->cur_continue_target);
             snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "end%d", end_lbl);
@@ -1212,19 +1259,22 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             fprintf(ctx->out, "body%d:\n", body_lbl);
             EmitStmt(ctx, n->whilen.body);
             /* Backedge with !llvm.loop annotation  -  enables auto-vectorization */
-            if (!gDebugBuild && ctx->loop_meta_count < 128) {
+            if (!gDebugBuild) {
+                char lmbuf[256];
                 fprintf(ctx->out, "  br label %%cond%d, !llvm.loop !aksloop%d\n", cond_lbl, lmid);
-                snprintf(ctx->loop_metas[ctx->loop_meta_count++], 255,
+                snprintf(lmbuf, sizeof(lmbuf),
                     "!aksloop%d = distinct !{!aksloop%d, "
                     "!{!\"llvm.loop.vectorize.enable\", i1 true}, "
                     "!{!\"llvm.loop.vectorize.width\", i32 8}, "
                     "!{!\"llvm.loop.unroll.count\", i32 4}, "
                     "!{!\"llvm.loop.mustprogress\"}}",
                     lmid, lmid);
+                ScgPushLoopMeta(ctx, lmbuf);
             } else {
                 fprintf(ctx->out, "  br label %%cond%d\n", cond_lbl);
             }
             fprintf(ctx->out, "end%d:\n", end_lbl);
+            ctx->cur_loop_defer_base = saved_loop_defer;
             snprintf(ctx->cur_break_target, sizeof(ctx->cur_break_target), "%s", saved_break);
             snprintf(ctx->cur_continue_target, sizeof(ctx->cur_continue_target), "%s", saved_cont);
             break;
@@ -1259,9 +1309,10 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             fprintf(ctx->out, "forpost%d:\n", post_lbl);
             if (n->forn.post) EmitStmt(ctx, n->forn.post);
             /* Backedge with full vectorization + unroll + mustprogress metadata. */
-            if (!gDebugBuild && ctx->loop_meta_count < 128) {
+            if (!gDebugBuild) {
+                char lmbuf[256];
                 fprintf(ctx->out, "  br label %%forcond%d, !llvm.loop !aksloop%d\n", cond_lbl, lmid);
-                snprintf(ctx->loop_metas[ctx->loop_meta_count++], 255,
+                snprintf(lmbuf, sizeof(lmbuf),
                     "!aksloop%d = distinct !{!aksloop%d, "
                     "!{!\"llvm.loop.vectorize.enable\", i1 true}, "
                     "!{!\"llvm.loop.vectorize.width\", i32 8}, "
@@ -1269,6 +1320,7 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                     "!{!\"llvm.loop.unroll.count\", i32 4}, "
                     "!{!\"llvm.loop.mustprogress\"}}",
                     lmid, lmid);
+                ScgPushLoopMeta(ctx, lmbuf);
             } else {
                 fprintf(ctx->out, "  br label %%forcond%d\n", cond_lbl);
             }
@@ -1321,9 +1373,10 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                 fprintf(ctx->out, "  %%%d = add%s i64 %%%d, 1\n", post_inc, IntArithFlags(), post_load);
                 fprintf(ctx->out, "  store i64 %%%d, i64* %%slot%d, align 8\n", post_inc, slot);
 
-                if (!gDebugBuild && ctx->loop_meta_count < 128) {
+                if (!gDebugBuild) {
+                    char lmbuf[256];
                     fprintf(ctx->out, "  br label %%forcond%d, !llvm.loop !aksloop%d\n", cond_lbl, lmid);
-                    snprintf(ctx->loop_metas[ctx->loop_meta_count++], 255,
+                    snprintf(lmbuf, sizeof(lmbuf),
                         "!aksloop%d = distinct !{!aksloop%d, "
                         "!{!\"llvm.loop.vectorize.enable\", i1 true}, "
                         "!{!\"llvm.loop.vectorize.width\", i32 8}, "
@@ -1331,6 +1384,7 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
                         "!{!\"llvm.loop.unroll.count\", i32 4}, "
                         "!{!\"llvm.loop.mustprogress\"}}",
                         lmid, lmid);
+                    ScgPushLoopMeta(ctx, lmbuf);
                 } else {
                     fprintf(ctx->out, "  br label %%forcond%d\n", cond_lbl);
                 }
@@ -1341,6 +1395,9 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             break;
         }
         case NBREAK: {
+            for (int di = ctx->defer_count - 1; di >= ctx->cur_loop_defer_base; di--) {
+                EmitStmt(ctx, ctx->defer_stack[di]);
+            }
             if (ctx->cur_break_target[0]) {
                 fprintf(ctx->out, "  br label %%%s\n", ctx->cur_break_target);
             }
@@ -1348,6 +1405,9 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             break;
         }
         case NCONTINUE: {
+            for (int di = ctx->defer_count - 1; di >= ctx->cur_loop_defer_base; di--) {
+                EmitStmt(ctx, ctx->defer_stack[di]);
+            }
             if (ctx->cur_continue_target[0]) {
                 fprintf(ctx->out, "  br label %%%s\n", ctx->cur_continue_target);
             }
@@ -1413,38 +1473,73 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             break;
         }
         case NMATCH: {
-            /* Pattern match jump-table lowering for O(1) ADT/enum dispatch */
             if (n->match.expr) {
                 char disc_reg[64];
-                EmitExprLLVM(ctx, n->match.expr, disc_reg, sizeof(disc_reg));
-                int default_lbl = ScgLbl(ctx), end_lbl = ScgLbl(ctx);
+                const char *dlt = EmitExprLLVM(ctx, n->match.expr, disc_reg, sizeof(disc_reg));
                 int arm_count = n->match.count;
-                int arm_lbls[64];
-                for (int i = 0; i < arm_count && i < 64; i++) arm_lbls[i] = ScgLbl(ctx);
-
-                fprintf(ctx->out, "  switch i64 %s, label %%match_def%d [\n", disc_reg, default_lbl);
-                for (int i = 0; i < arm_count && i < 64; i++) {
-                    int64_t val = (n->match.patterns && n->match.patterns[i] && n->match.patterns[i]->type == NINT)
-                        ? n->match.patterns[i]->ival : i;
-                    fprintf(ctx->out, "    i64 %lld, label %%match_case%d\n", (long long)val, arm_lbls[i]);
+                int end_lbl = ScgLbl(ctx);
+                int all_int = (strcmp(dlt, "i64") == 0);
+                for (int i = 0; i < arm_count && all_int; i++) {
+                    Node *pat = n->match.patterns ? n->match.patterns[i] : NULL;
+                    Node *grd = n->match.guards ? n->match.guards[i] : NULL;
+                    if (!pat || pat->type != NINT || grd != NULL) all_int = 0;
                 }
-                fprintf(ctx->out, "  ]\n");
-
-                for (int i = 0; i < arm_count && i < 64; i++) {
-                    fprintf(ctx->out, "match_case%d:\n", arm_lbls[i]);
-                    if (n->match.bodies && n->match.bodies[i]) {
-                        EmitStmt(ctx, n->match.bodies[i]);
+                if (all_int && arm_count > 0) {
+                    int default_lbl = ScgLbl(ctx);
+                    int *arm_lbls = (int *)malloc((size_t)arm_count * sizeof(int));
+                    if (!arm_lbls) { ctx->had_error = 1; break; }
+                    for (int i = 0; i < arm_count; i++) arm_lbls[i] = ScgLbl(ctx);
+                    fprintf(ctx->out, "  switch i64 %s, label %%match_def%d [\n", disc_reg, default_lbl);
+                    for (int i = 0; i < arm_count; i++) {
+                        fprintf(ctx->out, "    i64 %lld, label %%match_case%d\n",
+                                (long long)n->match.patterns[i]->ival, arm_lbls[i]);
+                    }
+                    fprintf(ctx->out, "  ]\n");
+                    for (int i = 0; i < arm_count; i++) {
+                        fprintf(ctx->out, "match_case%d:\n", arm_lbls[i]);
+                        if (n->match.bodies && n->match.bodies[i]) EmitStmt(ctx, n->match.bodies[i]);
+                        fprintf(ctx->out, "  br label %%match_end%d\n", end_lbl);
+                    }
+                    fprintf(ctx->out, "match_def%d:\n", default_lbl);
+                    fprintf(ctx->out, "  br label %%match_end%d\n", end_lbl);
+                    free(arm_lbls);
+                } else {
+                    for (int i = 0; i < arm_count; i++) {
+                        Node *pat = n->match.patterns ? n->match.patterns[i] : NULL;
+                        Node *grd = n->match.guards ? n->match.guards[i] : NULL;
+                        int is_wild = (!pat || (pat->type == NIDENT && pat->sval &&
+                                      (strcmp(pat->sval, "_") == 0 || strcmp(pat->sval, "else") == 0)));
+                        if (is_wild && !grd) {
+                            if (n->match.bodies && n->match.bodies[i]) EmitStmt(ctx, n->match.bodies[i]);
+                            break;
+                        }
+                        int hit_lbl = ScgLbl(ctx), next_lbl = ScgLbl(ctx);
+                        char cond_i1[64];
+                        if (pat && !is_wild && (pat->type == NINT || pat->type == NBOOL || pat->type == NFLOAT)) {
+                            char pv[64]; const char *plt = EmitExprLLVM(ctx, pat, pv, sizeof(pv));
+                            char pc[64]; ScgCoerceValueLLVM(ctx, pv, plt, dlt, pc, sizeof(pc));
+                            int cmp = ScgTmp(ctx);
+                            if (strcmp(dlt, "double") == 0) fprintf(ctx->out, "  %%%d = fcmp oeq double %s, %s\n", cmp, disc_reg, pc);
+                            else fprintf(ctx->out, "  %%%d = icmp eq %s %s, %s\n", cmp, dlt, disc_reg, pc);
+                            snprintf(cond_i1, sizeof(cond_i1), "%%%d", cmp);
+                        } else if (grd) {
+                            char gv[64]; const char *glt = EmitExprLLVM(ctx, grd, gv, sizeof(gv));
+                            ScgCoerceValueLLVM(ctx, gv, glt, "i1", cond_i1, sizeof(cond_i1));
+                        } else {
+                            snprintf(cond_i1, sizeof(cond_i1), "1");
+                        }
+                        fprintf(ctx->out, "  br i1 %s, label %%mhit%d, label %%mnext%d\nmhit%d:\n",
+                                cond_i1, hit_lbl, next_lbl, hit_lbl);
+                        if (n->match.bodies && n->match.bodies[i]) EmitStmt(ctx, n->match.bodies[i]);
+                        fprintf(ctx->out, "  br label %%match_end%d\nmnext%d:\n", end_lbl, next_lbl);
                     }
                     fprintf(ctx->out, "  br label %%match_end%d\n", end_lbl);
                 }
-                fprintf(ctx->out, "match_def%d:\n", default_lbl);
-                fprintf(ctx->out, "  br label %%match_end%d\n", end_lbl);
                 fprintf(ctx->out, "match_end%d:\n", end_lbl);
             }
             break;
         }
         case NTRYCATCH: {
-            /* Exception try/catch block lowering */
             int catch_lbl = ScgLbl(ctx), end_lbl = ScgLbl(ctx);
             if (n->trycatch.tryblock) EmitStmt(ctx, n->trycatch.tryblock);
             fprintf(ctx->out, "  br label %%try_end%d\n", end_lbl);
@@ -1452,6 +1547,7 @@ static void EmitStmt(SCGCtx *ctx, Node *n) {
             if (n->trycatch.catchblock) EmitStmt(ctx, n->trycatch.catchblock);
             fprintf(ctx->out, "  br label %%try_end%d\n", end_lbl);
             fprintf(ctx->out, "try_end%d:\n", end_lbl);
+            if (n->trycatch.finallyblock) EmitStmt(ctx, n->trycatch.finallyblock);
             break;
         }
         case NTHROW: {
@@ -1640,6 +1736,7 @@ static void EmitFn(SCGCtx *ctx, Node *fn) {
     /* Flush buffered loop metadata after function body */
     for (int i = 0; i < ctx->loop_meta_count; i++) {
         fprintf(ctx->out, "%s\n", ctx->loop_metas[i]);
+        free(ctx->loop_metas[i]);
     }
     ctx->loop_meta_count = 0;
 }
@@ -1678,7 +1775,8 @@ static void EmitModuleHeader(SCGCtx *ctx, const char *source_path) {
     fprintf(ctx->out, "target datalayout = \"%s\"\n", datalayout);
     fprintf(ctx->out, "target triple = \"%s\"\n\n", triple);
 
-    /* AKS Runtime helpers */
+    /* AKS Runtime & heap helpers */
+    fprintf(ctx->out, "declare i8*  @malloc(i64 %%size)\n");
     fprintf(ctx->out, "declare void @aksrt_panic(i8* %%msg) noreturn\n");
     fprintf(ctx->out, "declare void @aksrt_print_int(i64 %%v)\n");
     fprintf(ctx->out, "declare void @aksrt_print_float(double %%v)\n");
@@ -2022,7 +2120,7 @@ static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn
     }
     for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
         if (!ScgIsSupportedMIRTy(mfn->locals[p].ty.kind, 0)) return 0;
-        if (sig && p < 16 && strcmp(sig->param_types[p], ScgLlvmTyFromMIR(mfn->locals[p].ty.kind)) != 0) {
+        if (sig && p < 64 && strcmp(sig->param_types[p], ScgLlvmTyFromMIR(mfn->locals[p].ty.kind)) != 0) {
             return 0;
         }
     }
@@ -2033,6 +2131,9 @@ static int ScgCanEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, const Node *ast_fn
             const MIRInst *in = &bb->insts[i];
             if (!ScgIsSupportedMIRTy(in->ty.kind, 1)) return 0;
             if (in->op == MIR_CALL && !in->sval) return 0;
+            if (in->op == MIR_SPAWN || in->op == MIR_HANDLE ||
+                in->op == MIR_PERFORM || in->op == MIR_RESUME ||
+                (in->op == MIR_CLOSURE && in->argc > 0)) return 0;
         }
     }
     return 1;
@@ -2238,8 +2339,9 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                 }
                 case MIR_STRUCT_INIT: {
                     int fc = in->argc > 0 ? in->argc : 1;
-                    int al = ScgTmp(ctx);
-                    fprintf(ctx->out, "  %%m%d = alloca [%d x i64], align 8\n", al, fc);
+                    int raw_p = ScgTmp(ctx), al = ScgTmp(ctx);
+                    fprintf(ctx->out, "  %%m%d = call i8* @malloc(i64 %d)\n", raw_p, fc * 8);
+                    fprintf(ctx->out, "  %%m%d = bitcast i8* %%m%d to i64*\n", al, raw_p);
                     for (int a = 0; a < in->argc; a++) {
                         int fv = in->args[a];
                         MIRTypeKind fk = (fv >= 0 && fv < nv) ? vty[fv] : MIR_TY_I64;
@@ -2252,11 +2354,10 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                             ScgEmitMIRCastVal(ctx, fv, fk, MIR_TY_I64, f_i64, sizeof(f_i64));
                         }
                         int gp = ScgTmp(ctx);
-                        fprintf(ctx->out, "  %%m%d = getelementptr inbounds [%d x i64], [%d x i64]* %%m%d, i64 0, i64 %d\n",
-                                gp, fc, fc, al, a);
+                        fprintf(ctx->out, "  %%m%d = getelementptr inbounds i64, i64* %%m%d, i64 %d\n", gp, al, a);
                         fprintf(ctx->out, "  store i64 %s, i64* %%m%d, align 8\n", f_i64, gp);
                     }
-                    fprintf(ctx->out, "  %%v%d = bitcast [%d x i64]* %%m%d to i8*\n", in->dst, fc, al);
+                    fprintf(ctx->out, "  %%v%d = bitcast i8* %%m%d to i8*\n", in->dst, raw_p);
                     vty[in->dst] = MIR_TY_STRUCT;
                     break;
                 }
@@ -2265,8 +2366,9 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                     if (cnt <= 0) {
                         fprintf(ctx->out, "  %%v%d = bitcast i64* null to i64*\n", in->dst);
                     } else {
-                        int al = ScgTmp(ctx);
-                        fprintf(ctx->out, "  %%m%d = alloca [%d x i64], align 8\n", al, cnt);
+                        int raw_p = ScgTmp(ctx), al = ScgTmp(ctx);
+                        fprintf(ctx->out, "  %%m%d = call i8* @malloc(i64 %d)\n", raw_p, cnt * 8);
+                        fprintf(ctx->out, "  %%m%d = bitcast i8* %%m%d to i64*\n", al, raw_p);
                         for (int a = 0; a < cnt; a++) {
                             int ev = in->args[a];
                             MIRTypeKind ek = (ev >= 0 && ev < nv) ? vty[ev] : MIR_TY_I64;
@@ -2279,12 +2381,10 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
                                 ScgEmitMIRCastVal(ctx, ev, ek, MIR_TY_I64, e_i64, sizeof(e_i64));
                             }
                             int gp = ScgTmp(ctx);
-                            fprintf(ctx->out, "  %%m%d = getelementptr inbounds [%d x i64], [%d x i64]* %%m%d, i64 0, i64 %d\n",
-                                    gp, cnt, cnt, al, a);
+                            fprintf(ctx->out, "  %%m%d = getelementptr inbounds i64, i64* %%m%d, i64 %d\n", gp, al, a);
                             fprintf(ctx->out, "  store i64 %s, i64* %%m%d, align 8\n", e_i64, gp);
                         }
-                        fprintf(ctx->out, "  %%v%d = getelementptr inbounds [%d x i64], [%d x i64]* %%m%d, i64 0, i64 0\n",
-                                in->dst, cnt, cnt, al);
+                        fprintf(ctx->out, "  %%v%d = getelementptr inbounds i64, i64* %%m%d, i64 0\n", in->dst, al);
                     }
                     vty[in->dst] = MIR_TY_ARRAY;
                     break;
@@ -2736,12 +2836,15 @@ static void ScgEmitMIRFunc(SCGCtx *ctx, const MIRFunc *mfn, Node *ast_fn) {
 }
 
 typedef struct {
-    char visited[64][512];
+    char (*visited)[512];
     int visited_count;
-    Node *top_stmts[512];
+    int visited_cap;
+    Node **top_stmts;
     int top_count;
-    Node *imported_asts[64];
+    int top_cap;
+    Node **imported_asts;
     int imported_count;
+    int imported_cap;
     int has_user_main;
     MIRModule *cur_mir;
 } ScgModuleState;
@@ -2779,9 +2882,13 @@ static void ScgEmitProgramWithImports(SCGCtx *ctx, Node *program, ScgModuleState
                 if (strcmp(st->visited[v], finalpath) == 0) { seen = 1; break; }
             }
             if (seen) continue;
-            if (st->visited_count < 64) {
-                snprintf(st->visited[st->visited_count++], 512, "%s", finalpath);
+            if (st->visited_count >= st->visited_cap) {
+                int nc = st->visited_cap ? st->visited_cap * 2 : 32;
+                char (*nv)[512] = (char (*)[512])realloc(st->visited, (size_t)nc * 512);
+                if (!nv) { ctx->had_error = 1; continue; }
+                st->visited = nv; st->visited_cap = nc;
             }
+            snprintf(st->visited[st->visited_count++], 512, "%s", finalpath);
             size_t plen = strlen(finalpath);
             int is_c = stmt->single.is_c || (plen >= 2 && strcmp(finalpath + plen - 2, ".h") == 0);
             char *src = is_c ? AKSBindHeadersToStr(finalpath, 0, NULL) : ScgReadFile(finalpath);
@@ -2805,7 +2912,12 @@ static void ScgEmitProgramWithImports(SCGCtx *ctx, Node *program, ScgModuleState
             TyperRun(ctx->comp, imp_ast);
             ScgEmitProgramWithImports(ctx, imp_ast, st);
             snprintf(ctx->comp->currentfilepath, sizeof(ctx->comp->currentfilepath), "%s", saved_path);
-            if (st->imported_count < 64) st->imported_asts[st->imported_count++] = imp_ast;
+            if (st->imported_count >= st->imported_cap) {
+                int nc = st->imported_cap ? st->imported_cap * 2 : 32;
+                Node **na = (Node **)realloc(st->imported_asts, (size_t)nc * sizeof(Node *));
+                if (na) { st->imported_asts = na; st->imported_cap = nc; }
+            }
+            if (st->imported_count < st->imported_cap) st->imported_asts[st->imported_count++] = imp_ast;
             else NodeFree(imp_ast);
         } else if (stmt->type == NFNDECL) {
             if (stmt->fn.name && strcmp(stmt->fn.name, "main") == 0) st->has_user_main = 1;
@@ -2820,7 +2932,13 @@ static void ScgEmitProgramWithImports(SCGCtx *ctx, Node *program, ScgModuleState
         } else if (stmt->type == NMODULE && stmt->single.expr) {
             ScgEmitProgramWithImports(ctx, stmt->single.expr, st);
         } else {
-            if (st->top_count < 512) st->top_stmts[st->top_count++] = stmt;
+            if (st->top_count >= st->top_cap) {
+                int nc = st->top_cap ? st->top_cap * 2 : 64;
+                Node **na = (Node **)realloc(st->top_stmts, (size_t)nc * sizeof(Node *));
+                if (!na) ctx->had_error = 1;
+                else { st->top_stmts = na; st->top_cap = nc; }
+            }
+            if (st->top_count < st->top_cap) st->top_stmts[st->top_count++] = stmt;
         }
     }
 
@@ -2889,8 +3007,16 @@ int StaticCodeGenEmitTarget(Compiler *c, Node *program, const char *outpath, con
         fprintf(f, "\n");
     }
     free(ctx.str_decls);
+    free(ctx.fn_sigs);
+    free(ctx.structs);
+    free(ctx.defer_stack);
+    for (int i = 0; i < ctx.loop_meta_count; i++) free(ctx.loop_metas[i]);
+    free(ctx.loop_metas);
     if (st) {
         for (int i = 0; i < st->imported_count; i++) NodeFree(st->imported_asts[i]);
+        free(st->imported_asts);
+        free(st->top_stmts);
+        free(st->visited);
         free(st);
     }
 

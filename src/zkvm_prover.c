@@ -15,8 +15,7 @@ extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 
-/* ================= Goldilocks Field Arithmetic (P = 2^64 - 2^32 + 1)
- * ================= */
+/* Goldilocks Field Arithmetic (P = 2^64 - 2^32 + 1) */
 
 uint64_t AksZkFpFromI64(int64_t x) {
   if (x >= 0) {
@@ -99,7 +98,7 @@ uint64_t AksZkFpInv(uint64_t a) {
   return FpPow(a, AKS_ZK_GOLDILOCKS_P - 2ULL);
 }
 
-/* ================= Serialization & Trace Recording ================= */
+/* Serialization & Trace Recording */
 
 static uint64_t ValueToFp(AKSValue v) {
   int k = ValKind(v);
@@ -329,7 +328,7 @@ void AksZkTraceFinalize(void *vm_ptr, void *task_ptr) {
   }
 }
 
-/* ================= Merkle Commitment & Fiat-Shamir Prover ================= */
+/* Merkle Commitment & Fiat-Shamir Prover */
 
 static void HashRowLeaf(const AksZkTraceRow *r, uint8_t out[32]) {
   uint8_t tag[1 + sizeof(AksZkTraceRow)];

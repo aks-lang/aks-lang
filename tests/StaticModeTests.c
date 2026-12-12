@@ -3287,4 +3287,131 @@ static void test_reliability_and_security_regressions(void) {
         test("P1 Batch 2C StaticBorrowCheck & Runtime: &param ok, (&x,1) fail, 72 defers ok, VM generics/ref/defer=72",
              sb_param_ok && sb_esc_caught && defers_compiled && rt_ran && rt_val == 72);
     }
+
+    /* 56. P1 Batch 3A: >32 params rejected, try/catch/finally & outer defer isolation, atomic, >256 match */
+    {
+        char big_params[1024];
+        int bp = snprintf(big_params, sizeof(big_params), "fn too_many(");
+        for (int i = 0; i < 36; i++) {
+            bp += snprintf(big_params + bp, sizeof(big_params) - (size_t)bp,
+                           "%sp%d: int", i ? ", " : "", i);
+        }
+        snprintf(big_params + bp, sizeof(big_params) - (size_t)bp, "): int { return p0; }\n");
+        Compiler *cp = make_compiler();
+        Node *pp = parse_src(big_params);
+        int ok36 = pp ? CompCompile(cp, pp) : 1;
+        int over32_err = (pp && !ok36 && cp->haderror);
+        if (pp) NodeFree(pp);
+        CompFree(cp);
+
+        const char *flow_src =
+            "let flog = [];\n"
+            "fn work() {\n"
+            "    defer append(flog, \"outer_d\");\n"
+            "    try {\n"
+            "        defer append(flog, \"try_d\");\n"
+            "        throw \"e\";\n"
+            "    } catch (e) {\n"
+            "        append(flog, \"c:\" + String(e));\n"
+            "    } finally {\n"
+            "        append(flog, \"fin\");\n"
+            "    }\n"
+            "    append(flog, \"after\");\n"
+            "}\n"
+            "work();\n"
+            "let mut s = \"\";\n"
+            "let mut i = 0;\n"
+            "while (i < Length(flog)) {\n"
+            "    if (i > 0) { s = s + \",\"; }\n"
+            "    s = s + flog[i];\n"
+            "    i = i + 1;\n"
+            "}\n"
+            "let out_res = s;\n";
+        char fbuf[256] = {0};
+        int s_tc = gTypeCheckingEnabled;
+        gTypeCheckingEnabled = 0;
+        int fran = run_aks_snippet_ext(flow_src, 1, 0, 0, fbuf, sizeof(fbuf), NULL);
+        gTypeCheckingEnabled = s_tc;
+
+        /* >256 match arms */
+        char match_src[16384];
+        size_t mp = 0;
+        int wn = snprintf(match_src, sizeof(match_src),
+                          "fn bigm(x: int): int {\n  match (x) {\n");
+        if (wn > 0) mp += ((size_t)wn < sizeof(match_src) ? (size_t)wn : sizeof(match_src) - 1);
+        for (int i = 0; i < 262 && mp + 1 < sizeof(match_src); i++) {
+            wn = snprintf(match_src + mp, sizeof(match_src) - mp,
+                          "    case %d => { return %d; }\n", i, i * 2);
+            if (wn > 0) mp += ((size_t)wn < sizeof(match_src) - mp ? (size_t)wn : sizeof(match_src) - mp - 1);
+        }
+        if (mp + 1 < sizeof(match_src)) {
+            snprintf(match_src + mp, sizeof(match_src) - mp,
+                     "    else => { return -1; }\n  }\n}\nlet mut av = 0;\natomic { av = 5; }\nlet out_num = bigm(260) + av;\n");
+        }
+        int64_t mval = 0;
+        int mran = run_aks_snippet_ext(match_src, 1, 0, 0, NULL, 0, &mval);
+        const char *exp_f = "try_d,c:e,fin,after,outer_d";
+        if (!(over32_err && fran && strcmp(fbuf, exp_f) == 0 && mran && mval == 525)) {
+            printf("DEBUG 56: over32=%d fran=%d fbuf='%s' mran=%d mval=%lld\n",
+                   over32_err, fran, fbuf, mran, (long long)mval);
+        }
+        test("P1 Batch 3A Codegen: >32 params err, try/catch/finally + defer order, atomic + 262 match arms",
+             over32_err && fran && strcmp(fbuf, exp_f) == 0 && mran && mval == 525);
+    }
+
+    /* 57. P1 Batch 3B: AKSMIR NCAST/NINC & INT64_MIN/-1 & float0, mir_verify_opt, bytecode_opt, verifier */
+    {
+        int eh = 0;
+        Node *mp = Parse(
+            "fn mcast(x0: int, y: float): float {\n"
+            "  let mut x = x0;\n"
+            "  x++;\n"
+            "  let z = (x as float) * 0.0;\n"
+            "  return z + (y * 0.0);\n"
+            "}\n"
+            "fn min_div(): int { return (-9223372036854775807 - 1) / -1; }\n", &eh);
+        MIRModule *mir = (!eh && mp) ? MIRLowerProgram(mp, NULL) : NULL;
+        int unsup_ok = 0;
+        if (mir) {
+            MIRRunStandardPasses(mir);
+            unsup_ok = (mir->func_count >= 2 && mir->funcs[0].unsupported_nodes == 0);
+            MIRFreeModule(mir);
+        }
+        if (mp) NodeFree(mp);
+
+        /* bytecode_opt preserves NaN ordering inversion & string+0 identity */
+        const char *opt_rt =
+            "let nan = sqrt(-1.0);\n"
+            "let b = !(nan < 1.0);\n"
+            "let s = \"x\" + 0;\n"
+            "let out_res = (b ? \"T:\" : \"F:\") + s;\n";
+        char obuf[64] = {0};
+        int or_reg = run_aks_snippet_ext(opt_rt, 1, 0, 0, obuf, sizeof(obuf), NULL);
+        char obuf_stk[64] = {0};
+        int or_stk = run_aks_snippet_ext(opt_rt, 0, 0, 0, obuf_stk, sizeof(obuf_stk), NULL);
+
+        /* verifier catches div-by-zero inside NINDEX and bare return postcondition */
+        Compiler *cv1 = make_compiler();
+        Node *pv1 = parse_src("@verify fn d1(xs: [int], k: int): int { return xs[1 / k]; }\n");
+        int v1_ok = pv1 ? CompCompile(cv1, pv1) : 1;
+        int v1_err = (pv1 && (!v1_ok || cv1->haderror));
+        if (pv1) NodeFree(pv1);
+        CompFree(cv1);
+
+        Compiler *cv2 = make_compiler();
+        Node *pv2 = parse_src("@verify fn d2(x: int): int ensures result > 0 { return; }\n");
+        int v2_ok = pv2 ? CompCompile(cv2, pv2) : 1;
+        int v2_err = (pv2 && (!v2_ok || cv2->haderror));
+        if (pv2) NodeFree(pv2);
+        CompFree(cv2);
+
+        if (!(unsup_ok && or_reg && or_stk && strcmp(obuf, "T:x0") == 0 &&
+              strcmp(obuf_stk, "T:x0") == 0 && v1_err && v2_err)) {
+            printf("DEBUG 57: unsup=%d reg=%d('%s') stk=%d('%s') v1=%d v2=%d\n",
+                   unsup_ok, or_reg, obuf, or_stk, obuf_stk, v1_err, v2_err);
+        }
+        test("P1 Batch 3B: AKSMIR NCAST+NINC/INT64_MIN, bytecode_opt NaN+str0, verifier NINDEX+bare-ret",
+             unsup_ok && or_reg && or_stk && strcmp(obuf, "T:x0") == 0 &&
+             strcmp(obuf_stk, "T:x0") == 0 && v1_err && v2_err);
+    }
 }

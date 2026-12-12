@@ -56,7 +56,12 @@ void CompPreregisterFns(Compiler *c, Node *n) {
       free(mangled);
     if (fn) {
       CompSetFnAst(fn, n);
-      fn->paramcount = n->fn.pc;
+      int pcnt = n->fn.pc;
+      if (pcnt > 32) {
+        CompError(c, n->line, "Function exceeds maximum parameter count (32)");
+        pcnt = 32;
+      }
+      fn->paramcount = pcnt;
       fn->isasync = n->fn.isasync;
       fn->is_simd = n->fn.is_simd;
       fn->is_adaptive = n->fn.is_adaptive;
@@ -70,9 +75,9 @@ void CompPreregisterFns(Compiler *c, Node *n) {
         strncpy(fn->rettype, n->fn.ret, 63);
       else
         strcpy(fn->rettype, "any");
-      for (int i = 0; i < n->fn.pc; i++) {
-        if (n->fn.ptypes[i])
-          strncpy(fn->paramtypes[i], n->fn.ptypes[i], 63);
+      for (int i = 0; i < pcnt; i++) {
+        if (n->fn.ptypes && n->fn.ptypes[i])
+          CompSafeCopy(fn->paramtypes[i], sizeof(fn->paramtypes[i]), n->fn.ptypes[i]);
         else
           strcpy(fn->paramtypes[i], "any");
       }

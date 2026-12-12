@@ -789,7 +789,7 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
     return exec;
 }
 
-/* ---- General Method CFG SSA Linear-Scan Codegen (AArch64 / ARM64) ---- */
+/* General Method CFG SSA Linear-Scan Codegen (AArch64 / ARM64) */
 
 static const int kArm64PhysRegs[10] = {
     23, 24, 25, 26, 27, 28, /* callee-saved X23..X28 */
@@ -1041,7 +1041,7 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
     int raw_bytes = lay.child_base_off + child_slots * 8 + 16;
     lay.frame_bytes = (raw_bytes + 15) & ~15;
 
-    /* ---- Entry offset 0: VM JIT ABI wrapper ----
+    /* Entry offset 0: VM JIT ABI wrapper
      * int jitfn(X0=stack, X1=stacktopptr, X2=locals, X3=vm, X4=valcopy, X5=valfree) */
     EmitStpPre64(&buf, 19, 20, 31, -64);
     EmitStp64(&buf, 21, 22, 31, 16);
@@ -1083,7 +1083,7 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
     EmitLdpPost64(&buf, 19, 20, 31, 64);
     JITArm64Emit32(&buf, 0xD65F03C0); /* RET */
 
-    /* ---- Internal Native Entry: AKSValue fn(X0=locals, X1=vm, X2=valcopy, X3=valfree) ---- */
+    /* Internal Native Entry: AKSValue fn(X0=locals, X1=vm, X2=valcopy, X3=valfree) */
     lay.internal_entry = buf.size;
     {
         int dw = (lay.internal_entry - wrap_bl_pos) / 4;

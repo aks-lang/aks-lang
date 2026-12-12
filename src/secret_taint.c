@@ -13,9 +13,7 @@
 
 #include <limits.h>
 
-/* ------------------------------------------------------------------------- */
-/* 1. Static AST Taint & Side-Channel Verifier                                */
-/* ------------------------------------------------------------------------- */
+/* 1. Static AST Taint & Side-Channel Verifier */
 
 static int g_force_taint_alloc_fail = 0;
 
@@ -412,9 +410,7 @@ int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
     return rep.clean;
 }
 
-/* ------------------------------------------------------------------------- */
-/* 2. Blinded Encrypted-RAM Secret Vault                                     */
-/* ------------------------------------------------------------------------- */
+/* 2. Blinded Encrypted-RAM Secret Vault */
 
 typedef struct {
     uint32_t handle;
