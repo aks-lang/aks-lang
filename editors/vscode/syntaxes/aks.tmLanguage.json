@@ -4,13 +4,15 @@
   "scopeName": "source.aks",
   "patterns": [
     { "include": "#comments" },
+    { "include": "#decorators" },
     { "include": "#strings" },
     { "include": "#interpolated_strings" },
     { "include": "#numbers" },
     { "include": "#keywords" },
+    { "include": "#contracts_effects" },
+    { "include": "#namespaces" },
     { "include": "#types" },
     { "include": "#constants" },
-    { "include": "#contracts_effects" },
     { "include": "#functions" },
     { "include": "#operators" },
     { "include": "#punctuation" }
@@ -26,6 +28,21 @@
           "name": "comment.block.aks",
           "begin": "/\\*",
           "end": "\\*/"
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "meta.decorator.aks",
+          "match": "(@(?:secret|cap|zkprove|dp|ephemeral|realtime|jit|test|inline|noinline|pure|unsafe|deprecated))[a-zA-Z0-9_]*",
+          "captures": {
+            "1": { "name": "storage.modifier.decorator.aks" }
+          }
+        },
+        {
+          "name": "entity.name.tag.decorator.aks",
+          "match": "@[a-zA-Z_][a-zA-Z0-9_]*"
         }
       ]
     },
@@ -106,19 +123,19 @@
       "patterns": [
         {
           "name": "keyword.control.aks",
-          "match": "\\b(if|else|while|for|in|return|break|continue|match|try|catch|throw|defer)\\b"
+          "match": "\\b(if|else|while|for|in|step|return|break|continue|match|try|catch|finally|throw|defer|errdefer)\\b"
         },
         {
           "name": "keyword.declaration.aks",
-          "match": "\\b(let|mut|fn|struct|enum|const|type|import|export|as)\\b"
+          "match": "\\b(let|mut|fn|struct|enum|impl|trait|interface|const|type|import|export|as|comptime|unsafe|asm|move)\\b"
         },
         {
           "name": "keyword.control.concurrency.aks",
-          "match": "\\b(async|await|spawn|channel|region|task)\\b"
+          "match": "\\b(async|await|spawn|channel|region|task|actor|choreo)\\b"
         },
         {
           "name": "keyword.operator.new.aks",
-          "match": "\\b(new|typeof)\\b"
+          "match": "\\b(new|typeof|sizeof)\\b"
         }
       ]
     },
@@ -126,7 +143,7 @@
       "patterns": [
         {
           "name": "keyword.control.contract.aks",
-          "match": "\\b(requires|ensures)\\b"
+          "match": "\\b(requires|ensures|invariant)\\b"
         },
         {
           "name": "keyword.control.effect.aks",
@@ -134,11 +151,19 @@
         }
       ]
     },
+    "namespaces": {
+      "patterns": [
+        {
+          "name": "support.class.builtin.aks",
+          "match": "\\b(SecBin|SecPcap|SecTls|SecJwt|SecCrypto|SecNet)\\b"
+        }
+      ]
+    },
     "types": {
       "patterns": [
         {
           "name": "support.type.primitive.aks",
-          "match": "\\b(int|float|string|bool|any|array|arr|map|void|char|byte|usize|isize)\\b"
+          "match": "\\b(int|float|str|string|bool|any|array|arr|map|void|char|byte|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|usize|isize)\\b"
         },
         {
           "name": "support.type.mathematical.aks",
@@ -212,7 +237,7 @@
         },
         {
           "name": "punctuation.bracket.round.aks",
-          "match": "(\\ spectator|\\(|\\))"
+          "match": "(\\(|\\))"
         },
         {
           "name": "punctuation.bracket.curly.aks",

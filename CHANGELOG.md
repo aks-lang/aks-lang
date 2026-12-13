@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [1.2.7] - 2026-12-14
+
+### Added
+- **Cybersecurity & Binary Triage Suite:** Added `--lockdown`, `@cap(...)` monotonic frame narrowing, `@secret` compile-time taint tracking with `--strict-secrets` & SARIF 2.1.0 output (`aks check --format=sarif`), Ed25519-signed bytecode envelopes (`AKSBSEC1`), scoped `--allow-read`/`--allow-write`/`--allow-net` + JSONL `--trace-caps` audit logs, `SecBin`/`SecPcap`/`SecTls`/`SecJwt`/`SecCrypto`/`SecNet` security workbench builtins, and coverage-guided `aks fuzz`.
+- **VS Code Extension v1.2.7:** Updated brand PNG icon, toolchain auto-detection and GitHub Release installer (`aks.installToolchain`), `aksfmt` formatting provider, save-time secret-taint diagnostics, and OIDC Trusted Publishing CI.
+
 ## [1.2.6] - 2026-12-08
 
 ### Added

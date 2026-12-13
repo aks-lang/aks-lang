@@ -1,39 +1,35 @@
 <p align="center">
-  <img src="images/icon.jpg" alt="AKS Logo" width="180" />
+  <img src="images/icon.png" alt="AKS Logo" width="160" />
 </p>
 
-# AKS Language Support for Visual Studio Code
+# AKS Compiler & Security for Visual Studio Code
 
-Official Visual Studio Code extension providing rich language intelligence, syntax highlighting, Language Server Protocol (LSP) diagnostics, and native debugging (DAP) for the **AKS Programming Language**.
+Official Visual Studio Code extension for the **AKS Programming Language** — combining native LSP intelligence, integrated DAP debugging, compile-time secret-taint analysis (`@secret`), capability sandboxing (`@cap`), and formatting (`aksfmt`).
 
 ---
 
 ## Features
 
-- **Syntax Highlighting**: Complete TextMate grammar covering variables, functions, structs, algebraic data types, contracts (`requires`, `ensures`), algebraic effects (`effect`, `perform`, `handle`), lexical regions, actors, numbers, and string templates.
-- **Language Server Protocol (LSP)**: Automatic connection to `aksls` providing real-time compiler diagnostics, type hints, auto-completion, and symbol navigation.
-- **Integrated Debugging (DAP)**: Native Run & Debug (`F5`) integration powered by AKS's built-in Debug Adapter Protocol server (`aks dap`). Set breakpoints, inspect call stacks, examine variables, and evaluate expressions.
-- **One-Click Execution**: Run the active `.aks` script in an integrated terminal with `AKS: Run Current File`.
-- **Automatic Formatting**: Format files using `aksfmt` via `AKS: Format Document with aksfmt`.
-- **Productivity Snippets**: Instant templates for functions, structs, async tasks, region arenas, supervised actors, contracts, and unit tests.
+- **Full Syntax Highlighting & Snippets**: Covers AKS declarations, `@secret` / `@cap` / `@zkprove` / `@ephemeral` decorators, contracts (`requires`, `ensures`), algebraic effects, concurrency, regions, and `SecBin` / `SecPcap` / `SecTls` / `SecJwt` / `SecCrypto` / `SecNet` security APIs.
+- **Native Language Server (LSP)**: Connects automatically to `aksls` (with `aks lsp` fallback) for real-time compiler diagnostics, type hints, and navigation.
+- **Save-Time Security Diagnostics**: Runs `aks check --strict-secrets` on save (configurable via `aks.lintOnSave`) to catch secret-taint leaks (`AKS-SEC001`) directly in the Problems panel.
+- **Integrated Debugging (DAP)**: Press `F5` with the **AKS Debugger** (`aks dap`) for breakpoints, stack traces, and variable inspection.
+- **Formatter & Execution Commands**: Format with `aksfmt`, execute scripts (`AKS: Run Current File`), run unit tests (`AKS: Run Tests in Current File`), or run confined (`AKS: Run in Lockdown Sandbox`).
+- **Automatic Toolchain Detection & Setup**: Finds `aks` / `aksls` / `aksfmt` in `PATH`, workspace `./build`, `~/.aks/bin`, or `%LOCALAPPDATA%\AKS\bin`, and offers one-click installation from GitHub Releases if missing.
 
 ---
 
 ## Getting Started
 
-1. Install the **AKS compiler** and ensure `aks` and `aksls` are available in your system `PATH`.
-2. Install this extension in Visual Studio Code.
-3. Open any `.aks` file — syntax highlighting, auto-completion, and diagnostics will activate automatically.
+1. Install **AKS Compiler & Security** from the VS Code Marketplace (or Open VSX).
+2. Open any `.aks` file.
+3. If `aks` is not yet installed on `PATH`, click **`AKS: Install CLI`** in the bottom-left status bar (or run **AKS: Install / Locate AKS Toolchain** from the Command Palette).
 
 ---
 
 ## Debugging
 
-To debug an AKS script:
-1. Open the file you wish to debug.
-2. Open the **Run and Debug** view (`Ctrl+Shift+D` or `Cmd+Shift+D`).
-3. Click **Run and Debug** and select **AKS Debugger**.
-4. Alternatively, create a `.vscode/launch.json` file:
+Open an `.aks` file and start **Run and Debug** (`Ctrl+Shift+D` / `Cmd+Shift+D`), or add `.vscode/launch.json`:
 
 ```json
 {
@@ -42,7 +38,7 @@ To debug an AKS script:
     {
       "type": "aks-dap",
       "request": "launch",
-      "name": "Debug AKS Script",
+      "name": "Debug Current AKS File",
       "program": "${file}"
     }
   ]
@@ -53,21 +49,16 @@ To debug an AKS script:
 
 ## Extension Settings
 
-This extension contributes the following settings:
-
-- `aks.executablePath`: Path to the `aks` compiler binary (default: `aks`).
-- `aks.languageServerPath`: Path to the `aksls` language server binary (default: `aksls`).
-- `aks.trace.server`: Traces communication between VS Code and the AKS Language Server (`off`, `messages`, `verbose`).
-
----
-
-## Requirements
-
-- VS Code version `1.75.0` or higher.
-- AKS Compiler & Language Server (`aks`, `aksls`).
+| Setting | Default | Description |
+| --- | --- | --- |
+| `aks.executablePath` | `""` | Optional custom path to the `aks` binary |
+| `aks.languageServerPath` | `""` | Optional custom path to `aksls` |
+| `aks.autoInstallToolchain` | `true` | Offer to download/configure AKS if not found on `PATH` |
+| `aks.lintOnSave` | `true` | Run `aks check --strict-secrets` on save |
+| `aks.trace.server` | `"off"` | Trace LSP traffic (`off`, `messages`, `verbose`) |
 
 ---
 
 ## License
 
-This extension is licensed under the [MIT License](https://github.com/aks-lang/aks-lang/blob/main/LICENSE).
+Licensed under the [MIT License](https://github.com/aks-lang/aks-lang/blob/main/LICENSE).

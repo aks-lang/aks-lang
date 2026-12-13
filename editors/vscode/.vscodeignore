@@ -3,4 +3,5 @@
 src/**
 tsconfig.json
 **/*.map
+*.vsix
 .gitignore

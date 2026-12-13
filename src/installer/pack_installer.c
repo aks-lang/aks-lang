@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <io.h>
+#include "version.h"
 
 #define AKS_MAGIC "AKSPKG10"
 #define MAX_ENTRIES 256
@@ -99,12 +100,18 @@ int main(int argc, char **argv) {
     }
     fclose(src_stub);
 
-    // Binaries
-    AppendFileToInstaller(out_f, "aks.exe", "bin\\aks.exe");
-    AppendFileToInstaller(out_f, "aksls.exe", "bin\\aksls.exe");
-    AppendFileToInstaller(out_f, "aksfmt.exe", "bin\\aksfmt.exe");
-    AppendFileToInstaller(out_f, "akslint.exe", "bin\\akslint.exe");
-    AppendFileToInstaller(out_f, "aks.dll", "bin\\aks.dll");
+    // Binaries (prefer build\ outputs, fallback to current directory)
+    const char *bins[] = {"aks.exe", "aksls.exe", "aksfmt.exe", "akslint.exe", "aks.dll"};
+    for (size_t i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
+        char bpath[256], rpath[256];
+        snprintf(bpath, sizeof(bpath), "build\\%s", bins[i]);
+        snprintf(rpath, sizeof(rpath), "bin\\%s", bins[i]);
+        if (_access(bpath, 0) == 0) {
+            AppendFileToInstaller(out_f, bpath, rpath);
+        } else {
+            AppendFileToInstaller(out_f, bins[i], rpath);
+        }
+    }
 
     // C Headers
     const char *headers[] = {
@@ -120,7 +127,14 @@ int main(int argc, char **argv) {
     }
 
     // VS Code Extension
-    AppendFileToInstaller(out_f, "editors\\vscode\\aks-lang-1.0.0.vsix", "editors\\vscode\\aks-lang-1.0.0.vsix");
+    char vsix_src[256], vsix_rel[256];
+    snprintf(vsix_src, sizeof(vsix_src), "editors\\vscode\\aks-lang-%s.vsix", AKS_VERSION_STRING);
+    snprintf(vsix_rel, sizeof(vsix_rel), "editors\\vscode\\aks-lang-%s.vsix", AKS_VERSION_STRING);
+    if (_access(vsix_src, 0) == 0) {
+        AppendFileToInstaller(out_f, vsix_src, vsix_rel);
+    } else if (_access("editors\\vscode\\aks-lang.vsix", 0) == 0) {
+        AppendFileToInstaller(out_f, "editors\\vscode\\aks-lang.vsix", vsix_rel);
+    }
 
     // Documentation
     AppendFileToInstaller(out_f, "README.md", "README.md");

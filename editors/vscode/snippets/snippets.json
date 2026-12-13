@@ -11,7 +11,7 @@
   "Function with Contracts": {
     "prefix": "fncontract",
     "body": [
-      "fn ${1:name}(${2:x})",
+      "fn ${1:name}(${2:x}: int): int",
       "requires ${3:x > 0}",
       "ensures ${4:result > 0}",
       "{",
@@ -39,6 +39,44 @@
     ],
     "description": "Define an enum or algebraic data type"
   },
+  "Secret Taint Variable": {
+    "prefix": "secret",
+    "body": [
+      "@secret let ${1:api_key}: str = ${2:\"token\"};"
+    ],
+    "description": "Declare a compile-time taint-tracked secret value"
+  },
+  "Capability-Scoped Function": {
+    "prefix": "capfn",
+    "body": [
+      "@cap(\"${1|NONE,FS_READ,FS_WRITE,NET,ENV,PROCESS|}\")",
+      "fn ${2:sandboxed_op}(${3:input}) {",
+      "\t${0:// least-privilege operation}",
+      "}"
+    ],
+    "description": "Restrict a function and its callees to a capability mask"
+  },
+  "Binary Triage (SecBin)": {
+    "prefix": "secbin",
+    "body": [
+      "let ${1:info} = SecBin.InspectFile(\"${2:target.bin}\");",
+      "print(${1:info}.format + \" \" + ${1:info}.arch + \" nx=\" + ${1:info}.nx + \" pie=\" + ${1:info}.pie);"
+    ],
+    "description": "Inspect ELF/PE/Mach-O headers and security mitigations"
+  },
+  "Fuzz Target Harness": {
+    "prefix": "fuzz",
+    "body": [
+      "fn fuzz_target(data) {",
+      "\tlet n = len(data);",
+      "\tif (n >= 4) {",
+      "\t\t${0:// parser logic}",
+      "\t}",
+      "\treturn n;",
+      "}"
+    ],
+    "description": "Coverage-guided fuzz target for `aks fuzz`"
+  },
   "Async Task": {
     "prefix": "async",
     "body": [
@@ -63,7 +101,7 @@
     "prefix": "effect",
     "body": [
       "effect ${1:IO} {",
-      "\t${2:Read}() -> string;",
+      "\t${2:Read}() -> str;",
       "}",
       "",
       "handle {",
@@ -80,7 +118,7 @@
     "prefix": "main",
     "body": [
       "fn main() {",
-      "\t${0:println(\"Hello, AKS!\");}",
+      "\t${0:print(\"Hello, AKS!\");}",
       "}",
       "",
       "main();"
@@ -93,12 +131,16 @@
       "fn test_${1:feature}() {",
       "\tlet expected = ${2:42};",
       "\tlet actual = ${3:42};",
-      "\tassert_eq(actual, expected);",
+      "\tassert(actual == expected, \"${1:feature} mismatch\");",
       "\t${0}",
       "}",
       "",
-      "test_${1:feature}();"
+      "fn main() {",
+      "\ttest_${1:feature}();",
+      "}",
+      "",
+      "main();"
     ],
-    "description": "AKS unit test case"
+    "description": "Define an AKS unit test function compatible with `aks test` and `akslint`"
   }
 }

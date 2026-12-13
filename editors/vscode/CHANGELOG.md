@@ -2,13 +2,20 @@
 
 All notable changes to the "aks-lang" extension will be documented in this file.
 
+## [1.2.7] - 2026-12-14
+
+### Added
+- Replaced placeholder JPEG icon with a 512x512 square PNG brand icon (`images/icon.png`) and Marketplace banner metadata.
+- Smart toolchain auto-detection across `PATH`, workspace builds, `~/.aks/bin`, and `%LOCALAPPDATA%\AKS\bin`, plus status bar indicator and GitHub Release installer command (`aks.installToolchain`).
+- Built-in VS Code `DocumentFormattingEditProvider` backed by `aksfmt`.
+- Save-time and command-driven strict secret-taint diagnostics (`aks.checkStrictSecrets`), `aks.runTests`, and `aks.runLockdown` commands.
+- Highlighting and snippets for `@secret`, `@cap`, `SecBin`, `SecPcap`, `SecTls`, `SecJwt`, `fuzz_target`, and modern AKS keywords.
+
+### Fixed
+- Fixed broken bracket regex in `syntaxes/aks.tmLanguage.json` and snippet assertion helper (`assert` instead of `assert_eq`).
+- Fixed shell-quoting and port readiness waits in terminal execution and DAP launcher.
+
 ## [1.0.0] - 2026-09-10
 
 ### Added
-- Initial release of the official AKS language extension.
-- Complete TextMate syntax highlighting for AKS language constructs.
-- Language configuration with auto-closing pairs, brackets, and comment support.
-- Native Language Server Protocol (LSP) client connecting to `aksls`.
-- Debug Adapter Protocol (DAP) integration connecting to `aks dap`.
-- Productivity snippets for functions, structs, async tasks, regions, effects, and tests.
-- One-click commands to run files, format code with `aksfmt`, and restart the language server.
+- Initial release of the official AKS language extension with LSP, DAP, syntax highlighting, snippets, and editor commands.

@@ -783,7 +783,7 @@ static DWORD WINAPI InstallWorkerThread(LPVOID lpParam) {
         snprintf(g_installStepText, sizeof(g_installStepText), "Setting up VS Code extension...");
         if (g_hMainWnd) InvalidateRect(g_hMainWnd, NULL, FALSE);
         char vsix_path[MAX_PATH];
-        snprintf(vsix_path, sizeof(vsix_path), "%s\\editors\\vscode\\aks-lang-1.0.0.vsix", g_targetDir);
+        snprintf(vsix_path, sizeof(vsix_path), "%s\\editors\\vscode\\aks-lang-%s.vsix", g_targetDir, AKS_VERSION_STRING);
         if (_access(vsix_path, 0) == 0) {
             char cmd[MAX_PATH * 2];
             snprintf(cmd, sizeof(cmd), "code --install-extension \"%s\" --force", vsix_path);
@@ -1695,7 +1695,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             RegisterUninstallEntry(g_targetDir, uninst_path, aks_exe);
 
             char vsix_path[MAX_PATH];
-            snprintf(vsix_path, sizeof(vsix_path), "%s\\editors\\vscode\\aks-lang-1.0.0.vsix", g_targetDir);
+            snprintf(vsix_path, sizeof(vsix_path), "%s\\editors\\vscode\\aks-lang-%s.vsix", g_targetDir, AKS_VERSION_STRING);
             if (_access(vsix_path, 0) == 0) {
                 char code_cmd[MAX_PATH * 2];
                 snprintf(code_cmd, sizeof(code_cmd), "code --install-extension \"%s\" --force", vsix_path);

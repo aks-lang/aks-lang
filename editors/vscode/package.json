@@ -1,11 +1,11 @@
 {
   "name": "aks-lang",
-  "displayName": "AKS Language Support",
-  "description": "Comprehensive language support, native Language Server (LSP), and debugging (DAP) for the AKS programming language.",
-  "version": "1.0.0",
+  "displayName": "AKS Compiler & Security",
+  "description": "Official AKS language support: syntax highlighting, native LSP intelligence, DAP debugger, secret-taint security checks, and sandbox execution.",
+  "version": "1.2.7",
   "publisher": "aks-lang",
   "author": {
-    "name": "AKS Language Contributors"
+    "name": "Anoop Kumar Sharma"
   },
   "license": "MIT",
   "homepage": "https://github.com/aks-lang/aks-lang",
@@ -16,11 +16,16 @@
   "bugs": {
     "url": "https://github.com/aks-lang/aks-lang/issues"
   },
-  "icon": "images/icon.jpg",
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#0F3556",
+    "theme": "dark"
+  },
   "categories": [
     "Programming Languages",
     "Debuggers",
     "Linters",
+    "Formatters",
     "Snippets"
   ],
   "keywords": [
@@ -29,13 +34,18 @@
     "systems",
     "compiler",
     "language-server",
-    "debugger"
+    "debugger",
+    "security",
+    "taint-analysis",
+    "sandbox",
+    "fuzzing"
   ],
   "engines": {
     "vscode": "^1.75.0"
   },
   "activationEvents": [
-    "onLanguage:aks"
+    "onLanguage:aks",
+    "onCommand:aks.installToolchain"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -69,17 +79,40 @@
     "commands": [
       {
         "command": "aks.runFile",
-        "title": "AKS: Run Current File",
+        "title": "Run Current File",
+        "category": "AKS",
+        "icon": "$(play)"
+      },
+      {
+        "command": "aks.runTests",
+        "title": "Run Tests in Current File",
+        "category": "AKS",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "aks.checkStrictSecrets",
+        "title": "Security & Secret Taint Check",
+        "category": "AKS",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "aks.runLockdown",
+        "title": "Run in Lockdown Sandbox",
         "category": "AKS"
       },
       {
         "command": "aks.formatDocument",
-        "title": "AKS: Format Document with aksfmt",
+        "title": "Format Document",
         "category": "AKS"
       },
       {
         "command": "aks.restartServer",
-        "title": "AKS: Restart Language Server",
+        "title": "Restart Language Server",
+        "category": "AKS"
+      },
+      {
+        "command": "aks.installToolchain",
+        "title": "Install / Locate AKS Toolchain",
         "category": "AKS"
       }
     ],
@@ -89,17 +122,42 @@
           "command": "aks.runFile",
           "group": "navigation",
           "when": "resourceExtname == .aks"
+        },
+        {
+          "command": "aks.runTests",
+          "group": "navigation@2",
+          "when": "resourceExtname == .aks"
+        },
+        {
+          "command": "aks.checkStrictSecrets",
+          "group": "navigation@3",
+          "when": "resourceExtname == .aks"
         }
       ],
       "editor/context": [
         {
           "command": "aks.runFile",
-          "group": "aks",
+          "group": "aks@1",
+          "when": "resourceExtname == .aks"
+        },
+        {
+          "command": "aks.runTests",
+          "group": "aks@2",
+          "when": "resourceExtname == .aks"
+        },
+        {
+          "command": "aks.checkStrictSecrets",
+          "group": "aks@3",
+          "when": "resourceExtname == .aks"
+        },
+        {
+          "command": "aks.runLockdown",
+          "group": "aks@4",
           "when": "resourceExtname == .aks"
         },
         {
           "command": "aks.formatDocument",
-          "group": "aks",
+          "group": "aks@5",
           "when": "resourceExtname == .aks"
         }
       ]
@@ -159,13 +217,23 @@
       "properties": {
         "aks.executablePath": {
           "type": "string",
-          "default": "aks",
-          "description": "Path to the 'aks' compiler executable."
+          "default": "",
+          "description": "Optional explicit path to the 'aks' compiler executable (auto-detected if empty)."
         },
         "aks.languageServerPath": {
           "type": "string",
-          "default": "aksls",
-          "description": "Path to the 'aksls' Language Server executable."
+          "default": "",
+          "description": "Optional explicit path to the 'aksls' language server executable (falls back to 'aks lsp' if empty)."
+        },
+        "aks.autoInstallToolchain": {
+          "type": "boolean",
+          "default": true,
+          "description": "Offer to download or configure the AKS toolchain if 'aks' is not found on PATH."
+        },
+        "aks.lintOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run 'aks check --strict-secrets' diagnostics automatically when saving .aks files."
         },
         "aks.trace.server": {
           "type": "string",

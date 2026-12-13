@@ -37,7 +37,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [2/4] Compiling package bundler (src\installer\pack_installer.c)...
-cl.exe %CFLAGS% /Fdbuild\vc140.pdb /Fobuild\obj\ /Fe:build\pack_installer.exe src\installer\pack_installer.c
+cl.exe %CFLAGS% /Iinclude /Fdbuild\vc140.pdb /Fobuild\obj\ /Fe:build\pack_installer.exe src\installer\pack_installer.c
 if %errorlevel% neq 0 (
     echo [ERROR] Failed to compile packager.
     exit /b 1
