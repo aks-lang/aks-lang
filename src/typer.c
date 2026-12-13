@@ -3204,10 +3204,14 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
 
     char key[256];
     char mangled[112];
+    int mangled_trunc = (strlen(base_name) > 64 || use_argc > 16);
     size_t klen = (size_t)snprintf(key, sizeof(key), "%.96s<", base_name);
     if (klen >= sizeof(key)) klen = sizeof(key) - 1;
     size_t mlen = (size_t)snprintf(mangled, sizeof(mangled) - 10, "%.64s", base_name);
-    if (mlen >= sizeof(mangled) - 10) mlen = sizeof(mangled) - 11;
+    if (mlen >= sizeof(mangled) - 10) {
+        mlen = sizeof(mangled) - 11;
+        mangled_trunc = 1;
+    }
 
     for (int i = 0; i < use_argc; i++) {
         if (klen + 1 < sizeof(key)) {
@@ -3220,12 +3224,21 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
         }
         char clean[64];
         MonoSanitizeIdent(arg_tstrs[i], clean, sizeof(clean));
-        if (mlen + 1 < sizeof(mangled) - 10) {
-            size_t rem = (sizeof(mangled) - 10) - mlen;
-            int n = snprintf(mangled + mlen, rem, "_%.63s", clean);
-            if (n > 0) {
-                mlen += (size_t)n;
-                if (mlen >= sizeof(mangled) - 10) mlen = sizeof(mangled) - 11;
+        size_t clen = strlen(clean);
+        if (!mangled_trunc && mlen + 1 + clen < sizeof(mangled) - 10) {
+            mangled[mlen++] = '_';
+            memcpy(mangled + mlen, clean, clen);
+            mlen += clen;
+            mangled[mlen] = '\0';
+        } else {
+            mangled_trunc = 1;
+            if (mlen + 1 < sizeof(mangled) - 10) {
+                size_t rem = (sizeof(mangled) - 10) - mlen;
+                int n = snprintf(mangled + mlen, rem, "_%.63s", clean);
+                if (n > 0) {
+                    mlen += (size_t)n;
+                    if (mlen >= sizeof(mangled) - 10) mlen = sizeof(mangled) - 11;
+                }
             }
         }
     }
@@ -3234,10 +3247,12 @@ int TyperMono(Compiler *c, Node *fn_node, SType **arg_types, int argc, int call_
     } else {
         snprintf(key + sizeof(key) - 11, 11, ">#%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
     }
-    if (mlen + 10 <= sizeof(mangled)) {
-        snprintf(mangled + mlen, sizeof(mangled) - mlen, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
-    } else {
-        snprintf(mangled + sizeof(mangled) - 10, 10, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+    if (mangled_trunc) {
+        if (mlen + 10 <= sizeof(mangled)) {
+            snprintf(mangled + mlen, sizeof(mangled) - mlen, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+        } else {
+            snprintf(mangled + sizeof(mangled) - 10, 10, "_%08llx", (unsigned long long)(full_hash & 0xFFFFFFFFULL));
+        }
     }
 
     for (int i = 0; i < c->mono_cache_count; i++) {
