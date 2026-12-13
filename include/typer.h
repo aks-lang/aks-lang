@@ -58,9 +58,10 @@ typedef struct {
     int         mono_depth;
     /* Incremental dependency tracking */
     int         collecting_deps;
-    char      (*current_deps)[128];
+    char      **current_deps;
     int         dep_count;
     int         dep_cap;
+    int         dep_failed;
     /* Visited import paths to prevent cycles */
     char      **visited_imports;
     int         visited_import_count;
@@ -100,12 +101,12 @@ int TyperConstFold(Compiler *c, Node *n);
 
 /* Incremental Type Checking & Signature Caching */
 typedef struct FnSigEntry {
-    char        name[128];
+    char       *name;
     uint64_t    body_hash;
     SType      *ret_type;
     SType     **param_types;
     int         param_count;
-    char      (*deps)[128];
+    char      **deps;
     int         dep_count;
     int         is_valid;
 } FnSigEntry;
@@ -114,18 +115,31 @@ typedef struct FnSigCache {
     FnSigEntry *entries;
     int         count;
     int         cap;
+    int         alloc_fail_countdown;
 } FnSigCache;
 
 /* Compute FNV-1a hash of an AST node tree */
 uint64_t TyperComputeNodeHash(Node *n);
 
+/* Append a dependency name to active inference context (0 on OOM, 1 otherwise) */
+int TyperDepAdd(TyperCtx *ctx, const char *dep_name);
+
+/* Free a dynamically allocated dependency string array */
+void TyperFreeDeps(char **deps, int count);
+
 /* Lookup cached signature for function in Compiler's signature cache */
 FnSigEntry *TyperLookupSig(Compiler *c, const char *name);
 
-/* Cache or update signature for function in Compiler's signature cache */
-void TyperStoreSig(Compiler *c, const char *name, uint64_t body_hash, SType *ret_type,
-                   SType **param_types, int param_count,
-                   char (*deps)[128], int dep_count);
+/* Mark a cached signature invalid if present */
+void TyperInvalidateSig(Compiler *c, const char *name);
+
+/* Configure simulated allocation failure countdown on Compiler's sig cache (for tests) */
+void TyperSetSigAllocFailForTest(Compiler *c, int countdown);
+
+/* Cache or update signature for function in Compiler's signature cache (1 on ok, 0 on OOM) */
+int TyperStoreSig(Compiler *c, const char *name, uint64_t body_hash, SType *ret_type,
+                  SType **param_types, int param_count,
+                  char **deps, int dep_count);
 
 /* Check if cached signature is still valid (its dependencies have not changed) */
 int TyperIsSigValid(Compiler *c, FnSigEntry *sig);

@@ -598,6 +598,151 @@ int main(void) {
         }
     }
 
+    /* Dependency allocation failure propagation & cache invalidation */
+    {
+        const char *oom_src =
+            "fn oom_a(): int { return 1; }\n"
+            "fn oom_b(): int { return 2; }\n"
+            "fn caller_oom(): int { return oom_a() + oom_b(); }\n";
+        int e_oom = 0, e_oom2 = 0;
+        Node *p_oom = Parse(oom_src, &e_oom);
+        Node *p_oom2 = Parse(oom_src, &e_oom2);
+        Compiler *co1 = CompNew();
+        co1->is_static_mode = 0;
+        remove(".akscache/signatures.bin");
+        int tr1 = (!e_oom && p_oom) ? TyperRun(co1, p_oom) : 0;
+        FnSigEntry *pre = TyperLookupSig(co1, "caller_oom");
+        int pre_ok = (tr1 == 1 && pre && pre->is_valid == 1 && pre->dep_count == 2);
+
+        /* Inject OOM on first dep allocation during fresh-AST re-check; must invalidate prior valid entry */
+        TyperSetSigAllocFailForTest(co1, 1);
+        int tr2 = (!e_oom2 && p_oom2) ? TyperRun(co1, p_oom2) : 0;
+        FnSigEntry *post = TyperLookupSig(co1, "caller_oom");
+        int invalidated_ok = (tr2 == 1 && post && post->is_valid == 0 && TyperIsSigValid(co1, post) == 0);
+
+        /* Pre-register 34 helpers, then fail dep growth realloc at 33rd callee for new caller34_oom */
+        char foom_only[2048];
+        int fp = 0;
+        for (int i = 0; i < 34; i++) {
+            fp += snprintf(foom_only + fp, sizeof(foom_only) - (size_t)fp,
+                           "fn foom%d(): int { return %d; }\n", i, i + 1);
+        }
+        char oom34_src[4096];
+        int op = snprintf(oom34_src, sizeof(oom34_src), "%sfn caller34_oom(): int { return ", foom_only);
+        for (int i = 0; i < 34; i++) {
+            op += snprintf(oom34_src + op, sizeof(oom34_src) - (size_t)op, "%sfoom%d()", i ? " + " : "", i);
+        }
+        snprintf(oom34_src + op, sizeof(oom34_src) - (size_t)op, "; }\n");
+        int e_foom = 0, e_oom34 = 0;
+        Node *p_foom = Parse(foom_only, &e_foom);
+        Node *p_oom34 = Parse(oom34_src, &e_oom34);
+        Compiler *co2 = CompNew();
+        co2->is_static_mode = 0;
+        remove(".akscache/signatures.bin");
+        int tr_warm = (!e_foom && p_foom) ? TyperRun(co2, p_foom) : 0;
+        /* Helpers already cached (0 allocs); caller34_oom does 1(init) + 32(strs) = 33; 34th = growth realloc */
+        TyperSetSigAllocFailForTest(co2, 34);
+        int tr3 = (!e_oom34 && p_oom34) ? TyperRun(co2, p_oom34) : 0;
+        FnSigEntry *e34 = TyperLookupSig(co2, "caller34_oom");
+        int disabled_ok = (tr_warm == 1 && tr3 == 1 &&
+                           (!e34 || (e34->is_valid == 0 && TyperIsSigValid(co2, e34) == 0)));
+        if (p_oom2) NodeFree(p_oom2);
+        if (p_foom) NodeFree(p_foom);
+
+        /* Verify TyperStoreSig propagates OOM and invalidates an existing entry */
+        TyperSetSigAllocFailForTest(co2, 0);
+        SType *ti = StypeInternGet(co2, STYPE_INT, "int");
+        char d1buf[] = "d_a";
+        char d2buf[] = "d_b";
+        char *d_one[1] = { d1buf };
+        char *d_two[2] = { d1buf, d2buf };
+        int st1 = TyperStoreSig(co2, "store_oom", 42ULL, ti, &ti, 1, d_one, 1);
+        TyperSetSigAllocFailForTest(co2, 2); /* fail on deps array realloc inside TyperStoreSig */
+        int st2 = TyperStoreSig(co2, "store_oom", 43ULL, ti, &ti, 1, d_two, 2);
+        FnSigEntry *es = TyperLookupSig(co2, "store_oom");
+        int store_oom_ok = (st1 == 1 && st2 == 0 && es && es->is_valid == 0 && TyperIsSigValid(co2, es) == 0);
+
+        remove(".akscache/signatures.bin");
+        if (p_oom) NodeFree(p_oom);
+        if (p_oom34) NodeFree(p_oom34);
+        CompFree(co1);
+        CompFree(co2);
+
+        if (pre_ok && invalidated_ok && disabled_ok && store_oom_ok) {
+            printf("PASS: [FnSigCache OOM: dep alloc failure & TyperStoreSig failure propagate & invalidate]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [FnSigCache OOM] pre=%d inv=%d dis=%d st=%d\n",
+                   pre_ok, invalidated_ok, disabled_ok, store_oom_ok);
+            g_fail_count++;
+        }
+    }
+
+    /* Long identifier dependency tracking (>127 bytes, shared 140-byte prefix) */
+    {
+        char pfx[141];
+        memset(pfx, 'x', 140);
+        pfx[140] = '\0';
+        char long_alpha[160], long_beta[160], long_caller[160];
+        snprintf(long_alpha, sizeof(long_alpha), "%s_alpha", pfx);
+        snprintf(long_beta, sizeof(long_beta), "%s_beta", pfx);
+        snprintf(long_caller, sizeof(long_caller), "%s_caller", pfx);
+
+        char long_src[2048];
+        snprintf(long_src, sizeof(long_src),
+                 "fn %s(): int { return 10; }\n"
+                 "fn %s(): int { return 20; }\n"
+                 "fn %s(): int { return %s(); }\n",
+                 long_alpha, long_beta, long_caller, long_beta);
+
+        int e_lng = 0;
+        Node *p_lng = Parse(long_src, &e_lng);
+        Compiler *cl1 = CompNew();
+        cl1->is_static_mode = 0;
+        remove(".akscache/signatures.bin");
+        int tr_lng = (!e_lng && p_lng) ? TyperRun(cl1, p_lng) : 0;
+
+        FnSigEntry *lcsig = TyperLookupSig(cl1, long_caller);
+        FnSigEntry *lasig = TyperLookupSig(cl1, long_alpha);
+        FnSigEntry *lbsig = TyperLookupSig(cl1, long_beta);
+        int name_ok = (tr_lng == 1 && lcsig && lasig && lbsig &&
+                       strcmp(lcsig->name, long_caller) == 0 &&
+                       lcsig->dep_count == 1 && lcsig->deps && lcsig->deps[0] &&
+                       strcmp(lcsig->deps[0], long_beta) == 0);
+        if (lasig) lasig->is_valid = 0; /* sibling sharing first 140 bytes must NOT invalidate caller */
+        int no_prefix_alias = (lcsig && TyperIsSigValid(cl1, lcsig) == 1);
+        if (lbsig) lbsig->is_valid = 0;
+        int beta_inv = (lcsig && TyperIsSigValid(cl1, lcsig) == 0);
+
+        Compiler *cl2 = CompNew();
+        cl2->is_static_mode = 0;
+        TyperLoadSigCache(cl2, ".akscache/signatures.bin");
+        FnSigEntry *rlcsig = TyperLookupSig(cl2, long_caller);
+        FnSigEntry *rlasig = TyperLookupSig(cl2, long_alpha);
+        FnSigEntry *rlbsig = TyperLookupSig(cl2, long_beta);
+        int disk_long_ok = (rlcsig && rlasig && rlbsig &&
+                            rlcsig->dep_count == 1);
+        if (rlasig) rlasig->is_valid = 0;
+        int disk_no_alias = (rlcsig && strcmp(rlcsig->deps[0], long_beta) == 0 &&
+                             TyperIsSigValid(cl2, rlcsig) == 1);
+        if (rlbsig) rlbsig->is_valid = 0;
+        int disk_inv = (rlcsig && TyperIsSigValid(cl2, rlcsig) == 0);
+
+        remove(".akscache/signatures.bin");
+        if (p_lng) NodeFree(p_lng);
+        CompFree(cl1);
+        CompFree(cl2);
+
+        if (name_ok && no_prefix_alias && beta_inv && disk_long_ok && disk_no_alias && disk_inv) {
+            printf("PASS: [FnSigCache Long IDs: >127B fn & dep names preserved without prefix collision]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [FnSigCache Long IDs] nm=%d na=%d bi=%d dko=%d dna=%d di=%d\n",
+                   name_ok, no_prefix_alias, beta_inv, disk_long_ok, disk_no_alias, disk_inv);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

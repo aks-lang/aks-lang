@@ -21,11 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#ifdef _WIN32
-#include <direct.h>
-#else
-#include <sys/stat.h>
-#endif
 
 /* Primitive SType singletons (allocated via StypeInternGet per Compiler) */
 
@@ -68,315 +63,7 @@ SType *StypeInternGet(Compiler *c, STypeKind kind, const char *name) {
     return t;
 }
 
-/* Incremental Signature Cache */
-
-uint64_t TyperComputeNodeHash(Node *n) {
-    if (!n) return 0xcbf29ce484222325ULL;
-    uint64_t h = 0xcbf29ce484222325ULL;
-    #define HASH_BYTE(b) do { h ^= (uint8_t)(b); h *= 0x100000001b3ULL; } while (0)
-    #define HASH_INT(i) do { uint64_t v = (uint64_t)(i); for (int k=0; k<8; k++) HASH_BYTE((v >> (k*8)) & 0xFF); } while (0)
-    #define HASH_STR(s) do { if (s) { for (const char *p = (s); *p; p++) HASH_BYTE(*p); } } while (0)
-
-    HASH_INT(n->type);
-    HASH_INT(n->line);
-    if (n->type == NINT) {
-        HASH_INT(n->ival);
-    } else if (n->type == NFLOAT) {
-        uint64_t bits; memcpy(&bits, &n->fval, 8); HASH_INT(bits);
-    } else if (n->type == NSTR || n->type == NIDENT) {
-        HASH_STR(n->sval);
-    } else if (n->type == NBINOP) {
-        HASH_STR(n->binop.op);
-        h ^= TyperComputeNodeHash(n->binop.left);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->binop.right);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NUNOP) {
-        HASH_STR(n->unop.op);
-        h ^= TyperComputeNodeHash(n->unop.operand);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NVARDECL || n->type == NCONSTDECL) {
-        HASH_STR(n->decl.name);
-        HASH_STR(n->decl.tname);
-        h ^= TyperComputeNodeHash(n->decl.init);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NBLOCK || n->type == NPROGRAM) {
-        HASH_INT(n->block.count);
-        for (int i = 0; i < n->block.count; i++) {
-            h ^= TyperComputeNodeHash(n->block.stmts[i]);
-            h *= 0x100000001b3ULL;
-        }
-    } else if (n->type == NIF) {
-        h ^= TyperComputeNodeHash(n->ifn.cond);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->ifn.then);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->ifn.els);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NWHILE) {
-        h ^= TyperComputeNodeHash(n->whilen.cond);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->whilen.body);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NCALL) {
-        h ^= TyperComputeNodeHash(n->call.callee);
-        h *= 0x100000001b3ULL;
-        HASH_INT(n->call.argc);
-        for (int i = 0; i < n->call.argc; i++) {
-            h ^= TyperComputeNodeHash(n->call.args[i]);
-            h *= 0x100000001b3ULL;
-        }
-    } else if (n->type == NASSIGN) {
-        h ^= TyperComputeNodeHash(n->assign.target);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->assign.value);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NMEMBER) {
-        h ^= TyperComputeNodeHash(n->member.obj);
-        h *= 0x100000001b3ULL;
-        HASH_STR(n->member.field);
-    } else if (n->type == NINDEX) {
-        h ^= TyperComputeNodeHash(n->index.arr);
-        h *= 0x100000001b3ULL;
-        h ^= TyperComputeNodeHash(n->index.idx);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NBOOL) {
-        HASH_INT(n->ival);
-    } else if (n->type == NFOR) {
-        h ^= TyperComputeNodeHash(n->forn.init) ^ TyperComputeNodeHash(n->forn.cond) ^
-             TyperComputeNodeHash(n->forn.post) ^ TyperComputeNodeHash(n->forn.body);
-        h *= 0x100000001b3ULL;
-    } else if (n->type == NFORIN) {
-        HASH_STR(n->forin.var);
-        h ^= TyperComputeNodeHash(n->forin.iter) ^ TyperComputeNodeHash(n->forin.body);
-    } else if (n->type == NTUPLE) {
-        for (int i = 0; i < n->tuple.count; i++) { h ^= TyperComputeNodeHash(n->tuple.elems[i]); h *= 0x100000001b3ULL; }
-    } else if (n->type == NARRLIT) {
-        for (int i = 0; i < n->arrlit.count; i++) { h ^= TyperComputeNodeHash(n->arrlit.elems[i]); h *= 0x100000001b3ULL; }
-    } else if (n->type == NCAST) {
-        HASH_STR(n->cast.targettype); h ^= TyperComputeNodeHash(n->cast.expr);
-    } else if (n->type == NREF || n->type == NMUTREF) {
-        h ^= TyperComputeNodeHash(n->refnode.expr);
-    } else if (n->type == NTERNARY) {
-        h ^= TyperComputeNodeHash(n->ternary.cond) ^ TyperComputeNodeHash(n->ternary.tval) ^ TyperComputeNodeHash(n->ternary.fval);
-    } else if (n->type == NMATCH) {
-        h ^= TyperComputeNodeHash(n->match.expr);
-        for (int i = 0; i < n->match.count; i++) {
-            h ^= TyperComputeNodeHash(n->match.bodies ? n->match.bodies[i] : NULL);
-        }
-    } else if (n->type == NTRYCATCH) {
-        h ^= TyperComputeNodeHash(n->trycatch.tryblock) ^ TyperComputeNodeHash(n->trycatch.catchblock);
-    } else if (n->type == NRETURN || n->type == NEXPRSTMT) {
-        h ^= TyperComputeNodeHash(n->single.expr);
-        h *= 0x100000001b3ULL;
-    }
-    #undef HASH_BYTE
-    #undef HASH_INT
-    #undef HASH_STR
-    return h;
-}
-
-static FnSigCache *TyperGetSigCache(Compiler *c, int create) {
-    if (!c) return NULL;
-    if (!c->sig_cache && create) {
-        c->sig_cache = calloc(1, sizeof(FnSigCache));
-    }
-    return (FnSigCache *)c->sig_cache;
-}
-
-static void TyperClearSigCache(FnSigCache *sc) {
-    if (!sc) return;
-    for (int i = 0; i < sc->count; i++) {
-        free(sc->entries[i].param_types); sc->entries[i].param_types = NULL; sc->entries[i].param_count = 0;
-        free(sc->entries[i].deps); sc->entries[i].deps = NULL; sc->entries[i].dep_count = 0;
-    }
-    sc->count = 0;
-}
-
-void TyperFreeSigCache(Compiler *c) {
-    if (!c || !c->sig_cache) return;
-    FnSigCache *sc = (FnSigCache *)c->sig_cache;
-    TyperClearSigCache(sc);
-    free(sc->entries);
-    free(sc);
-    c->sig_cache = NULL;
-}
-
-FnSigEntry *TyperLookupSig(Compiler *c, const char *name) {
-    FnSigCache *sc = TyperGetSigCache(c, 0);
-    if (!sc || !name) return NULL;
-    for (int i = 0; i < sc->count; i++) {
-        if (strcmp(sc->entries[i].name, name) == 0) {
-            return &sc->entries[i];
-        }
-    }
-    return NULL;
-}
-
-void TyperStoreSig(Compiler *c, const char *name, uint64_t body_hash, SType *ret_type,
-                   SType **param_types, int param_count, char (*deps)[128], int dep_count) {
-    if (!c || !name) return;
-    FnSigCache *sc = TyperGetSigCache(c, 1);
-    if (!sc) return;
-    FnSigEntry *entry = TyperLookupSig(c, name);
-    if (!entry) {
-        if (sc->count >= sc->cap) {
-            int ncap = sc->cap > 0 ? sc->cap * 2 : 64;
-            FnSigEntry *ne = (FnSigEntry *)realloc(sc->entries, (size_t)ncap * sizeof(FnSigEntry));
-            if (!ne) return;
-            memset(ne + sc->cap, 0, (size_t)(ncap - sc->cap) * sizeof(FnSigEntry));
-            sc->entries = ne; sc->cap = ncap;
-        }
-        entry = &sc->entries[sc->count++];
-        memset(entry, 0, sizeof(*entry));
-    }
-    int pc = (param_count > 0) ? param_count : 0;
-    SType **np = NULL;
-    if (pc > 0) {
-        np = (SType **)realloc(entry->param_types, (size_t)pc * sizeof(SType *));
-        if (!np) return;
-        for (int i = 0; i < pc; i++) np[i] = param_types ? param_types[i] : NULL;
-    } else { free(entry->param_types); }
-    entry->param_types = np; entry->param_count = pc;
-    int dc = (dep_count > 0 && deps) ? dep_count : 0;
-    char (*nd)[128] = NULL;
-    if (dc > 0) {
-        nd = (char (*)[128])realloc(entry->deps, (size_t)dc * sizeof(*entry->deps));
-        if (!nd) return;
-        for (int i = 0; i < dc; i++) {
-            strncpy(nd[i], deps[i], 127); nd[i][127] = '\0';
-        }
-    } else { free(entry->deps); }
-    entry->deps = nd; entry->dep_count = dc;
-    strncpy(entry->name, name, sizeof(entry->name) - 1);
-    entry->name[sizeof(entry->name) - 1] = '\0';
-    entry->body_hash = body_hash; entry->ret_type = ret_type; entry->is_valid = 1;
-}
-
-int TyperIsSigValid(Compiler *c, FnSigEntry *sig) {
-    if (!sig || !sig->is_valid) return 0;
-    for (int i = 0; i < sig->dep_count; i++) {
-        FnSigEntry *dep = TyperLookupSig(c, sig->deps[i]);
-        if (dep && !dep->is_valid) return 0;
-    }
-    return 1;
-}
-
-void TyperSaveSigCache(Compiler *c, const char *cache_path) {
-    FnSigCache *sc = TyperGetSigCache(c, 0);
-    if (!cache_path || !sc || sc->count == 0) return;
-    char dirbuf[512];
-    strncpy(dirbuf, cache_path, sizeof(dirbuf) - 1);
-    dirbuf[sizeof(dirbuf) - 1] = '\0';
-    char *slash = strrchr(dirbuf, '/');
-    if (!slash) slash = strrchr(dirbuf, '\\');
-    if (slash) {
-        *slash = '\0';
-#ifdef _WIN32
-        _mkdir(dirbuf);
-#else
-        mkdir(dirbuf, 0755);
-#endif
-    }
-    FILE *f = fopen(cache_path, "wb");
-    if (!f) return;
-    const char magic[8] = "AKSIG1\0";
-    fwrite(magic, 1, 8, f);
-    uint32_t count = (uint32_t)sc->count;
-    fwrite(&count, sizeof(uint32_t), 1, f);
-    for (int i = 0; i < sc->count; i++) {
-        FnSigEntry *e = &sc->entries[i];
-        fwrite(e->name, 1, 128, f);
-        fwrite(&e->body_hash, sizeof(uint64_t), 1, f);
-        int32_t pcount = e->param_count;
-        fwrite(&pcount, sizeof(int32_t), 1, f);
-        for (int p = 0; p < e->param_count; p++) {
-            char tname[64] = {0};
-            if (e->param_types && e->param_types[p]) StypeName(e->param_types[p], tname, sizeof(tname));
-            fwrite(tname, 1, 64, f);
-        }
-        char rname[64] = {0};
-        if (e->ret_type) StypeName(e->ret_type, rname, sizeof(rname));
-        fwrite(rname, 1, 64, f);
-        int32_t dcount = e->dep_count;
-        fwrite(&dcount, sizeof(int32_t), 1, f);
-        for (int d = 0; d < e->dep_count; d++) fwrite(e->deps[d], 1, 128, f);
-        int32_t valid = e->is_valid;
-        fwrite(&valid, sizeof(int32_t), 1, f);
-    }
-    fclose(f);
-}
-
-void TyperLoadSigCache(Compiler *c, const char *cache_path) {
-    if (!c || !cache_path) return;
-    FILE *f = fopen(cache_path, "rb");
-    if (!f) return;
-    char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "AKSIG1\0", 8) != 0) {
-        fclose(f); return;
-    }
-    uint32_t count = 0;
-    if (fread(&count, sizeof(uint32_t), 1, f) != 1 || count > 16384) {
-        fclose(f); return;
-    }
-    FnSigCache *sc = TyperGetSigCache(c, 1);
-    if (!sc) { fclose(f); return; }
-    TyperClearSigCache(sc);
-    if (count > (uint32_t)sc->cap) {
-        FnSigEntry *ne = (FnSigEntry *)realloc(sc->entries, (size_t)count * sizeof(FnSigEntry));
-        if (!ne) { fclose(f); return; }
-        memset(ne + sc->cap, 0, (size_t)((int)count - sc->cap) * sizeof(FnSigEntry));
-        sc->entries = ne;
-        sc->cap = (int)count;
-    }
-    for (uint32_t i = 0; i < count; i++) {
-        FnSigEntry e;
-        memset(&e, 0, sizeof(e));
-        if (fread(e.name, 1, 128, f) != 128) break;
-        e.name[127] = '\0';
-        if (fread(&e.body_hash, sizeof(uint64_t), 1, f) != 1) break;
-        int32_t pcount = 0;
-        if (fread(&pcount, sizeof(int32_t), 1, f) != 1 || pcount < 0 || pcount > 1024) break;
-        e.param_count = pcount;
-        if (pcount > 0) {
-            e.param_types = (SType **)calloc((size_t)pcount, sizeof(SType *));
-            if (!e.param_types) break;
-            int p_ok = 1;
-            for (int p = 0; p < pcount; p++) {
-                char tname[64] = {0};
-                if (fread(tname, 1, 64, f) != 64) { p_ok = 0; break; }
-                tname[63] = '\0';
-                e.param_types[p] = (tname[0] != '\0') ? TyperResolveName(c, tname) : NULL;
-            }
-            if (!p_ok) { free(e.param_types); break; }
-        }
-        char rname[64] = {0};
-        if (fread(rname, 1, 64, f) != 64) { free(e.param_types); break; }
-        rname[63] = '\0';
-        e.ret_type = (rname[0] != '\0') ? TyperResolveName(c, rname) : NULL;
-        int32_t dcount = 0;
-        if (fread(&dcount, sizeof(int32_t), 1, f) != 1 || dcount < 0 || dcount > 16384) {
-            free(e.param_types); break;
-        }
-        e.dep_count = dcount;
-        if (dcount > 0) {
-            e.deps = (char (*)[128])calloc((size_t)dcount, sizeof(*e.deps));
-            if (!e.deps) { free(e.param_types); break; }
-        }
-        int d_ok = 1;
-        for (int d = 0; d < dcount; d++) {
-            if (fread(e.deps[d], 1, 128, f) != 128) { d_ok = 0; break; }
-            e.deps[d][127] = '\0';
-        }
-        int32_t valid = 0;
-        if (!d_ok || fread(&valid, sizeof(int32_t), 1, f) != 1) {
-            free(e.deps); free(e.param_types); break;
-        }
-        e.is_valid = valid;
-        sc->entries[sc->count++] = e;
-    }
-    fclose(f);
-}
+/* Incremental Signature Cache implemented in typecheck.c */
 
 SType *StypeMakeArray(Compiler *c, SType *elem, int len) {
     char name[128];
@@ -2314,20 +2001,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
         case NCALL: {
             /* If collecting dependencies for incremental typing, track callee */
             if (ctx->collecting_deps && n->call.callee && n->call.callee->type == NIDENT && n->call.callee->sval) {
-                int found = 0;
-                for (int d = 0; d < ctx->dep_count; d++) {
-                    if (strcmp(ctx->current_deps[d], n->call.callee->sval) == 0) { found = 1; break; }
-                }
-                if (!found) {
-                    if (ctx->dep_count >= ctx->dep_cap) {
-                        int ncap = ctx->dep_cap > 0 ? ctx->dep_cap * 2 : 32;
-                        char (*nd)[128] = (char (*)[128])realloc(ctx->current_deps, (size_t)ncap * sizeof(*ctx->current_deps));
-                        if (nd) { ctx->current_deps = nd; ctx->dep_cap = ncap; }
-                    }
-                    if (ctx->dep_count < ctx->dep_cap) {
-                        snprintf(ctx->current_deps[ctx->dep_count++], 128, "%s", n->call.callee->sval);
-                    }
-                }
+                (void)TyperDepAdd(ctx, n->call.callee->sval);
             }
             /* Look up function return type */
             SType *callee_fn_t = NULL;
@@ -2631,8 +2305,10 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             if (n->fn.name && strncmp(n->fn.name, "const_", 6) == 0) ctx->in_const_fn = 1;
             int saved_collecting = ctx->collecting_deps;
             int saved_dep_count = ctx->dep_count, saved_dep_cap = ctx->dep_cap;
-            char (*saved_deps)[128] = ctx->current_deps;
-            ctx->collecting_deps = 1; ctx->current_deps = NULL; ctx->dep_count = 0; ctx->dep_cap = 0;
+            int saved_dep_failed = ctx->dep_failed;
+            char **saved_deps = ctx->current_deps;
+            ctx->collecting_deps = 1; ctx->current_deps = NULL;
+            ctx->dep_count = 0; ctx->dep_cap = 0; ctx->dep_failed = 0;
             if (n->fn.body) InferNode(ctx, inner, n->fn.body);
             if (ret_t->kind == STYPE_UNKNOWN && ctx->current_fn_ret && ctx->current_fn_ret->kind != STYPE_UNKNOWN) {
                 ret_t = ctx->current_fn_ret;
@@ -2661,12 +2337,20 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 }
             }
             if (n->fn.name) {
-                TyperStoreSig(c, n->fn.name, body_hash, ret_t, param_stypes,
-                              pc_safe, ctx->current_deps, ctx->dep_count);
+                if (ctx->dep_failed ||
+                    !TyperStoreSig(c, n->fn.name, body_hash, ret_t, param_stypes,
+                                   pc_safe, ctx->current_deps, ctx->dep_count)) {
+                    fprintf(stderr,
+                            "Warning: dependency tracking allocation failed for '%s'; "
+                            "signature caching disabled\n",
+                            n->fn.name);
+                    TyperInvalidateSig(c, n->fn.name);
+                }
             }
-            free(ctx->current_deps);
+            TyperFreeDeps(ctx->current_deps, ctx->dep_count);
             ctx->collecting_deps = saved_collecting; ctx->current_deps = saved_deps;
             ctx->dep_count = saved_dep_count; ctx->dep_cap = saved_dep_cap;
+            ctx->dep_failed = saved_dep_failed;
             ctx->current_fn_ret = saved_ret;
             ctx->has_value_return = saved_has_val_ret;
             ctx->in_const_fn = saved_const;
@@ -3217,7 +2901,7 @@ int TyperRun(Compiler *c, Node *program) {
         free(ctx.visited_imports[i]);
     }
     free(ctx.visited_imports);
-    free(ctx.current_deps);
+    TyperFreeDeps(ctx.current_deps, ctx.dep_count);
 
     int total_errs = ctx.error_count + (c ? c->error_count : 0);
     if (total_errs > 0) {
@@ -3240,7 +2924,7 @@ SType *TyperInfer(Compiler *c, Node *n) {
         c->error_count += ctx.error_count;
     }
     EnvFreeLocal(&root);
-    free(ctx.current_deps);
+    TyperFreeDeps(ctx.current_deps, ctx.dep_count);
     return t;
 }
 
