@@ -3236,6 +3236,7 @@ void CompFree(Compiler *c) {
         }
     }
 
+    TyperFreeSigCache(c);
     StypeFreeAll(c);
     CompFreeOwnershipState(c);
     if (c->mir_mod) {

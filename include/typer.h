@@ -102,7 +102,7 @@ typedef struct FnSigEntry {
     char        name[128];
     uint64_t    body_hash;
     SType      *ret_type;
-    SType      *param_types[32];
+    SType     **param_types;
     int         param_count;
     char        deps[32][128];
     int         dep_count;
@@ -110,25 +110,27 @@ typedef struct FnSigEntry {
 } FnSigEntry;
 
 typedef struct FnSigCache {
-    FnSigEntry  entries[1024];
+    FnSigEntry *entries;
     int         count;
+    int         cap;
 } FnSigCache;
-
-extern FnSigCache gFnSigCache;
 
 /* Compute FNV-1a hash of an AST node tree */
 uint64_t TyperComputeNodeHash(Node *n);
 
-/* Lookup cached signature for function */
-FnSigEntry *TyperLookupSig(const char *name);
+/* Lookup cached signature for function in Compiler's signature cache */
+FnSigEntry *TyperLookupSig(Compiler *c, const char *name);
 
-/* Cache or update signature for function */
-void TyperStoreSig(const char *name, uint64_t body_hash, SType *ret_type,
+/* Cache or update signature for function in Compiler's signature cache */
+void TyperStoreSig(Compiler *c, const char *name, uint64_t body_hash, SType *ret_type,
                    SType **param_types, int param_count,
                    char deps[32][128], int dep_count);
 
 /* Check if cached signature is still valid (its dependencies have not changed) */
-int TyperIsSigValid(FnSigEntry *sig);
+int TyperIsSigValid(Compiler *c, FnSigEntry *sig);
+
+/* Free per-Compiler signature cache */
+void TyperFreeSigCache(Compiler *c);
 
 /* Persist signature cache to disk */
 void TyperSaveSigCache(Compiler *c, const char *cache_path);

@@ -449,6 +449,7 @@ typedef struct {
     int mono_cache_count;
     char mono_active[32][256];
     int mono_depth;
+    void *sig_cache;
     /* Current function's return SType for static codegen */
     SType *current_ret_stype;
     void  *mir_mod; /* Optional MIRModule* retained for AOT/LLVM/C lowering */
@@ -528,6 +529,7 @@ SType *StypeNarrowNotNull(Compiler *c, SType *t);
 SType *StypeResolve(Compiler *c, const char *tname);
 const char *StypeName(SType *t, char *buf, int buflen);
 void   StypeFreeAll(Compiler *c);
+void   TyperFreeSigCache(Compiler *c);
 
 /* Typer (HM type inference) */
 int  TyperRun(Compiler *c, struct Node *program);

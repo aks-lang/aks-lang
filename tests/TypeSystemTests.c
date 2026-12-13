@@ -7,6 +7,7 @@
 #include "compiler.h"
 #include "compiler_internal.h"
 #include "typer.h"
+#include "vm.h"
 #include "aksmir.h"
 #include "staticcodegen.h"
 #include "wasmcodegen.h"
@@ -343,6 +344,142 @@ int main(void) {
         } else {
             printf("FAIL: [TyperMono] iso=%d over32=%d (id1=%d id2=%d)\n",
                    iso_ok, over32_ok, id_int, id_flt);
+            g_fail_count++;
+        }
+    }
+
+    /* End-to-end 36-parameter source-level type checking via TyperPreregister & TyperRun */
+    {
+        char src_ok[2048], src_bad_type[2048], src_bad_arity[2048];
+        int p1 = snprintf(src_ok, sizeof(src_ok), "let r = f36(");
+        int p2 = snprintf(src_bad_type, sizeof(src_bad_type), "let r = f36(");
+        int p3 = snprintf(src_bad_arity, sizeof(src_bad_arity), "let r = f36(");
+        for (int i = 0; i < 36; i++) {
+            p1 += snprintf(src_ok + p1, sizeof(src_ok) - (size_t)p1, "%s%d", i ? "," : "", i);
+            p2 += snprintf(src_bad_type + p2, sizeof(src_bad_type) - (size_t)p2, "%s%s", i ? "," : "", (i == 35) ? "\"bad\"" : "1");
+            if (i < 35) p3 += snprintf(src_bad_arity + p3, sizeof(src_bad_arity) - (size_t)p3, "%s%d", i ? "," : "", i);
+        }
+        char fn36[1024];
+        int pf = snprintf(fn36, sizeof(fn36), ");\nfn f36(");
+        for (int i = 0; i < 36; i++) {
+            pf += snprintf(fn36 + pf, sizeof(fn36) - (size_t)pf, "%sp%d: int", i ? ", " : "", i);
+        }
+        snprintf(fn36 + pf, sizeof(fn36) - (size_t)pf, "): int { return p35; }\n");
+        snprintf(src_ok + p1, sizeof(src_ok) - (size_t)p1, "%s", fn36);
+        snprintf(src_bad_type + p2, sizeof(src_bad_type) - (size_t)p2, "%s", fn36);
+        snprintf(src_bad_arity + p3, sizeof(src_bad_arity) - (size_t)p3, "%s", fn36);
+
+        int e1 = 0, e2 = 0, e3 = 0;
+        Node *n1 = Parse(src_ok, &e1);
+        Node *n2 = Parse(src_bad_type, &e2);
+        Node *n3 = Parse(src_bad_arity, &e3);
+
+        Compiler *c1 = CompNew(); c1->is_static_mode = 1;
+        int ok1 = (!e1 && n1) ? TyperRun(c1, n1) : 0;
+        Compiler *c2 = CompNew(); c2->is_static_mode = 1;
+        int ok2 = (!e2 && n2) ? TyperRun(c2, n2) : 1;
+        Compiler *c3 = CompNew(); c3->is_static_mode = 1;
+        int ok3 = (!e3 && n3) ? TyperRun(c3, n3) : 1;
+
+        if (n1) NodeFree(n1);
+        if (n2) NodeFree(n2);
+        if (n3) NodeFree(n3);
+        CompFree(c1); CompFree(c2); CompFree(c3);
+
+        if (ok1 == 1 && ok2 == 0 && ok3 == 0) {
+            printf("PASS: [TyperPreregister: 36-parameter source forward-call type & arity checks]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [TyperPreregister 36-param] ok1=%d ok2=%d ok3=%d\n", ok1, ok2, ok3);
+            g_fail_count++;
+        }
+    }
+
+    /* Per-Compiler sig_cache isolation & >32-param signature serialization */
+    {
+        Compiler *sc1 = CompNew();
+        Compiler *sc2 = CompNew();
+        SType *ti1 = StypeInternGet(sc1, STYPE_INT, "int");
+        SType *ti2 = StypeInternGet(sc2, STYPE_INT, "int");
+        SType *ts2 = StypeInternGet(sc2, STYPE_STR, "str");
+        SType *p36[36];
+        for (int i = 0; i < 36; i++) p36[i] = (i == 35) ? ts2 : ti2;
+        char deps[32][128];
+        memset(deps, 0, sizeof(deps));
+
+        TyperStoreSig(sc1, "fn_owned_by_c1", 111ULL, ti1, &ti1, 1, deps, 0);
+        TyperStoreSig(sc2, "fn_owned_by_c2_36", 222ULL, ts2, p36, 36, deps, 0);
+        CompFree(sc1); /* Must NOT leave dangling SType* visible to sc2 */
+
+        FnSigEntry *cross = TyperLookupSig(sc2, "fn_owned_by_c1");
+        FnSigEntry *own = TyperLookupSig(sc2, "fn_owned_by_c2_36");
+        int mem_ok = (cross == NULL && own != NULL && own->param_count == 36 &&
+                      own->param_types && own->param_types[35] == ts2 && own->ret_type == ts2);
+
+        const char *cache_path = "build_test_sigcache.bin";
+        TyperSaveSigCache(sc2, cache_path);
+        Compiler *sc3 = CompNew();
+        TyperLoadSigCache(sc3, cache_path);
+        FnSigEntry *reloaded = TyperLookupSig(sc3, "fn_owned_by_c2_36");
+        int disk_ok = (reloaded != NULL && reloaded->param_count == 36 &&
+                       reloaded->param_types && reloaded->param_types[35] &&
+                       reloaded->param_types[35]->kind == STYPE_STR &&
+                       reloaded->ret_type && reloaded->ret_type->kind == STYPE_STR);
+        remove(cache_path);
+        CompFree(sc2);
+        CompFree(sc3);
+
+        if (mem_ok && disk_ok) {
+            printf("PASS: [FnSigCache: per-Compiler isolation, UAF-free CompFree, >32-param serialization]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [FnSigCache] mem_ok=%d disk_ok=%d\n", mem_ok, disk_ok);
+            g_fail_count++;
+        }
+    }
+
+    /* End-to-end generics: nested types, recursive generics & long type names */
+    {
+        const char *gen_e2e =
+            "struct PairBox<T> { val: T; }\n"
+            "struct VeryLongGenericPayloadContainerRecordAlphaBetaGammaDeltaEpsilonZeta { v: int; }\n"
+            "fn gid<T>(x: T): T { return x; }\n"
+            "fn grecur<T>(n: int, v: T): int {\n"
+            "    if (n <= 0) { return 0; }\n"
+            "    return 1 + grecur<T>(n - 1, v);\n"
+            "}\n"
+            "let rec_ok = grecur<str>(4, \"ok\");\n"
+            "let nested = new PairBox<PairBox<int>>();\n"
+            "let inner_box = new PairBox<int>();\n"
+            "inner_box.val = 99;\n"
+            "nested.val = inner_box;\n"
+            "let arr_box = new PairBox<[int]>();\n"
+            "arr_box.val = [10, 20, 30];\n"
+            "let item = new VeryLongGenericPayloadContainerRecordAlphaBetaGammaDeltaEpsilonZeta();\n"
+            "item.v = 42;\n"
+            "let echoed = gid<VeryLongGenericPayloadContainerRecordAlphaBetaGammaDeltaEpsilonZeta>(item);\n"
+            "let necho = gid<PairBox<PairBox<int>>>(nested);\n"
+            "if (rec_ok != 4 || echoed.v != 42 || necho.val.val != 99 || arr_box.val[2] != 30) { panic(\"generic e2e failed\"); }\n";
+        int eg = 0;
+        Node *pg = Parse(gen_e2e, &eg);
+        Compiler *cg = CompNew();
+        int comp_ok = (!eg && pg) ? CompCompile(cg, pg) : 0;
+        int run_ok = 0;
+        if (comp_ok) {
+            VM *vm = VMNew();
+            if (vm && VMLoadMem(vm, cg)) {
+                run_ok = VMRun(vm);
+            }
+            if (vm) VMFree(vm);
+        }
+        if (pg) NodeFree(pg);
+        CompFree(cg);
+
+        if (comp_ok && run_ok) {
+            printf("PASS: [Generics E2E: nested types, recursive generics & long struct names executed]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Generics E2E] comp=%d run=%d\n", comp_ok, run_ok);
             g_fail_count++;
         }
     }
