@@ -715,6 +715,41 @@ static void TyperWarn(TyperCtx *ctx, int line, const char *msg) {
 /* Type name resolution */
 
 static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth);
+static SType *TyperResolveNameCore(Compiler *c, const char *tp, int depth);
+
+static SType **TyperResolveDelimTypeList(Compiler *c, char *buf, int depth, int *out_count, int *out_oom) {
+    *out_count = 0;
+    *out_oom = 0;
+    if (!buf || !buf[0]) return NULL;
+    SType **items = NULL;
+    int count = 0, cap = 0, pd = 0, ad = 0, bd = 0;
+    char *seg = buf;
+    for (char *q = buf; ; q++) {
+        if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
+            char ch = *q;
+            *q = '\0';
+            if (*seg) {
+                if (count >= cap) {
+                    int ncap = cap > 0 ? cap * 2 : 16;
+                    SType **ni = (SType **)realloc(items, (size_t)ncap * sizeof(SType *));
+                    if (!ni) { free(items); *out_oom = 1; return NULL; }
+                    items = ni;
+                    cap = ncap;
+                }
+                items[count++] = TyperResolveNameDepth(c, seg, depth + 1);
+            }
+            if (ch == '\0') break;
+            seg = q + 1;
+        } else if (*q == '(') pd++;
+        else if (*q == ')' && pd > 0) pd--;
+        else if (*q == '<') ad++;
+        else if (*q == '>' && ad > 0) ad--;
+        else if (*q == '[') bd++;
+        else if (*q == ']' && bd > 0) bd--;
+    }
+    *out_count = count;
+    return items;
+}
 
 SType *TyperResolveName(Compiler *c, const char *tname) {
     return TyperResolveNameDepth(c, tname, 0);
@@ -724,24 +759,30 @@ static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth) {
     if (!tname || tname[0] == '\0' || depth > 32) return StypeInternGet(c, STYPE_UNKNOWN, "");
     const char *tp = tname;
     while (*tp == ' ' || *tp == '\t' || *tp == '\r' || *tp == '\n') tp++;
-    /* Strip trailing top-level !Effect annotations while preserving spaces inside {x: pred} */
-    char tp_buf[512];
-    snprintf(tp_buf, sizeof(tp_buf), "%s", tp);
-    {
-        int bdepth = 0;
-        for (int i = 0; tp_buf[i]; i++) {
-            char ch = tp_buf[i];
-            if (ch == '{' || ch == '<' || ch == '(' || ch == '[') bdepth++;
-            else if ((ch == '}' || ch == '>' || ch == ')' || ch == ']') && bdepth > 0) bdepth--;
-            else if (ch == '!' && bdepth == 0 && i > 0) { tp_buf[i] = '\0'; break; }
-        }
-        int tlen = (int)strlen(tp_buf);
-        while (tlen > 0 && (tp_buf[tlen - 1] == ' ' || tp_buf[tlen - 1] == '\t' ||
-                            tp_buf[tlen - 1] == '\r' || tp_buf[tlen - 1] == '\n')) {
-            tp_buf[--tlen] = '\0';
-        }
+    size_t raw_len = strlen(tp);
+    char tp_stack[512];
+    char *tp_heap = (raw_len >= sizeof(tp_stack)) ? (char *)malloc(raw_len + 1) : NULL;
+    if (raw_len >= sizeof(tp_stack) && !tp_heap) return StypeInternGet(c, STYPE_UNKNOWN, "");
+    char *tp_buf = tp_heap ? tp_heap : tp_stack;
+    memcpy(tp_buf, tp, raw_len + 1);
+    int bdepth = 0;
+    for (size_t i = 0; tp_buf[i]; i++) {
+        char ch = tp_buf[i];
+        if (ch == '{' || ch == '<' || ch == '(' || ch == '[') bdepth++;
+        else if ((ch == '}' || ch == '>' || ch == ')' || ch == ']') && bdepth > 0) bdepth--;
+        else if (ch == '!' && bdepth == 0 && i > 0) { tp_buf[i] = '\0'; break; }
     }
-    tp = tp_buf;
+    size_t tlen = strlen(tp_buf);
+    while (tlen > 0 && (tp_buf[tlen - 1] == ' ' || tp_buf[tlen - 1] == '\t' ||
+                        tp_buf[tlen - 1] == '\r' || tp_buf[tlen - 1] == '\n')) {
+        tp_buf[--tlen] = '\0';
+    }
+    SType *res = TyperResolveNameCore(c, tp_buf, depth);
+    free(tp_heap);
+    return res;
+}
+
+static SType *TyperResolveNameCore(Compiler *c, const char *tp, int depth) {
 
     /* First-class refinement parsing into canonical AST inside SType */
     if (strchr(tp, '{')) {
@@ -851,32 +892,17 @@ static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth) {
             if (!pbuf) { free(clean); return StypeInternGet(c, STYPE_UNKNOWN, "any"); }
             memcpy(pbuf, clean + 3, plen);
             pbuf[plen] = '\0';
-            SType *ptypes[32];
-            int pc = 0;
-            if (pbuf[0] != '\0') {
-                int pd = 0, ad = 0, bd = 0;
-                char *seg = pbuf;
-                for (char *q = pbuf; ; q++) {
-                    if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
-                        char ch = *q;
-                        *q = '\0';
-                        if (*seg && pc < 32) ptypes[pc++] = TyperResolveName(c, seg);
-                        if (ch == '\0') break;
-                        seg = q + 1;
-                    } else if (*q == '(') pd++;
-                    else if (*q == ')' && pd > 0) pd--;
-                    else if (*q == '<') ad++;
-                    else if (*q == '>' && ad > 0) ad--;
-                    else if (*q == '[') bd++;
-                    else if (*q == ']' && bd > 0) bd--;
-                }
-            }
+            int pc = 0, oom = 0;
+            SType **ptypes = TyperResolveDelimTypeList(c, pbuf, depth, &pc, &oom);
             free(pbuf);
+            if (oom) { free(clean); return StypeInternGet(c, STYPE_UNKNOWN, "any"); }
             const char *rstr = close_p + 1;
             if (strncmp(rstr, "->", 2) == 0) rstr += 2;
-            SType *rt = (*rstr) ? TyperResolveName(c, rstr) : StypeInternGet(c, STYPE_VOID, "void");
+            SType *rt = (*rstr) ? TyperResolveNameDepth(c, rstr, depth + 1) : StypeInternGet(c, STYPE_VOID, "void");
+            SType *fn_t = StypeMakeFn(c, ptypes, pc, rt);
+            free(ptypes);
             free(clean);
-            return StypeMakeFn(c, ptypes, pc, rt);
+            return fn_t;
         }
     }
 
@@ -971,26 +997,13 @@ static SType *TyperResolveNameDepth(Compiler *c, const char *tname, int depth) {
         if (rest) {
             memcpy(rest, clean + 1, rlen + 1);
             if (rlen > 0 && rest[rlen - 1] == ')') rest[rlen - 1] = '\0';
-            SType *elems[32];
-            int elem_count = 0;
-            int pd = 0, ad = 0, bd = 0;
-            char *seg = rest;
-            for (char *q = rest; ; q++) {
-                if ((*q == ',' && pd == 0 && ad == 0 && bd == 0) || *q == '\0') {
-                    char ch = *q;
-                    *q = '\0';
-                    if (*seg && elem_count < 32) elems[elem_count++] = TyperResolveNameDepth(c, seg, depth + 1);
-                    if (ch == '\0') break;
-                    seg = q + 1;
-                } else if (*q == '(') pd++;
-                else if (*q == ')' && pd > 0) pd--;
-                else if (*q == '<') ad++;
-                else if (*q == '>' && ad > 0) ad--;
-                else if (*q == '[') bd++;
-                else if (*q == ']' && bd > 0) bd--;
-            }
+            int elem_count = 0, oom = 0;
+            SType **elems = TyperResolveDelimTypeList(c, rest, depth, &elem_count, &oom);
             free(rest); free(clean);
-            return StypeMakeTuple(c, elems, elem_count);
+            if (oom) return StypeInternGet(c, STYPE_UNKNOWN, "any");
+            SType *tup_t = StypeMakeTuple(c, elems, elem_count);
+            free(elems);
+            return tup_t;
         }
     }
     /* Look up type aliases */

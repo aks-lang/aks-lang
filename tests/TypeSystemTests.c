@@ -484,6 +484,65 @@ int main(void) {
         }
     }
 
+    /* TyperResolveName: 36-parameter fn(...) type, >512B fn type & 36-element tuple type */
+    {
+        char fntyp[1024], fn_long[1536], tuptyp[1024], src_cb_ok[2048], src_cb_bad[2048];
+        int fp = snprintf(fntyp, sizeof(fntyp), "fn(");
+        int fl = snprintf(fn_long, sizeof(fn_long), "fn(");
+        int tp = snprintf(tuptyp, sizeof(tuptyp), "(");
+        for (int i = 0; i < 36; i++) {
+            fp += snprintf(fntyp + fp, sizeof(fntyp) - (size_t)fp, "%s%s", i ? ", " : "", (i == 35) ? "str" : "int");
+            fl += snprintf(fn_long + fl, sizeof(fn_long) - (size_t)fl, "%s%s", i ? ", " : "", (i == 35) ? "str" : "Option<Option<int>>");
+            tp += snprintf(tuptyp + tp, sizeof(tuptyp) - (size_t)tp, "%s%s", i ? ", " : "", (i == 35) ? "str" : "int");
+        }
+        snprintf(fntyp + fp, sizeof(fntyp) - (size_t)fp, ") -> bool");
+        snprintf(fn_long + fl, sizeof(fn_long) - (size_t)fl, ") -> bool");
+        snprintf(tuptyp + tp, sizeof(tuptyp) - (size_t)tp, ")");
+
+        Compiler *ct = CompNew();
+        SType *ft = TyperResolveName(ct, fn_long);
+        SType *tt = TyperResolveName(ct, tuptyp);
+        int resolve_ok = (strlen(fn_long) > 512 &&
+                          ft && ft->kind == STYPE_FN && ft->param_count == 36 &&
+                          ft->params && ft->params[0] && ft->params[0]->kind == STYPE_OPTION &&
+                          ft->params[35] && ft->params[35]->kind == STYPE_STR &&
+                          ft->ret && ft->ret->kind == STYPE_BOOL &&
+                          tt && tt->kind == STYPE_TUPLE && tt->param_count == 36 &&
+                          tt->params && tt->params[35] && tt->params[35]->kind == STYPE_STR);
+        CompFree(ct);
+
+        /* Source-level callback parameter typed as 36-param fn(...) -> bool */
+        int okp = snprintf(src_cb_ok, sizeof(src_cb_ok), "fn use_cb(cb: %s): bool { return cb(", fntyp);
+        int bdp = snprintf(src_cb_bad, sizeof(src_cb_bad), "fn use_cb(cb: %s): bool { return cb(", fntyp);
+        for (int i = 0; i < 36; i++) {
+            okp += snprintf(src_cb_ok + okp, sizeof(src_cb_ok) - (size_t)okp, "%s%s", i ? "," : "", (i == 35) ? "\"ok\"" : "1");
+            bdp += snprintf(src_cb_bad + bdp, sizeof(src_cb_bad) - (size_t)bdp, "%s%s", i ? "," : "", (i == 35) ? "999" : "1");
+        }
+        snprintf(src_cb_ok + okp, sizeof(src_cb_ok) - (size_t)okp, "); }\n");
+        snprintf(src_cb_bad + bdp, sizeof(src_cb_bad) - (size_t)bdp, "); }\n");
+
+        int pe1 = 0, pe2 = 0;
+        Node *n_ok = Parse(src_cb_ok, &pe1);
+        Node *n_bd = Parse(src_cb_bad, &pe2);
+        Compiler *c_ok = CompNew(); c_ok->is_static_mode = 1;
+        int tr_ok = (!pe1 && n_ok) ? TyperRun(c_ok, n_ok) : 0;
+        Compiler *c_bd = CompNew(); c_bd->is_static_mode = 1;
+        int tr_bd = (!pe2 && n_bd) ? TyperRun(c_bd, n_bd) : 1;
+        if (n_ok) NodeFree(n_ok);
+        if (n_bd) NodeFree(n_bd);
+        CompFree(c_ok);
+        CompFree(c_bd);
+
+        if (resolve_ok && tr_ok == 1 && tr_bd == 0) {
+            printf("PASS: [TyperResolveName: 36-parameter fn type, >512B buffer & 36-elem tuple]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [TyperResolveName 36-param] res=%d fn_pc=%d tup_pc=%d tr_ok=%d tr_bd=%d\n",
+                   resolve_ok, ft ? ft->param_count : -1, tt ? tt->param_count : -1, tr_ok, tr_bd);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }
