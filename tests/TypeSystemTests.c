@@ -404,11 +404,8 @@ int main(void) {
         SType *ts2 = StypeInternGet(sc2, STYPE_STR, "str");
         SType *p36[36];
         for (int i = 0; i < 36; i++) p36[i] = (i == 35) ? ts2 : ti2;
-        char deps[32][128];
-        memset(deps, 0, sizeof(deps));
-
-        TyperStoreSig(sc1, "fn_owned_by_c1", 111ULL, ti1, &ti1, 1, deps, 0);
-        TyperStoreSig(sc2, "fn_owned_by_c2_36", 222ULL, ts2, p36, 36, deps, 0);
+        TyperStoreSig(sc1, "fn_owned_by_c1", 111ULL, ti1, &ti1, 1, NULL, 0);
+        TyperStoreSig(sc2, "fn_owned_by_c2_36", 222ULL, ts2, p36, 36, NULL, 0);
         CompFree(sc1); /* Must NOT leave dangling SType* visible to sc2 */
 
         FnSigEntry *cross = TyperLookupSig(sc2, "fn_owned_by_c1");
@@ -539,6 +536,64 @@ int main(void) {
         } else {
             printf("FAIL: [TyperResolveName 36-param] res=%d fn_pc=%d tup_pc=%d tr_ok=%d tr_bd=%d\n",
                    resolve_ok, ft ? ft->param_count : -1, tt ? tt->param_count : -1, tr_ok, tr_bd);
+            g_fail_count++;
+        }
+    }
+
+    /* Incremental dependency tracking: >32 distinct callees + cache invalidation & disk reload */
+    {
+        char dep_src[4096];
+        int dp = 0;
+        for (int i = 0; i < 40; i++) {
+            dp += snprintf(dep_src + dp, sizeof(dep_src) - (size_t)dp,
+                           "fn d%d(): int { return %d; }\n", i, i + 1);
+        }
+        dp += snprintf(dep_src + dp, sizeof(dep_src) - (size_t)dp,
+                       "fn caller40(): int {\n  fn inner_dep(): int { return d0(); }\n  return ");
+        for (int i = 0; i < 40; i++) {
+            dp += snprintf(dep_src + dp, sizeof(dep_src) - (size_t)dp, "%sd%d()", i ? " + " : "", i);
+        }
+        snprintf(dep_src + dp, sizeof(dep_src) - (size_t)dp, ";\n}\n");
+
+        int e_dep = 0;
+        Node *p_dep = Parse(dep_src, &e_dep);
+        Compiler *cd1 = CompNew();
+        cd1->is_static_mode = 0;
+        remove(".akscache/signatures.bin");
+        int tr_dep = (!e_dep && p_dep) ? TyperRun(cd1, p_dep) : 0;
+
+        FnSigEntry *csig = TyperLookupSig(cd1, "caller40");
+        FnSigEntry *d39_sig = TyperLookupSig(cd1, "d39");
+        int has_all_40 = (tr_dep == 1 && csig && csig->dep_count == 40 && d39_sig &&
+                          csig->deps && strcmp(csig->deps[39], "d39") == 0);
+        int valid_before = (csig && TyperIsSigValid(cd1, csig) == 1);
+        if (d39_sig) d39_sig->is_valid = 0; /* simulate d39 changing beyond old 32-dep cap */
+        int invalid_after = (csig && TyperIsSigValid(cd1, csig) == 0);
+
+        /* Reload from .akscache/signatures.bin into fresh Compiler and re-verify 40 deps + invalidation */
+        Compiler *cd2 = CompNew();
+        cd2->is_static_mode = 0;
+        TyperLoadSigCache(cd2, ".akscache/signatures.bin");
+        FnSigEntry *rcsig = TyperLookupSig(cd2, "caller40");
+        FnSigEntry *rd39 = TyperLookupSig(cd2, "d39");
+        int reload_ok = (rcsig && rcsig->dep_count == 40 && rcsig->deps &&
+                         strcmp(rcsig->deps[39], "d39") == 0 &&
+                         TyperIsSigValid(cd2, rcsig) == 1);
+        if (rd39) rd39->is_valid = 0;
+        int reload_inv = (rcsig && TyperIsSigValid(cd2, rcsig) == 0);
+
+        remove(".akscache/signatures.bin");
+        if (p_dep) NodeFree(p_dep);
+        CompFree(cd1);
+        CompFree(cd2);
+
+        if (has_all_40 && valid_before && invalid_after && reload_ok && reload_inv) {
+            printf("PASS: [FnSigCache Deps: >32 distinct callees tracked, persisted & invalidated on change]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [FnSigCache Deps] has40=%d vb=%d ia=%d rok=%d rinv=%d (dc=%d)\n",
+                   has_all_40, valid_before, invalid_after, reload_ok, reload_inv,
+                   csig ? csig->dep_count : -1);
             g_fail_count++;
         }
     }

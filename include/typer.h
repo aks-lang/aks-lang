@@ -58,8 +58,9 @@ typedef struct {
     int         mono_depth;
     /* Incremental dependency tracking */
     int         collecting_deps;
-    char        current_deps[32][128];
+    char      (*current_deps)[128];
     int         dep_count;
+    int         dep_cap;
     /* Visited import paths to prevent cycles */
     char      **visited_imports;
     int         visited_import_count;
@@ -104,7 +105,7 @@ typedef struct FnSigEntry {
     SType      *ret_type;
     SType     **param_types;
     int         param_count;
-    char        deps[32][128];
+    char      (*deps)[128];
     int         dep_count;
     int         is_valid;
 } FnSigEntry;
@@ -124,7 +125,7 @@ FnSigEntry *TyperLookupSig(Compiler *c, const char *name);
 /* Cache or update signature for function in Compiler's signature cache */
 void TyperStoreSig(Compiler *c, const char *name, uint64_t body_hash, SType *ret_type,
                    SType **param_types, int param_count,
-                   char deps[32][128], int dep_count);
+                   char (*deps)[128], int dep_count);
 
 /* Check if cached signature is still valid (its dependencies have not changed) */
 int TyperIsSigValid(Compiler *c, FnSigEntry *sig);
