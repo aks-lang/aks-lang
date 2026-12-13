@@ -203,7 +203,7 @@ enter_stack_interpreter:
     }
     instructionsrun++;
     vm->instructioncount++;
-    gVMProfiling.total_instructions++;
+    gVMProfiling.total_instructions++; if (g_aks_fuzz_cov_active) AksFuzzCovHit((uint32_t)frame->fn->id, (uint32_t)(ip - frame->fn->chunk.code));
 
     if (vm->sandboxenabled) {
       task->totalinstructionsrun++;

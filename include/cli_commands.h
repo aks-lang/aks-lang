@@ -16,6 +16,8 @@ extern int gStrictSecrets;
 extern int gRequireSignedBytecode;
 extern uint8_t gVerifyPubkey[32];
 extern int gVerifyPubkeySet;
+extern const char *gCheckFormat;
+extern const char *gCheckOutPath;
 extern int gParallelCompilation;
 extern int gContractCheck;
 extern int gJitMode; // =c, 1=x64, 2=llvm, 3=qbe
@@ -46,6 +48,8 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath);
 int ExecuteRun(const char *sourcepath);
 int ExecuteRunCheck(const char *sourcepath);
 int ExecuteRunFuzz(const char *sourcepath);
+int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
+                       const char *dict_path, int timeout_ms, int max_runs);
 int ExecuteCompile(const char *sourcepath, const char *outputpath);
 int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
                          const char *sign_key_arg, const char *cap_policy_csv);

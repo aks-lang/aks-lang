@@ -1,0 +1,23 @@
+@cap("FS_READ")
+fn read_allowed_sample() {
+    return ReadFile("tests/TestSecBinTriage.aks");
+}
+
+@cap("NONE")
+fn isolate_parser(raw) {
+    return SecBin.Entropy(raw);
+}
+
+fn test_scoped_sandbox() {
+    let data = read_allowed_sample();
+    assert(len(data) > 50, "expected TestSecBinTriage.aks bytes inside allow-read scope");
+    let ent = isolate_parser(data);
+    assert(ent > 1.0, "expected positive source entropy");
+    print("test_scoped_sandbox PASSED");
+}
+
+fn main() {
+    test_scoped_sandbox();
+}
+
+main();

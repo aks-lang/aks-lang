@@ -1,0 +1,27 @@
+fn test_pcap_audit() {
+    let eth = SecBin.HexDecode("00112233445566778899aabb0800");
+    let ip4 = SecBin.HexDecode("4500002d00010000400600000a0000010a000002");
+    let sport = SecBin.PackU16BE(4444);
+    let dport = SecBin.PackU16BE(443);
+    let tflags = SecBin.HexDecode("00000001000000005002200000000000");
+    let pkt = eth + ip4 + sport + dport + tflags + "PROBE";
+
+    let ok = SecPcap.Write("test_sec_audit.pcap", [pkt]);
+    assert(ok == true, "SecPcap.Write failed");
+    let pkts = SecPcap.Read("test_sec_audit.pcap");
+    assert(len(pkts) == 1, "expected 1 parsed packet");
+    let p = pkts[0];
+    assert(p.src_ip == "10.0.0.1", "src_ip mismatch");
+    assert(p.dst_ip == "10.0.0.2", "dst_ip mismatch");
+    assert(p.src_port == 4444, "src_port mismatch");
+    assert(p.dst_port == 443, "dst_port mismatch");
+    assert(p.payload == "PROBE", "payload mismatch");
+    RemoveFile("test_sec_audit.pcap");
+    print("test_pcap_audit PASSED");
+}
+
+fn main() {
+    test_pcap_audit();
+}
+
+main();

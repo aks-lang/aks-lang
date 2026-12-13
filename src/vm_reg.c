@@ -203,7 +203,7 @@ enter_register_interpreter_loop:
     }
     instructionsrun++;
     vm->instructioncount++;
-    gVMProfiling.total_instructions++;
+    gVMProfiling.total_instructions++; if (g_aks_fuzz_cov_active) AksFuzzCovHit((uint32_t)frame->fn->id, (uint32_t)(regip - (RegInst *)frame->fn->regcode));
 
     if (vm->sandboxenabled) {
       task->totalinstructionsrun++;

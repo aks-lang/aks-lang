@@ -196,6 +196,12 @@ rm -f build/test_mir.spv
 ./build/aks run tests/TestMirRuntimeAdv.aks
 rm -f build/test_adv.akspcc
 ./build/aks run tests/TestSecurityAndMeshSuite.aks
+./build/aks run tests/TestSecBinTriage.aks
+./build/aks test tests/TestSecBinTriage.aks
+./build/aks --lockdown --allow-read=tests run tests/TestScopedSandbox.aks
+./build/aks --lockdown --allow-read=. --allow-write=. run tests/TestPcapAudit.aks
+./build/aks run tests/TestFuzzParser.aks
+./build/aks test tests/TestFuzzParser.aks
 ./build/aks run tests/TestAdvancedSystemsSuite.aks
 ./build/aks run tests/TestRuntimeSystemsSuite.aks
 ./build/aks run tests/TestNextGenBreakthroughs.aks

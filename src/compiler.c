@@ -2991,6 +2991,38 @@ Compiler *CompNew(void) {
     CompNewFn(c, "EpochRead");
     CompNewFn(c, "EpochObliterate");
     CompNewFn(c, "HotUpgradeSimulate");
+    CompNewFn(c, "PackU16LE");
+    CompNewFn(c, "PackU16BE");
+    CompNewFn(c, "PackU32LE");
+    CompNewFn(c, "PackU32BE");
+    CompNewFn(c, "PackU64LE");
+    CompNewFn(c, "PackU64BE");
+    CompNewFn(c, "UnpackU16LE");
+    CompNewFn(c, "UnpackU16BE");
+    CompNewFn(c, "UnpackU32LE");
+    CompNewFn(c, "UnpackU32BE");
+    CompNewFn(c, "UnpackU64LE");
+    CompNewFn(c, "UnpackU64BE");
+    CompNewFn(c, "HexEncodeBytes");
+    CompNewFn(c, "HexDecodeBytes");
+    CompNewFn(c, "XorBytes");
+    CompNewFn(c, "HexdumpBytes");
+    CompNewFn(c, "EntropyBytes");
+    CompNewFn(c, "CyclicPattern");
+    CompNewFn(c, "CyclicFind");
+    CompNewFn(c, "ConstTimeEq");
+    CompNewFn(c, "BinInspect");
+    CompNewFn(c, "BinInspectFile");
+    CompNewFn(c, "PcapParse");
+    CompNewFn(c, "PcapRead");
+    CompNewFn(c, "PcapWrite");
+    CompNewFn(c, "ReadBytes");
+    CompNewFn(c, "X509ParseFile");
+    CompNewFn(c, "X509ParseInfo");
+    CompNewFn(c, "TlsInspect");
+    CompNewFn(c, "JwtDecode");
+    CompNewFn(c, "JwtVerifyHs256");
+    CompNewFn(c, "JwtVerifyEd25519");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

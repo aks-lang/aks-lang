@@ -1,0 +1,27 @@
+fn analyze_buffer(label, bytes) {
+    let info = SecBin.Inspect(bytes);
+    print("[" + label + "] format=" + info.format + " arch=" + info.arch + " bits=" + info.bits);
+    print("  nx=" + info.nx + " pie=" + info.pie + " relro=" + info.relro + " canary=" + info.canary + " signed=" + info.signed);
+    print("  entropy=" + info.entropy + " sections=" + info.section_count);
+    return info;
+}
+
+fn test_sec_bin_triage() {
+    let sample = SecBin.Cyclic(48);
+    let info = analyze_buffer("cyclic_sample", sample);
+    assert(info.format == "UNKNOWN", "expected UNKNOWN format for cyclic pattern");
+    assert(info.entropy > 0.0, "expected positive entropy");
+    let dump = SecBin.Hexdump(sample, 0);
+    assert(len(dump) > 64, "expected formatted hexdump output");
+    let off = SecBin.CyclicFind("faaa");
+    assert(off == 20, "expected cyclic offset 20 for faaa");
+    assert(SecBin.ConstTimeEq("aks", "aks") == true, "expected equal ConstTimeEq");
+    assert(SecBin.ConstTimeEq("aks", "akz") == false, "expected unequal ConstTimeEq");
+    print("test_sec_bin_triage PASSED");
+}
+
+fn main() {
+    test_sec_bin_triage();
+}
+
+main();

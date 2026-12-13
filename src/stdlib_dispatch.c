@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "sec_workbench.h"
 #include <string.h>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1104,10 +1105,13 @@ StdlibModuleFn AksStdlibLookupHandler(const char *name) {
 
 int AksExecuteStdlibHashed(VM *vm, VMTask *task, FnProto *callee,
                            const char *name, int argc, AKSValue **stacktopptr) {
-  extern int AksCapCheckAndReport(void *task_ptr, const char *name);
+  extern int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
+                                     int argc, const void *args_ptr);
+  extern int AksCapTraceEnabled(void);
   const char *lookup = callee ? callee->name : name;
-  if (task && (task->cap_enforced || (vm && vm->sandboxenabled)) && lookup &&
-      !AksCapCheckAndReport(task, lookup)) {
+  if (task && (task->cap_enforced || (vm && vm->sandboxenabled) || AksCapTraceEnabled()) &&
+      lookup && argc >= 0 &&
+      !AksCapCheckCallAndAudit(task, lookup, argc, (*stacktopptr) - argc)) {
     for (int i = 0; i < argc; i++) {
       AKSValue v = (*stacktopptr)[-1];
       *stacktopptr -= 1;
@@ -1141,5 +1145,8 @@ int AksExecuteStdlibHashed(VM *vm, VMTask *task, FnProto *callee,
   if (rc != 0)
     return rc;
   rc = ExecuteStdlibNet(vm, task, lookup, argc, stacktopptr);
+  if (rc != 0)
+    return rc;
+  rc = ExecuteStdlibSecWorkbench(vm, task, lookup, argc, stacktopptr);
   return rc;
 }

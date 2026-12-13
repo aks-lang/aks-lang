@@ -357,6 +357,8 @@ void TLSCloseContext(int tls_id);
 int PerformTLSHandshake(int tls_id, const char *hostname);
 int TLSSendData(int tls_id, const char *data, int len);
 int TLSRecvData(int tls_id, char *out_buf, int max_len);
+int AksGetTlsCertInfo(int tls_id, char *cipher, size_t cip_cap,
+                      int *out_verified, uint8_t **out_der, size_t *out_der_len);
 MemOrder ParseMemOrder(AKSValue val);
 void CBOREncodeVal(AKSValue v, char **buf, size_t *len, size_t *cap);
 AKSValue CBORDecodeVal(const uint8_t **ptr, const uint8_t *end, int *Error);

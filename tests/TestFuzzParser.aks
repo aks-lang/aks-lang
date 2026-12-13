@@ -1,0 +1,34 @@
+fn fuzz_target(data) {
+    let n = len(data);
+    if (n >= 4) {
+        if (data[0] == 65) {
+            if (data[1] == 75) {
+                if (data[2] == 83) {
+                    if (data[3] == 33) {
+                        throw "Reached guarded tag branch!";
+                    }
+                }
+            }
+        }
+    }
+    return n;
+}
+
+fn test_fuzz_parser() {
+    let safe = fuzz_target([83, 65, 70, 69]);
+    assert(safe == 4, "safe payload length mismatch");
+    let caught = false;
+    try {
+        fuzz_target([65, 75, 83, 33]);
+    } catch (e) {
+        caught = true;
+    }
+    assert(caught == true, "expected fuzz_target crash branch on AKS!");
+    print("test_fuzz_parser PASSED");
+}
+
+fn main() {
+    test_fuzz_parser();
+}
+
+main();

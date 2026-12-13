@@ -1947,7 +1947,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(command, "check") == 0) {
       const char *file_path = NULL;
       for (int i = 2; i < argc; i++) {
-        if (argv[i][0] != '-') {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+          gCheckOutPath = argv[++i];
+        } else if (argv[i][0] != '-') {
           file_path = argv[i];
         }
       }
@@ -1991,10 +1993,20 @@ int main(int argc, char **argv) {
       return ExecuteRunBench(file_path, save_path, compare_path);
     } else if (strcmp(command, "fuzz") == 0) {
       const char *file_path = NULL;
+      const char *corpus_dir = NULL;
+      const char *dict_path = NULL;
+      int timeout_ms = 5000;
+      int max_runs = 10000;
       for (int i = 2; i < argc; i++) {
-        if (argv[i][0] != '-') {
-          file_path = argv[i];
-        }
+        if (strcmp(argv[i], "--corpus") == 0 && i + 1 < argc) corpus_dir = argv[++i];
+        else if (strncmp(argv[i], "--corpus=", 9) == 0) corpus_dir = argv[i] + 9;
+        else if (strcmp(argv[i], "--dict") == 0 && i + 1 < argc) dict_path = argv[++i];
+        else if (strncmp(argv[i], "--dict=", 7) == 0) dict_path = argv[i] + 7;
+        else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) timeout_ms = atoi(argv[++i]);
+        else if (strncmp(argv[i], "--timeout-ms=", 13) == 0) timeout_ms = atoi(argv[i] + 13);
+        else if (strcmp(argv[i], "--max-runs") == 0 && i + 1 < argc) max_runs = atoi(argv[++i]);
+        else if (strncmp(argv[i], "--max-runs=", 11) == 0) max_runs = atoi(argv[i] + 11);
+        else if (argv[i][0] != '-') file_path = argv[i];
       }
       if (!file_path) {
         file_path = GetPackageEntrypoint();
@@ -2004,7 +2016,7 @@ int main(int argc, char **argv) {
                         "entrypoint could not be resolved.\n");
         return 1;
       }
-      return ExecuteRunFuzz(file_path);
+      return ExecuteRunFuzzOpts(file_path, corpus_dir, dict_path, timeout_ms, max_runs);
     } else if (strcmp(command, "-e") == 0 || strcmp(command, "--eval") == 0 ||
                strcmp(command, "eval") == 0) {
       if (argc < 3) {

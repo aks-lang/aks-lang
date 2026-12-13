@@ -21,6 +21,13 @@ extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 extern int gSandboxEnabled;
 
+#ifndef _WIN32
+#include <limits.h>
+#include <unistd.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -537,10 +544,12 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
   /* Filesystem Write vs Read */
   if (HasPrefix(name, "WriteFile") || HasPrefix(name, "SparseFile") ||
       HasPrefix(name, "OsSymlink") || HasPrefix(name, "OsHardLink") ||
-      HasPrefix(name, "FileLock")) {
+      HasPrefix(name, "FileLock") || strcmp(name, "PcapWrite") == 0) {
     return AKS_CAP_FS_WRITE;
   }
-  if (strcmp(name, "ReadFile") == 0 || HasPrefix(name, "ReadFile")) {
+  if (strcmp(name, "ReadFile") == 0 || HasPrefix(name, "ReadFile") ||
+      strcmp(name, "ReadBytes") == 0 || strcmp(name, "X509ParseFile") == 0 ||
+      strcmp(name, "BinInspectFile") == 0 || strcmp(name, "PcapRead") == 0) {
     return AKS_CAP_FS_READ;
   }
   if (HasPrefix(name, "FileSystem") || HasPrefix(name, "Directory") ||
@@ -620,6 +629,663 @@ int AksCapCheckAndReport(void *task_ptr, const char *name) {
   task->cap_denied_count++;
   task->haserror = 1;
   return 0;
+}
+
+typedef struct {
+  int is_cidr;
+  uint32_t ip4_net;
+  uint32_t ip4_mask;
+  int is_wildcard;
+  char host[384];
+  int any_port;
+  int port_count;
+  uint16_t port_min[16];
+  uint16_t port_max[16];
+} AksNetScopeRule;
+
+typedef struct {
+  int fs_read_unrestricted;
+  int fs_write_unrestricted;
+  int net_unrestricted;
+  char **fs_read_rules;
+  int fs_read_count;
+  int fs_read_cap;
+  char **fs_write_rules;
+  int fs_write_count;
+  int fs_write_cap;
+  AksNetScopeRule *net_rules;
+  int net_count;
+  int net_cap;
+  FILE *trace_fp;
+  int trace_atexit_set;
+} AksCapScopeState;
+
+static AksCapScopeState g_cap_scope = {0};
+
+static int CapParseIPv4(const char *s, uint32_t *out_ip) {
+  if (!s || !*s || !out_ip) return 0;
+  uint32_t acc = 0;
+  const char *p = s;
+  for (int oct = 0; oct < 4; oct++) {
+    if (*p < '0' || *p > '9') return 0;
+    unsigned v = 0;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10u + (unsigned)(*p - '0');
+      if (v > 255u) return 0;
+      p++;
+      digits++;
+    }
+    if (digits == 0) return 0;
+    acc = (acc << 8) | v;
+    if (oct < 3) {
+      if (*p != '.') return 0;
+      p++;
+    }
+  }
+  if (*p != '\0') return 0;
+  *out_ip = acc;
+  return 1;
+}
+
+static void CapNormalizeSlashesLowerIfWin(char *s) {
+  if (!s) return;
+  for (char *p = s; *p; p++) {
+    if (*p == '\\') *p = '/';
+#ifdef _WIN32
+    if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
+#endif
+  }
+  size_t len = strlen(s);
+  while (len > 1 && s[len - 1] == '/') {
+    if (len == 3 && s[1] == ':' && s[2] == '/') break;
+    s[--len] = '\0';
+  }
+}
+
+static int CapCollapseLexPath(const char *in, char *out, size_t cap) {
+  if (!in || !*in || !out || cap < 8) return 0;
+  char abs_buf[4096];
+  if (in[0] == '/' || (in[0] && in[1] == ':')) {
+    snprintf(abs_buf, sizeof(abs_buf), "%s", in);
+  } else {
+    char cwd[2048] = {0};
+#ifdef _WIN32
+    if (GetCurrentDirectoryA((DWORD)sizeof(cwd), cwd) == 0) return 0;
+#else
+    if (!getcwd(cwd, sizeof(cwd))) return 0;
+#endif
+    snprintf(abs_buf, sizeof(abs_buf), "%.1024s/%.2048s", cwd, in);
+  }
+  CapNormalizeSlashesLowerIfWin(abs_buf);
+
+  const char *segs[256];
+  int seg_len[256];
+  int sc = 0;
+  char prefix[8] = {0};
+  const char *p = abs_buf;
+  if (p[0] && p[1] == ':') {
+    prefix[0] = p[0];
+    prefix[1] = ':';
+    prefix[2] = '/';
+    prefix[3] = '\0';
+    p += 2;
+    while (*p == '/') p++;
+  } else if (p[0] == '/') {
+    prefix[0] = '/';
+    prefix[1] = '\0';
+    while (*p == '/') p++;
+  }
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    const char *start = p;
+    while (*p && *p != '/') p++;
+    int n = (int)(p - start);
+    if (n == 1 && start[0] == '.') {
+      continue;
+    }
+    if (n == 2 && start[0] == '.' && start[1] == '.') {
+      if (sc > 0) sc--;
+      continue;
+    }
+    if (sc >= 256) return 0;
+    segs[sc] = start;
+    seg_len[sc] = n;
+    sc++;
+  }
+  size_t pos = 0;
+  size_t plen = strlen(prefix);
+  if (plen >= cap) return 0;
+  memcpy(out, prefix, plen + 1);
+  pos = plen;
+  for (int i = 0; i < sc; i++) {
+    if (pos > 0 && out[pos - 1] != '/') {
+      if (pos + 1 >= cap) return 0;
+      out[pos++] = '/';
+    }
+    if (pos + (size_t)seg_len[i] >= cap) return 0;
+    memcpy(out + pos, segs[i], (size_t)seg_len[i]);
+    pos += (size_t)seg_len[i];
+  }
+  out[pos] = '\0';
+  CapNormalizeSlashesLowerIfWin(out);
+  return 1;
+}
+
+static int CapResolveRealPrefix(const char *raw, char *out, size_t cap) {
+  char norm[4096];
+  if (!CapCollapseLexPath(raw, norm, sizeof(norm))) return 0;
+#ifndef _WIN32
+  char probe[4096];
+  snprintf(probe, sizeof(probe), "%s", norm);
+  for (;;) {
+    char rp[PATH_MAX > 4096 ? PATH_MAX : 4096];
+    if (realpath(probe, rp)) {
+      size_t plen = strlen(probe);
+      const char *rest = norm + plen;
+      if (*rest == '/') {
+        snprintf(out, cap, "%.2048s%.1024s", rp, rest);
+      } else {
+        snprintf(out, cap, "%s", rp);
+      }
+      CapNormalizeSlashesLowerIfWin(out);
+      return 1;
+    }
+    char *slash = strrchr(probe, '/');
+    if (!slash || slash == probe) break;
+    *slash = '\0';
+  }
+#else
+  char probe[4096];
+  snprintf(probe, sizeof(probe), "%s", norm);
+  for (;;) {
+    HANDLE h = CreateFileA(probe, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+      char fp[4096];
+      DWORD fn = GetFinalPathNameByHandleA(h, fp, (DWORD)sizeof(fp), FILE_NAME_NORMALIZED);
+      CloseHandle(h);
+      if (fn > 0 && fn < sizeof(fp)) {
+        const char *rp = (strncmp(fp, "\\\\?\\", 4) == 0) ? fp + 4 : fp;
+        size_t plen = strlen(probe);
+        const char *rest = norm + plen;
+        if (*rest == '/') {
+          snprintf(out, cap, "%.2048s%.1024s", rp, rest);
+        } else {
+          snprintf(out, cap, "%s", rp);
+        }
+        CapNormalizeSlashesLowerIfWin(out);
+        return 1;
+      }
+    }
+    char *slash = strrchr(probe, '/');
+    if (!slash || slash == probe || (slash == probe + 2 && probe[1] == ':')) break;
+    *slash = '\0';
+  }
+#endif
+  snprintf(out, cap, "%s", norm);
+  CapNormalizeSlashesLowerIfWin(out);
+  return 1;
+}
+
+static int CapAppendStrRule(char ***arr, int *count, int *cap, const char *val) {
+  if (!val || !*val) return 0;
+  if (*count >= *cap) {
+    int ncap = *cap == 0 ? 8 : (*cap) * 2;
+    char **na = (char **)realloc(*arr, (size_t)ncap * sizeof(char *));
+    if (!na) return 0;
+    *arr = na;
+    *cap = ncap;
+  }
+  size_t len = strlen(val) + 1;
+  char *dup = (char *)malloc(len);
+  if (!dup) return 0;
+  memcpy(dup, val, len);
+  (*arr)[(*count)++] = dup;
+  return 1;
+}
+
+void AksCapCloseTraceFile(void) {
+  if (g_cap_scope.trace_fp) {
+    fflush(g_cap_scope.trace_fp);
+    fclose(g_cap_scope.trace_fp);
+    g_cap_scope.trace_fp = NULL;
+  }
+}
+
+void AksCapResetRules(void) {
+  for (int i = 0; i < g_cap_scope.fs_read_count; i++) free(g_cap_scope.fs_read_rules[i]);
+  free(g_cap_scope.fs_read_rules);
+  for (int i = 0; i < g_cap_scope.fs_write_count; i++) free(g_cap_scope.fs_write_rules[i]);
+  free(g_cap_scope.fs_write_rules);
+  free(g_cap_scope.net_rules);
+  AksCapCloseTraceFile();
+  int keep_atexit = g_cap_scope.trace_atexit_set;
+  memset(&g_cap_scope, 0, sizeof(g_cap_scope));
+  g_cap_scope.trace_atexit_set = keep_atexit;
+}
+
+int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix) {
+  if (!path_prefix || !*path_prefix) {
+    if (cap_bit == AKS_CAP_FS_READ) g_cap_scope.fs_read_unrestricted = 1;
+    if (cap_bit == AKS_CAP_FS_WRITE) g_cap_scope.fs_write_unrestricted = 1;
+    return 1;
+  }
+  char resolved[4096];
+  if (!CapResolveRealPrefix(path_prefix, resolved, sizeof(resolved))) return 0;
+  if (cap_bit == AKS_CAP_FS_READ) {
+    return CapAppendStrRule(&g_cap_scope.fs_read_rules, &g_cap_scope.fs_read_count,
+                            &g_cap_scope.fs_read_cap, resolved);
+  }
+  if (cap_bit == AKS_CAP_FS_WRITE) {
+    return CapAppendStrRule(&g_cap_scope.fs_write_rules, &g_cap_scope.fs_write_count,
+                            &g_cap_scope.fs_write_cap, resolved);
+  }
+  return 0;
+}
+
+static int CapParsePorts(const char *pstr, AksNetScopeRule *r) {
+  if (!pstr || !*pstr || strcmp(pstr, "*") == 0) {
+    r->any_port = 1;
+    return 1;
+  }
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", pstr);
+  char *tok = buf;
+  while (tok && *tok) {
+    char *comma = strchr(tok, ',');
+    if (comma) *comma++ = '\0';
+    if (r->port_count >= 16) return 0;
+    char *dash = strchr(tok, '-');
+    if (dash) {
+      *dash++ = '\0';
+      long a = strtol(tok, NULL, 10);
+      long b = strtol(dash, NULL, 10);
+      if (a <= 0 || a > 65535 || b < a || b > 65535) return 0;
+      r->port_min[r->port_count] = (uint16_t)a;
+      r->port_max[r->port_count] = (uint16_t)b;
+    } else {
+      long a = strtol(tok, NULL, 10);
+      if (a <= 0 || a > 65535) return 0;
+      r->port_min[r->port_count] = (uint16_t)a;
+      r->port_max[r->port_count] = (uint16_t)a;
+    }
+    r->port_count++;
+    tok = comma;
+  }
+  return r->port_count > 0;
+}
+
+int AksCapAddNetScope(const char *spec) {
+  if (!spec || !*spec || strcmp(spec, "*") == 0) {
+    g_cap_scope.net_unrestricted = 1;
+    return 1;
+  }
+  char buf[384];
+  snprintf(buf, sizeof(buf), "%s", spec);
+  char *tok = buf;
+  while (tok && *tok) {
+    /* Allow semicolon or space-separated entries; commas inside ports (:80,443) stay intact */
+    char *semi = strchr(tok, ';');
+    if (semi) *semi++ = '\0';
+    while (*tok == ' ' || *tok == '\t') tok++;
+    if (!*tok) { tok = semi; continue; }
+
+    AksNetScopeRule r;
+    memset(&r, 0, sizeof(r));
+    r.any_port = 1;
+
+    char hostpart[384];
+    const char *portpart = NULL;
+    if (tok[0] == '[') {
+      char *rb = strchr(tok + 1, ']');
+      if (!rb) return 0;
+      size_t hl = (size_t)(rb - (tok + 1));
+      if (hl == 0 || hl >= sizeof(hostpart)) return 0;
+      memcpy(hostpart, tok + 1, hl);
+      hostpart[hl] = '\0';
+      if (rb[1] == ':') portpart = rb + 2;
+      else if (rb[1] != '\0') return 0;
+    } else {
+      char *colon = strchr(tok, ':');
+      if (colon) {
+        *colon++ = '\0';
+        portpart = colon;
+      }
+      snprintf(hostpart, sizeof(hostpart), "%s", tok);
+    }
+    if (portpart) {
+      r.any_port = 0;
+      if (!CapParsePorts(portpart, &r)) return 0;
+    }
+    char *slash = strchr(hostpart, '/');
+    if (slash) {
+      *slash++ = '\0';
+      long prefix = strtol(slash, NULL, 10);
+      uint32_t ip4 = 0;
+      if (prefix < 0 || prefix > 32 || !CapParseIPv4(hostpart, &ip4)) return 0;
+      r.is_cidr = 1;
+      r.ip4_mask = (prefix == 0) ? 0u : (0xFFFFFFFFu << (32 - prefix));
+      r.ip4_net = ip4 & r.ip4_mask;
+      snprintf(r.host, sizeof(r.host), "%s", hostpart);
+    } else if (strncmp(hostpart, "*.", 2) == 0 && hostpart[2] != '\0') {
+      r.is_wildcard = 1;
+      snprintf(r.host, sizeof(r.host), "%.380s", hostpart + 1); /* keeps leading ".domain" */
+    } else {
+      snprintf(r.host, sizeof(r.host), "%s", hostpart);
+    }
+    if (g_cap_scope.net_count >= g_cap_scope.net_cap) {
+      int ncap = g_cap_scope.net_cap == 0 ? 8 : g_cap_scope.net_cap * 2;
+      AksNetScopeRule *nr = (AksNetScopeRule *)realloc(
+          g_cap_scope.net_rules, (size_t)ncap * sizeof(AksNetScopeRule));
+      if (!nr) return 0;
+      g_cap_scope.net_rules = nr;
+      g_cap_scope.net_cap = ncap;
+    }
+    g_cap_scope.net_rules[g_cap_scope.net_count++] = r;
+    tok = semi;
+  }
+  return 1;
+}
+
+int AksCapSetTraceFile(const char *path) {
+  AksCapCloseTraceFile();
+  if (!path || !*path) return 0;
+  FILE *f = fopen(path, "wb");
+  if (!f) return 0;
+  g_cap_scope.trace_fp = f;
+  if (!g_cap_scope.trace_atexit_set) {
+    atexit(AksCapCloseTraceFile);
+    g_cap_scope.trace_atexit_set = 1;
+  }
+  return 1;
+}
+
+int AksCapTraceEnabled(void) {
+  return g_cap_scope.trace_fp != NULL;
+}
+
+static void CapJsonWriteEsc(FILE *f, const char *s) {
+  fputc('"', f);
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p == '"' || *p == '\\') {
+        fputc('\\', f);
+        fputc(*p, f);
+      } else if (*p == '\n') {
+        fputs("\\n", f);
+      } else if (*p == '\r') {
+        fputs("\\r", f);
+      } else if (*p == '\t') {
+        fputs("\\t", f);
+      } else if (*p < 0x20) {
+        fprintf(f, "\\u%04x", (unsigned)*p);
+      } else {
+        fputc(*p, f);
+      }
+    }
+  }
+  fputc('"', f);
+}
+
+static void CapTraceEmit(VMTask *task, const char *fn_name, uint32_t req,
+                         const char *decision, const char *target,
+                         const char *reason) {
+  if (!g_cap_scope.trace_fp) return;
+  char req_str[64];
+  AksCapMaskToString(req, req_str, sizeof(req_str));
+  const char *caller_fn = (task && task->framecount > 0 && task->frames &&
+                           task->frames[task->framecount - 1].fn)
+                              ? task->frames[task->framecount - 1].fn->name
+                              : "";
+  FILE *f = g_cap_scope.trace_fp;
+  fprintf(f, "{\"ts_ms\":%lld,\"fn\":", (long long)CapNowUnixMs());
+  CapJsonWriteEsc(f, fn_name ? fn_name : "");
+  fputs(",\"cap\":", f);
+  CapJsonWriteEsc(f, req_str);
+  fputs(",\"decision\":", f);
+  CapJsonWriteEsc(f, decision);
+  fputs(",\"target\":", f);
+  CapJsonWriteEsc(f, target ? target : "");
+  fputs(",\"frame_fn\":", f);
+  CapJsonWriteEsc(f, caller_fn);
+  fprintf(f, ",\"cap_mask\":\"0x%02x\",\"reason\":", task ? task->cap_mask : 0u);
+  CapJsonWriteEsc(f, reason ? reason : "");
+  fputs("}\n", f);
+  fflush(f);
+}
+
+static int CapEqCase(const char *a, const char *b);
+static int CapStrEqCase(const char *a, const char *b) {
+  return CapEqCase(a, b);
+}
+
+static int CapStrEndsCase(const char *s, const char *suf) {
+  if (!s || !suf) return 0;
+  size_t ls = strlen(s), lsf = strlen(suf);
+  if (ls <= lsf) return 0;
+  return CapStrEqCase(s + (ls - lsf), suf);
+}
+
+static int CapMatchFsScopeList(char *const *rules, int rcount, const char *target) {
+  char rtarget[4096];
+  if (!CapResolveRealPrefix(target, rtarget, sizeof(rtarget))) return 0;
+  for (int i = 0; i < rcount; i++) {
+    const char *rule = rules[i];
+    size_t rlen = strlen(rule);
+    if (strncmp(rtarget, rule, rlen) == 0) {
+      if (rtarget[rlen] == '\0' || rtarget[rlen] == '/' ||
+          (rlen > 0 && rule[rlen - 1] == '/')) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static int CapParseUrlHostPort(const char *url, char *host, size_t hcap, int *port_out) {
+  if (!url || !*url) return 0;
+  int def_port = 80;
+  const char *p = url;
+  if (strncmp(p, "https://", 8) == 0) {
+    def_port = 443;
+    p += 8;
+  } else if (strncmp(p, "http://", 7) == 0) {
+    def_port = 80;
+    p += 7;
+  } else if (strncmp(p, "wss://", 6) == 0) {
+    def_port = 443;
+    p += 6;
+  } else if (strncmp(p, "ws://", 5) == 0) {
+    def_port = 80;
+    p += 5;
+  }
+  const char *end = p;
+  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+  const char *at = memchr(p, '@', (size_t)(end - p));
+  if (at) p = at + 1;
+  int port = def_port;
+  if (*p == '[') {
+    const char *rb = memchr(p + 1, ']', (size_t)(end - (p + 1)));
+    if (!rb) return 0;
+    size_t hl = (size_t)(rb - (p + 1));
+    if (hl == 0 || hl >= hcap) return 0;
+    memcpy(host, p + 1, hl);
+    host[hl] = '\0';
+    if (rb + 1 < end && rb[1] == ':') port = atoi(rb + 2);
+  } else {
+    const char *col = memchr(p, ':', (size_t)(end - p));
+    size_t hl = col ? (size_t)(col - p) : (size_t)(end - p);
+    if (hl == 0 || hl >= hcap) return 0;
+    memcpy(host, p, hl);
+    host[hl] = '\0';
+    if (col) port = atoi(col + 1);
+  }
+  if (port_out) *port_out = port;
+  return 1;
+}
+
+static int CapMatchNetRule(const AksNetScopeRule *r, const char *host, int port) {
+  int host_ok = 0;
+  if (strcmp(r->host, "*") == 0) {
+    host_ok = 1;
+  } else if (r->is_cidr) {
+    uint32_t ip4 = 0;
+    if (CapParseIPv4(host, &ip4) && (ip4 & r->ip4_mask) == r->ip4_net) host_ok = 1;
+  } else if (r->is_wildcard) {
+    if (CapStrEndsCase(host, r->host) || CapStrEqCase(host, r->host + 1)) host_ok = 1;
+  } else if (CapStrEqCase(host, r->host)) {
+    host_ok = 1;
+  }
+  if (!host_ok) return 0;
+  if (r->any_port || port <= 0) return 1;
+  for (int i = 0; i < r->port_count; i++) {
+    if (port >= (int)r->port_min[i] && port <= (int)r->port_max[i]) return 1;
+  }
+  return 0;
+}
+
+static void CapExtractTargetAndPort(const char *name, uint32_t req, int argc,
+                                    const AKSValue *args, char *target, size_t tcap,
+                                    int *port_out) {
+  target[0] = '\0';
+  if (port_out) *port_out = 0;
+  if (!args || argc <= 0 || !name) return;
+
+  if (req & (AKS_CAP_FS_READ | AKS_CAP_FS_WRITE)) {
+    if (ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {
+      snprintf(target, tcap, "%s", ValToStrPtr(args[0])->data);
+    }
+    return;
+  }
+  if (req & AKS_CAP_NET) {
+    if (strcmp(name, "HttpFetch") == 0 && argc >= 2 &&
+        ValKind(args[1]) == VALSTR && ValToStrPtr(args[1])) {
+      CapParseUrlHostPort(ValToStrPtr(args[1])->data, target, tcap, port_out);
+    } else if ((strcmp(name, "WinHttpGetC") == 0 || strcmp(name, "WinHttpPostC") == 0) &&
+               argc >= 1 && ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {
+      CapParseUrlHostPort(ValToStrPtr(args[0])->data, target, tcap, port_out);
+    } else if (strcmp(name, "UdpSocketSendTo") == 0 && argc >= 3 &&
+               ValKind(args[1]) == VALSTR && ValToStrPtr(args[1])) {
+      snprintf(target, tcap, "%s", ValToStrPtr(args[1])->data);
+      if (port_out && ValKind(args[2]) == VALINT) *port_out = (int)ValToInt(args[2]);
+    } else if (strcmp(name, "UdpSendTo") == 0 && argc >= 4 &&
+               ValKind(args[2]) == VALSTR && ValToStrPtr(args[2])) {
+      snprintf(target, tcap, "%s", ValToStrPtr(args[2])->data);
+      if (port_out && ValKind(args[3]) == VALINT) *port_out = (int)ValToInt(args[3]);
+    } else if (strcmp(name, "TlsHandshake") == 0 && argc >= 2 &&
+               ValKind(args[1]) == VALSTR && ValToStrPtr(args[1])) {
+      snprintf(target, tcap, "%s", ValToStrPtr(args[1])->data);
+    } else if ((strcmp(name, "SocketListen") == 0 || strcmp(name, "SocketListenSync") == 0 ||
+                strcmp(name, "UdpSocketBind") == 0) && argc >= 1 &&
+               ValKind(args[0]) == VALINT) {
+      snprintf(target, tcap, "0.0.0.0");
+      if (port_out) *port_out = (int)ValToInt(args[0]);
+    } else if (ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {
+      snprintf(target, tcap, "%s", ValToStrPtr(args[0])->data);
+      if (port_out && argc >= 2 && ValKind(args[1]) == VALINT) {
+        *port_out = (int)ValToInt(args[1]);
+      }
+    }
+    return;
+  }
+  if ((req & (AKS_CAP_ENV | AKS_CAP_PROCESS)) && ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {
+    snprintf(target, tcap, "%s", ValToStrPtr(args[0])->data);
+  }
+}
+
+int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
+                            int argc, const void *args_ptr) {
+  VMTask *task = (VMTask *)task_ptr;
+  if (!task || !name) return 1;
+  uint32_t req = AksCapRequiredForStdlib(name);
+  if (req == AKS_CAP_EMPTY) return 1;
+
+  char target[512] = {0};
+  int port = 0;
+  CapExtractTargetAndPort(name, req, argc, (const AKSValue *)args_ptr,
+                          target, sizeof(target), &port);
+  char audit_target[560];
+  if (port > 0 && target[0]) {
+    snprintf(audit_target, sizeof(audit_target), "%.480s:%d", target, port);
+  } else {
+    snprintf(audit_target, sizeof(audit_target), "%.511s", target);
+  }
+
+  if (!AksCapCheckAndReport(task_ptr, name)) {
+    CapTraceEmit(task, name, req, "deny", audit_target, task->last_cap_denied);
+    return 0;
+  }
+
+  if (task->cap_enforced) {
+    if ((req & AKS_CAP_FS_READ) && !g_cap_scope.fs_read_unrestricted &&
+        g_cap_scope.fs_read_count > 0) {
+      if (!target[0] || !CapMatchFsScopeList(g_cap_scope.fs_read_rules,
+                                             g_cap_scope.fs_read_count, target)) {
+        snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+                 "Capability denied: read path '%.200s' is outside --allow-read scope",
+                 target);
+        snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
+                 "Scope denied FS_READ: '%.80s'", target);
+        task->cap_denied_count++;
+        task->haserror = 1;
+        CapTraceEmit(task, name, req, "deny", audit_target, task->last_cap_denied);
+        return 0;
+      }
+    }
+    if ((req & AKS_CAP_FS_WRITE) && !g_cap_scope.fs_write_unrestricted &&
+        g_cap_scope.fs_write_count > 0) {
+      if (!target[0] || !CapMatchFsScopeList(g_cap_scope.fs_write_rules,
+                                             g_cap_scope.fs_write_count, target)) {
+        snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+                 "Capability denied: write path '%.200s' is outside --allow-write scope",
+                 target);
+        snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
+                 "Scope denied FS_WRITE: '%.80s'", target);
+        task->cap_denied_count++;
+        task->haserror = 1;
+        CapTraceEmit(task, name, req, "deny", audit_target, task->last_cap_denied);
+        return 0;
+      }
+    }
+    if ((req & AKS_CAP_NET) && !g_cap_scope.net_unrestricted &&
+        g_cap_scope.net_count > 0) {
+      int matched = 0;
+      if (target[0]) {
+        for (int i = 0; i < g_cap_scope.net_count; i++) {
+          if (CapMatchNetRule(&g_cap_scope.net_rules[i], target, port)) {
+            matched = 1;
+            break;
+          }
+        }
+      } else if (strcmp(name, "TlsClose") == 0 || strcmp(name, "TlsSend") == 0 ||
+                 strcmp(name, "TlsReceive") == 0 || strcmp(name, "SocketSend") == 0 ||
+                 strcmp(name, "SocketSendSync") == 0 || strcmp(name, "SocketReceive") == 0 ||
+                 strcmp(name, "SocketRecvSync") == 0 || strcmp(name, "SocketClose") == 0 ||
+                 strcmp(name, "SocketAccept") == 0 || strcmp(name, "SocketAcceptSync") == 0 ||
+                 strcmp(name, "UdpSocketNew") == 0 || strcmp(name, "UdpSocket") == 0 ||
+                 strcmp(name, "UdpSocketClose") == 0) {
+        matched = 1;
+      }
+      if (!matched) {
+        snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
+                 "Capability denied: network target '%.200s' is outside --allow-net scope",
+                 audit_target);
+        snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
+                 "Scope denied NET: '%.80s'", audit_target);
+        task->cap_denied_count++;
+        task->haserror = 1;
+        CapTraceEmit(task, name, req, "deny", audit_target, task->last_cap_denied);
+        return 0;
+      }
+    }
+  }
+
+  if (AksCapTraceEnabled()) {
+    CapTraceEmit(task, name, req, "allow", audit_target, "");
+  }
+  return 1;
 }
 
 /* Lease blob layout ("AKSCAP01", 56 bytes):

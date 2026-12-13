@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "value.h"
+#include "secret_taint.h"
 
 /* Static Type System: Dual-tier architecture.
  * Static mode uses concrete native types (i64, double, i1)
@@ -470,6 +471,8 @@ typedef struct {
     int contract_check;
     int debug_build;
     int is_prelude_compile;
+    AksSecretVerifyReport last_secret_report;
+    int has_secret_leak;
     /* Const variable tracking for immutability enforcement and constant folding */
     CompConstGlobal *const_globals;
     int const_global_count;

@@ -27,6 +27,7 @@
 #include "ast.h"
 #include "bench.h"
 #include "cap_sandbox.h"
+#include "sec_workbench.h"
 #include "crypto_internal.h"
 #include "bind.h"
 #include "compiler.h"
@@ -141,6 +142,73 @@ int ExecuteRunTestsDir(const char *dirpath, int coverage) {
   return suite_failures == 0 ? 0 : 1;
 }
 
+
+const char *gCheckFormat = "text";
+const char *gCheckOutPath = NULL;
+
+static void CliWriteSarifEscaped(FILE *f, const char *s) {
+  fputc('"', f);
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p == '"' || *p == '\\') {
+        fputc('\\', f);
+        fputc(*p, f);
+      } else if (*p == '\n') {
+        fputs("\\n", f);
+      } else if (*p == '\r') {
+        fputs("\\r", f);
+      } else if (*p < 0x20) {
+        fprintf(f, "\\u%04x", (unsigned)*p);
+      } else {
+        fputc(*p, f);
+      }
+    }
+  }
+  fputc('"', f);
+}
+
+static void CliEmitCheckSarif(const char *sourcepath, int compiled_ok,
+                               const AksSecretVerifyReport *srep, int has_secret_leak) {
+  FILE *f = stdout;
+  int close_f = 0;
+  if (gCheckOutPath && *gCheckOutPath) {
+    FILE *fo = fopen(gCheckOutPath, "wb");
+    if (fo) {
+      f = fo;
+      close_f = 1;
+    }
+  }
+  fputs("{\n  \"$schema\": \"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json\",\n"
+        "  \"version\": \"2.1.0\",\n  \"runs\": [{\n"
+        "    \"tool\": { \"driver\": {\n"
+        "      \"name\": \"aks\",\n"
+        "      \"informationUri\": \"https://github.com/aks-lang/aks-lang\",\n"
+        "      \"rules\": [\n"
+        "        { \"id\": \"AKS-SEC001\", \"name\": \"SecretTaintLeak\", \"shortDescription\": { \"text\": \"Sensitive @secret value reaches disallowed sink or branch\" } },\n"
+        "        { \"id\": \"AKS-COMP001\", \"name\": \"StaticCheckError\", \"shortDescription\": { \"text\": \"Static type, borrow, or safety verification error\" } }\n"
+        "      ]\n    } },\n    \"results\": [", f);
+  int emitted = 0;
+  if (has_secret_leak && srep) {
+    int line = srep->first_leak_line > 0 ? srep->first_leak_line : 1;
+    fputs("\n      { \"ruleId\": \"AKS-SEC001\", \"level\": \"error\", \"message\": { \"text\": ", f);
+    CliWriteSarifEscaped(f, srep->summary[0] ? srep->summary : "Secret taint violation");
+    fputs(" }, \"locations\": [{ \"physicalLocation\": { \"artifactLocation\": { \"uri\": ", f);
+    CliWriteSarifEscaped(f, sourcepath ? sourcepath : "");
+    fprintf(f, " }, \"region\": { \"startLine\": %d } } }] }", line);
+    emitted++;
+  }
+  if (!compiled_ok && !has_secret_leak) {
+    if (emitted > 0) fputc(',', f);
+    fputs("\n      { \"ruleId\": \"AKS-COMP001\", \"level\": \"error\", \"message\": { \"text\": \"Static compilation or safety check failed\" }, \"locations\": [{ \"physicalLocation\": { \"artifactLocation\": { \"uri\": ", f);
+    CliWriteSarifEscaped(f, sourcepath ? sourcepath : "");
+    fputs(" }, \"region\": { \"startLine\": 1 } } }] }", f);
+    emitted++;
+  }
+  fputs(emitted > 0 ? "\n    ]\n  }]\n}\n" : "]\n  }]\n}\n", f);
+  if (close_f) fclose(f);
+  else fflush(f);
+}
+
 int ExecuteRunCheck(const char *sourcepath) {
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
@@ -203,6 +271,10 @@ int ExecuteRunCheck(const char *sourcepath) {
   }
 
   if (!CompCompile(aksCompiler, programast)) {
+    if (strcmp(gCheckFormat, "sarif") == 0) {
+      CliEmitCheckSarif(sourcepath, 0, &aksCompiler->last_secret_report,
+                        aksCompiler->has_secret_leak);
+    }
     fprintf(stderr, "Compiler error: Code generation failed.\n");
     NodeFree(programast);
     CompFree(aksCompiler);
@@ -224,6 +296,8 @@ int ExecuteRunCheck(const char *sourcepath) {
     return 1;
   }
 
+  AksSecretVerifyReport saved_srep = aksCompiler->last_secret_report;
+  int saved_has_sec = aksCompiler->has_secret_leak;
   CompFree(aksCompiler);
 
   gTestMode = 1;
@@ -289,6 +363,9 @@ int ExecuteRunCheck(const char *sourcepath) {
     }
   }
 
+  if (strcmp(gCheckFormat, "sarif") == 0) {
+    CliEmitCheckSarif(sourcepath, failed == 0, &saved_srep, saved_has_sec);
+  }
   printf("\nProperty check summary: %d passed, %d failed\n", passed, failed);
 
   gTestMode = 0;
@@ -652,7 +729,173 @@ int ExecuteRunBenchDir(const char *dirpath, const char *savepath,
   return suite_failures == 0 ? 0 : 1;
 }
 
-int ExecuteRunFuzz(const char *sourcepath) {
+
+typedef struct {
+  uint8_t *data;
+  size_t len;
+} FuzzSeed;
+
+static int FuzzCorpusAdd(FuzzSeed **arr, int *count, int *cap,
+                         const uint8_t *data, size_t len) {
+  if (*count >= 512) return 0;
+  if (*count >= *cap) {
+    int ncap = *cap == 0 ? 32 : (*cap) * 2;
+    FuzzSeed *na = (FuzzSeed *)realloc(*arr, (size_t)ncap * sizeof(FuzzSeed));
+    if (!na) return 0;
+    *arr = na;
+    *cap = ncap;
+  }
+  uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1u);
+  if (!copy) return 0;
+  if (len > 0 && data) memcpy(copy, data, len);
+  (*arr)[*count].data = copy;
+  (*arr)[*count].len = len;
+  (*count)++;
+  return 1;
+}
+
+static void FuzzLoadCorpusDir(const char *dir, FuzzSeed **arr, int *count, int *cap) {
+  if (!dir || !*dir) return;
+#ifdef _WIN32
+  char pat[1024];
+  snprintf(pat, sizeof(pat), "%s\\*", dir);
+  WIN32_FIND_DATAA ffd;
+  HANDLE h = FindFirstFileA(pat, &ffd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    char full[1024];
+    snprintf(full, sizeof(full), "%s\\%s", dir, ffd.cFileName);
+    FILE *f = fopen(full, "rb");
+    if (f) {
+      fseek(f, 0, SEEK_END);
+      long sz = ftell(f);
+      fseek(f, 0, SEEK_SET);
+      if (sz > 0 && sz <= 4096) {
+        uint8_t *b = (uint8_t *)malloc((size_t)sz);
+        if (b && fread(b, 1, (size_t)sz, f) == (size_t)sz) {
+          FuzzCorpusAdd(arr, count, cap, b, (size_t)sz);
+        }
+        free(b);
+      }
+      fclose(f);
+    }
+  } while (FindNextFileA(h, &ffd));
+  FindClose(h);
+#else
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (ent->d_name[0] == '.') continue;
+    char full[1024];
+    snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+    struct stat st;
+    if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 4096) {
+      FILE *f = fopen(full, "rb");
+      if (f) {
+        uint8_t *b = (uint8_t *)malloc((size_t)st.st_size);
+        if (b && fread(b, 1, (size_t)st.st_size, f) == (size_t)st.st_size) {
+          FuzzCorpusAdd(arr, count, cap, b, (size_t)st.st_size);
+        }
+        free(b);
+        fclose(f);
+      }
+    }
+  }
+  closedir(d);
+#endif
+}
+
+static void FuzzLoadDict(const char *path, FuzzSeed **dict, int *dcount, int *dcap) {
+  if (!path || !*path) return;
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (n > 0 && *dcount < 256) {
+      FuzzCorpusAdd(dict, dcount, dcap, (const uint8_t *)line, n);
+    }
+  }
+  fclose(f);
+}
+
+static size_t FuzzMutateInput(const FuzzSeed *corpus, int ccount,
+                              const FuzzSeed *dict, int dcount,
+                              uint8_t *out, size_t max_len) {
+  const FuzzSeed *base = (ccount > 0) ? &corpus[rand() % ccount] : NULL;
+  size_t len = (base && base->len <= max_len) ? base->len : 0;
+  if (len > 0 && base->data) memcpy(out, base->data, len);
+  int rounds = 1 + (rand() % 4);
+  for (int r = 0; r < rounds; r++) {
+    int op = rand() % 6;
+    if (op == 0 && len > 0) {
+      size_t p = (size_t)rand() % len;
+      out[p] ^= (uint8_t)(1u << (rand() % 8));
+    } else if (op == 1 && len > 0) {
+      out[(size_t)rand() % len] = (uint8_t)(rand() % 256);
+    } else if (op == 2 && len < max_len) {
+      size_t p = (len == 0) ? 0 : ((size_t)rand() % (len + 1));
+      if (p < len) memmove(out + p + 1, out + p, len - p);
+      out[p] = (uint8_t)(rand() % 256);
+      len++;
+    } else if (op == 3 && len > 1) {
+      size_t p = (size_t)rand() % len;
+      if (p + 1 < len) memmove(out + p, out + p + 1, len - p - 1);
+      len--;
+    } else if (op == 4 && dcount > 0) {
+      const FuzzSeed *tok = &dict[rand() % dcount];
+      if (tok->len > 0 && tok->len <= max_len) {
+        size_t p = (len == 0) ? 0 : ((size_t)rand() % len);
+        size_t n = (p + tok->len <= max_len) ? tok->len : (max_len - p);
+        memcpy(out + p, tok->data, n);
+        if (p + n > len) len = p + n;
+      }
+    } else if (op == 5 && ccount > 1 && len > 0) {
+      const FuzzSeed *other = &corpus[rand() % ccount];
+      if (other->len > 0) {
+        size_t cut = (size_t)rand() % len;
+        size_t take = other->len < (max_len - cut) ? other->len : (max_len - cut);
+        memcpy(out + cut, other->data, take);
+        len = cut + take;
+      }
+    }
+  }
+  return len;
+}
+
+static int FuzzRunSingleInput(VM *aksVM, FnProto *fuzz_fn,
+                              const uint8_t *buf, size_t len, char *err_out, size_t err_cap) {
+  VMTask *task = TaskNew(aksVM, fuzz_fn, 0);
+  AKSValue arr = ValArr((int)(len > 0 ? len : 1u));
+  ValToArr(arr)->count = (int)len;
+  for (size_t k = 0; k < len; k++) {
+    ValToArr(arr)->items[k] = ValInt((int64_t)buf[k]);
+  }
+  task->stack[0] = arr;
+  aksVM->maintask = task;
+  AksFuzzCovResetRun();
+  g_aks_fuzz_cov_active = 1;
+  while (task->state != 3 && !aksVM->shouldterminate) {
+    RunTaskSlice(aksVM, task, 200);
+  }
+  g_aks_fuzz_cov_active = 0;
+  int has_err = task->haserror ? 1 : 0;
+  if (has_err && err_out && err_cap > 0) {
+    const char *errmsg = "Fuzz Exception";
+    if (ValKind(task->result) == VALSTR && ValToStrPtr(task->result)) {
+      errmsg = ValToStrPtr(task->result)->data;
+    }
+    snprintf(err_out, err_cap, "%s", errmsg);
+  }
+  TaskReLease(aksVM, task);
+  return has_err;
+}
+
+int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
+                       const char *dict_path, int timeout_ms, int max_runs) {
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
     fprintf(stderr, "Error: Could not read source file '%s'\n", sourcepath);
@@ -756,65 +999,88 @@ int ExecuteRunFuzz(const char *sourcepath) {
   gTestMode = 1;
   srand((unsigned int)time(NULL));
 
-  printf("\nStarting fuzz testing loop (5 seconds max):\n");
+  FuzzSeed *corpus = NULL; int ccount = 0, ccap = 0;
+  FuzzSeed *dict = NULL; int dcount = 0, dcap = 0;
+  FuzzLoadCorpusDir(corpus_dir, &corpus, &ccount, &ccap);
+  if (ccount == 0) {
+    static const char *kDefSeeds[] = {"", "A", "GET / HTTP/1.1\r\n\r\n", "\177ELF", "MZ", "\x00\x00\x00\x00"};
+    static const size_t kDefLens[] = {0, 1, 18, 4, 2, 4};
+    for (int si = 0; si < 6; si++) {
+      FuzzCorpusAdd(&corpus, &ccount, &ccap, (const uint8_t *)kDefSeeds[si], kDefLens[si]);
+    }
+  }
+  FuzzLoadDict(dict_path, &dict, &dcount, &dcap);
+  AksFuzzCovResetAll();
+  uint32_t total_edges = 0;
+  int tout_s = timeout_ms > 0 ? (timeout_ms + 999) / 1000 : 5;
+  int run_limit = max_runs > 0 ? max_runs : 10000;
+
+  printf("\nStarting coverage-guided fuzz loop (timeout=%ds, max_runs=%d, seeds=%d, dict=%d):\n",
+         tout_s, run_limit, ccount, dcount);
   time_t start_t = time(NULL);
   int runs = 0;
   int crashed = 0;
+  uint8_t cand[1024];
+  uint8_t minbuf[1024];
+  char errmsg[256] = {0};
 
-  while (time(NULL) - start_t < 5 && runs < 5000) {
+  while ((int)(time(NULL) - start_t) < tout_s && runs < run_limit) {
     runs++;
-    VMTask *task = TaskNew(aksVM, fuzz_fn, 0);
-
-    int len = rand() % 64 + 1;
-    AKSValue arr = ValArr(len);
-    ValToArr(arr)->count = len;
-    for (int k = 0; k < len; k++) {
-      ValToArr(arr)->items[k] = ValInt(rand() % 256);
-    }
-
-    task->stack[0] = arr;
-
-    aksVM->maintask = task;
-    while (task->state != 3 && !aksVM->shouldterminate) {
-      RunTaskSlice(aksVM, task, 100);
-    }
-
-    if (task->haserror) {
-      printf("\033[31mCRASH DETECTED on run %d!\033[0m\n", runs);
-      const char *errmsg = "Fuzz Exception";
-      if (ValKind(task->result) == VALSTR) {
-        errmsg = ValToStrPtr(task->result)->data;
+    size_t clen = FuzzMutateInput(corpus, ccount, dict, dcount, cand, sizeof(cand));
+    if (FuzzRunSingleInput(aksVM, fuzz_fn, cand, clen, errmsg, sizeof(errmsg))) {
+      size_t mlen = clen;
+      if (mlen > 0) memcpy(minbuf, cand, mlen);
+      for (int pass = 0; pass < 32 && mlen > 1; pass++) {
+        size_t half = mlen / 2u;
+        char tmp_err[64];
+        if (FuzzRunSingleInput(aksVM, fuzz_fn, minbuf, half, tmp_err, sizeof(tmp_err))) {
+          mlen = half;
+        } else {
+          size_t drop = (mlen > 2) ? 1u : 0u;
+          if (drop && FuzzRunSingleInput(aksVM, fuzz_fn, minbuf + 1, mlen - 1, tmp_err, sizeof(tmp_err))) {
+            memmove(minbuf, minbuf + 1, mlen - 1);
+            mlen--;
+          } else {
+            break;
+          }
+        }
       }
-      printf("Error message: %s\n", errmsg);
-
+      printf("\033[31mCRASH DETECTED on run %d (edges=%u, min_len=%zu): %s\033[0m\n",
+             runs, total_edges, mlen, errmsg);
       FILE *f = fopen("fuzz_crash_input.txt", "w");
       if (f) {
-        fprintf(f, "Runs: %d\nError: %s\nCrashing payload: ", runs, errmsg);
-        for (int k = 0; k < len; k++) {
-          fprintf(f, "%02X ", (int)ValToInt(ValToArr(arr)->items[k]));
-        }
+        fprintf(f, "Runs: %d\nEdges: %u\nError: %s\nMinimizedLen: %zu\nCrashing payload: ",
+                runs, total_edges, errmsg, mlen);
+        for (size_t k = 0; k < mlen; k++) fprintf(f, "%02X ", (int)minbuf[k]);
         fprintf(f, "\n");
         fclose(f);
-        printf("Saved crash details and payload to 'fuzz_crash_input.txt'\n");
+        printf("Saved minimized crash payload to 'fuzz_crash_input.txt'\n");
       }
-
-      TaskReLease(aksVM, task);
       crashed = 1;
       break;
     }
-
-    TaskReLease(aksVM, task);
+    if (AksFuzzCovMergeNew(&total_edges) > 0) {
+      FuzzCorpusAdd(&corpus, &ccount, &ccap, cand, clen);
+    }
   }
 
   if (!crashed) {
-    printf("Fuzzing completed successfully: %d runs, 0 crashes detected.\n",
-           runs);
+    printf("Fuzzing completed: %d runs, %u edges covered, %d corpus inputs, 0 crashes.\n",
+           runs, total_edges, ccount);
   }
 
+  for (int i = 0; i < ccount; i++) free(corpus[i].data);
+  free(corpus);
+  for (int i = 0; i < dcount; i++) free(dict[i].data);
+  free(dict);
   gTestMode = 0;
   VMFree(aksVM);
   free(rawsource);
   return crashed ? 1 : 0;
+}
+
+int ExecuteRunFuzz(const char *sourcepath) {
+  return ExecuteRunFuzzOpts(sourcepath, NULL, NULL, 5000, 10000);
 }
 
 int ExecuteEval(const char *code) {
@@ -1538,6 +1804,10 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   gRequireSignedBytecode = 0;
   gVerifyPubkeySet = 0;
   memset(gVerifyPubkey, 0, sizeof(gVerifyPubkey));
+  gCheckFormat = "text";
+  gCheckOutPath = NULL;
+  AksCapResetRules();
+  if (getenv("AKS_TRACE_CAPS")) AksCapSetTraceFile(getenv("AKS_TRACE_CAPS"));
   if (getenv("AKSNOBOUNDSCHECK"))
     gNoBoundsCheck = 1;
   if (getenv("AKSSTRICTOVF"))
@@ -1620,6 +1890,20 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
       gCustomPermissions = 1;
     } else if (strcmp(argv[i], "--strict-secrets") == 0) {
       gStrictSecrets = 1;
+    } else if (strncmp(argv[i], "--format=", 9) == 0) {
+      gCheckFormat = argv[i] + 9;
+    } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+      gCheckFormat = argv[++i];
+    } else if (strncmp(argv[i], "--trace-caps=", 13) == 0) {
+      if (!AksCapSetTraceFile(argv[i] + 13)) {
+        fprintf(stderr, "Error: Could not open trace file '%s'\n", argv[i] + 13);
+        exit(1);
+      }
+    } else if (strcmp(argv[i], "--trace-caps") == 0 && i + 1 < argc) {
+      if (!AksCapSetTraceFile(argv[++i])) {
+        fprintf(stderr, "Error: Could not open trace file '%s'\n", argv[i]);
+        exit(1);
+      }
     } else if (strcmp(argv[i], "--require-signed") == 0) {
       gRequireSignedBytecode = 1;
     } else if (strcmp(argv[i], "--verify-key") == 0 && i + 1 < argc) {
@@ -1656,7 +1940,10 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
       };
       int matched_allow = 0;
       for (int k = 0; kAllowMap[k].flag; k++) {
-        if (strcmp(argv[i], kAllowMap[k].flag) == 0) {
+        size_t flen = strlen(kAllowMap[k].flag);
+        int exact = (strcmp(argv[i], kAllowMap[k].flag) == 0);
+        int scoped = (strncmp(argv[i], kAllowMap[k].flag, flen) == 0 && argv[i][flen] == '=');
+        if (exact || scoped) {
           if (!gCustomPermissions) {
             gPermissions = 0;
             gCapAllowMask = 0;
@@ -1665,6 +1952,16 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
           gPermissions |= kAllowMap[k].perm;
           gCapAllowMask |= kAllowMap[k].cap;
           gLockdownMode = 1;
+          if (kAllowMap[k].cap == AKS_CAP_FS_READ) {
+            AksCapAddFsScope(AKS_CAP_FS_READ, scoped ? (argv[i] + flen + 1) : NULL);
+          } else if (kAllowMap[k].cap == AKS_CAP_FS_WRITE) {
+            AksCapAddFsScope(AKS_CAP_FS_WRITE, scoped ? (argv[i] + flen + 1) : NULL);
+          } else if (kAllowMap[k].cap == AKS_CAP_NET) {
+            if (!AksCapAddNetScope(scoped ? (argv[i] + flen + 1) : NULL)) {
+              fprintf(stderr, "Error: Invalid --allow-net scope '%s'\n", argv[i]);
+              exit(1);
+            }
+          }
           matched_allow = 1;
           break;
         }
@@ -2098,7 +2395,8 @@ void PrintUsage(const char *programname) {
          programname);
   printf("  %s keygen [--out <prefix>]                      Generate Ed25519 signing keypair\n",
          programname);
-  printf("  Security flags: --lockdown --allow-{read,write,exec,env,ffi,net,policy} --strict-secrets\n");
+  printf("  Security flags: --lockdown --allow-read[=dir] --allow-write[=dir] --allow-net[=cidr:ports] --allow-{exec,env,ffi,policy} --strict-secrets --trace-caps=<file.jsonl>\n");
+  printf("  Audit & Fuzz:   check ... [--format=sarif [-o out.sarif]] | fuzz <file.aks> [--corpus <dir>] [--dict <file>] [--timeout-ms <ms>] [--max-runs <n>]\n");
   printf("  Signing flags:  compile ... [--sign-key <hex|file>] [--cap-policy <caps>] | run-bin ... [--verify-key <hex|file>] [--require-signed]\n");
   printf("  %s targets                                      List supported "
          "cross-compilation targets\n",

@@ -136,6 +136,12 @@ del /f /q build\test_mir.spv 2>nul
 build\aks.exe run tests\TestMirRuntimeAdv.aks || exit /b 1
 del /f /q build\test_adv.akspcc 2>nul
 build\aks.exe run tests\TestSecurityAndMeshSuite.aks || exit /b 1
+build\aks.exe run tests\TestSecBinTriage.aks || exit /b 1
+build\aks.exe test tests\TestSecBinTriage.aks || exit /b 1
+build\aks.exe --lockdown --allow-read=tests run tests\TestScopedSandbox.aks || exit /b 1
+build\aks.exe --lockdown --allow-read=. --allow-write=. run tests\TestPcapAudit.aks || exit /b 1
+build\aks.exe run tests\TestFuzzParser.aks || exit /b 1
+build\aks.exe test tests\TestFuzzParser.aks || exit /b 1
 build\aks.exe run tests\TestAdvancedSystemsSuite.aks || exit /b 1
 build\aks.exe run tests\TestRuntimeSystemsSuite.aks || exit /b 1
 build\aks.exe run tests\TestNextGenBreakthroughs.aks || exit /b 1

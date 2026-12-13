@@ -683,6 +683,8 @@ int CompCompile(Compiler *c, Node *program) {
       (gStrictSecrets || AksAstUsesSecrets(program))) {
     AksSecretVerifyReport srep;
     if (!AksSecretVerifyAst(program, gStrictSecrets, &srep)) {
+      c->last_secret_report = srep;
+      c->has_secret_leak = 1;
       char sbuf[320];
       snprintf(sbuf, sizeof(sbuf), "SecretTaintError[SEC001]: %s", srep.summary);
       CompError(c, srep.first_leak_line > 0 ? srep.first_leak_line : 1, sbuf);

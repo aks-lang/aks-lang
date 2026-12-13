@@ -4,6 +4,7 @@
 
 #define _WINSOCK_DEPRECATED_NO_WARNINGS
 #include "aks_plat.h"
+#include "sec_workbench.h"
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <sys/stat.h>

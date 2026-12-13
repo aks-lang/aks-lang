@@ -63,6 +63,14 @@ int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
 /* Checks task->cap_enforced & task->cap_mask against name; sets task->stdlib_error_message
  * on denial and returns 0. Returns 1 if allowed. */
 int AksCapCheckAndReport(void *task_ptr, const char *name);
+int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
+                            int argc, const void *args_ptr);
+void AksCapResetRules(void);
+int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix);
+int AksCapAddNetScope(const char *spec);
+int AksCapSetTraceFile(const char *path);
+void AksCapCloseTraceFile(void);
+int AksCapTraceEnabled(void);
 
 /* Cryptographic capability lease minting & verification (Blake2b-MAC over ephemeral root key). */
 int AksCapMintLease(uint32_t cap_mask, int64_t ttl_ms,

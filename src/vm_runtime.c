@@ -2518,6 +2518,31 @@ int PerformTLSHandshake(int tls_id, const char *hostname) {
   }
 }
 
+int AksGetTlsCertInfo(int tls_id, char *cipher, size_t cip_cap,
+                      int *out_verified, uint8_t **out_der, size_t *out_der_len) {
+  if (cipher && cip_cap) cipher[0] = '\0';
+  if (out_verified) *out_verified = 0;
+  if (out_der) *out_der = NULL;
+  if (out_der_len) *out_der_len = 0;
+  if (tls_id < 0 || tls_id >= MAX_TLS_CONTEXTS || !tls_contexts[tls_id].in_use ||
+      !tls_contexts[tls_id].has_context) return 0;
+  TLSContext *c = &tls_contexts[tls_id];
+  SecPkgContext_ConnectionInfo ci;
+  if (QueryContextAttributesA(&c->ctx, SECPKG_ATTR_CONNECTION_INFO, &ci) == SEC_E_OK && cipher && cip_cap) {
+    snprintf(cipher, cip_cap, "alg=0x%x/proto=0x%x", (unsigned)ci.aiCipher, (unsigned)ci.dwProtocol);
+  }
+  PCCERT_CONTEXT pCert = NULL;
+  if (QueryContextAttributesA(&c->ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &pCert) == SEC_E_OK && pCert) {
+    if (out_verified) *out_verified = 1;
+    if (out_der && out_der_len && pCert->cbCertEncoded > 0) {
+      uint8_t *b = (uint8_t *)malloc(pCert->cbCertEncoded);
+      if (b) { memcpy(b, pCert->pbCertEncoded, pCert->cbCertEncoded); *out_der = b; *out_der_len = pCert->cbCertEncoded; }
+    }
+    CertFreeCertificateContext(pCert);
+  }
+  return 1;
+}
+
 int TLSSendData(int tls_id, const char *data, int len) {
   if (tls_id < 0 || tls_id >= MAX_TLS_CONTEXTS || !tls_contexts[tls_id].in_use)
     return -1;
@@ -2838,6 +2863,38 @@ void TLSCloseContext(int tls_id) {
   if (c->sock >= 0)
     close(c->sock);
   memset(c, 0, sizeof(PosixTLSContext));
+}
+
+int AksGetTlsCertInfo(int tls_id, char *cipher, size_t cip_cap,
+                      int *out_verified, uint8_t **out_der, size_t *out_der_len) {
+  if (cipher && cip_cap) cipher[0] = '\0';
+  if (out_verified) *out_verified = 0;
+  if (out_der) *out_der = NULL;
+  if (out_der_len) *out_der_len = 0;
+  if (tls_id < 0 || tls_id >= MAX_POSIX_TLS || !g_posix_tls[tls_id].in_use ||
+      !g_posix_tls[tls_id].ssl || !g_libssl) return 0;
+  void *ssl = g_posix_tls[tls_id].ssl;
+  const void *(*pGetCip)(const void *) = NULL; const char *(*pCipNm)(const void *) = NULL;
+  long (*pVerRes)(const void *) = NULL; void *(*pGetPeer)(const void *) = NULL;
+  int (*pI2d)(void *, unsigned char **) = NULL; void (*pXFree)(void *) = NULL;
+  *(void **)(&pGetCip) = dlsym(g_libssl, "SSL_get_current_cipher");
+  *(void **)(&pCipNm) = dlsym(g_libssl, "SSL_CIPHER_get_name");
+  *(void **)(&pVerRes) = dlsym(g_libssl, "SSL_get_verify_result");
+  *(void **)(&pGetPeer) = dlsym(g_libssl, "SSL_get1_peer_certificate");
+  if (!pGetPeer) *(void **)(&pGetPeer) = dlsym(g_libssl, "SSL_get_peer_certificate");
+  *(void **)(&pI2d) = dlsym(g_libssl, "i2d_X509");
+  *(void **)(&pXFree) = dlsym(g_libssl, "X509_free");
+  if (pGetCip && pCipNm && cipher && cip_cap) { const void *c = pGetCip(ssl); const char *cn = c ? pCipNm(c) : NULL; if (cn) snprintf(cipher, cip_cap, "%s", cn); }
+  if (out_verified && pVerRes) *out_verified = (pVerRes(ssl) == 0);
+  if (out_der && out_der_len && pGetPeer && pI2d && pXFree) {
+    void *x = pGetPeer(ssl);
+    if (x) {
+      int n = pI2d(x, NULL);
+      if (n > 0) { uint8_t *b = (uint8_t *)malloc((size_t)n); unsigned char *q = b; if (b && pI2d(x, &q) == n) { *out_der = b; *out_der_len = (size_t)n; } else free(b); }
+      pXFree(x);
+    }
+  }
+  return 1;
 }
 #endif
 
@@ -3386,10 +3443,13 @@ static FastBuiltinFn FindFastBuiltin(const char *name) {
 
 int VMDispatchFastOrStdlib(VM *vm, VMTask *task, FnProto *callee,
                            const char *name, int argc, AKSValue **stacktopptr) {
-  extern int AksCapCheckAndReport(void *task_ptr, const char *name);
+  extern int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
+                                     int argc, const void *args_ptr);
+  extern int AksCapTraceEnabled(void);
   const char *cap_name = callee ? callee->name : name;
-  if (task && (task->cap_enforced || (vm && vm->sandboxenabled)) && cap_name &&
-      !AksCapCheckAndReport(task, cap_name)) {
+  if (task && (task->cap_enforced || (vm && vm->sandboxenabled) || AksCapTraceEnabled()) &&
+      cap_name && argc >= 0 &&
+      !AksCapCheckCallAndAudit(task, cap_name, argc, (*stacktopptr) - argc)) {
     for (int i = 0; i < argc; i++) {
       AKSValue v = (*stacktopptr)[-1];
       *stacktopptr -= 1;

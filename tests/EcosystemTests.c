@@ -14,6 +14,8 @@
 #include "crypto_internal.h"
 #include "secret_taint.h"
 #include "vm.h"
+#include "sec_workbench.h"
+#include "vm_stdlib.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -923,8 +925,8 @@ int main(void) {
             "@secret let sh = h;\n"
             "let d = SecretHash(sh);\n"
             "let eq = SecretVerifyEqual(sh, \"pw123\");\n"
-            "if (!eq) { exit(1); }\n"
-            "if (len(d) != 64) { exit(2); }\n");
+            "if (!eq) { throw \"eco_err_1\"; }\n"
+            "if (len(d) != 64) { throw \"eco_err_2\"; }\n");
         eco_reset_sec();
 
         int normal_heur_ok = eco_compile_src("let secret_token = \"xyz\";\nprint(secret_token);\n", NULL);
@@ -960,7 +962,7 @@ int main(void) {
                 "let net_blocked = 0;\n"
                 "try { TcpConnect(\"127.0.0.1\", 1); } catch (e) { net_blocked = 1; }\n"
                 "if (!(env_blocked == 1 && read_blocked == 1 && write_blocked == 1 && "
-                "exec_blocked == 1 && net_blocked == 1)) { exit(1); }\n";
+                "exec_blocked == 1 && net_blocked == 1)) { throw \"eco_err_1\"; }\n";
             gLockdownMode = 1;
             gCapAllowMask = AKS_CAP_EMPTY;
             int lockdown_blocks_all = eco_run_src(lock_src);
@@ -970,10 +972,10 @@ int main(void) {
             gCapAllowMask = AKS_CAP_FS_READ;
             int allow_read_ok = eco_run_src(
                 "let d = ReadFile(\"eco_lock_input.txt\");\n"
-                "if (d != \"LOCK_OK\") { exit(2); }\n"
+                "if (d != \"LOCK_OK\") { throw \"eco_err_2\"; }\n"
                 "let write_blocked = 0;\n"
                 "try { WriteFile(\"eco_lock_out2.txt\", \"x\"); } catch (e) { write_blocked = 1; }\n"
-                "if (write_blocked != 1) { exit(3); }\n");
+                "if (write_blocked != 1) { throw \"eco_err_3\"; }\n");
             eco_reset_sec();
             remove("eco_lock_out2.txt");
             remove("eco_lock_input.txt");
@@ -1006,10 +1008,10 @@ int main(void) {
                 "    ReadFile(\"eco_cap_in.txt\");\n"
                 "}\n"
                 "let r = safe_read(\"eco_cap_in.txt\");\n"
-                "if (r != \"CAP_DATA\") { exit(1); }\n"
+                "if (r != \"CAP_DATA\") { throw \"eco_err_1\"; }\n"
                 "let unwound = 0;\n"
                 "try { throw_in_none(); } catch (e) { unwound = 1; }\n"
-                "if (unwound != 1) { exit(2); }\n"
+                "if (unwound != 1) { throw \"eco_err_2\"; }\n"
                 "WriteFile(\"eco_cap_restored.txt\", \"RESTORED\");\n";
             eco_reset_sec();
             int cap_narrow_ok = eco_run_src(cap_src) &&
@@ -1026,7 +1028,7 @@ int main(void) {
                 "    try { WriteFile(\"eco_cap_esc.txt\", \"x\"); } catch (e) { blocked = 1; }\n"
                 "    return blocked;\n"
                 "}\n"
-                "if (try_escalate() != 1) { exit(4); }\n");
+                "if (try_escalate() != 1) { throw \"eco_err_4\"; }\n");
             eco_reset_sec();
             remove("eco_cap_esc.txt");
             remove("eco_cap_in.txt");
@@ -1048,7 +1050,7 @@ int main(void) {
                 "let x = GetEnv(\"PATH\");\n"
                 "let wb = 0;\n"
                 "try { WriteFile(\"eco_sig_deny.txt\", \"bad\"); } catch (e) { wb = 1; }\n"
-                "if (wb != 1) { exit(9); }\n",
+                "if (wb != 1) { throw \"eco_err_9\"; }\n",
                 "eco_raw.aksb");
             int csig = craw && AksBytecodeSignFile("eco_raw.aksb", "eco_signed.aksb", sk1, AKS_CAP_ENV, 1);
             AksCryptoSecureZero(sk1, sizeof(sk1));
@@ -1116,6 +1118,285 @@ int main(void) {
                        wrong_key_rejected, req_unsigned_rej, tamper_cap_rej, tamper_pay_rej);
                 g_fail_count++;
             }
+        }
+    }
+
+    {
+        /* Verify scoped FS & Net rules plus JSONL capability audit trail. */
+#ifdef _WIN32
+        _mkdir("eco_scope_ok");
+        _mkdir("eco_scope_ok_evil");
+#else
+        mkdir("eco_scope_ok", 0755);
+        mkdir("eco_scope_ok_evil", 0755);
+#endif
+        FILE *fok = fopen("eco_scope_ok/good.txt", "wb");
+        if (fok) { fputs("SCOPED_OK", fok); fclose(fok); }
+        FILE *fbad = fopen("eco_scope_ok_evil/bad.txt", "wb");
+        if (fbad) { fputs("EVIL", fbad); fclose(fbad); }
+
+        eco_reset_sec();
+        AksCapResetRules();
+        gLockdownMode = 1;
+        gCapAllowMask = AKS_CAP_FS_READ | AKS_CAP_FS_WRITE | AKS_CAP_NET;
+        AksCapAddFsScope(AKS_CAP_FS_READ, "eco_scope_ok");
+        AksCapAddFsScope(AKS_CAP_FS_WRITE, "eco_scope_ok");
+        int net_cfg_ok = AksCapAddNetScope("10.0.0.0/24:80,443") &&
+                         AksCapAddNetScope("*.trusted.local:8443");
+        int trace_open_ok = AksCapSetTraceFile("eco_cap_trace.jsonl");
+
+        int fs_scope_run_ok = eco_run_src(
+            "let d = ReadFile(\"eco_scope_ok/good.txt\");\n"
+            "if (d != \"SCOPED_OK\") { throw \"eco_err_10\"; }\n"
+            "WriteFile(\"eco_scope_ok/written.txt\", \"WRITTEN\");\n"
+            "let b1 = 0; try { ReadFile(\"eco_scope_ok_evil/bad.txt\"); } catch (e) { b1 = 1; }\n"
+            "let b2 = 0; try { ReadFile(\"eco_scope_ok/../eco_scope_ok_evil/bad.txt\"); } catch (e) { b2 = 1; }\n"
+            "let b3 = 0; try { WriteFile(\"eco_scope_ok_evil/wbad.txt\", \"no\"); } catch (e) { b3 = 1; }\n"
+            "if (!(b1 == 1 && b2 == 1 && b3 == 1)) { throw \"eco_err_11\"; }\n");
+
+        /* Direct AksCapCheckCallAndAudit checks on net rules (CIDR, port, wildcard subdomain) */
+        VM *tvm = VMNew();
+        FnProto dummy_fn;
+        memset(&dummy_fn, 0, sizeof(dummy_fn));
+        snprintf(dummy_fn.name, sizeof(dummy_fn.name), "__eco_scope_probe__");
+        VMTask *ttask = TaskNew(tvm, &dummy_fn, 0);
+        ttask->cap_enforced = 1;
+        ttask->cap_mask = AKS_CAP_FS_READ | AKS_CAP_FS_WRITE | AKS_CAP_NET;
+        AKSValue a_ok[2] = { ValStr("10.0.0.42"), ValInt(443) };
+        AKSValue a_bad_port[2] = { ValStr("10.0.0.42"), ValInt(22) };
+        AKSValue a_bad_ip[2] = { ValStr("10.0.1.5"), ValInt(443) };
+        AKSValue a_wild_ok[2] = { ValStr("api.trusted.local"), ValInt(8443) };
+        AKSValue a_wild_bad[2] = { ValStr("api.evil.local"), ValInt(8443) };
+        int n1 = AksCapCheckCallAndAudit(ttask, "TcpConnect", 2, a_ok);
+        int n2 = !AksCapCheckCallAndAudit(ttask, "TcpConnect", 2, a_bad_port);
+        int n3 = !AksCapCheckCallAndAudit(ttask, "TcpConnect", 2, a_bad_ip);
+        int n4 = AksCapCheckCallAndAudit(ttask, "TcpConnect", 2, a_wild_ok);
+        int n5 = !AksCapCheckCallAndAudit(ttask, "TcpConnect", 2, a_wild_bad);
+        for (int k = 0; k < 2; k++) {
+            ValFree(&a_ok[k]); ValFree(&a_bad_port[k]); ValFree(&a_bad_ip[k]);
+            ValFree(&a_wild_ok[k]); ValFree(&a_wild_bad[k]);
+        }
+        TaskReLease(tvm, ttask);
+        VMFree(tvm);
+
+        AksCapCloseTraceFile();
+        int trace_has_allow = FileContainsText("eco_cap_trace.jsonl", "\"decision\":\"allow\"");
+        int trace_has_deny = FileContainsText("eco_cap_trace.jsonl", "\"decision\":\"deny\"");
+        int trace_has_net = FileContainsText("eco_cap_trace.jsonl", "\"target\":\"10.0.0.42:443\"");
+        AksCapResetRules();
+        eco_reset_sec();
+
+        remove("eco_cap_trace.jsonl");
+        PkgRemoveDirRecursive("eco_scope_ok");
+        PkgRemoveDirRecursive("eco_scope_ok_evil");
+
+        if (net_cfg_ok && trace_open_ok && fs_scope_run_ok && n1 && n2 && n3 && n4 && n5 &&
+            trace_has_allow && trace_has_deny && trace_has_net) {
+            printf("PASS: [Scoped FS/Net capabilities & JSONL audit tracing]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Scoped caps: net=%d tr=%d fs=%d n=(%d,%d,%d,%d,%d) log=(%d,%d,%d)]\n",
+                   net_cfg_ok, trace_open_ok, fs_scope_run_ok, n1, n2, n3, n4, n5,
+                   trace_has_allow, trace_has_deny, trace_has_net);
+            g_fail_count++;
+        }
+    }
+
+    {
+        /* Verify SecBin packing, cyclic, entropy, XOR, ConstantTimeEq, and ELF64/PE64 BinInspect. */
+        uint8_t elf[512];
+        memset(elf, 0, sizeof(elf));
+        elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+        elf[4] = 2; elf[5] = 1; elf[6] = 1;
+        elf[16] = 3; elf[17] = 0;   /* ET_DYN */
+        elf[18] = 62; elf[19] = 0;  /* EM_X86_64 */
+        elf[32] = 64;               /* e_phoff = 64 */
+        elf[54] = 56; elf[56] = 3;  /* phentsize = 56, phnum = 3 */
+        /* PHDR 0: PT_GNU_STACK (0x6474e551) RW (no PF_X) */
+        uint8_t *p0 = elf + 64;
+        p0[0] = 0x51; p0[1] = 0xe5; p0[2] = 0x74; p0[3] = 0x64; p0[4] = 6;
+        /* PHDR 1: PT_GNU_RELRO (0x6474e552) */
+        uint8_t *p1 = elf + 64 + 56;
+        p1[0] = 0x52; p1[1] = 0xe5; p1[2] = 0x74; p1[3] = 0x64;
+        /* PHDR 2: PT_DYNAMIC (2) at offset 256, size 32 with DT_BIND_NOW (24) */
+        uint8_t *p2 = elf + 64 + 112;
+        p2[0] = 2; p2[8] = 0; p2[9] = 1; /* offset 256 */ p2[32] = 32;
+        elf[256] = 24; /* DT_BIND_NOW */
+        memcpy(elf + 320, "__stack_chk_fail", 16);
+        FILE *fe = fopen("eco_test.elf", "wb");
+        if (fe) { fwrite(elf, 1, sizeof(elf), fe); fclose(fe); }
+
+        uint8_t pe[512];
+        memset(pe, 0, sizeof(pe));
+        pe[0] = 'M'; pe[1] = 'Z';
+        pe[60] = 0x80; /* e_lfanew = 128 */
+        memcpy(pe + 128, "PE\0\0", 4);
+        pe[132] = 0x64; pe[133] = 0x86; /* x86_64 */
+        pe[134] = 1; /* 1 section */
+        pe[148] = 240; /* opt size = 240 */
+        uint8_t *opt = pe + 152;
+        opt[0] = 0x0b; opt[1] = 0x02; /* PE32+ */
+        opt[70] = 0x40; opt[71] = 0x01; /* DYNAMIC_BASE | NX_COMPAT */
+        opt[108] = 16; /* NumberOfRvaAndSizes = 16 */
+        opt[112 + 4 * 8 + 4] = 0x80; /* Non-zero Security Dir size */
+        memcpy(opt + 240, ".text", 5);
+        FILE *fp = fopen("eco_test.pe", "wb");
+        if (fp) { fwrite(pe, 1, sizeof(pe), fp); fclose(fp); }
+
+        int bin_ok = eco_run_src(
+            "let b16 = SecBin.PackU16BE(0x1234);\n"
+            "if (SecBin.UnpackU16BE(b16, 0) != 0x1234) { throw \"eco_err_20\"; }\n"
+            "let b32 = SecBin.PackU32LE(0xCAFEBABE);\n"
+            "if (SecBin.UnpackU32LE(b32, 0) != 0xCAFEBABE) { throw \"eco_err_21\"; }\n"
+            "let b64 = SecBin.PackU64LE(0x112233445566);\n"
+            "if (SecBin.UnpackU64LE(b64, 0) != 0x112233445566) { throw \"eco_err_22\"; }\n"
+            "if (SecBin.UnpackU32LE(b32, 2) != -1) { throw \"eco_err_23\"; }\n"
+            "let pat = SecBin.Cyclic(500);\n"
+            "let sub = Substring(pat, 137, 4);\n"
+            "if (SecBin.CyclicFind(sub) != 137) { throw \"eco_err_24\"; }\n"
+            "let enc = SecBin.Xor(\"HELLO\", \"K\");\n"
+            "if (SecBin.Xor(enc, \"K\") != \"HELLO\") { throw \"eco_err_25\"; }\n"
+            "if (SecBin.Entropy(\"AAAAAAAA\") != 0.0) { throw \"eco_err_26\"; }\n"
+            "let ct1 = SecBin.ConstTimeEq(\"abc\", \"abc\");\n"            "let ct2 = SecBin.ConstTimeEq(\"abc\", \"abd\");\n"            "if (!ct1 || ct2) { throw \"eco_err_27\"; }\n"
+            "if (len(SecBin.Hexdump(\"ABCD\", 0)) < 20) { throw \"eco_err_28\"; }\n"
+            "let ei = SecBin.InspectFile(\"eco_test.elf\");\n"
+            "if (!(ei.format == \"ELF\" && ei.bits == 64 && ei.arch == \"x86_64\" && "
+            "ei.nx && ei.pie && ei.relro == \"full\" && ei.canary)) { throw \"eco_err_29\"; }\n"
+            "let pi = SecBin.InspectFile(\"eco_test.pe\");\n"
+            "if (!(pi.format == \"PE\" && pi.bits == 64 && pi.arch == \"x86_64\" && "
+            "pi.nx && pi.pie && pi.signed && pi.section_count == 1)) { throw \"eco_err_30\"; }\n");
+        remove("eco_test.elf");
+        remove("eco_test.pe");
+        if (bin_ok) {
+            printf("PASS: [SecBin workbench: pack/unpack, cyclic, entropy, XOR, ELF64 & PE64 inspect]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [SecBin workbench]\n");
+            g_fail_count++;
+        }
+    }
+
+    {
+        /* Verify SecPcap, SecTls.ParseX509, SecJwt, and VM edge coverage tracking. */
+        uint8_t der[128];
+        /* Build minimal DER X.509 Certificate:
+         * SEQ { SEQ { [0] v3, INT 0x2a, SEQ {OID}, SEQ(issuer CN=AKSRoot),
+         *   SEQ(UTC "260101000000Z", UTC "300101000000Z"),
+         *   SEQ(subject CN=aks.test) } } */
+        uint8_t tbs_inner[110];
+        size_t p = 0;
+        /* INT 0x2a */
+        tbs_inner[p++] = 0x02; tbs_inner[p++] = 1; tbs_inner[p++] = 0x2a;
+        /* AlgId SEQ(NULL) */
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 2; tbs_inner[p++] = 0x05; tbs_inner[p++] = 0x00;
+        /* Issuer CN=AKSRoot */
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 18;
+        tbs_inner[p++] = 0x31; tbs_inner[p++] = 16;
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 14;
+        tbs_inner[p++] = 0x06; tbs_inner[p++] = 3; tbs_inner[p++] = 0x55; tbs_inner[p++] = 0x04; tbs_inner[p++] = 3;
+        tbs_inner[p++] = 0x0C; tbs_inner[p++] = 7; memcpy(tbs_inner + p, "AKSRoot", 7); p += 7;
+        /* Validity */
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 30;
+        tbs_inner[p++] = 0x17; tbs_inner[p++] = 13; memcpy(tbs_inner + p, "260101000000Z", 13); p += 13;
+        tbs_inner[p++] = 0x17; tbs_inner[p++] = 13; memcpy(tbs_inner + p, "300101000000Z", 13); p += 13;
+        /* Subject CN=aks.test */
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 19;
+        tbs_inner[p++] = 0x31; tbs_inner[p++] = 17;
+        tbs_inner[p++] = 0x30; tbs_inner[p++] = 15;
+        tbs_inner[p++] = 0x06; tbs_inner[p++] = 3; tbs_inner[p++] = 0x55; tbs_inner[p++] = 0x04; tbs_inner[p++] = 3;
+        tbs_inner[p++] = 0x0C; tbs_inner[p++] = 8; memcpy(tbs_inner + p, "aks.test", 8); p += 8;
+
+        size_t dp = 0;
+        der[dp++] = 0x30; der[dp++] = (uint8_t)(p + 2);
+        der[dp++] = 0x30; der[dp++] = (uint8_t)p;
+        memcpy(der + dp, tbs_inner, p); dp += p;
+        FILE *fx = fopen("eco_cert.der", "wb");
+        if (fx) { fwrite(der, 1, dp, fx); fclose(fx); }
+
+        /* Build valid HS256 & Ed25519 JWTs to verify */
+        const char *hdr_b64 = "eyJhbGciOiJIUzI1NiJ9";
+        const char *pay_b64 = "eyJzdWIiOiJhZG1pbiJ9";
+        char signing[128];
+        snprintf(signing, sizeof(signing), "%s.%s", hdr_b64, pay_b64);
+        uint8_t hmac_out[32];
+        CryptoHMAC(BCRYPT_SHA256_ALGORITHM, (const uint8_t *)"topsecret", 9,
+                   (const uint8_t *)signing, strlen(signing), hmac_out, 32);
+        char *sig_b64 = Base64EncodeStr(hmac_out, 32);
+        for (char *q = sig_b64; q && *q; q++) { if (*q == '+') *q = '-'; else if (*q == '/') *q = '_'; }
+        if (sig_b64) { char *eq = strchr(sig_b64, '='); if (eq) *eq = '\0'; }
+
+        uint8_t jpk[32], jsk[64];
+        AksCryptoSignKeypair(jpk, jsk);
+        char jpk_hex[65]; HexEncodeC(jpk, 32, jpk_hex);
+        const char *ed_hdr = "eyJhbGciOiJFZERTQSJ9";
+        char ed_msg[128];
+        snprintf(ed_msg, sizeof(ed_msg), "%s.%s", ed_hdr, pay_b64);
+        uint8_t sm[256]; uint64_t smlen = 0;
+        AksCryptoSign(sm, &smlen, (const uint8_t *)ed_msg, (uint64_t)strlen(ed_msg), jsk);
+        AksCryptoSecureZero(jsk, sizeof(jsk));
+        char *ed_sig = Base64EncodeStr(sm, 64);
+        for (char *q = ed_sig; q && *q; q++) { if (*q == '+') *q = '-'; else if (*q == '/') *q = '_'; }
+        if (ed_sig) { char *eq = strchr(ed_sig, '='); if (eq) *eq = '\0'; }
+
+        char aks_src[2048];
+        snprintf(aks_src, sizeof(aks_src),
+            "let eth = SecBin.HexDecode(\"00112233445566778899aabb0800\");\n"
+            "let ip4 = SecBin.HexDecode(\"4500002d00010000400600000a0000010a000002\");\n"
+            "let t_sp = SecBin.PackU16BE(12345);\n"
+            "let t_dp = SecBin.PackU16BE(443);\n"
+            "let t_rest = SecBin.HexDecode(\"00000001000000005002200000000000\");\n"
+            "let pkt = eth + ip4 + t_sp + t_dp + t_rest + \"HELLO\";\n"
+            "if (!SecPcap.Write(\"eco_test.pcap\", [pkt])) { throw \"eco_err_31\"; }\n"
+            "let pkts = SecPcap.Read(\"eco_test.pcap\");\n"
+            "if (len(pkts) != 1) { throw \"eco_err_32\"; }\n"
+            "let p = pkts[0];\n"
+            "if (!(p.eth_type == 2048 && p.ip_proto == 6 && p.src_ip == \"10.0.0.1\" && "
+            "p.dst_ip == \"10.0.0.2\" && p.src_port == 12345 && p.dst_port == 443 && p.payload == \"HELLO\")) { throw \"eco_err_33\"; }\n"
+            "let der = SecBin.ReadBytes(\"eco_cert.der\");\n"
+            "let xi = SecTls.ParseX509(der);\n"
+            "let xi2 = SecTls.ParseX509File(\"eco_cert.der\");\n"
+            "if (!(xi2.valid && xi2.serial_hex == \"2a\")) { throw \"e34b\"; }\n"
+            "if (!(xi.valid && xi.serial_hex == \"2a\" && contains(xi.subject, \"aks.test\") && contains(xi.issuer, \"AKSRoot\"))) { throw \"eco_err_34\"; }\n"
+            "let hs_tok = \"%s.%s\";\n"
+            "let dec = SecJwt.Decode(hs_tok);\n"
+            "let jv1 = SecJwt.VerifyHs256(hs_tok, \"topsecret\");\n"
+            "let jv2 = SecJwt.VerifyHs256(hs_tok, \"wrong\");\n"
+            "if (!(contains(dec.payload, \"admin\") && jv1 && !jv2)) { throw \"eco_err_35\"; }\n"
+            "let ed_tok = \"%s.%s\";\n"
+            "let ev1 = SecJwt.VerifyEd25519(ed_tok, \"%s\");\n"
+            "let ev2 = SecJwt.VerifyHs256(ed_tok, \"topsecret\");\n"
+            "if (!(ev1 && !ev2)) { throw \"eco_err_36\"; }\n",
+            signing, sig_b64 ? sig_b64 : "", ed_msg, ed_sig ? ed_sig : "", jpk_hex);
+        free(sig_b64);
+        free(ed_sig);
+
+        int pcap_x509_jwt_ok = eco_run_src(aks_src);
+        remove("eco_test.pcap");
+        remove("eco_cert.der");
+
+        /* Coverage edge tracking unit check */
+        AksFuzzCovResetAll();
+        AksFuzzCovResetRun();
+        g_aks_fuzz_cov_active = 1;
+        AksFuzzCovHit(3u, 10u);
+        AksFuzzCovHit(3u, 22u);
+        g_aks_fuzz_cov_active = 0;
+        uint32_t edges = 0;
+        int cov1 = (AksFuzzCovMergeNew(&edges) == 2 && edges == 2);
+        AksFuzzCovResetRun();
+        g_aks_fuzz_cov_active = 1;
+        AksFuzzCovHit(3u, 10u);
+        g_aks_fuzz_cov_active = 0;
+        int cov2 = (AksFuzzCovMergeNew(&edges) == 0 && edges == 2);
+        AksFuzzCovResetAll();
+
+        if (pcap_x509_jwt_ok && cov1 && cov2) {
+            printf("PASS: [SecPcap, SecTls.ParseX509, SecJwt & VM fuzz edge coverage]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [SecPcap/X509/JWT/Cov: ok=%d cov1=%d cov2=%d]\n",
+                   pcap_x509_jwt_ok, cov1, cov2);
+            g_fail_count++;
         }
     }
 
