@@ -73,6 +73,8 @@ void CompSetFnAst(FnProto *fn, Node *n) {
             sig->fn.is_adaptive = n->fn.is_adaptive;
             sig->fn.is_verified = n->fn.is_verified;
             sig->fn.sec_flags = n->fn.sec_flags;
+            sig->fn.cap_mask = n->fn.cap_mask;
+            sig->fn.has_cap_spec = n->fn.has_cap_spec;
             sig->fn.is_zkprove = n->fn.is_zkprove;
             sig->fn.is_dp = n->fn.is_dp;
             sig->fn.is_ephemeral = n->fn.is_ephemeral;
@@ -100,6 +102,8 @@ void CompCopyProtoMeta(FnProto *dst, const FnProto *src) {
     dst->is_simd = src->is_simd;
     dst->is_adaptive = src->is_adaptive;
     dst->sec_flags = src->sec_flags;
+    dst->cap_mask = src->cap_mask;
+    dst->has_cap_spec = src->has_cap_spec;
     dst->is_zkprove = src->is_zkprove;
     dst->is_dp = src->is_dp;
     dst->is_ephemeral = src->is_ephemeral;

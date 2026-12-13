@@ -915,6 +915,12 @@ VMTask *CreateAsyncPendingTask(VM *vm) {
 }
 
 int gSandboxEnabled = 0;
+int gLockdownMode = 0;
+uint32_t gCapAllowMask = 0x7Fu;
+int gStrictSecrets = 0;
+int gRequireSignedBytecode = 0;
+uint8_t gVerifyPubkey[32] = {0};
+int gVerifyPubkeySet = 0;
 int gCapMode = 0;
 uint32_t gPermissions = 0xFFFFFFFF;
 int gCustomPermissions = 0;
@@ -1098,6 +1104,8 @@ VM *VMNew(void) {
     vm->permissions = gPermissions;
     vm->sandboxenabled = gSandboxEnabled;
     vm->capmode = gCapMode;
+    vm->default_cap_enforced = gLockdownMode ? 1 : 0;
+    vm->default_cap_mask = gLockdownMode ? (gCapAllowMask & 0x7Fu) : 0x7Fu;
     vm->inrestrictedeval = 0;
     vm->no_bounds_check = gNoBoundsCheck;
     vm->strict_ovf = gStrictOvf;
@@ -3380,7 +3388,7 @@ int VMDispatchFastOrStdlib(VM *vm, VMTask *task, FnProto *callee,
                            const char *name, int argc, AKSValue **stacktopptr) {
   extern int AksCapCheckAndReport(void *task_ptr, const char *name);
   const char *cap_name = callee ? callee->name : name;
-  if (task && task->cap_enforced && cap_name &&
+  if (task && (task->cap_enforced || (vm && vm->sandboxenabled)) && cap_name &&
       !AksCapCheckAndReport(task, cap_name)) {
     for (int i = 0; i < argc; i++) {
       AKSValue v = (*stacktopptr)[-1];

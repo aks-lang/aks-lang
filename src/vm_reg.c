@@ -1342,7 +1342,7 @@ enter_register_interpreter_loop:
           CallFrame *newframe = &task->frames[task->framecount++];
           newframe->fn = callee;
           newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-          newframe->argc = argc;
+          newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
           int maxreg = callee->maxregisters;
           if (maxreg == 0)
@@ -1356,7 +1356,7 @@ enter_register_interpreter_loop:
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
           AKSValue ret = POP();
-          task->framecount--;
+          VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
           ValFree(&frameslots[dst]);
@@ -1382,7 +1382,7 @@ enter_register_interpreter_loop:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
         int maxreg = callee->maxregisters;
         if (maxreg == 0)
@@ -1577,7 +1577,7 @@ enter_register_interpreter_loop:
           CallFrame *newframe = &task->frames[task->framecount++];
           newframe->fn = callee;
           newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-          newframe->argc = argc;
+          newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
           int maxreg = callee->maxregisters;
           if (maxreg == 0)
@@ -1591,7 +1591,7 @@ enter_register_interpreter_loop:
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
           AKSValue ret = POP();
-          task->framecount--;
+          VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
           ValFree(&frameslots[dst]);
@@ -1617,7 +1617,7 @@ enter_register_interpreter_loop:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
         int maxreg = callee->maxregisters;
         if (maxreg == 0)
@@ -2824,7 +2824,7 @@ enter_register_interpreter_loop:
           dest[i] = ValNull();
         }
         stacktop = dest + callemxreg;
-        frame->fn = callee;
+        VMFrameTailCap(task, frame, callee); frame->fn = callee;
         frame->ip = callee->chunk.code;
         frame->argc = argc;
 
@@ -3240,7 +3240,7 @@ enter_register_interpreter_loop:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
         STACK_GROW(newframe->slotsbase + callee->maxregisters + 1);
         for (int i = argc; i < callee->maxregisters; i++) {

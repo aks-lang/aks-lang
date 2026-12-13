@@ -1001,7 +1001,7 @@ int VMChkopOverload(VM *vm, VMTask *task, uint8_t **ipptr,
           newframe->fn = calleefn;
           newframe->ip = calleefn->chunk.code;
           newframe->slotsbase = (int)(stacktop - task->stack) - 2;
-          newframe->argc = 2;
+          newframe->argc = 2; VMFramePushCap(task, newframe, calleefn);
           *frameptr = newframe;
           *ipptr = newframe->ip;
           *frameslotsptr = task->stack + newframe->slotsbase;
@@ -1255,7 +1255,7 @@ int VMExecEffectOp(VM *vm, VMTask *task, uint8_t op, uint8_t **ipptr,
     newframe->fn = hproto;
     newframe->ip = hproto->chunk.code;
     newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-    newframe->argc = argc;
+    newframe->argc = argc; VMFramePushCap(task, newframe, hproto);
     int maxreg = hproto->maxregisters > argc ? hproto->maxregisters : argc;
     if (newframe->slotsbase + maxreg + 1 >= task->stackcap) {
       ptrdiff_t _so = stacktop - task->stack;

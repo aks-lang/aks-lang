@@ -22,6 +22,11 @@ typedef struct {
  * or non-sanitized public returns (must pass SecretHash/SecretVerifyEqual/PolicySeal). */
 int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out);
 
+struct Node;
+int AksAstUsesSecrets(const struct Node *ast);
+int AksSecretVerifyAst(const struct Node *ast, int strict_names,
+                       AksSecretVerifyReport *report_out);
+
 /* Fault-injection hook for regression testing fail-closed behavior on OOM. */
 void AksSecretVerifySetFailAllocForTest(int enable);
 

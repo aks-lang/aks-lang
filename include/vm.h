@@ -36,6 +36,9 @@ typedef struct {
     uint8_t *ip;
     int slotsbase;
     int argc;
+    uint32_t saved_cap_mask;
+    uint8_t saved_cap_enforced;
+    uint8_t cap_scoped;
 } CallFrame;
 
 typedef struct {
@@ -309,7 +312,9 @@ typedef struct {
 #define PERMEXEC   (1 << 2)
 #define PERMENV    (1 << 3)
 #define PERMFFI    (1 << 4)
-#define PERMALL    (PERMREAD | PERMWRITE | PERMEXEC | PERMENV | PERMFFI)
+#define PERMNET    (1 << 5)
+#define PERMPOLICY (1 << 6)
+#define PERMALL    (PERMREAD | PERMWRITE | PERMEXEC | PERMENV | PERMFFI | PERMNET | PERMPOLICY)
 
     // tracking list of all tasks for cleanup
     VMTask **alltasks;

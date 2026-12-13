@@ -8,6 +8,12 @@
 #include "parser.h"
 #include "pkg.h"
 #include "pkg_internal.h"
+#include "cap_sandbox.h"
+#include "opcode.h"
+#include "prelude.h"
+#include "crypto_internal.h"
+#include "secret_taint.h"
+#include "vm.h"
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
@@ -82,6 +88,75 @@ static void assert_compile_success(const char *test_name, const char *source) {
         printf("FAIL: [%s] Expected clean compilation, but compile error occurred\n", test_name);
         g_fail_count++;
     }
+}
+
+static int eco_compile_src(const char *src, const char *out_aksb) {
+    int pe = 0;
+    Compiler *c = CompNew();
+    if (!c) return 0;
+    int si = gImmutableByDefault, st = gTypeCheckingEnabled, sb = gBorrowCheckerEnabled;
+    gImmutableByDefault = 0;
+    gTypeCheckingEnabled = 0;
+    gBorrowCheckerEnabled = 0;
+    Node *pre = Parse(AKSPRELUDE, &pe);
+    if (pe || !pre) {
+        if (pre) NodeFree(pre);
+        CompFree(c);
+        gImmutableByDefault = si; gTypeCheckingEnabled = st; gBorrowCheckerEnabled = sb;
+        return 0;
+    }
+    c->is_prelude_compile = 1;
+    int pre_ok = CompCompile(c, pre);
+    c->is_prelude_compile = 0;
+    NodeFree(pre);
+    if (!pre_ok) {
+        CompFree(c);
+        gImmutableByDefault = si; gTypeCheckingEnabled = st; gBorrowCheckerEnabled = sb;
+        return 0;
+    }
+    if (c->fns[0]->chunk.count > 0 &&
+        c->fns[0]->chunk.code[c->fns[0]->chunk.count - 1] == OPHALT) {
+        c->fns[0]->chunk.count--;
+    }
+    gImmutableByDefault = si; gTypeCheckingEnabled = st; gBorrowCheckerEnabled = sb;
+    Node *ast = Parse(src, &pe);
+    if (pe || !ast) {
+        if (ast) NodeFree(ast);
+        CompFree(c);
+        return 0;
+    }
+    int ok = CompCompile(c, ast);
+    NodeFree(ast);
+    if (ok && out_aksb) {
+        ok = CompWrt(c, out_aksb);
+    }
+    CompFree(c);
+    return ok;
+}
+
+static int eco_run_bin(const char *bin_path) {
+    VM *vm = VMNew();
+    if (!vm) return 0;
+    int ok = VMLoad(vm, bin_path);
+    if (ok) ok = VMRun(vm);
+    VMFree(vm);
+    return ok ? 1 : 0;
+}
+
+static int eco_run_src(const char *src) {
+    if (!eco_compile_src(src, "eco_tmp_m1.aksb")) return 0;
+    int ok = eco_run_bin("eco_tmp_m1.aksb");
+    remove("eco_tmp_m1.aksb");
+    return ok;
+}
+
+static void eco_reset_sec(void) {
+    gLockdownMode = 0;
+    gCapAllowMask = AKS_CAP_ALL;
+    gStrictSecrets = 0;
+    gRequireSignedBytecode = 0;
+    gVerifyPubkeySet = 0;
+    memset(gVerifyPubkey, 0, sizeof(gVerifyPubkey));
 }
 
 int main(void) {
@@ -827,6 +902,220 @@ int main(void) {
                    bundle_pub_fail, bundle_no_msg, bundle_kept_v1,
                    intr_over_fail, intr_kept_v1, intr_fresh_fail, intr_fresh_clean, tx_v2_commit_ok);
             g_fail_count++;
+        }
+    }
+
+    /* Capability sandboxing, @secret taint analysis, and signed bytecode verification */
+    {
+        /* Verify @secret taint tracking and --strict-secrets behavior. */
+        eco_reset_sec();
+        int bad_secret_print = !eco_compile_src("@secret let api_key = \"sk_live\";\nprint(api_key);\n", NULL);
+        int bad_secret_fn = !eco_compile_src(
+            "@secret fn get_tok() { return \"tok\"; }\n"
+            "let x = get_tok();\n"
+            "WriteFile(\"eco_sec_leak.txt\", x);\n", NULL);
+        remove("eco_sec_leak.txt");
+        int bad_secret_branch = !eco_compile_src("@secret let s = 42;\nif (s > 0) { let y = 1; }\n", NULL);
+
+        gStrictSecrets = 1;
+        int safe_secret_flow = eco_run_src(
+            "let h = SecretBind(\"pw123\");\n"
+            "@secret let sh = h;\n"
+            "let d = SecretHash(sh);\n"
+            "let eq = SecretVerifyEqual(sh, \"pw123\");\n"
+            "if (!eq) { exit(1); }\n"
+            "if (len(d) != 64) { exit(2); }\n");
+        eco_reset_sec();
+
+        int normal_heur_ok = eco_compile_src("let secret_token = \"xyz\";\nprint(secret_token);\n", NULL);
+        gStrictSecrets = 1;
+        int strict_heur_fail = !eco_compile_src("let secret_token = \"xyz\";\nprint(secret_token);\n", NULL);
+        eco_reset_sec();
+
+        if (bad_secret_print && bad_secret_fn && bad_secret_branch &&
+            safe_secret_flow && strict_heur_fail && normal_heur_ok) {
+            printf("PASS: [@secret taint, SecretHash sanitizer & --strict-secrets]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [@secret: p=%d f=%d b=%d safe=%d str=%d norm=%d]\n",
+                   bad_secret_print, bad_secret_fn, bad_secret_branch,
+                   safe_secret_flow, strict_heur_fail, normal_heur_ok);
+            g_fail_count++;
+        }
+
+        /* Verify lockdown deny-all defaults and selective FS_READ grants. */
+        {
+            FILE *fi = fopen("eco_lock_input.txt", "wb");
+            if (fi) { fputs("LOCK_OK", fi); fclose(fi); }
+
+            const char *lock_src =
+                "let env_blocked = 0;\n"
+                "try { let p = GetEnv(\"PATH\"); } catch (e) { env_blocked = 1; }\n"
+                "let read_blocked = 0;\n"
+                "try { let d = ReadFile(\"eco_lock_input.txt\"); } catch (e) { read_blocked = 1; }\n"
+                "let write_blocked = 0;\n"
+                "try { WriteFile(\"eco_lock_out.txt\", \"x\"); } catch (e) { write_blocked = 1; }\n"
+                "let exec_blocked = 0;\n"
+                "try { Exec(\"echo hi\"); } catch (e) { exec_blocked = 1; }\n"
+                "let net_blocked = 0;\n"
+                "try { TcpConnect(\"127.0.0.1\", 1); } catch (e) { net_blocked = 1; }\n"
+                "if (!(env_blocked == 1 && read_blocked == 1 && write_blocked == 1 && "
+                "exec_blocked == 1 && net_blocked == 1)) { exit(1); }\n";
+            gLockdownMode = 1;
+            gCapAllowMask = AKS_CAP_EMPTY;
+            int lockdown_blocks_all = eco_run_src(lock_src);
+            remove("eco_lock_out.txt");
+
+            gLockdownMode = 1;
+            gCapAllowMask = AKS_CAP_FS_READ;
+            int allow_read_ok = eco_run_src(
+                "let d = ReadFile(\"eco_lock_input.txt\");\n"
+                "if (d != \"LOCK_OK\") { exit(2); }\n"
+                "let write_blocked = 0;\n"
+                "try { WriteFile(\"eco_lock_out2.txt\", \"x\"); } catch (e) { write_blocked = 1; }\n"
+                "if (write_blocked != 1) { exit(3); }\n");
+            eco_reset_sec();
+            remove("eco_lock_out2.txt");
+            remove("eco_lock_input.txt");
+
+            if (lockdown_blocks_all && allow_read_ok) {
+                printf("PASS: [lockdown deny-all & selective FS_READ allow mask]\n");
+                g_pass_count++;
+            } else {
+                printf("FAIL: [lockdown=%d allow_read=%d]\n",
+                       lockdown_blocks_all, allow_read_ok);
+                g_fail_count++;
+            }
+        }
+
+        /* Verify per-function @cap narrowing, unwind restore, and non-escalation. */
+        {
+            FILE *fi = fopen("eco_cap_in.txt", "wb");
+            if (fi) { fputs("CAP_DATA", fi); fclose(fi); }
+
+            const char *cap_src =
+                "@cap(\"FS_READ\")\n"
+                "fn safe_read(p) {\n"
+                "    let wb = 0;\n"
+                "    try { WriteFile(\"eco_cap_denied.txt\", \"no\"); } catch (e) { wb = 1; }\n"
+                "    if (wb != 1) { return \"BAD\"; }\n"
+                "    return ReadFile(p);\n"
+                "}\n"
+                "@cap(\"NONE\")\n"
+                "fn throw_in_none() {\n"
+                "    ReadFile(\"eco_cap_in.txt\");\n"
+                "}\n"
+                "let r = safe_read(\"eco_cap_in.txt\");\n"
+                "if (r != \"CAP_DATA\") { exit(1); }\n"
+                "let unwound = 0;\n"
+                "try { throw_in_none(); } catch (e) { unwound = 1; }\n"
+                "if (unwound != 1) { exit(2); }\n"
+                "WriteFile(\"eco_cap_restored.txt\", \"RESTORED\");\n";
+            eco_reset_sec();
+            int cap_narrow_ok = eco_run_src(cap_src) &&
+                                FileContainsText("eco_cap_restored.txt", "RESTORED");
+            remove("eco_cap_denied.txt");
+            remove("eco_cap_restored.txt");
+
+            gLockdownMode = 1;
+            gCapAllowMask = AKS_CAP_FS_READ;
+            int no_esc_ok = eco_run_src(
+                "@cap(\"ALL\")\n"
+                "fn try_escalate() {\n"
+                "    let blocked = 0;\n"
+                "    try { WriteFile(\"eco_cap_esc.txt\", \"x\"); } catch (e) { blocked = 1; }\n"
+                "    return blocked;\n"
+                "}\n"
+                "if (try_escalate() != 1) { exit(4); }\n");
+            eco_reset_sec();
+            remove("eco_cap_esc.txt");
+            remove("eco_cap_in.txt");
+
+            if (cap_narrow_ok && no_esc_ok) {
+                printf("PASS: [@cap narrowing, unwind restore, and non-escalation]\n");
+                g_pass_count++;
+            } else {
+                printf("FAIL: [@cap: narrow=%d no_esc=%d]\n", cap_narrow_ok, no_esc_ok);
+                g_fail_count++;
+            }
+        }
+
+        /* Verify AKSBSEC1 Ed25519 bytecode signing, embedded cap policies, and tamper checks. */
+        {
+            uint8_t pk1[32], sk1[64], pk2[32], sk2[64];
+            int kg = (AksCryptoSignKeypair(pk1, sk1) == 0 && AksCryptoSignKeypair(pk2, sk2) == 0);
+            int craw = eco_compile_src(
+                "let x = GetEnv(\"PATH\");\n"
+                "let wb = 0;\n"
+                "try { WriteFile(\"eco_sig_deny.txt\", \"bad\"); } catch (e) { wb = 1; }\n"
+                "if (wb != 1) { exit(9); }\n",
+                "eco_raw.aksb");
+            int csig = craw && AksBytecodeSignFile("eco_raw.aksb", "eco_signed.aksb", sk1, AKS_CAP_ENV, 1);
+            AksCryptoSecureZero(sk1, sizeof(sk1));
+            AksCryptoSecureZero(sk2, sizeof(sk2));
+
+            eco_reset_sec();
+            memcpy(gVerifyPubkey, pk1, 32);
+            gVerifyPubkeySet = 1;
+            gRequireSignedBytecode = 1;
+            int signed_run_ok = eco_run_bin("eco_signed.aksb");
+            int unsigned_rejected = !eco_run_bin("eco_raw.aksb");
+
+            memcpy(gVerifyPubkey, pk2, 32);
+            int wrong_key_rejected = !eco_run_bin("eco_signed.aksb");
+
+            gVerifyPubkeySet = 0;
+            gRequireSignedBytecode = 1;
+            int req_unsigned_rej = !eco_run_bin("eco_raw.aksb");
+
+            memcpy(gVerifyPubkey, pk1, 32);
+            gVerifyPubkeySet = 1;
+            int tamper_cap_rej = 0, tamper_pay_rej = 0;
+            FILE *fr = fopen("eco_signed.aksb", "rb");
+            if (fr) {
+                fseek(fr, 0, SEEK_END);
+                long fsz = ftell(fr);
+                fseek(fr, 0, SEEK_SET);
+                if (fsz > 130) {
+                    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+                    if (buf && fread(buf, 1, (size_t)fsz, fr) == (size_t)fsz) {
+                        FILE *ft1 = fopen("eco_tamper_cap.aksb", "wb");
+                        if (ft1) {
+                            buf[12] ^= 0xFFu;
+                            fwrite(buf, 1, (size_t)fsz, ft1);
+                            fclose(ft1);
+                            buf[12] ^= 0xFFu;
+                            tamper_cap_rej = !eco_run_bin("eco_tamper_cap.aksb");
+                        }
+                        FILE *ft2 = fopen("eco_tamper_pay.aksb", "wb");
+                        if (ft2) {
+                            buf[fsz - 2] ^= 0x5Au;
+                            fwrite(buf, 1, (size_t)fsz, ft2);
+                            fclose(ft2);
+                            tamper_pay_rej = !eco_run_bin("eco_tamper_pay.aksb");
+                        }
+                    }
+                    free(buf);
+                }
+                fclose(fr);
+            }
+            eco_reset_sec();
+            remove("eco_sig_deny.txt");
+            remove("eco_signed.aksb");
+            remove("eco_raw.aksb");
+            remove("eco_tamper_cap.aksb");
+            remove("eco_tamper_pay.aksb");
+
+            if (kg && csig && craw && signed_run_ok && unsigned_rejected &&
+                wrong_key_rejected && req_unsigned_rej && tamper_cap_rej && tamper_pay_rej) {
+                printf("PASS: [Ed25519 AKSBSEC1 sign/verify/policy/tamper]\n");
+                g_pass_count++;
+            } else {
+                printf("FAIL: [AKSBSEC1: kg=%d cs=%d cr=%d ok=%d ur=%d wk=%d rq=%d tc=%d tp=%d]\n",
+                       kg, csig, craw, signed_run_ok, unsigned_rejected,
+                       wrong_key_rejected, req_unsigned_rej, tamper_cap_rej, tamper_pay_rej);
+                g_fail_count++;
+            }
         }
     }
 

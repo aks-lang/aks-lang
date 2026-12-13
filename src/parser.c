@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "parser_internal.h"
+#include "cap_sandbox.h"
 
 Token Consume(Parser *p) {
   Token old = p->cur;
@@ -2894,9 +2895,13 @@ Node *ParseDecoratedStmt(Parser *p) {
     decl = ParseInterface(p);
     if (decl)
       declname = decl->interfacedecl.name;
+  } else if (p->cur.type == TLET || p->cur.type == TCONST) {
+    decl = ParseVar(p, p->cur.type == TCONST);
+    if (decl && (decl->type == NVARDECL || decl->type == NCONSTDECL))
+      declname = decl->decl.name;
   } else {
     fprintf(stderr,
-            "[line %d] @decorator must precede fn, struct, or interface\n",
+            "[line %d] @decorator must precede fn, let, const, struct, or interface\n",
             line);
     for (int i = 0; i < dcount; i++)
       NodeFree(decos[i]);
@@ -2922,6 +2927,12 @@ Node *ParseDecoratedStmt(Parser *p) {
              d->call.callee->type == NIDENT)
       attr = d->call.callee->sval;
     if (attr) {
+      if ((decl->type == NVARDECL || decl->type == NCONSTDECL) &&
+          strcmp(attr, "secret") == 0) {
+        decl->decl.is_secret = 1;
+        NodeFree(d);
+        continue;
+      }
       if (decl->type == NSTRUCTDECL && strcmp(attr, "reflect") == 0) {
         decl->strct.is_reflect = 1;
         NodeFree(d);
@@ -2957,7 +2968,22 @@ Node *ParseDecoratedStmt(Parser *p) {
           decl->fn.sec_flags |= SEC_TPM_SEAL;
         else if (strcmp(attr, "stack_protect") == 0)
           decl->fn.sec_flags |= SEC_STACK_PROTECT;
-        else
+        else if (strcmp(attr, "secret") == 0)
+          decl->fn.sec_flags |= SEC_SECRET;
+        else if (strcmp(attr, "cap") == 0) {
+          decl->fn.has_cap_spec = 1;
+          if (d && d->type == NCALL) {
+            for (int ci = 0; ci < d->call.argc; ci++) {
+              Node *ca = d->call.args ? d->call.args[ci] : NULL;
+              const char *cname = (ca && (ca->type == NSTR || ca->type == NIDENT)) ? ca->sval : NULL;
+              uint32_t cbit = 0;
+              if (!cname || !AksCapFromMaskName(cname, &cbit)) {
+                fprintf(stderr, "[line %d] unknown @cap capability '%s'\n", line, cname ? cname : "?");
+                p->err = 1; p->error_count++;
+              } else { decl->fn.cap_mask |= cbit; }
+            }
+          }
+        } else
           handled = 0;
         if (handled) {
           NodeFree(d);

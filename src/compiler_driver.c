@@ -4,6 +4,8 @@
 #include "bind.h"
 #include "compiler.h"
 #include "compiler_internal.h"
+#include "secret_taint.h"
+extern int gStrictSecrets;
 #include "diagnostic.h"
 #include "effects.h"
 #include "mir_autopar.h"
@@ -677,6 +679,15 @@ int CompCompile(Compiler *c, Node *program) {
       }
     }
   }
+  if (!c->is_prelude_compile && (c->type_checking_enabled || gStrictSecrets) &&
+      (gStrictSecrets || AksAstUsesSecrets(program))) {
+    AksSecretVerifyReport srep;
+    if (!AksSecretVerifyAst(program, gStrictSecrets, &srep)) {
+      char sbuf[320];
+      snprintf(sbuf, sizeof(sbuf), "SecretTaintError[SEC001]: %s", srep.summary);
+      CompError(c, srep.first_leak_line > 0 ? srep.first_leak_line : 1, sbuf);
+    }
+  }
   if (gBorrowCheckerEnabled || c->is_static_mode) {
     CompResetBorrowState(c);
     if (gBorrowCheckerEnabled)
@@ -740,6 +751,12 @@ int CompWrt(Compiler *c, const char *path) {
   uint32_t magic = AKSMAGIC;
   uint16_t version = AKSVERSION;
   uint16_t flags = 0;
+  for (int fi = 0; fi < c->fncount; fi++) {
+    if (c->fns[fi] && c->fns[fi]->has_cap_spec) {
+      flags |= 1;
+      break;
+    }
+  }
   uint32_t fncount = (uint32_t)c->fncount;
   uint32_t strcount = (uint32_t)c->strcount;
 
@@ -774,8 +791,12 @@ int CompWrt(Compiler *c, const char *path) {
       fwrite(fn->chunk.code, 1, fn->chunk.count, f);
     }
 
-    uint8_t isasync = (uint8_t)fn->isasync;
+    uint8_t isasync = (uint8_t)((fn->isasync ? 1 : 0) | ((flags & 1) && fn->has_cap_spec ? 2 : 0));
     fwrite(&isasync, 1, 1, f);
+    if ((flags & 1) && fn->has_cap_spec) {
+      uint32_t cmask = fn->cap_mask;
+      fwrite(&cmask, 4, 1, f);
+    }
 
     for (int p = 0; p < fn->paramcount; p++) {
       const char *locname =

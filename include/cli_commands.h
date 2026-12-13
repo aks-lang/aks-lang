@@ -10,6 +10,12 @@ extern int gSandboxEnabled;
 extern int gCapMode;
 extern uint32_t gPermissions;
 extern int gCustomPermissions;
+extern int gLockdownMode;
+extern uint32_t gCapAllowMask;
+extern int gStrictSecrets;
+extern int gRequireSignedBytecode;
+extern uint8_t gVerifyPubkey[32];
+extern int gVerifyPubkeySet;
 extern int gParallelCompilation;
 extern int gContractCheck;
 extern int gJitMode; // =c, 1=x64, 2=llvm, 3=qbe
@@ -41,6 +47,9 @@ int ExecuteRun(const char *sourcepath);
 int ExecuteRunCheck(const char *sourcepath);
 int ExecuteRunFuzz(const char *sourcepath);
 int ExecuteCompile(const char *sourcepath, const char *outputpath);
+int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
+                         const char *sign_key_arg, const char *cap_policy_csv);
+int ExecuteKeygen(const char *out_prefix);
 int ExecuteRunBenchDir(const char *dirpath, const char *savepath, const char *comparepath);
 void RunBuildScriptIfExists();
 void PrintUsage(const char *programname);

@@ -2036,14 +2036,45 @@ int main(int argc, char **argv) {
       }
       return ExecuteDAP(argv[2], port);
     } else if (strcmp(command, "compile") == 0) {
-      if (argc < 5 || strcmp(argv[3], "-o") != 0) {
+      const char *src_path = NULL;
+      const char *out_path = NULL;
+      const char *sign_key = NULL;
+      const char *cap_policy = NULL;
+      for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+          out_path = argv[++i];
+        } else if (strcmp(argv[i], "--sign-key") == 0 && i + 1 < argc) {
+          sign_key = argv[++i];
+        } else if (strncmp(argv[i], "--sign-key=", 11) == 0) {
+          sign_key = argv[i] + 11;
+        } else if (strcmp(argv[i], "--cap-policy") == 0 && i + 1 < argc) {
+          cap_policy = argv[++i];
+        } else if (strncmp(argv[i], "--cap-policy=", 13) == 0) {
+          cap_policy = argv[i] + 13;
+        } else if (!src_path && argv[i][0] != '-') {
+          src_path = argv[i];
+        }
+      }
+      if (!src_path || !out_path) {
         fprintf(stderr,
                 "Error: Missing output file target. Example: %s compile "
-                "input.aks -o output.aksb\n",
+                "input.aks -o output.aksb [--sign-key <key>] [--cap-policy <caps>]\n",
                 argv[0]);
         return 1;
       }
-      return ExecuteCompile(argv[2], argv[4]);
+      return ExecuteCompileSigned(src_path, out_path, sign_key, cap_policy);
+    } else if (strcmp(command, "keygen") == 0) {
+      const char *prefix = NULL;
+      for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+          prefix = argv[++i];
+        } else if (strncmp(argv[i], "--out=", 6) == 0) {
+          prefix = argv[i] + 6;
+        } else if (!prefix && argv[i][0] != '-') {
+          prefix = argv[i];
+        }
+      }
+      return ExecuteKeygen(prefix);
     } else if (strcmp(command, "compile-exe") == 0) {
       if (argc < 3) {
         fprintf(stderr, "Usage: %s compile-exe <file.aks> [-o output.exe]\n",

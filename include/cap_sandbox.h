@@ -46,6 +46,19 @@ int AksMirVerifySafetyGate(MIRModule *m,
 /* Maps sensitive stdlib/OS/Net/Process/Env/FFI function names to required capability bits. */
 uint32_t AksCapRequiredForStdlib(const char *name);
 const char *AksCapMaskToString(uint32_t mask, char *buf, size_t buf_len);
+int AksCapFromMaskName(const char *name, uint32_t *out_bit);
+int AksCapParseMaskList(const char *csv, uint32_t *out_mask);
+
+/* Ed25519 Signed Bytecode ("AKSBSEC1") envelope helpers */
+int AksParseHexBytes(const char *hex, uint8_t *out, size_t expected_len);
+int AksLoadHexKeyOrArg(const char *arg, uint8_t *out, size_t expected_len);
+int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
+                        const uint8_t sk[64], uint32_t cap_mask, int enforce_cap);
+int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
+                            const uint8_t *expected_pk32, int require_signed,
+                            int *out_is_signed, uint32_t *out_cap_mask,
+                            int *out_cap_enforced, size_t *out_payload_off,
+                            size_t *out_payload_len);
 
 /* Checks task->cap_enforced & task->cap_mask against name; sets task->stdlib_error_message
  * on denial and returns 0. Returns 1 if allowed. */
@@ -61,5 +74,12 @@ int AksCapVerifyLease(const uint8_t *lease, size_t lease_len, uint32_t *out_mask
 int AksEvalSandboxedSource(const char *src, uint32_t allowed_caps,
                            int require_mir_proof,
                            AksSandboxedEvalReport *report_out);
+
+extern int gLockdownMode;
+extern uint32_t gCapAllowMask;
+extern int gStrictSecrets;
+extern int gRequireSignedBytecode;
+extern uint8_t gVerifyPubkey[32];
+extern int gVerifyPubkeySet;
 
 #endif

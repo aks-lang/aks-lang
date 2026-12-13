@@ -23,11 +23,20 @@ void AksSecretVerifySetFailAllocForTest(int enable) {
 
 typedef struct {
     char **names;
+    int count;
+    int capacity;
+    int alloc_failed;
+} SecretFnSet;
+
+typedef struct {
+    char **names;
     uint8_t *tainted;
     int count;
     int capacity;
     int alloc_failed;
     int is_secret_fn;
+    int strict_names;
+    SecretFnSet *secret_fns;
     AksSecretVerifyReport *rep;
 } TaintScope;
 
@@ -107,7 +116,7 @@ static int TaintLookup(const TaintScope *sc, const char *name) {
     for (int i = sc->count - 1; i >= 0; i--) {
         if (strcmp(sc->names[i], name) == 0) return sc->tainted[i] != 0;
     }
-    if (strncmp(name, "secret_", 7) == 0 || strcmp(name, "secret") == 0) return 1;
+    if (sc->strict_names && (strncmp(name, "secret_", 7) == 0 || strcmp(name, "secret") == 0)) return 1;
     return 0;
 }
 
@@ -124,12 +133,57 @@ static int IsSanitizerFn(const char *fn) {
            strcmp(fn, "PolicySeal") == 0;
 }
 
-static int IsSecretSourceFn(const char *fn) {
+static void SecretFnAdd(SecretFnSet *set, const char *name) {
+    if (!set || !name || !name[0] || set->alloc_failed) return;
+    for (int i = 0; i < set->count; i++) {
+        if (strcmp(set->names[i], name) == 0) return;
+    }
+    if (set->count >= set->capacity) {
+        int ncap = set->capacity == 0 ? 16 : set->capacity * 2;
+        char **nn = g_force_taint_alloc_fail ? NULL
+                    : (char **)realloc(set->names, (size_t)ncap * sizeof(char *));
+        if (!nn) { set->alloc_failed = 1; return; }
+        set->names = nn;
+        set->capacity = ncap;
+    }
+    size_t len = strlen(name) + 1;
+    char *dup = g_force_taint_alloc_fail ? NULL : (char *)malloc(len);
+    if (!dup) { set->alloc_failed = 1; return; }
+    memcpy(dup, name, len);
+    set->names[set->count++] = dup;
+}
+
+static int SecretFnHas(const SecretFnSet *set, const char *name) {
+    if (!set || !name) return 0;
+    for (int i = 0; i < set->count; i++) {
+        if (strcmp(set->names[i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void SecretFnFree(SecretFnSet *set) {
+    if (!set) return;
+    for (int i = 0; i < set->count; i++) free(set->names[i]);
+    free(set->names);
+    set->names = NULL;
+    set->count = 0;
+    set->capacity = 0;
+}
+
+static int IsSecretSourceFn(const TaintScope *sc, const char *fn) {
     if (!fn) return 0;
-    return strcmp(fn, "SecretBind") == 0 ||
-           strcmp(fn, "SecretWrap") == 0 ||
-           strcmp(fn, "SecretMint") == 0 ||
-           strcmp(fn, "SecretUnseal") == 0;
+    if (strcmp(fn, "SecretBind") == 0 ||
+        strcmp(fn, "SecretWrap") == 0 ||
+        strcmp(fn, "SecretMint") == 0 ||
+        strcmp(fn, "SecretUnseal") == 0) {
+        return 1;
+    }
+    return sc && SecretFnHas(sc->secret_fns, fn);
+}
+
+static int IsSanitizedExpr(const Node *e) {
+    if (!e || e->type != NCALL || !e->call.callee || e->call.callee->type != NIDENT) return 0;
+    return IsSanitizerFn(e->call.callee->sval);
 }
 
 static int IsForbiddenLeakSinkFn(const char *fn) {
@@ -191,7 +245,7 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
     case NCALL: {
         const char *fname = (n->call.callee && n->call.callee->type == NIDENT)
                                 ? n->call.callee->sval : NULL;
-        if (IsSecretSourceFn(fname)) {
+        if (IsSecretSourceFn(sc, fname)) {
             if (culprit && clen > 0) snprintf(culprit, clen, "%.60s()", fname);
             return 1;
         }
@@ -253,8 +307,13 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
     case NCONSTDECL: {
         char c[64] = {0};
         int t = CheckExprTaint(n->decl.init, sc, c, sizeof(c));
-        if (!t && n->decl.tname &&
-            (strcmp(n->decl.tname, "secret") == 0 || strstr(n->decl.tname, "Secret") != NULL)) {
+        if (!t && (n->decl.is_secret || (n->decl.tname &&
+            (strcmp(n->decl.tname, "secret") == 0 || strstr(n->decl.tname, "Secret") != NULL)))) {
+            t = 1;
+        }
+        if (!t && sc->strict_names && n->decl.name &&
+            (HasPrefix(n->decl.name, "secret_") || strcmp(n->decl.name, "secret") == 0) &&
+            !IsSanitizedExpr(n->decl.init)) {
             t = 1;
         }
         TaintSet(sc, n->decl.name, t, NULL, n->line);
@@ -264,6 +323,11 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         char c[64] = {0};
         int t = CheckExprTaint(n->assign.value, sc, c, sizeof(c));
         if (n->assign.target && n->assign.target->type == NIDENT) {
+            if (!t && sc->strict_names &&
+                (HasPrefix(n->assign.target->sval, "secret_") || strcmp(n->assign.target->sval, "secret") == 0) &&
+                !IsSanitizedExpr(n->assign.value)) {
+                t = 1;
+            }
             TaintSet(sc, n->assign.target->sval, t, NULL, n->line);
         }
         break;
@@ -337,16 +401,22 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         TaintScope fn_sc;
         memset(&fn_sc, 0, sizeof(fn_sc));
         fn_sc.rep = sc->rep;
-        fn_sc.is_secret_fn =
+        fn_sc.strict_names = sc->strict_names;
+        fn_sc.secret_fns = sc->secret_fns;
+        int fn_marked_secret = (n->fn.sec_flags & SEC_SECRET) != 0;
+        fn_sc.is_secret_fn = fn_marked_secret ||
             (n->fn.ret && strcmp(n->fn.ret, "secret") == 0) ||
             (n->fn.name && HasPrefix(n->fn.name, "Secret"));
+        if (fn_sc.is_secret_fn && n->fn.name) {
+            SecretFnAdd(sc->secret_fns, n->fn.name);
+        }
         for (int i = 0; i < n->fn.pc; i++) {
-            int p_tainted = 0;
+            int p_tainted = fn_marked_secret ? 1 : 0;
             if (n->fn.ptypes && n->fn.ptypes[i] &&
                 (strcmp(n->fn.ptypes[i], "secret") == 0 || strstr(n->fn.ptypes[i], "Secret") != NULL)) {
                 p_tainted = 1;
             }
-            if (n->fn.pnames && n->fn.pnames[i] &&
+            if (sc->strict_names && n->fn.pnames && n->fn.pnames[i] &&
                 (HasPrefix(n->fn.pnames[i], "secret_") || strcmp(n->fn.pnames[i], "secret") == 0)) {
                 p_tainted = 1;
             }
@@ -362,6 +432,101 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
     default:
         break;
     }
+}
+
+int AksAstUsesSecrets(const Node *ast) {
+    if (!ast) return 0;
+    switch (ast->type) {
+    case NPROGRAM: case NBLOCK:
+        for (int i = 0; i < ast->block.count; i++)
+            if (AksAstUsesSecrets(ast->block.stmts[i])) return 1;
+        return 0;
+    case NVARDECL: case NCONSTDECL:
+        if (ast->decl.is_secret || (ast->decl.tname &&
+            (strcmp(ast->decl.tname, "secret") == 0 || strstr(ast->decl.tname, "Secret") != NULL)))
+            return 1;
+        return AksAstUsesSecrets(ast->decl.init);
+    case NFNDECL:
+        if ((ast->fn.sec_flags & SEC_SECRET) ||
+            (ast->fn.ret && strcmp(ast->fn.ret, "secret") == 0))
+            return 1;
+        for (int i = 0; i < ast->fn.pc; i++) {
+            if (ast->fn.ptypes && ast->fn.ptypes[i] &&
+                (strcmp(ast->fn.ptypes[i], "secret") == 0 || strstr(ast->fn.ptypes[i], "Secret") != NULL))
+                return 1;
+        }
+        return AksAstUsesSecrets(ast->fn.body);
+    case NCALL: {
+        const char *fn = (ast->call.callee && ast->call.callee->type == NIDENT)
+                             ? ast->call.callee->sval : NULL;
+        if (IsSecretSourceFn(NULL, fn)) return 1;
+        for (int i = 0; i < ast->call.argc; i++)
+            if (AksAstUsesSecrets(ast->call.args[i])) return 1;
+        return 0;
+    }
+    case NIF:
+        return AksAstUsesSecrets(ast->ifn.cond) || AksAstUsesSecrets(ast->ifn.then) || AksAstUsesSecrets(ast->ifn.els);
+    case NWHILE:
+        return AksAstUsesSecrets(ast->whilen.cond) || AksAstUsesSecrets(ast->whilen.body);
+    case NFOR:
+        return AksAstUsesSecrets(ast->forn.init) || AksAstUsesSecrets(ast->forn.cond) ||
+               AksAstUsesSecrets(ast->forn.post) || AksAstUsesSecrets(ast->forn.body);
+    case NRETURN: case NEXPRSTMT: case NPRINT:
+        return AksAstUsesSecrets(ast->single.expr);
+    case NASSIGN:
+        return AksAstUsesSecrets(ast->assign.value);
+    default:
+        return 0;
+    }
+}
+
+int AksSecretVerifyAst(const Node *ast, int strict_names, AksSecretVerifyReport *report_out) {
+    AksSecretVerifyReport rep;
+    memset(&rep, 0, sizeof(rep));
+    if (!ast) {
+        if (report_out) *report_out = rep;
+        return 1;
+    }
+    SecretFnSet sfns;
+    memset(&sfns, 0, sizeof(sfns));
+    if (ast->type == NPROGRAM || ast->type == NBLOCK) {
+        for (int i = 0; i < ast->block.count; i++) {
+            const Node *st = ast->block.stmts[i];
+            if (st && st->type == NFNDECL && st->fn.name &&
+                ((st->fn.sec_flags & SEC_SECRET) ||
+                 (st->fn.ret && strcmp(st->fn.ret, "secret") == 0) ||
+                 HasPrefix(st->fn.name, "Secret"))) {
+                SecretFnAdd(&sfns, st->fn.name);
+            }
+        }
+    }
+    TaintScope root;
+    memset(&root, 0, sizeof(root));
+    root.rep = &rep;
+    root.strict_names = strict_names ? 1 : 0;
+    root.secret_fns = &sfns;
+    CheckStmtTaint(ast, &root);
+    int alloc_failed = root.alloc_failed || sfns.alloc_failed;
+    TaintScopeFree(&root);
+    SecretFnFree(&sfns);
+
+    if (alloc_failed && rep.leak_count == 0) rep.leak_count = 1;
+    rep.clean = (!alloc_failed && rep.leak_count == 0) ? 1 : 0;
+    if (alloc_failed) {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Aborted: taint tracker allocation failure (fail-closed; blocked %d check(s))",
+                 rep.leak_count);
+    } else if (rep.clean) {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Verified: %d secret slot(s), %d flow checks, 0 leaks",
+                 rep.secret_vars_tracked, rep.flows_checked);
+    } else {
+        snprintf(rep.summary, sizeof(rep.summary),
+                 "Blocked %d secret leak(s): first at line %d via %.31s (%.31s)",
+                 rep.leak_count, rep.first_leak_line, rep.first_sink, rep.first_leak_var);
+    }
+    if (report_out) *report_out = rep;
+    return rep.clean;
 }
 
 int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
@@ -380,34 +545,10 @@ int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out) {
         if (report_out) *report_out = rep;
         return 0;
     }
-
-    TaintScope root;
-    memset(&root, 0, sizeof(root));
-    root.rep = &rep;
-    CheckStmtTaint(ast, &root);
-    int alloc_failed = root.alloc_failed;
-    TaintScopeFree(&root);
+    int clean = AksSecretVerifyAst(ast, 1, &rep);
     NodeFree(ast);
-
-    if (alloc_failed && rep.leak_count == 0) {
-        rep.leak_count = 1;
-    }
-    rep.clean = (!alloc_failed && rep.leak_count == 0) ? 1 : 0;
-    if (alloc_failed) {
-        snprintf(rep.summary, sizeof(rep.summary),
-                 "Aborted: taint tracker allocation failure (fail-closed; blocked %d check(s))",
-                 rep.leak_count);
-    } else if (rep.clean) {
-        snprintf(rep.summary, sizeof(rep.summary),
-                 "Verified: %d secret slot(s), %d flow checks, 0 leaks",
-                 rep.secret_vars_tracked, rep.flows_checked);
-    } else {
-        snprintf(rep.summary, sizeof(rep.summary),
-                 "Blocked %d secret leak(s): first at line %d via %.31s (%.31s)",
-                 rep.leak_count, rep.first_leak_line, rep.first_sink, rep.first_leak_var);
-    }
     if (report_out) *report_out = rep;
-    return rep.clean;
+    return clean;
 }
 
 /* 2. Blinded Encrypted-RAM Secret Vault */

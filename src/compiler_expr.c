@@ -1818,6 +1818,8 @@ void CompEmitExpr(Compiler *c, Node *n) {
     fn->is_simd = n->fn.is_simd;
     fn->is_adaptive = n->fn.is_adaptive;
     fn->sec_flags = n->fn.sec_flags;
+    fn->cap_mask = n->fn.cap_mask;
+    fn->has_cap_spec = n->fn.has_cap_spec;
     fn->is_zkprove = n->fn.is_zkprove;
     fn->is_dp = n->fn.is_dp;
     fn->is_ephemeral = n->fn.is_ephemeral;

@@ -185,6 +185,8 @@ typedef struct {
     int is_simd;
     int is_adaptive;
     int sec_flags;
+    uint32_t cap_mask;
+    int has_cap_spec;
     int is_zkprove;
     int is_dp;
     int is_ephemeral;

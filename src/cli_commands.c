@@ -26,6 +26,8 @@
 
 #include "ast.h"
 #include "bench.h"
+#include "cap_sandbox.h"
+#include "crypto_internal.h"
 #include "bind.h"
 #include "compiler.h"
 #include "cross.h"
@@ -907,7 +909,7 @@ int ExecuteEval(const char *code) {
 }
 
 int ExecuteRun(const char *sourcepath) {
-  if (!gPgoProfile) {
+  if (!gPgoProfile && !gLockdownMode && !gStrictSecrets && !gCustomPermissions) {
     char *cached = PkgGetBytecodeCache(sourcepath);
     if (cached) {
       int res = ExecuteRunBinary(cached);
@@ -1011,18 +1013,97 @@ int ExecuteRun(const char *sourcepath) {
   return vmresult ? 0 : 1;
 }
 
-int ExecuteCompile(const char *sourcepath, const char *outputpath) {
-  char *cached = PkgGetBytecodeCache(sourcepath);
-  if (cached) {
-    printf("Cache hit for '%s'. Output bytecode generated from cache.\n",
-           sourcepath);
-    int res = PkgExtractBytecodeCache(cached, outputpath) ? 0 : 1;
-    free(cached);
-    return res;
+static void CliHexEncode(const uint8_t *in, size_t len, char *out) {
+  static const char hx[] = "0123456789abcdef";
+  for (size_t i = 0; i < len; i++) {
+    out[i * 2] = hx[(in[i] >> 4) & 0xFu];
+    out[i * 2 + 1] = hx[in[i] & 0xFu];
+  }
+  out[len * 2] = '\0';
+}
+
+int ExecuteKeygen(const char *out_prefix) {
+  uint8_t pk[32], sk[64];
+  if (AksCryptoSignKeypair(pk, sk) != 0) {
+    AksCryptoSecureZero(sk, sizeof(sk));
+    fprintf(stderr, "Error: Ed25519 key generation failed.\n");
+    return 1;
+  }
+  char pk_hex[65], sk_hex[129];
+  CliHexEncode(pk, 32, pk_hex);
+  CliHexEncode(sk, 64, sk_hex);
+  AksCryptoSecureZero(sk, sizeof(sk));
+  if (out_prefix && *out_prefix) {
+    char pub_path[512], sec_path[512];
+    snprintf(pub_path, sizeof(pub_path), "%s.pub", out_prefix);
+    snprintf(sec_path, sizeof(sec_path), "%s.key", out_prefix);
+    FILE *fp = fopen(pub_path, "wb");
+    FILE *fs = fopen(sec_path, "wb");
+    int ok = 0;
+    if (fp && fs) {
+      ok = (fprintf(fp, "%s\n", pk_hex) > 0 &&
+            fprintf(fs, "%s\n", sk_hex) > 0);
+    }
+    if (fp && fclose(fp) != 0) ok = 0;
+    if (fs && fclose(fs) != 0) ok = 0;
+    AksCryptoSecureZero(sk_hex, sizeof(sk_hex));
+    if (!ok) {
+      fprintf(stderr, "Error: Could not write key files '%s' / '%s'.\n",
+              pub_path, sec_path);
+      return 1;
+    }
+    printf("Ed25519 public key saved to '%s' (%s)\n", pub_path, pk_hex);
+    printf("Ed25519 secret key saved to '%s'\n", sec_path);
+    return 0;
+  }
+  printf("Public Key (32B hex): %s\n", pk_hex);
+  printf("Secret Key (64B hex): %s\n", sk_hex);
+  AksCryptoSecureZero(sk_hex, sizeof(sk_hex));
+  return 0;
+}
+
+int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
+                         const char *sign_key_arg, const char *cap_policy_csv) {
+  if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg)) {
+    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file>.\n");
+    return 1;
+  }
+  uint8_t sk[64];
+  memset(sk, 0, sizeof(sk));
+  int want_sign = (sign_key_arg && *sign_key_arg);
+  uint32_t cap_mask = AKS_CAP_ALL;
+  int enforce_cap = 0;
+  if (want_sign) {
+    if (!AksLoadHexKeyOrArg(sign_key_arg, sk, 64)) {
+      fprintf(stderr, "Error: Invalid --sign-key '%s' (expected 128-char hex or key file).\n",
+              sign_key_arg);
+      AksCryptoSecureZero(sk, sizeof(sk));
+      return 1;
+    }
+    if (cap_policy_csv) {
+      if (!AksCapParseMaskList(cap_policy_csv, &cap_mask)) {
+        fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
+        AksCryptoSecureZero(sk, sizeof(sk));
+        return 1;
+      }
+      enforce_cap = 1;
+    }
+  }
+
+  if (!gStrictSecrets && !want_sign) {
+    char *cached = PkgGetBytecodeCache(sourcepath);
+    if (cached) {
+      printf("Cache hit for '%s'. Output bytecode generated from cache.\n",
+             sourcepath);
+      int res = PkgExtractBytecodeCache(cached, outputpath) ? 0 : 1;
+      free(cached);
+      return res;
+    }
   }
 
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Error: Could not read source file '%s'\n", sourcepath);
     return 1;
   }
@@ -1039,6 +1120,7 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
   int parseError = 0;
   Node *preludeAst = Parse(AKSPRELUDE, &parseError);
   if (parseError || !preludeAst) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Compiler error: Prelude syntax analysis failed.\n");
     if (preludeAst)
       NodeFree(preludeAst);
@@ -1050,6 +1132,7 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
   int prelude_ok = CompCompile(aksCompiler, preludeAst);
   aksCompiler->is_prelude_compile = 0;
   if (!prelude_ok) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Compiler error: Prelude compilation failed.\n");
     NodeFree(preludeAst);
     CompFree(aksCompiler);
@@ -1072,6 +1155,7 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
   free(rawsource);
 
   if (parseError || !programast) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Compiler error: Syntax analysis failed.\n");
     if (programast)
       NodeFree(programast);
@@ -1080,6 +1164,7 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
   }
 
   if (!CompCompile(aksCompiler, programast)) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Compiler error: Code generation failed.\n");
     NodeFree(programast);
     CompFree(aksCompiler);
@@ -1089,17 +1174,34 @@ int ExecuteCompile(const char *sourcepath, const char *outputpath) {
   NodeFree(programast);
 
   if (!CompWrt(aksCompiler, outputpath)) {
+    AksCryptoSecureZero(sk, sizeof(sk));
     fprintf(stderr, "Compiler error: Failed to write output file '%s'\n",
             outputpath);
     CompFree(aksCompiler);
     return 1;
   }
+  CompFree(aksCompiler);
+
+  if (want_sign) {
+    int sok = AksBytecodeSignFile(outputpath, outputpath, sk, cap_mask, enforce_cap);
+    AksCryptoSecureZero(sk, sizeof(sk));
+    if (!sok) {
+      remove(outputpath);
+      fprintf(stderr, "Compiler error: Failed to sign bytecode '%s'.\n", outputpath);
+      return 1;
+    }
+    printf("Signed Ed25519 bytecode saved to '%s' (cap_policy=%s, mask=0x%02x)\n",
+           outputpath, enforce_cap ? "enforced" : "unrestricted", cap_mask);
+    return 0;
+  }
 
   PkgWriteBytecodeCache(sourcepath, outputpath);
-
-  CompFree(aksCompiler);
   printf("Compilation successful. Binary saved to '%s'\n", outputpath);
   return 0;
+}
+
+int ExecuteCompile(const char *sourcepath, const char *outputpath) {
+  return ExecuteCompileSigned(sourcepath, outputpath, NULL, NULL);
 }
 
 int ExecuteRunBinary(const char *binarypath) {
@@ -1430,6 +1532,12 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   char **argv = *argvptr;
 
   gPermissions = PERMALL;
+  gLockdownMode = 0;
+  gCapAllowMask = AKS_CAP_ALL;
+  gStrictSecrets = 0;
+  gRequireSignedBytecode = 0;
+  gVerifyPubkeySet = 0;
+  memset(gVerifyPubkey, 0, sizeof(gVerifyPubkey));
   if (getenv("AKSNOBOUNDSCHECK"))
     gNoBoundsCheck = 1;
   if (getenv("AKSSTRICTOVF"))
@@ -1443,6 +1551,16 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   if (getenv("AKSSANDBOX")) {
     gSandboxEnabled = 1;
     gPermissions &= ~(PERMEXEC | PERMENV | PERMFFI);
+    gCapAllowMask &= ~(AKS_CAP_PROCESS | AKS_CAP_ENV | AKS_CAP_FFI);
+  }
+  if (getenv("AKSLOCKDOWN")) {
+    gLockdownMode = 1;
+    gCapAllowMask = 0;
+    gPermissions = 0;
+    gCustomPermissions = 1;
+  }
+  if (getenv("AKSSTRICTSECRETS")) {
+    gStrictSecrets = 1;
   }
   if (getenv("AKSCAPMODE")) {
     gCapMode = 1;
@@ -1494,38 +1612,66 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
     } else if (strcmp(argv[i], "--sandbox") == 0) {
       gSandboxEnabled = 1;
       gPermissions &= ~(PERMEXEC | PERMENV | PERMFFI);
+      gCapAllowMask &= ~(AKS_CAP_PROCESS | AKS_CAP_ENV | AKS_CAP_FFI);
+    } else if (strcmp(argv[i], "--lockdown") == 0) {
+      gLockdownMode = 1;
+      gCapAllowMask = 0;
+      gPermissions = 0;
+      gCustomPermissions = 1;
+    } else if (strcmp(argv[i], "--strict-secrets") == 0) {
+      gStrictSecrets = 1;
+    } else if (strcmp(argv[i], "--require-signed") == 0) {
+      gRequireSignedBytecode = 1;
+    } else if (strcmp(argv[i], "--verify-key") == 0 && i + 1 < argc) {
+      if (!AksLoadHexKeyOrArg(argv[i + 1], gVerifyPubkey, 32)) {
+        fprintf(stderr, "Error: Invalid --verify-key '%s' (expected 64-char hex or key file)\n",
+                argv[i + 1]);
+        exit(1);
+      }
+      gVerifyPubkeySet = 1;
+      gRequireSignedBytecode = 1;
+      i++;
+    } else if (strncmp(argv[i], "--verify-key=", 13) == 0) {
+      const char *karg = argv[i] + 13;
+      if (!AksLoadHexKeyOrArg(karg, gVerifyPubkey, 32)) {
+        fprintf(stderr, "Error: Invalid --verify-key '%s' (expected 64-char hex or key file)\n",
+                karg);
+        exit(1);
+      }
+      gVerifyPubkeySet = 1;
+      gRequireSignedBytecode = 1;
     } else if (strcmp(argv[i], "--capability-mode") == 0) {
       gCapMode = 1;
-    } else if (strcmp(argv[i], "--allow-read") == 0) {
-      if (!gCustomPermissions) {
-        gPermissions = 0;
-        gCustomPermissions = 1;
+    } else if (strncmp(argv[i], "--allow-", 8) == 0) {
+      static const struct { const char *flag; uint32_t perm; uint32_t cap; } kAllowMap[] = {
+        {"--allow-read", PERMREAD, AKS_CAP_FS_READ},
+        {"--allow-write", PERMWRITE, AKS_CAP_FS_WRITE},
+        {"--allow-exec", PERMEXEC, AKS_CAP_PROCESS},
+        {"--allow-env", PERMENV, AKS_CAP_ENV},
+        {"--allow-ffi", PERMFFI, AKS_CAP_FFI},
+        {"--allow-net", PERMNET, AKS_CAP_NET},
+        {"--allow-network", PERMNET, AKS_CAP_NET},
+        {"--allow-policy", PERMPOLICY, AKS_CAP_POLICY},
+        {NULL, 0, 0}
+      };
+      int matched_allow = 0;
+      for (int k = 0; kAllowMap[k].flag; k++) {
+        if (strcmp(argv[i], kAllowMap[k].flag) == 0) {
+          if (!gCustomPermissions) {
+            gPermissions = 0;
+            gCapAllowMask = 0;
+            gCustomPermissions = 1;
+          }
+          gPermissions |= kAllowMap[k].perm;
+          gCapAllowMask |= kAllowMap[k].cap;
+          gLockdownMode = 1;
+          matched_allow = 1;
+          break;
+        }
       }
-      gPermissions |= PERMREAD;
-    } else if (strcmp(argv[i], "--allow-write") == 0) {
-      if (!gCustomPermissions) {
-        gPermissions = 0;
-        gCustomPermissions = 1;
+      if (!matched_allow) {
+        argv[writeidx++] = argv[i];
       }
-      gPermissions |= PERMWRITE;
-    } else if (strcmp(argv[i], "--allow-exec") == 0) {
-      if (!gCustomPermissions) {
-        gPermissions = 0;
-        gCustomPermissions = 1;
-      }
-      gPermissions |= PERMEXEC;
-    } else if (strcmp(argv[i], "--allow-env") == 0) {
-      if (!gCustomPermissions) {
-        gPermissions = 0;
-        gCustomPermissions = 1;
-      }
-      gPermissions |= PERMENV;
-    } else if (strcmp(argv[i], "--allow-ffi") == 0) {
-      if (!gCustomPermissions) {
-        gPermissions = 0;
-        gCustomPermissions = 1;
-      }
-      gPermissions |= PERMFFI;
     } else if (strcmp(argv[i], "--jit") == 0 ||
                strcmp(argv[i], "--jit=x64") == 0) {
       gJitMode = 1;
@@ -1631,14 +1777,18 @@ void ApplyAKSJSONCapabilities(int *argcptr, char ***argvptr) {
     int has_exec = (strstr(cap_block, "exec.execute") != NULL);
     int has_env = (strstr(cap_block, "env.env") != NULL);
     int has_ffi = (strstr(cap_block, "ffi.ffi") != NULL);
+    int has_net = (strstr(cap_block, "net.connect") != NULL ||
+                   strstr(cap_block, "network") != NULL);
+    int has_policy = (strstr(cap_block, "policy") != NULL);
 
     int new_argc = *argcptr;
-    char **new_argv = malloc((new_argc + 10) * sizeof(char *));
+    char **new_argv = malloc((size_t)(new_argc + 14) * sizeof(char *));
     for (int i = 0; i < new_argc; i++) {
       new_argv[i] = (*argvptr)[i];
     }
 
     new_argv[new_argc++] = strdup("--capability-mode");
+    new_argv[new_argc++] = strdup("--lockdown");
     if (has_read)
       new_argv[new_argc++] = strdup("--allow-read");
     if (has_write)
@@ -1649,6 +1799,10 @@ void ApplyAKSJSONCapabilities(int *argcptr, char ***argvptr) {
       new_argv[new_argc++] = strdup("--allow-env");
     if (has_ffi)
       new_argv[new_argc++] = strdup("--allow-ffi");
+    if (has_net)
+      new_argv[new_argc++] = strdup("--allow-net");
+    if (has_policy)
+      new_argv[new_argc++] = strdup("--allow-policy");
 
     *argcptr = new_argc;
     *argvptr = new_argv;
@@ -1942,6 +2096,10 @@ void PrintUsage(const char *programname) {
   printf("  %s cc [args...]                                 Embedded C/C++ "
          "cross-compiler driver\n",
          programname);
+  printf("  %s keygen [--out <prefix>]                      Generate Ed25519 signing keypair\n",
+         programname);
+  printf("  Security flags: --lockdown --allow-{read,write,exec,env,ffi,net,policy} --strict-secrets\n");
+  printf("  Signing flags:  compile ... [--sign-key <hex|file>] [--cap-policy <caps>] | run-bin ... [--verify-key <hex|file>] [--require-signed]\n");
   printf("  %s targets                                      List supported "
          "cross-compilation targets\n",
          programname);

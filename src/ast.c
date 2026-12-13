@@ -527,6 +527,7 @@ Node *NodeCopyInternal(Node *n) {
     copy->decl.isconst = NodeCopy(n->decl.isconst);
     copy->decl.isconstflag = n->decl.isconstflag;
     copy->decl.visibility = n->decl.visibility;
+    copy->decl.is_secret = n->decl.is_secret;
     break;
   case NFNDECL:
   case NMACRODECL:
@@ -543,6 +544,8 @@ Node *NodeCopyInternal(Node *n) {
     copy->fn.is_adaptive = n->fn.is_adaptive;
     copy->fn.is_verified = n->fn.is_verified;
     copy->fn.sec_flags = n->fn.sec_flags;
+    copy->fn.cap_mask = n->fn.cap_mask;
+    copy->fn.has_cap_spec = n->fn.has_cap_spec;
     copy->fn.is_zkprove = n->fn.is_zkprove;
     copy->fn.is_dp = n->fn.is_dp;
     copy->fn.is_ephemeral = n->fn.is_ephemeral;

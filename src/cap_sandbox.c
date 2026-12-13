@@ -491,6 +491,13 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
   if (!name || !name[0])
     return AKS_CAP_EMPTY;
 
+  /* Lowercase core stdlib OS/Process/Env aliases */
+  if (strcmp(name, "readfile") == 0) return AKS_CAP_FS_READ;
+  if (strcmp(name, "writefile") == 0) return AKS_CAP_FS_WRITE;
+  if (strcmp(name, "exec") == 0 || strcmp(name, "system") == 0) return AKS_CAP_PROCESS;
+  if (strcmp(name, "getenv") == 0 || strcmp(name, "setenv") == 0) return AKS_CAP_ENV;
+  if (strcmp(name, "FFICall") == 0 || strcmp(name, "FFIFree") == 0) return AKS_CAP_FFI;
+
   /* Net */
   if (HasPrefix(name, "Socket") || HasPrefix(name, "Tcp") ||
       HasPrefix(name, "Udp") || HasPrefix(name, "Tls") ||
@@ -814,4 +821,224 @@ int AksEvalSandboxedSource(const char *src, uint32_t allowed_caps,
   if (report_out)
     *report_out = rep;
   return !rep.has_error;
+}
+
+static int CapEqCase(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    char ca = (*a >= 'a' && *a <= 'z') ? (char)(*a - 32) : *a;
+    char cb = (*b >= 'a' && *b <= 'z') ? (char)(*b - 32) : *b;
+    if (ca != cb) return 0;
+    a++; b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+int AksCapFromMaskName(const char *name, uint32_t *out_bit) {
+  if (!name || !out_bit) return 0;
+  if (CapEqCase(name, "NONE") || CapEqCase(name, "EMPTY")) { *out_bit = AKS_CAP_EMPTY; return 1; }
+  if (CapEqCase(name, "ALL")) { *out_bit = AKS_CAP_ALL; return 1; }
+  if (CapEqCase(name, "FS_READ") || CapEqCase(name, "READ")) { *out_bit = AKS_CAP_FS_READ; return 1; }
+  if (CapEqCase(name, "FS_WRITE") || CapEqCase(name, "WRITE")) { *out_bit = AKS_CAP_FS_WRITE; return 1; }
+  if (CapEqCase(name, "NET") || CapEqCase(name, "NETWORK")) { *out_bit = AKS_CAP_NET; return 1; }
+  if (CapEqCase(name, "ENV")) { *out_bit = AKS_CAP_ENV; return 1; }
+  if (CapEqCase(name, "PROCESS") || CapEqCase(name, "EXEC")) { *out_bit = AKS_CAP_PROCESS; return 1; }
+  if (CapEqCase(name, "FFI")) { *out_bit = AKS_CAP_FFI; return 1; }
+  if (CapEqCase(name, "POLICY")) { *out_bit = AKS_CAP_POLICY; return 1; }
+  return 0;
+}
+
+int AksCapParseMaskList(const char *csv, uint32_t *out_mask) {
+  if (!csv || !out_mask) return 0;
+  uint32_t m = AKS_CAP_EMPTY;
+  char buf[256];
+  snprintf(buf, sizeof(buf), "%s", csv);
+  char *p = buf;
+  while (p && *p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') p++;
+    if (!*p) break;
+    char *sep = strchr(p, ',');
+    if (sep) *sep++ = '\0';
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) p[--len] = '\0';
+    uint32_t bit = 0;
+    if (!AksCapFromMaskName(p, &bit)) return 0;
+    m |= bit;
+    p = sep;
+  }
+  *out_mask = m;
+  return 1;
+}
+
+static int HexNibVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+int AksParseHexBytes(const char *hex, uint8_t *out, size_t expected_len) {
+  if (!hex || !out || expected_len == 0) return 0;
+  if (strlen(hex) != expected_len * 2) return 0;
+  for (size_t i = 0; i < expected_len; i++) {
+    int hi = HexNibVal(hex[i * 2]);
+    int lo = HexNibVal(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return 0;
+    out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  return 1;
+}
+
+int AksLoadHexKeyOrArg(const char *arg, uint8_t *out, size_t expected_len) {
+  if (!arg || !out || expected_len == 0) return 0;
+  if (AksParseHexBytes(arg, out, expected_len)) return 1;
+  FILE *f = fopen(arg, "rb");
+  if (!f) return 0;
+  char fbuf[512];
+  size_t nr = fread(fbuf, 1, sizeof(fbuf) - 1, f);
+  fclose(f);
+  fbuf[nr] = '\0';
+  while (nr > 0 && (fbuf[nr - 1] == '\n' || fbuf[nr - 1] == '\r' ||
+                    fbuf[nr - 1] == ' ' || fbuf[nr - 1] == '\t')) {
+    fbuf[--nr] = '\0';
+  }
+  int ok = AksParseHexBytes(fbuf, out, expected_len);
+  AksCryptoSecureZero(fbuf, sizeof(fbuf));
+  return ok;
+}
+
+static void WriteU32Le(uint8_t *dst, uint32_t v) {
+  dst[0] = (uint8_t)(v & 0xFFu);
+  dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+  dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+  dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t ReadU32Le(const uint8_t *src) {
+  return (uint32_t)src[0] | ((uint32_t)src[1] << 8) |
+         ((uint32_t)src[2] << 16) | ((uint32_t)src[3] << 24);
+}
+
+static void WriteU64Le(uint8_t *dst, uint64_t v) {
+  for (int i = 0; i < 8; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+}
+
+static uint64_t ReadU64Le(const uint8_t *src) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++) v |= ((uint64_t)src[i]) << (i * 8);
+  return v;
+}
+
+/* Signed .aksb envelope ("AKSBSEC1", 120-byte header + raw bytecode payload):
+ * [0..7]   magic "AKSBSEC1"
+ * [8..11]  flags (u32 LE: bit 0 = enforce_cap)
+ * [12..15] cap_mask (u32 LE)
+ * [16..47] signer_pubkey[32]
+ * [48..55] payload_len (u64 LE)
+ * [56..119] Ed25519 signature[64] over bytes[0..55] || payload[0..payload_len]
+ */
+int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
+                        const uint8_t sk[64], uint32_t cap_mask, int enforce_cap) {
+  if (!raw_aksb_path || !out_path || !sk) return 0;
+  FILE *fi = fopen(raw_aksb_path, "rb");
+  if (!fi) return 0;
+  fseek(fi, 0, SEEK_END);
+  long sz_l = ftell(fi);
+  fseek(fi, 0, SEEK_SET);
+  if (sz_l <= 0 || sz_l > 64L * 1024L * 1024L) { fclose(fi); return 0; }
+  size_t payload_len = (size_t)sz_l;
+  size_t msg_len = 56u + payload_len;
+  uint8_t *msg = (uint8_t *)malloc(msg_len);
+  uint8_t *sm = (uint8_t *)malloc(msg_len + 64u);
+  if (!msg || !sm) { free(msg); free(sm); fclose(fi); return 0; }
+  if (fread(msg + 56, 1, payload_len, fi) != payload_len) {
+    free(msg); free(sm); fclose(fi); return 0;
+  }
+  fclose(fi);
+
+  memcpy(msg, "AKSBSEC1", 8);
+  WriteU32Le(msg + 8, enforce_cap ? 1u : 0u);
+  WriteU32Le(msg + 12, cap_mask & AKS_CAP_ALL);
+  memcpy(msg + 16, sk + 32, 32);
+  WriteU64Le(msg + 48, (uint64_t)payload_len);
+
+  uint64_t smlen = 0;
+  AksCryptoSign(sm, &smlen, msg, (uint64_t)msg_len, sk);
+
+  uint8_t hdr[120];
+  memcpy(hdr, msg, 56);
+  memcpy(hdr + 56, sm, 64);
+
+  FILE *fo = fopen(out_path, "wb");
+  int ok = 0;
+  if (fo) {
+    ok = (fwrite(hdr, 1, 120, fo) == 120 &&
+          fwrite(msg + 56, 1, payload_len, fo) == payload_len);
+    if (fclose(fo) != 0) ok = 0;
+  }
+  AksCryptoSecureZero(sm, msg_len + 64u);
+  free(msg);
+  free(sm);
+  return ok;
+}
+
+int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
+                            const uint8_t *expected_pk32, int require_signed,
+                            int *out_is_signed, uint32_t *out_cap_mask,
+                            int *out_cap_enforced, size_t *out_payload_off,
+                            size_t *out_payload_len) {
+  if (out_is_signed) *out_is_signed = 0;
+  if (out_cap_mask) *out_cap_mask = AKS_CAP_ALL;
+  if (out_cap_enforced) *out_cap_enforced = 0;
+  if (out_payload_off) *out_payload_off = 0;
+  if (out_payload_len) *out_payload_len = len;
+  if (!buf || len == 0) return 0;
+
+  if (len < 8 || memcmp(buf, "AKSBSEC1", 8) != 0) {
+    if (expected_pk32 || require_signed) {
+      fprintf(stderr, "Security error: unsigned .aksb bytecode rejected (AKSBSEC1 signature required)\n");
+      return 0;
+    }
+    return 1;
+  }
+  if (len < 120) {
+    fprintf(stderr, "Security error: truncated AKSBSEC1 signed bytecode header\n");
+    return 0;
+  }
+  uint32_t flags = ReadU32Le(buf + 8);
+  uint32_t cap_mask = ReadU32Le(buf + 12) & AKS_CAP_ALL;
+  const uint8_t *pk = buf + 16;
+  uint64_t plen_u64 = ReadU64Le(buf + 48);
+  if (plen_u64 == 0 || plen_u64 > (uint64_t)(len - 120) ||
+      plen_u64 != (uint64_t)(len - 120)) {
+    fprintf(stderr, "Security error: AKSBSEC1 payload length mismatch\n");
+    return 0;
+  }
+  if (expected_pk32 && !AksCryptoConstTimeMemEq(pk, expected_pk32, 32)) {
+    fprintf(stderr, "Security error: AKSBSEC1 signer public key mismatch\n");
+    return 0;
+  }
+  size_t plen = (size_t)plen_u64;
+  size_t msg_len = 56u + plen;
+  size_t sm_len = 64u + msg_len;
+  uint8_t *sm = (uint8_t *)malloc(sm_len);
+  uint8_t *opened = (uint8_t *)malloc(sm_len);
+  if (!sm || !opened) { free(sm); free(opened); return 0; }
+  memcpy(sm, buf + 56, 64);
+  memcpy(sm + 64, buf, 56);
+  memcpy(sm + 120, buf + 120, plen);
+  uint64_t mlen = 0;
+  int rc = AksCryptoSignOpen(opened, &mlen, sm, (uint64_t)sm_len, pk);
+  free(sm);
+  free(opened);
+  if (rc != 0 || mlen != (uint64_t)msg_len) {
+    fprintf(stderr, "Security error: AKSBSEC1 Ed25519 signature verification failed\n");
+    return 0;
+  }
+  if (out_is_signed) *out_is_signed = 1;
+  if (out_cap_mask) *out_cap_mask = cap_mask;
+  if (out_cap_enforced) *out_cap_enforced = (flags & 1u) ? 1 : 0;
+  if (out_payload_off) *out_payload_off = 120u;
+  if (out_payload_len) *out_payload_len = plen;
+  return 1;
 }

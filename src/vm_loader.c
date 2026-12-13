@@ -1,5 +1,9 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "cap_sandbox.h"
+extern int gRequireSignedBytecode;
+extern uint8_t gVerifyPubkey[32];
+extern int gVerifyPubkeySet;
 #include "mir_autopar.h"
 
 static void VMRegisterStruct(VM *vm, const char *name, int fc, char **fnames, char **ftypes);
@@ -340,7 +344,25 @@ int VMVerifyBytecode(const VM *vm) {
 }
 
 int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
-  buf_reader_t r = {buffer, size, 0};
+  int is_signed = 0, sig_cap_enf = 0;
+  uint32_t sig_cap_mask = AKS_CAP_ALL;
+  size_t payload_off = 0, payload_len = size;
+  if (!AksBytecodeVerifyBuffer(buffer, size, gVerifyPubkeySet ? gVerifyPubkey : NULL,
+                               gRequireSignedBytecode, &is_signed, &sig_cap_mask,
+                               &sig_cap_enf, &payload_off, &payload_len)) {
+    return 0;
+  }
+  if (is_signed && sig_cap_enf && vm) {
+    uint32_t base = vm->default_cap_enforced ? vm->default_cap_mask : AKS_CAP_ALL;
+    vm->default_cap_enforced = 1;
+    vm->default_cap_mask = base & sig_cap_mask;
+    if (vm->maintask) {
+      uint32_t tbase = vm->maintask->cap_enforced ? vm->maintask->cap_mask : AKS_CAP_ALL;
+      vm->maintask->cap_enforced = 1;
+      vm->maintask->cap_mask = tbase & sig_cap_mask;
+    }
+  }
+  buf_reader_t r = {buffer + payload_off, payload_len, 0};
   uint32_t magic;
   uint16_t version;
   uint16_t flags;
@@ -504,7 +526,17 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       free(fn->locals); free(fn);
       return 0;
     }
-    fn->isasync = (int)isasync;
+    fn->isasync = (isasync & 1) ? 1 : 0;
+    if ((flags & 1) && (isasync & 2)) {
+      uint32_t cmask = 0;
+      if (!BufRead(&r, &cmask, 4)) {
+        free(code); free(fn->chunk.lines); free(fn->chunk.globalcache);
+        free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
+        free(fn->locals); free(fn); return 0;
+      }
+      fn->has_cap_spec = 1;
+      fn->cap_mask = cmask;
+    }
 
     for (int p = 0; p < (int)paramcount; p++) {
       uint32_t plen = 0;
@@ -793,6 +825,8 @@ int VMLoadMem(VM *vm, Compiler *c) {
     destfn->is_simd = srcfn->is_simd;
     destfn->is_adaptive = srcfn->is_adaptive;
     destfn->sec_flags = srcfn->sec_flags;
+    destfn->cap_mask = srcfn->cap_mask;
+    destfn->has_cap_spec = srcfn->has_cap_spec;
     destfn->is_zkprove = srcfn->is_zkprove;
     destfn->is_dp = srcfn->is_dp;
     destfn->is_ephemeral = srcfn->is_ephemeral;

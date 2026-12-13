@@ -11,6 +11,7 @@
 #define SEC_ENCLAVE       4
 #define SEC_TPM_SEAL      8
 #define SEC_STACK_PROTECT 16
+#define SEC_SECRET        32
 
 /* Visibility modifier constants */
 #define VIS_DEFAULT  0  /* unspecified: pub at top-level, private inside module */
@@ -105,7 +106,7 @@ struct Node {
         struct { Node *expr; int is_mutable; } refnode;
         struct { char *op; Node *left; Node *right; } binop;
         struct { char *op; Node *operand; } unop;
-        struct { char *name; char *tname; Node *init; Node *isconst; int isconstflag; int visibility; } decl;
+        struct { char *name; char *tname; Node *init; Node *isconst; int isconstflag; int visibility; int is_secret; } decl;
         struct {
             char  *name; char *ret;
             char **pnames; char **ptypes; Node **pdefaults;
@@ -121,6 +122,8 @@ struct Node {
             int    is_adaptive;
             int    is_verified;
             int    sec_flags;
+            uint32_t cap_mask;
+            int    has_cap_spec;
             int    is_zkprove;
             int    is_dp;
             int    is_ephemeral;

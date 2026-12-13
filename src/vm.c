@@ -1324,7 +1324,7 @@ enter_stack_interpreter:
           CallFrame *newframe = &task->frames[task->framecount++];
           newframe->fn = callee;
           newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-          newframe->argc = argc;
+          newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
           int maxreg =
               callee->maxregisters > argc
@@ -1338,7 +1338,7 @@ enter_stack_interpreter:
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
-          task->framecount--;
+          VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
           break;
@@ -1368,7 +1368,7 @@ enter_stack_interpreter:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
         int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
         STACK_GROW(newframe->slotsbase + maxreg + 1);
@@ -1602,7 +1602,7 @@ enter_stack_interpreter:
           CallFrame *newframe = &task->frames[task->framecount++];
           newframe->fn = callee;
           newframe->slotsbase = (int)(canarypos + 1 - task->stack);
-          newframe->argc = argc;
+          newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
           int maxreg =
               callee->maxregisters > argc
@@ -1616,7 +1616,7 @@ enter_stack_interpreter:
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
-          task->framecount--;
+          VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
           break;
@@ -1644,7 +1644,7 @@ enter_stack_interpreter:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
         frame = newframe;
         ip = frame->ip;
         frameslots = task->stack + frame->slotsbase;
@@ -1948,7 +1948,7 @@ enter_stack_interpreter:
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(stacktop - task->stack) - argc;
-        newframe->argc = argc;
+        newframe->argc = argc; VMFramePushCap(task, newframe, callee);
 
         int maxreg = callee->maxregisters > argc ? callee->maxregisters : argc;
         STACK_GROW(newframe->slotsbase + maxreg + 1);
@@ -2079,7 +2079,7 @@ enter_stack_interpreter:
         }
 
         stacktop = dest + argc;
-        frame->fn = callee;
+        VMFrameTailCap(task, frame, callee); frame->fn = callee;
         frame->ip = callee->chunk.code;
 
         ip = frame->ip;

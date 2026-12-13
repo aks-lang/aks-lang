@@ -2597,6 +2597,8 @@ Node *NodeInlineOpt(Node *n) {
         int recursive = CountReferences(stmt->fn.body, stmt->fn.name) > 0;
         if (nodes <= 15 && !recursive && !stmt->fn.isgen && !stmt->fn.isasync &&
             !stmt->fn.isvariadic && stmt->fn.req_count == 0 && stmt->fn.ens_count == 0 &&
+            !stmt->fn.has_cap_spec && stmt->fn.sec_flags == 0 && !stmt->fn.has_effects_spec &&
+            !stmt->fn.is_zkprove && !stmt->fn.is_dp && !stmt->fn.is_ephemeral && !stmt->fn.is_realtime &&
             stmt->fn.name && strlen(stmt->fn.name) < sizeof(fns[0].name) &&
             !ContainsNonInlineable(stmt->fn.body)) {
           if (count >= cap) {

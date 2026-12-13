@@ -254,7 +254,46 @@ void  VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn, int targetoffset,
 /* Register-VM execution slice (src/vm_reg.c) */
 int   VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions, int *io_instructionsrun, RegInst *init_regip);
 
+static inline void VMFramePushCap(VMTask *task, CallFrame *cf, const FnProto *callee) {
+  if (!cf) return;
+  cf->cap_scoped = 0;
+  cf->saved_cap_enforced = 0;
+  cf->saved_cap_mask = 0x7Fu;
+  if (task && callee && callee->has_cap_spec) {
+    cf->cap_scoped = 1;
+    cf->saved_cap_enforced = (uint8_t)(task->cap_enforced ? 1 : 0);
+    cf->saved_cap_mask = task->cap_mask;
+    uint32_t base_mask = task->cap_enforced ? task->cap_mask : 0x7Fu;
+    task->cap_mask = base_mask & callee->cap_mask;
+    task->cap_enforced = 1;
+  }
+}
+
+static inline void VMFrameTailCap(VMTask *task, CallFrame *cf, const FnProto *callee) {
+  if (task && cf && callee && callee->has_cap_spec) {
+    if (!cf->cap_scoped) {
+      cf->cap_scoped = 1;
+      cf->saved_cap_enforced = (uint8_t)(task->cap_enforced ? 1 : 0);
+      cf->saved_cap_mask = task->cap_mask;
+    }
+    uint32_t base_mask = task->cap_enforced ? task->cap_mask : 0x7Fu;
+    task->cap_mask = base_mask & callee->cap_mask;
+    task->cap_enforced = 1;
+  }
+}
+
+static inline void VMFramePopCap(VMTask *task) {
+  if (!task || task->framecount <= 0) return;
+  CallFrame *cf = &task->frames[task->framecount - 1];
+  if (cf->cap_scoped) {
+    task->cap_enforced = cf->saved_cap_enforced;
+    task->cap_mask = cf->saved_cap_mask;
+    cf->cap_scoped = 0;
+  }
+}
+
 static inline void VMRestoreEffectContOnFramePop(VMTask *task) {
+  VMFramePopCap(task);
   while (task->cont_depth > 0 &&
          task->cont_stack[task->cont_depth - 1].framecount >= task->framecount) {
     VMContFrame *cf = &task->cont_stack[--task->cont_depth];
