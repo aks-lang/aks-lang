@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "sec_workbench.h"
+#include "sec_re.h"
+#include "sec_proto.h"
 #include "cap_sandbox.h"
 #include "crypto_internal.h"
 #include "vm_stdlib.h"
@@ -718,6 +720,10 @@ static int SplitJwtToken(const char *tok, const char **p1, size_t *l1,
   return (*l1 > 0 && *l2 > 0);
 }
 
+AKSValue AksSecParseX509Buffer(const uint8_t *buf, size_t len) {
+  return ParseX509Buffer(buf, len);
+}
+
 int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
                               AKSValue **stacktopptr) {
   (void)vm;
@@ -1192,5 +1198,9 @@ int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
     return 1;
   }
 
+  int re_rc = ExecuteStdlibSecRe(vm, task, name, argc, stacktopptr);
+  if (re_rc != 0) return re_rc;
+  int pr_rc = ExecuteStdlibSecProto(vm, task, name, argc, stacktopptr);
+  if (pr_rc != 0) return pr_rc;
   return 0;
 }

@@ -50,6 +50,8 @@ int ExecuteRunCheck(const char *sourcepath);
 int ExecuteRunFuzz(const char *sourcepath);
 int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
                        const char *dict_path, int timeout_ms, int max_runs);
+int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
+                       const char *dict_path, const char *mode, int timeout_ms, int max_runs);
 int ExecuteCompile(const char *sourcepath, const char *outputpath);
 int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
                          const char *sign_key_arg, const char *cap_policy_csv);

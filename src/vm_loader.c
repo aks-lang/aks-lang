@@ -347,12 +347,27 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
   int is_signed = 0, sig_cap_enf = 0;
   uint32_t sig_cap_mask = AKS_CAP_ALL;
   size_t payload_off = 0, payload_len = size;
-  if (!AksBytecodeVerifyBuffer(buffer, size, gVerifyPubkeySet ? gVerifyPubkey : NULL,
-                               gRequireSignedBytecode, &is_signed, &sig_cap_mask,
-                               &sig_cap_enf, &payload_off, &payload_len)) {
+  char roe_buf[2048];
+  if (!AksBytecodeVerifyBufferEx(buffer, size, gVerifyPubkeySet ? gVerifyPubkey : NULL,
+                                 gRequireSignedBytecode, &is_signed, &sig_cap_mask,
+                                 &sig_cap_enf, &payload_off, &payload_len,
+                                 roe_buf, sizeof(roe_buf))) {
     return 0;
   }
-  if (is_signed && sig_cap_enf && vm) {
+  if (roe_buf[0]) {
+    extern int gSandboxEnabled;
+    AksCapSetRoeLock(0);
+    AksCapResetRules();
+    if (!AksCapApplyRoeString(roe_buf)) {
+      fprintf(stderr, "Security error: failed to apply embedded ROE policy\n");
+      return 0;
+    }
+    AksCapSetRoeLock(1);
+    gLockdownMode = 1;
+    gSandboxEnabled = 1;
+    sig_cap_enf = 1;
+  }
+  if ((is_signed || roe_buf[0]) && sig_cap_enf && vm) {
     uint32_t base = vm->default_cap_enforced ? vm->default_cap_mask : AKS_CAP_ALL;
     vm->default_cap_enforced = 1;
     vm->default_cap_mask = base & sig_cap_mask;

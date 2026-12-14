@@ -142,6 +142,8 @@ build\aks.exe --lockdown --allow-read=tests run tests\TestScopedSandbox.aks || e
 build\aks.exe --lockdown --allow-read=. --allow-write=. run tests\TestPcapAudit.aks || exit /b 1
 build\aks.exe run tests\TestFuzzParser.aks || exit /b 1
 build\aks.exe test tests\TestFuzzParser.aks || exit /b 1
+build\aks.exe run tests\TestSecReAndProto.aks || exit /b 1
+build\aks.exe test tests\TestSecReAndProto.aks || exit /b 1
 build\aks.exe run tests\TestAdvancedSystemsSuite.aks || exit /b 1
 build\aks.exe run tests\TestRuntimeSystemsSuite.aks || exit /b 1
 build\aks.exe run tests\TestNextGenBreakthroughs.aks || exit /b 1

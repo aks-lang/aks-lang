@@ -294,7 +294,8 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "int gActiveStrs = 0;\n");
   fprintf(f, "int gactivearrs = 0;\n");
   fprintf(f, "int gactivestructs = 0;\n");
-  fprintf(f, "int gNoBoundsCheck = %d;\n", gNoBoundsCheck);
+  extern int gLockdownMode, gSandboxEnabled;
+  fprintf(f, "int gNoBoundsCheck = %d;\n", (gLockdownMode || gSandboxEnabled) ? 0 : gNoBoundsCheck);
   fprintf(f, "int gStrictOvf = %d;\n", gStrictOvf);
   fprintf(f, "int gTypeCheckingEnabled = %d;\n", gTypeCheckingEnabled);
   fprintf(f, "int gBorrowCheckerEnabled = %d;\n", gBorrowCheckerEnabled);

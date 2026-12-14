@@ -23,5 +23,7 @@ int CheckAndRunEmbeddedPayload(int argc, char **argv);
  * into a self-contained, standalone native executable without invoking external compilers.
  * Returns 1 on success, 0 on failure. */
 int CreateDirectExecutable(const char *sourcepath, const char *outputpath);
+int CreateDirectExecutableWithSecurity(const char *sourcepath, const char *outputpath,
+                                       const char *sign_key_arg, const char *cap_policy_csv);
 
 #endif /* DIRECT_LINKER_H */

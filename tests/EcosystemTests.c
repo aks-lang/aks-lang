@@ -15,6 +15,11 @@
 #include "secret_taint.h"
 #include "vm.h"
 #include "sec_workbench.h"
+#include "sec_re.h"
+#include "sec_proto.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include "vm_stdlib.h"
 #ifdef _WIN32
 #include <direct.h>
@@ -159,6 +164,72 @@ static void eco_reset_sec(void) {
     gRequireSignedBytecode = 0;
     gVerifyPubkeySet = 0;
     memset(gVerifyPubkey, 0, sizeof(gVerifyPubkey));
+}
+
+
+typedef struct {
+  SOCKET listen_sock;
+  int port;
+  int max_conns;
+} EcoLoopSrv;
+
+#ifdef _WIN32
+static DWORD WINAPI EcoLoopThread(LPVOID arg)
+#else
+static void *EcoLoopThread(void *arg)
+#endif
+{
+  EcoLoopSrv *srv = (EcoLoopSrv *)arg;
+  for (int i = 0; i < srv->max_conns; i++) {
+    struct sockaddr_in cli;
+    socklen_t clen = (socklen_t)sizeof(cli);
+    SOCKET cs = accept(srv->listen_sock, (struct sockaddr *)&cli, &clen);
+    if (cs == INVALID_SOCKET) break;
+    char req[512];
+    int nr = recv(cs, req, sizeof(req) - 1, 0);
+    if (nr > 0) {
+      const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG";
+      send(cs, resp, (int)strlen(resp), 0);
+    } else {
+      const char *banner = "AKS-BANNER\r\n";
+      send(cs, banner, (int)strlen(banner), 0);
+    }
+    closesocket(cs);
+  }
+  closesocket(srv->listen_sock);
+#ifdef _WIN32
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+static int EcoStartLoopback(EcoLoopSrv *srv, int max_conns) {
+#ifdef _WIN32
+  WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
+#endif
+  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (s == INVALID_SOCKET) return 0;
+  int opt = 1;
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+  struct sockaddr_in sin;
+  memset(&sin, 0, sizeof(sin));
+  sin.sin_family = AF_INET;
+  sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  sin.sin_port = 0;
+  if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) != 0 || listen(s, 8) != 0) {
+    closesocket(s);
+    return 0;
+  }
+  socklen_t sl = (socklen_t)sizeof(sin);
+  if (getsockname(s, (struct sockaddr *)&sin, &sl) != 0) {
+    closesocket(s);
+    return 0;
+  }
+  srv->listen_sock = s;
+  srv->port = (int)ntohs(sin.sin_port);
+  srv->max_conns = max_conns;
+  return 1;
 }
 
 int main(void) {
@@ -1396,6 +1467,231 @@ int main(void) {
         } else {
             printf("FAIL: [SecPcap/X509/JWT/Cov: ok=%d cov1=%d cov2=%d]\n",
                    pcap_x509_jwt_ok, cov1, cov2);
+            g_fail_count++;
+        }
+    }
+
+    {
+        /* Verify RE introspection: PE64 Sections/Imports/Exports, Strings, YaraScan, Disasm & Gadgets. */
+        uint8_t pe[1024];
+        memset(pe, 0, sizeof(pe));
+        pe[0] = 'M'; pe[1] = 'Z'; pe[60] = 0x80;
+        memcpy(pe + 128, "PE\0\0", 4);
+        pe[132] = 0x64; pe[133] = 0x86; /* AMD64 */
+        pe[134] = 1;                    /* 1 section */
+        pe[148] = 240;                  /* OptHdrSize = 240 */
+        uint8_t *opt = pe + 152;
+        opt[0] = 0x0b; opt[1] = 0x02;   /* PE32+ */
+        opt[108] = 16;
+        /* Export Dir at RVA 0x1000 (file 0x200), size 64 */
+        opt[112 + 0] = 0x00; opt[112 + 1] = 0x10; opt[112 + 4] = 64;
+        /* Import Dir at RVA 0x1100 (file 0x300), size 40 */
+        opt[112 + 8] = 0x00; opt[112 + 9] = 0x11; opt[112 + 12] = 40;
+        /* Section header ".text" at RVA 0x1000 -> file off 0x200, size 0x200, RWX */
+        uint8_t *sh = opt + 240;
+        memcpy(sh, ".text", 5);
+        sh[8] = 0x00; sh[9] = 0x02;     /* VirtualSize = 0x200 */
+        sh[12] = 0x00; sh[13] = 0x10;   /* VirtualAddress = 0x1000 */
+        sh[16] = 0x00; sh[17] = 0x02;   /* SizeOfRawData = 0x200 */
+        sh[20] = 0x00; sh[21] = 0x02;   /* PointerToRawData = 0x200 */
+        sh[36] = 0x00; sh[37] = 0x00; sh[38] = 0x00; sh[39] = 0xE0; /* RWX */
+
+        /* Export table at file 0x200 (RVA 0x1000) */
+        uint8_t *ex = pe + 0x200;
+        ex[20] = 1; ex[24] = 1; /* NumberOfFunctions=1, NumberOfNames=1 */
+        ex[28] = 0x50; ex[29] = 0x10; /* AddrOfFunctions RVA 0x1050 */
+        ex[32] = 0x54; ex[33] = 0x10; /* NamePtr RVA 0x1054 */
+        ex[36] = 0x58; ex[37] = 0x10; /* Ordinals RVA 0x1058 */
+        pe[0x250] = 0x90; pe[0x251] = 0x10; /* Export RVA 0x1090 */
+        pe[0x254] = 0x60; pe[0x255] = 0x10; /* Export name RVA 0x1060 */
+        memcpy(pe + 0x260, "AksExploitEntry", 16);
+
+        /* Import table at file 0x300 (RVA 0x1100) */
+        uint8_t *im = pe + 0x300;
+        im[0] = 0x30; im[1] = 0x11;   /* ILT RVA 0x1130 */
+        im[12] = 0x40; im[13] = 0x11; /* DLL name RVA 0x1140 */
+        pe[0x330] = 0x50; pe[0x331] = 0x11; /* Hint/Name RVA 0x1150 */
+        memcpy(pe + 0x340, "KERNEL32.dll", 13);
+        memcpy(pe + 0x352, "VirtualAlloc", 13);
+
+        FILE *fpe = fopen("eco_re_test.pe", "wb");
+        if (fpe) { fwrite(pe, 1, sizeof(pe), fpe); fclose(fpe); }
+
+        int re_ok = eco_run_src(
+            "let b = SecBin.ReadBytes(\"eco_re_test.pe\");\n"
+            "let secs = SecBin.Sections(b);\n"
+            "if (!(len(secs) == 1 && secs[0].name == \".text\" && secs[0].rwx == \"rwx\")) { throw \"re_1\"; }\n"
+            "let imps = SecBin.Imports(b);\n"
+            "if (!(len(imps) == 1 && imps[0] == \"KERNEL32.dll!VirtualAlloc\")) { throw \"re_2\"; }\n"
+            "let exps = SecBin.Exports(b);\n"
+            "if (!(len(exps) == 1 && exps[0].name == \"AksExploitEntry\")) { throw \"re_3\"; }\n"
+            "let strs = SecBin.Strings(b, 8);\n"
+            "if (len(strs) < 3) { throw \"re_4\"; }\n"
+            "let yh = SecBin.YaraScan(b, \"4D 5A ?? ??\");\n"
+            "if (!(len(yh) >= 1 && yh[0] == 0)) { throw \"re_5\"; }\n"
+            "let x64 = SecBin.HexDecode(\"554889e55fc3\");\n"
+            "let d = SecAsm.Disasm(x64, \"x86_64\", 4096);\n"
+            "if (!(len(d) == 4 && d[0].mnemonic == \"push\" && d[2].mnemonic == \"pop\" && d[3].mnemonic == \"ret\")) { throw \"re_6\"; }\n"
+            "let g = SecAsm.FindGadgets(x64, \"x86_64\", \"pop rdi\");\n"
+            "if (!(len(g) >= 1 && contains(g[0].text, \"pop rdi\"))) { throw \"re_7\"; }\n");
+        remove("eco_re_test.pe");
+        if (re_ok) {
+            printf("PASS: [SecBin/SecAsm RE: Sections, Imports, Exports, Strings, YARA, Disasm & ROP]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [SecBin/SecAsm RE]\n");
+            g_fail_count++;
+        }
+    }
+
+    {
+        /* Verify baked AKSROE01 inside AKSBSEC1 signed bytecode + lockdown escape-hatch enforcement. */
+#ifdef _WIN32
+        _mkdir("eco_roe_ok");
+        _mkdir("eco_roe_evil");
+#else
+        mkdir("eco_roe_ok", 0755);
+        mkdir("eco_roe_evil", 0755);
+#endif
+        FILE *f1 = fopen("eco_roe_ok/loot.txt", "wb");
+        if (f1) { fputs("ROE_LOOT", f1); fclose(f1); }
+        FILE *f2 = fopen("eco_roe_evil/secret.txt", "wb");
+        if (f2) { fputs("OUT_OF_SCOPE", f2); fclose(f2); }
+
+        uint8_t pk[32], sk[64];
+        AksCryptoSignKeypair(pk, sk);
+
+        int comp_ok = eco_compile_src(
+            "let r = ReadFile(\"eco_roe_ok/loot.txt\");\n"
+            "if (r != \"ROE_LOOT\") { throw \"roe_1\"; }\n"
+            "let b1 = 0; try { ReadFile(\"eco_roe_evil/secret.txt\"); } catch (e) { b1 = 1; }\n"
+            "let b2 = 0; try { RemoveFile(\"eco_roe_evil/secret.txt\"); } catch (e) { b2 = 1; }\n"
+            "let b3 = 0; try { Execute(\"echo hi\"); } catch (e) { b3 = 1; }\n"
+            "let b4 = 0; try { FFILoad(\"libc.so.6\"); } catch (e) { b4 = 1; }\n"
+            "let b5 = 0; try { NetBannerScan([\"1.1.1.1\"], [80], 100, \"\"); } catch (e) { b5 = 1; }\n"
+            "if (!(b1 == 1 && b2 == 1 && b3 == 1 && b4 == 1 && b5 == 1)) { throw \"roe_2\"; }\n",
+            "eco_roe_raw.aksb");
+        const char *roe_policy = "read=eco_roe_ok\nnet=10.10.0.0/24:80,443\ntrace=eco_roe_trace.jsonl\n";
+        int sign_roe_ok = comp_ok && AksBytecodeSignFileWithRoe(
+            "eco_roe_raw.aksb", "eco_roe_signed.aksb", sk,
+            AKS_CAP_FS_READ | AKS_CAP_NET, 1, roe_policy);
+        AksCryptoSecureZero(sk, sizeof(sk));
+
+        int roe_run_ok = 0;
+        int roe_tamper_rejected = 0;
+        if (sign_roe_ok) {
+            eco_reset_sec();
+            gRequireSignedBytecode = 1;
+            memcpy(gVerifyPubkey, pk, 32);
+            gVerifyPubkeySet = 1;
+            VM *vm = VMNew();
+            if (VMLoad(vm, "eco_roe_signed.aksb") && VMRun(vm)) roe_run_ok = 1;
+            VMFree(vm);
+            AksCapSetRoeLock(0);
+            AksCapCloseTraceFile();
+
+            /* Tamper 1 byte inside embedded AKSROE01 metadata and ensure verification rejects */
+            FILE *ft = fopen("eco_roe_signed.aksb", "r+b");
+            if (ft) {
+                fseek(ft, 136, SEEK_SET);
+                uint8_t ch = 0;
+                if (fread(&ch, 1, 1, ft) == 1) {
+                    fseek(ft, 136, SEEK_SET);
+                    ch ^= 0xFFu;
+                    fwrite(&ch, 1, 1, ft);
+                }
+                fclose(ft);
+                VM *vm2 = VMNew();
+                roe_tamper_rejected = !VMLoad(vm2, "eco_roe_signed.aksb");
+                VMFree(vm2);
+            }
+            AksCapResetRules();
+            eco_reset_sec();
+        }
+        int roe_trace_ok = FileContainsText("eco_roe_trace.jsonl", "\"decision\":\"deny\"") &&
+                           FileContainsText("eco_roe_trace.jsonl", "\"decision\":\"allow\"");
+        remove("eco_roe_raw.aksb");
+        remove("eco_roe_signed.aksb");
+        remove("eco_roe_trace.jsonl");
+        PkgRemoveDirRecursive("eco_roe_ok");
+        PkgRemoveDirRecursive("eco_roe_evil");
+
+        if (comp_ok && sign_roe_ok && roe_run_ok && roe_tamper_rejected && roe_trace_ok) {
+            printf("PASS: [AKSBSEC1 + AKSROE01 baked rules-of-engagement, tamper check & lockdown audit]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [ROE/Lockdown: comp=%d sign=%d run=%d tamper=%d trace=%d]\n",
+                   comp_ok, sign_roe_ok, roe_run_ok, roe_tamper_rejected, roe_trace_ok);
+            g_fail_count++;
+        }
+    }
+
+    {
+        /* Verify SecHttp.SendRaw, SecNet.CidrHosts, SecNet.BannerScan & grammar fuzz helpers. */
+        EcoLoopSrv srv;
+        int srv_ok = EcoStartLoopback(&srv, 2);
+        if (srv_ok) {
+#ifdef _WIN32
+            HANDLE th = CreateThread(NULL, 0, EcoLoopThread, &srv, 0, NULL);
+#else
+            pthread_t th;
+            pthread_create(&th, NULL, EcoLoopThread, &srv);
+#endif
+            char scope_spec[64];
+            snprintf(scope_spec, sizeof(scope_spec), "127.0.0.1:%d", srv.port);
+            eco_reset_sec();
+            AksCapResetRules();
+            gLockdownMode = 1;
+            gCapAllowMask = AKS_CAP_NET;
+            AksCapAddNetScope(scope_spec);
+
+            char src_buf[1024];
+            snprintf(src_buf, sizeof(src_buf),
+                "let cidrs = SecNet.CidrHosts(\"192.168.10.0/30\");\n"
+                "if (!(len(cidrs) == 2 && cidrs[0] == \"192.168.10.1\")) { throw \"proto_1\"; }\n"
+                "let raw = \"GET /smug HTTP/1.1\\r\\nHost: test\\r\\nX-Raw: 1\\r\\n\\r\\n\";\n"
+                "let r = SecHttp.SendRaw(\"127.0.0.1\", %d, false, raw, 2000);\n"
+                "if (!(r.ok && r.status == 200 && contains(r.raw, \"PONG\"))) { throw \"proto_2\"; }\n"
+                "let scan = SecNet.BannerScan([\"127.0.0.1\"], [%d], 1500, \"PING\");\n"
+                "if (!(len(scan) == 1 && scan[0].open && contains(scan[0].banner, \"PONG\"))) { throw \"proto_3\"; }\n"
+                "let blocked = 0; try { SecNet.BannerScan([\"127.0.0.1\"], [22], 100, \"\"); } catch (e) { blocked = 1; }\n"
+                "if (blocked != 1) { throw \"proto_4\"; }\n",
+                srv.port, srv.port);
+            int proto_ok = eco_run_src(src_buf);
+            AksCapResetRules();
+            eco_reset_sec();
+#ifdef _WIN32
+            if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+#else
+            pthread_join(th, NULL);
+#endif
+            AksFuzzSeed seeds[1];
+            seeds[0].data = (uint8_t *)"{}"; seeds[0].len = 2;
+            uint8_t mut[256];
+            srand(42);
+            int got_http = 0, got_json = 0, got_tlv = 0;
+            for (int i = 0; i < 40; i++) {
+                size_t l1 = AksFuzzMutateWithMode("http", seeds, 1, NULL, 0, mut, sizeof(mut));
+                for (size_t k = 0; k + 8 <= l1; k++) { if (memcmp(mut + k, "HTTP/1.1", 8) == 0) got_http = 1; }
+            }
+            for (int i = 0; i < 40; i++) {
+                size_t l2 = AksFuzzMutateWithMode("json", seeds, 1, NULL, 0, mut, sizeof(mut));
+                if (l2 >= 2 && (mut[0] == '{' || mut[0] == '[')) got_json = 1;
+            }
+            for (int i = 0; i < 40; i++) {
+                size_t l3 = AksFuzzMutateWithMode("tlv", seeds, 1, NULL, 0, mut, sizeof(mut));
+                if (l3 >= 4) got_tlv = 1;
+            }
+            if (proto_ok && got_http && got_json && got_tlv) {
+                printf("PASS: [SecHttp.SendRaw, SecNet.CidrHosts/BannerScan & grammar fuzz modes]\n");
+                g_pass_count++;
+            } else {
+                printf("FAIL: [Proto/Fuzz: proto=%d h=%d j=%d t=%d]\n",
+                       proto_ok, got_http, got_json, got_tlv);
+                g_fail_count++;
+            }
+        } else {
+            printf("FAIL: [Could not bind loopback socket]\n");
             g_fail_count++;
         }
     }

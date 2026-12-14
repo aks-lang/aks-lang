@@ -3023,6 +3023,20 @@ Compiler *CompNew(void) {
     CompNewFn(c, "JwtDecode");
     CompNewFn(c, "JwtVerifyHs256");
     CompNewFn(c, "JwtVerifyEd25519");
+    CompNewFn(c, "BinSections");
+    CompNewFn(c, "BinImports");
+    CompNewFn(c, "BinExports");
+    CompNewFn(c, "BinStrings");
+    CompNewFn(c, "BinYaraScan");
+    CompNewFn(c, "BinDisasm");
+    CompNewFn(c, "BinFindGadgets");
+    CompNewFn(c, "BytesToStr");
+    CompNewFn(c, "StrToBytes");
+    CompNewFn(c, "ByteSlice");
+    CompNewFn(c, "HttpSendRaw");
+    CompNewFn(c, "NetCidrHosts");
+    CompNewFn(c, "NetBannerScan");
+    CompNewFn(c, "TlsAuditHost");
 
     /* High performance compute operations */
     CompNewFn(c, "FastDotProduct");

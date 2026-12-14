@@ -23,6 +23,8 @@ void AksFuzzCovResetAll(void);
 void AksFuzzCovResetRun(void);
 int AksFuzzCovMergeNew(uint32_t *out_total_edges);
 
+AKSValue AksSecParseX509Buffer(const uint8_t *buf, size_t len);
+
 int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
                               AKSValue **stacktopptr);
 

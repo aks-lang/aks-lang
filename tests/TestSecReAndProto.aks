@@ -1,0 +1,47 @@
+fn test_re_disasm_yara() {
+    // x86-64: push rbp (55), mov rbp, rsp (48 89 e5), pop rdi (5f), ret (c3), xor eax, eax (31 c0), ret (c3)
+    let code_x64 = SecBin.HexDecode("554889e55fc331c0c3");
+    let insns = SecAsm.Disasm(code_x64, "x86_64", 4096);
+    assert(len(insns) >= 5, "expected x86_64 decoded instructions");
+    assert(insns[0].mnemonic == "push", "expected push");
+    assert(insns[2].mnemonic == "pop", "expected pop");
+    assert(insns[3].mnemonic == "ret", "expected ret");
+
+    let gadgets = SecAsm.FindGadgets(code_x64, "x86_64", "pop rdi");
+    assert(len(gadgets) >= 1, "expected pop rdi gadget");
+    assert(contains(gadgets[0].text, "pop rdi"), "gadget should contain pop rdi");
+
+    // ARM64: movz x0, #0x2a; ret
+    let code_a64 = SecBin.HexDecode("400580d2c0035fd6");
+    let a64 = SecAsm.Disasm(code_a64, "arm64", 8192);
+    assert(len(a64) == 2, "expected 2 arm64 insns");
+    assert(a64[0].mnemonic == "movz", "expected movz");
+    assert(a64[1].mnemonic == "ret", "expected ret");
+
+    let g64 = SecAsm.FindGadgets(code_a64, "arm64", "movz");
+    assert(len(g64) >= 1, "expected arm64 movz ; ret gadget");
+
+    let hits = SecBin.YaraScan(code_x64, "48 89 ?? 5f c3");
+    assert(len(hits) == 1 && hits[0] == 1, "expected YaraScan wildcard match at offset 1");
+
+    // "HEAD\0\0SECRET_TOKEN\0\0" + UTF-16LE "ABCD\0"
+    let raw_str = SecBin.HexDecode("4845414400005345435245545f544f4b454e000041004200430044000000");
+    let strs = SecBin.Strings(raw_str, 4);
+    assert(len(strs) >= 3, "expected ascii + utf16le strings");
+
+    let arr = SecBin.ToBytes("AKS!");
+    assert(len(arr) == 4 && arr[0] == 65 && arr[3] == 33, "ToBytes mismatch");
+    assert(SecBin.ToStr(arr) == "AKS!", "ToStr mismatch");
+    let sl = SecBin.Slice(arr, 1, 2);
+    assert(len(sl) == 2 && sl[0] == 75 && sl[1] == 83, "ByteSlice mismatch");
+
+    let hosts = SecNet.CidrHosts("10.20.30.0/29");
+    assert(len(hosts) == 6 && hosts[0] == "10.20.30.1" && hosts[5] == "10.20.30.6", "CIDR expansion mismatch");
+    print("test_re_disasm_yara PASSED");
+}
+
+fn main() {
+    test_re_disasm_yara();
+}
+
+main();

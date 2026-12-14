@@ -1,0 +1,12 @@
+.git
+.akscache
+build
+build-cmake
+editors/vscode/node_modules
+editors/vscode/out
+*.vsix
+*.exe
+*.o
+*.obj
+*.pdb
+*.tmp

@@ -28,6 +28,7 @@
 #include "bench.h"
 #include "cap_sandbox.h"
 #include "sec_workbench.h"
+#include "sec_proto.h"
 #include "crypto_internal.h"
 #include "bind.h"
 #include "compiler.h"
@@ -894,8 +895,8 @@ static int FuzzRunSingleInput(VM *aksVM, FnProto *fuzz_fn,
   return has_err;
 }
 
-int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
-                       const char *dict_path, int timeout_ms, int max_runs) {
+int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
+                       const char *dict_path, const char *mode, int timeout_ms, int max_runs) {
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
     fprintf(stderr, "Error: Could not read source file '%s'\n", sourcepath);
@@ -1010,13 +1011,23 @@ int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
     }
   }
   FuzzLoadDict(dict_path, &dict, &dcount, &dcap);
+  {
+    AksFuzzSeed *auto_dict = NULL; int acnt = 0, acap = 0;
+    AksFuzzExtractConstants(aksVM, prelude_fn_count, &auto_dict, &acnt, &acap);
+    for (int ai = 0; ai < acnt; ai++) {
+      FuzzCorpusAdd(&dict, &dcount, &dcap, auto_dict[ai].data, auto_dict[ai].len);
+      free(auto_dict[ai].data);
+    }
+    free(auto_dict);
+  }
   AksFuzzCovResetAll();
   uint32_t total_edges = 0;
   int tout_s = timeout_ms > 0 ? (timeout_ms + 999) / 1000 : 5;
   int run_limit = max_runs > 0 ? max_runs : 10000;
+  const char *fmode = (mode && *mode) ? mode : "raw";
 
-  printf("\nStarting coverage-guided fuzz loop (timeout=%ds, max_runs=%d, seeds=%d, dict=%d):\n",
-         tout_s, run_limit, ccount, dcount);
+  printf("\nStarting coverage-guided fuzz loop (mode=%s, timeout=%ds, max_runs=%d, seeds=%d, dict=%d):\n",
+         fmode, tout_s, run_limit, ccount, dcount);
   time_t start_t = time(NULL);
   int runs = 0;
   int crashed = 0;
@@ -1026,7 +1037,10 @@ int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
 
   while ((int)(time(NULL) - start_t) < tout_s && runs < run_limit) {
     runs++;
-    size_t clen = FuzzMutateInput(corpus, ccount, dict, dcount, cand, sizeof(cand));
+    size_t clen = (strcmp(fmode, "raw") == 0)
+        ? FuzzMutateInput(corpus, ccount, dict, dcount, cand, sizeof(cand))
+        : AksFuzzMutateWithMode(fmode, (const AksFuzzSeed *)corpus, ccount,
+                                 (const AksFuzzSeed *)dict, dcount, cand, sizeof(cand));
     if (FuzzRunSingleInput(aksVM, fuzz_fn, cand, clen, errmsg, sizeof(errmsg))) {
       size_t mlen = clen;
       if (mlen > 0) memcpy(minbuf, cand, mlen);
@@ -1079,8 +1093,13 @@ int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
   return crashed ? 1 : 0;
 }
 
+int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
+                       const char *dict_path, int timeout_ms, int max_runs) {
+  return ExecuteRunFuzzMode(sourcepath, corpus_dir, dict_path, "raw", timeout_ms, max_runs);
+}
+
 int ExecuteRunFuzz(const char *sourcepath) {
-  return ExecuteRunFuzzOpts(sourcepath, NULL, NULL, 5000, 10000);
+  return ExecuteRunFuzzMode(sourcepath, NULL, NULL, "raw", 5000, 10000);
 }
 
 int ExecuteEval(const char *code) {
@@ -1330,15 +1349,17 @@ int ExecuteKeygen(const char *out_prefix) {
 
 int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
                          const char *sign_key_arg, const char *cap_policy_csv) {
-  if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg)) {
-    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file>.\n");
+  char roe_buf[2048];
+  int has_roe = AksCapBuildRoeString(roe_buf, sizeof(roe_buf));
+  if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg) && !has_roe && !gLockdownMode) {
+    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file> or --lockdown/--allow-* scope.\n");
     return 1;
   }
   uint8_t sk[64];
   memset(sk, 0, sizeof(sk));
   int want_sign = (sign_key_arg && *sign_key_arg);
-  uint32_t cap_mask = AKS_CAP_ALL;
-  int enforce_cap = 0;
+  uint32_t cap_mask = gLockdownMode ? gCapAllowMask : AKS_CAP_ALL;
+  int enforce_cap = (gLockdownMode || has_roe) ? 1 : 0;
   if (want_sign) {
     if (!AksLoadHexKeyOrArg(sign_key_arg, sk, 64)) {
       fprintf(stderr, "Error: Invalid --sign-key '%s' (expected 128-char hex or key file).\n",
@@ -1352,11 +1373,19 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
         AksCryptoSecureZero(sk, sizeof(sk));
         return 1;
       }
+      if (gLockdownMode) cap_mask &= gCapAllowMask;
       enforce_cap = 1;
     }
+  } else if (cap_policy_csv) {
+    if (!AksCapParseMaskList(cap_policy_csv, &cap_mask)) {
+      fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
+      return 1;
+    }
+    if (gLockdownMode) cap_mask &= gCapAllowMask;
+    enforce_cap = 1;
   }
 
-  if (!gStrictSecrets && !want_sign) {
+  if (!gStrictSecrets && !want_sign && !has_roe && !enforce_cap) {
     char *cached = PkgGetBytecodeCache(sourcepath);
     if (cached) {
       printf("Cache hit for '%s'. Output bytecode generated from cache.\n",
@@ -1449,15 +1478,27 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
   CompFree(aksCompiler);
 
   if (want_sign) {
-    int sok = AksBytecodeSignFile(outputpath, outputpath, sk, cap_mask, enforce_cap);
+    int sok = AksBytecodeSignFileWithRoe(outputpath, outputpath, sk, cap_mask, enforce_cap,
+                                         has_roe ? roe_buf : NULL);
     AksCryptoSecureZero(sk, sizeof(sk));
     if (!sok) {
       remove(outputpath);
       fprintf(stderr, "Compiler error: Failed to sign bytecode '%s'.\n", outputpath);
       return 1;
     }
-    printf("Signed Ed25519 bytecode saved to '%s' (cap_policy=%s, mask=0x%02x)\n",
-           outputpath, enforce_cap ? "enforced" : "unrestricted", cap_mask);
+    printf("Signed Ed25519 bytecode saved to '%s' (cap_policy=%s, mask=0x%02x, roe=%s)\n",
+           outputpath, enforce_cap ? "enforced" : "unrestricted", cap_mask,
+           has_roe ? "embedded" : "none");
+    return 0;
+  }
+  if (has_roe || enforce_cap) {
+    if (!AksBytecodeWrapRoeFile(outputpath, outputpath, cap_mask, enforce_cap,
+                                has_roe ? roe_buf : NULL)) {
+      remove(outputpath);
+      fprintf(stderr, "Compiler error: Failed to embed ROE policy into '%s'.\n", outputpath);
+      return 1;
+    }
+    printf("ROE-confined bytecode saved to '%s' (mask=0x%02x)\n", outputpath, cap_mask);
     return 0;
   }
 
@@ -2051,6 +2092,10 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   }
   if (strcmp(gBuildProfile, "debug") == 0) {
     gContractCheck = 1;
+  }
+  if (gLockdownMode || gSandboxEnabled || gRequireSignedBytecode) {
+    extern int gNoBoundsCheck;
+    gNoBoundsCheck = 0;
   }
   *argcptr = writeidx;
 }

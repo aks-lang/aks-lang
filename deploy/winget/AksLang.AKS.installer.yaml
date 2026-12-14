@@ -1,0 +1,11 @@
+PackageIdentifier: AksLang.AKS
+PackageVersion: 1.2.7
+InstallerType: exe
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/aks-lang/aks-lang/releases/download/v1.2.7/aks-installer-v1.2.7.exe
+    InstallerSwitches:
+      Silent: --silent
+      SilentWithProgress: --silent
+ManifestType: installer
+ManifestVersion: 1.6.0

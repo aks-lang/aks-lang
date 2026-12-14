@@ -202,6 +202,8 @@ rm -f build/test_adv.akspcc
 ./build/aks --lockdown --allow-read=. --allow-write=. run tests/TestPcapAudit.aks
 ./build/aks run tests/TestFuzzParser.aks
 ./build/aks test tests/TestFuzzParser.aks
+./build/aks run tests/TestSecReAndProto.aks
+./build/aks test tests/TestSecReAndProto.aks
 ./build/aks run tests/TestAdvancedSystemsSuite.aks
 ./build/aks run tests/TestRuntimeSystemsSuite.aks
 ./build/aks run tests/TestNextGenBreakthroughs.aks

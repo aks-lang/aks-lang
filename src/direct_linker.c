@@ -1,5 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "direct_linker.h"
+#include "cap_sandbox.h"
+#include "crypto_internal.h"
 #include "ast.h"
 #include "parser.h"
 #include "compiler.h"
@@ -102,6 +104,18 @@ int CheckAndRunEmbeddedPayload(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--jit") == 0) {
             aksVM->jitmode = 1;
+        } else if (strcmp(argv[i], "--require-signed") == 0) {
+            gRequireSignedBytecode = 1;
+        } else if (strcmp(argv[i], "--verify-key") == 0 && i + 1 < argc) {
+            if (!AksLoadHexKeyOrArg(argv[i + 1], gVerifyPubkey, 32)) {
+                free(payload); VMFree(aksVM); return 1;
+            }
+            gVerifyPubkeySet = 1; gRequireSignedBytecode = 1; i++;
+        } else if (strncmp(argv[i], "--verify-key=", 13) == 0) {
+            if (!AksLoadHexKeyOrArg(argv[i] + 13, gVerifyPubkey, 32)) {
+                free(payload); VMFree(aksVM); return 1;
+            }
+            gVerifyPubkeySet = 1; gRequireSignedBytecode = 1;
         }
     }
     if (!VMLoadBuffer(aksVM, payload, (size_t)trailer.payload_size)) {
@@ -136,7 +150,8 @@ static char *ReadFileContent(const char *path, size_t *out_size) {
     return buf;
 }
 
-int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
+int CreateDirectExecutableWithSecurity(const char *sourcepath, const char *outputpath,
+                                       const char *sign_key_arg, const char *cap_policy_csv) {
     size_t sourcesize = 0;
     char *rawsource = ReadFileContent(sourcepath, &sourcesize);
     if (!rawsource) {
@@ -219,6 +234,47 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
         return 0;
     }
     CompFree(aksCompiler);
+
+    {
+        extern int gLockdownMode;
+        extern uint32_t gCapAllowMask;
+        char roe_buf[2048];
+        int has_roe = AksCapBuildRoeString(roe_buf, sizeof(roe_buf));
+        int want_sign = (sign_key_arg && *sign_key_arg);
+        uint32_t cap_mask = (gLockdownMode ? gCapAllowMask : AKS_CAP_ALL);
+        int enforce_cap = (gLockdownMode || has_roe || (cap_policy_csv && *cap_policy_csv)) ? 1 : 0;
+        if (cap_policy_csv && *cap_policy_csv) {
+            if (!AksCapParseMaskList(cap_policy_csv, &cap_mask)) {
+                fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
+                remove(tempbcpath);
+                return 0;
+            }
+            if (gLockdownMode) cap_mask &= gCapAllowMask;
+        }
+        if (want_sign) {
+            uint8_t sk[64];
+            if (!AksLoadHexKeyOrArg(sign_key_arg, sk, 64)) {
+                fprintf(stderr, "Error: Invalid --sign-key '%s'.\n", sign_key_arg);
+                remove(tempbcpath);
+                return 0;
+            }
+            int sok = AksBytecodeSignFileWithRoe(tempbcpath, tempbcpath, sk, cap_mask,
+                                                 enforce_cap, has_roe ? roe_buf : NULL);
+            AksCryptoSecureZero(sk, sizeof(sk));
+            if (!sok) {
+                fprintf(stderr, "Compiler error: Failed to sign embedded bytecode.\n");
+                remove(tempbcpath);
+                return 0;
+            }
+        } else if (has_roe || gLockdownMode || enforce_cap) {
+            if (!AksBytecodeWrapRoeFile(tempbcpath, tempbcpath, cap_mask, enforce_cap,
+                                        has_roe ? roe_buf : NULL)) {
+                fprintf(stderr, "Compiler error: Failed to embed ROE policy.\n");
+                remove(tempbcpath);
+                return 0;
+            }
+        }
+    }
 
     size_t bc_size = 0;
     char *bc_data = ReadFileContent(tempbcpath, &bc_size);
@@ -306,4 +362,8 @@ int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
     printf("Standalone native executable generated successfully: '%s' (%zu KB, 0 external dependencies)\n",
            outputpath, (host_size + bc_size + sizeof(trailer)) / 1024);
     return 1;
+}
+
+int CreateDirectExecutable(const char *sourcepath, const char *outputpath) {
+    return CreateDirectExecutableWithSecurity(sourcepath, outputpath, NULL, NULL);
 }

@@ -1,0 +1,19 @@
+PackageIdentifier: AksLang.AKS
+PackageVersion: 1.2.7
+PackageLocale: en-US
+Publisher: AksLang
+PublisherUrl: https://github.com/aks-lang/aks-lang
+PublisherSupportUrl: https://github.com/aks-lang/aks-lang/issues
+PackageName: AKS Programming Language
+PackageUrl: https://github.com/aks-lang/aks-lang
+License: MIT
+LicenseUrl: https://github.com/aks-lang/aks-lang/blob/main/LICENSE
+ShortDescription: Systems and application programming language engineered for predictable performance, explicit ownership, and a unified native toolchain.
+Tags:
+  - compiler
+  - programming-language
+  - runtime
+  - security
+  - systems-programming
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

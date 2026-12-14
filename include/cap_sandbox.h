@@ -71,6 +71,20 @@ int AksCapAddNetScope(const char *spec);
 int AksCapSetTraceFile(const char *path);
 void AksCapCloseTraceFile(void);
 int AksCapTraceEnabled(void);
+int AksBytecodeSignFileWithRoe(const char *raw_aksb_path, const char *out_path,
+                               const uint8_t sk[64], uint32_t cap_mask,
+                               int enforce_cap, const char *roe_text);
+int AksBytecodeWrapRoeFile(const char *raw_aksb_path, const char *out_path,
+                           uint32_t cap_mask, int enforce_cap, const char *roe_text);
+int AksBytecodeVerifyBufferEx(const uint8_t *buf, size_t len,
+                              const uint8_t *expected_pk32, int require_signed,
+                              int *out_is_signed, uint32_t *out_cap_mask,
+                              int *out_cap_enforced, size_t *out_payload_off,
+                              size_t *out_payload_len, char *out_roe, size_t roe_cap);
+int AksCapBuildRoeString(char *out, size_t cap);
+int AksCapApplyRoeString(const char *roe_text);
+void AksCapSetRoeLock(int locked);
+int AksCapIsRoeLocked(void);
 
 /* Cryptographic capability lease minting & verification (Blake2b-MAC over ephemeral root key). */
 int AksCapMintLease(uint32_t cap_mask, int64_t ttl_ms,

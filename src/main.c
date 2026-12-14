@@ -1782,10 +1782,20 @@ int main(int argc, char **argv) {
     } else if (strcmp(command, "build") == 0) {
       const char *srcfile = NULL;
       const char *outfile = NULL;
+      const char *sign_key = NULL;
+      const char *cap_policy = NULL;
       int is_static = 0;
       for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--static") == 0) {
           is_static = 1;
+        } else if (strcmp(argv[i], "--sign-key") == 0 && i + 1 < argc) {
+          sign_key = argv[++i];
+        } else if (strncmp(argv[i], "--sign-key=", 11) == 0) {
+          sign_key = argv[i] + 11;
+        } else if (strcmp(argv[i], "--cap-policy") == 0 && i + 1 < argc) {
+          cap_policy = argv[++i];
+        } else if (strncmp(argv[i], "--cap-policy=", 13) == 0) {
+          cap_policy = argv[i] + 13;
         } else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
           outfile = argv[i + 1];
           i++;
@@ -1814,7 +1824,7 @@ int main(int argc, char **argv) {
           return ExecuteCompileAot(srcfile, outfile);
         } else {
           printf("[build] Building '%s' -> '%s'...\n", srcfile, outfile);
-          return CreateDirectExecutable(srcfile, outfile) ? 0 : 1;
+          return CreateDirectExecutableWithSecurity(srcfile, outfile, sign_key, cap_policy) ? 0 : 1;
         }
       } else {
         extern int PkgBuild(int is_bundle);
@@ -1995,6 +2005,7 @@ int main(int argc, char **argv) {
       const char *file_path = NULL;
       const char *corpus_dir = NULL;
       const char *dict_path = NULL;
+      const char *fuzz_mode = "raw";
       int timeout_ms = 5000;
       int max_runs = 10000;
       for (int i = 2; i < argc; i++) {
@@ -2002,6 +2013,9 @@ int main(int argc, char **argv) {
         else if (strncmp(argv[i], "--corpus=", 9) == 0) corpus_dir = argv[i] + 9;
         else if (strcmp(argv[i], "--dict") == 0 && i + 1 < argc) dict_path = argv[++i];
         else if (strncmp(argv[i], "--dict=", 7) == 0) dict_path = argv[i] + 7;
+        else if ((strcmp(argv[i], "--mode") == 0 || strcmp(argv[i], "--grammar") == 0) && i + 1 < argc) fuzz_mode = argv[++i];
+        else if (strncmp(argv[i], "--mode=", 7) == 0) fuzz_mode = argv[i] + 7;
+        else if (strncmp(argv[i], "--grammar=", 10) == 0) fuzz_mode = argv[i] + 10;
         else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) timeout_ms = atoi(argv[++i]);
         else if (strncmp(argv[i], "--timeout-ms=", 13) == 0) timeout_ms = atoi(argv[i] + 13);
         else if (strcmp(argv[i], "--max-runs") == 0 && i + 1 < argc) max_runs = atoi(argv[++i]);
@@ -2016,7 +2030,7 @@ int main(int argc, char **argv) {
                         "entrypoint could not be resolved.\n");
         return 1;
       }
-      return ExecuteRunFuzzOpts(file_path, corpus_dir, dict_path, timeout_ms, max_runs);
+      return ExecuteRunFuzzMode(file_path, corpus_dir, dict_path, fuzz_mode, timeout_ms, max_runs);
     } else if (strcmp(command, "-e") == 0 || strcmp(command, "--eval") == 0 ||
                strcmp(command, "eval") == 0) {
       if (argc < 3) {

@@ -1,0 +1,89 @@
+name: Release Distribution Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-linux:
+    name: Build Linux x64 + Debian Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make dpkg-dev liburing-dev
+      - name: Build and package .deb
+        run: |
+          bash build.sh
+          VER="$(tr -d '[:space:]' < VERSION)"
+          cp build/aks "build/aks-linux-x64"
+          bash scripts/build_deb.sh
+          ls -lh build/aks-linux-x64 build/aks_*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: |
+            build/aks-linux-x64
+            build/aks_*.deb
+
+  build-macos:
+    name: Build macOS ARM64 Tarball
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS ARM64 binaries
+        run: |
+          CC=clang bash build.sh
+          VER="$(tr -d '[:space:]' < VERSION)"
+          mkdir -p "build/aks-${VER}-darwin-arm64/bin"
+          cp build/aks build/aksls build/aksfmt build/akslint "build/aks-${VER}-darwin-arm64/bin/"
+          tar -czf "build/aks-${VER}-darwin-arm64.tar.gz" -C build "aks-${VER}-darwin-arm64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-assets
+          path: build/aks-*-darwin-arm64.tar.gz
+
+  build-windows:
+    name: Build Windows x64 GUI Installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build runtime and GUI installer
+        shell: cmd
+        run: |
+          build.bat
+          make_installer.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: build/aks-installer-v*.exe
+
+  publish-docker:
+    name: Publish Docker Image (GHCR)
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/aks-lang/aks:${{ github.ref_name }}
+            ghcr.io/aks-lang/aks:latest

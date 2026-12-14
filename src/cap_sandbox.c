@@ -511,6 +511,9 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
       HasPrefix(name, "Http") || HasPrefix(name, "WinHttp") ||
       HasPrefix(name, "Dns") || HasPrefix(name, "RawDns") ||
       HasPrefix(name, "Ntp") || HasPrefix(name, "Network") ||
+      HasPrefix(name, "NamedPipe") || strcmp(name, "IcmpPingEchoC") == 0 ||
+      strcmp(name, "SmtpSendC") == 0 || strcmp(name, "Socks5ConnectC") == 0 ||
+      strcmp(name, "NetBannerScan") == 0 ||
       HasPrefix(name, "RemoteOffload") || HasPrefix(name, "Mesh") ||
       HasPrefix(name, "WorkerLoopback") || HasPrefix(name, "ClusterSemantic") ||
       HasPrefix(name, "TeleportRun")) {
@@ -520,7 +523,9 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
   /* Process */
   if (HasPrefix(name, "Process") || HasPrefix(name, "JobObject") ||
       HasPrefix(name, "Subprocess") || strcmp(name, "Exec") == 0 ||
+      strcmp(name, "Execute") == 0 || strcmp(name, "shell") == 0 ||
       strcmp(name, "ShellExec") == 0 || strcmp(name, "KillProcess") == 0 ||
+      strcmp(name, "OsSignalGenerateInterrupt") == 0 ||
       HasPrefix(name, "ChildProcess")) {
     return AKS_CAP_PROCESS;
   }
@@ -528,28 +533,55 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
   /* Env */
   if (strcmp(name, "GetEnv") == 0 || strcmp(name, "SetEnv") == 0 ||
       strcmp(name, "EnvGet") == 0 || strcmp(name, "EnvSet") == 0 ||
-      HasPrefix(name, "Environment")) {
+      strcmp(name, "EnvCwd") == 0 || strcmp(name, "EnvSetCwd") == 0 ||
+      strcmp(name, "CurrentWorkingDirectory") == 0 ||
+      strcmp(name, "ClipboardGet") == 0 || strcmp(name, "ClipboardSet") == 0 ||
+      HasPrefix(name, "OsClipboard") || HasPrefix(name, "SystemIdentity") ||
+      HasPrefix(name, "RegistryGet") || HasPrefix(name, "Environment")) {
     return AKS_CAP_ENV;
   }
 
-  /* FFI / Raw Memory & Port Access */
-  if (HasPrefix(name, "FFILoad") || HasPrefix(name, "NativeCall") ||
+  /* FFI / Raw Memory, Dynamic Loading, Host Introspection & IPC */
+  if (HasPrefix(name, "FFI") || HasPrefix(name, "NativeCall") ||
+      HasPrefix(name, "NativeLibrary") || strcmp(name, "COMCall") == 0 ||
       HasPrefix(name, "CImport") || HasPrefix(name, "InPort") ||
       HasPrefix(name, "OutPort") || HasPrefix(name, "Mmio") ||
       HasPrefix(name, "Volatile") || HasPrefix(name, "Freestanding") ||
+      HasPrefix(name, "MMap") || HasPrefix(name, "Shm") ||
+      HasPrefix(name, "IpcQueue") || HasPrefix(name, "SharedRingBuffer") ||
+      HasPrefix(name, "SharedSpinlock") || strcmp(name, "MemoryProtectSet") == 0 ||
+      strcmp(name, "VirtualMemoryLockLock") == 0 ||
+      strcmp(name, "OsVirtualProtectC") == 0 || strcmp(name, "OsVirtualQueryC") == 0 ||
+      strcmp(name, "OsHeapWalkC") == 0 || strcmp(name, "OsModuleEnumC") == 0 ||
+      strcmp(name, "OsProcessSnapshotC") == 0 || strcmp(name, "OsTokenPrivilegesC") == 0 ||
+      strcmp(name, "PdbSymbolResolveC") == 0 || strcmp(name, "StackUnwinderC") == 0 ||
       HasPrefix(name, "Cpu")) {
     return AKS_CAP_FFI;
   }
 
   /* Filesystem Write vs Read */
   if (HasPrefix(name, "WriteFile") || HasPrefix(name, "SparseFile") ||
-      HasPrefix(name, "OsSymlink") || HasPrefix(name, "OsHardLink") ||
-      HasPrefix(name, "FileLock") || strcmp(name, "PcapWrite") == 0) {
+      HasPrefix(name, "OsSymlinkCreate") || HasPrefix(name, "OsHardLink") ||
+      HasPrefix(name, "HardLinkCreate") || HasPrefix(name, "SymLinkCreate") ||
+      HasPrefix(name, "FileLock") || strcmp(name, "PcapWrite") == 0 ||
+      strcmp(name, "RemoveFile") == 0 || strcmp(name, "MakeDirectory") == 0 ||
+      strcmp(name, "FileWrite") == 0 || strcmp(name, "FileWriteLine") == 0 ||
+      strcmp(name, "FileIoRingSubmitCopy") == 0 || strcmp(name, "DirectIoOpen") == 0 ||
+      strcmp(name, "DirectIoWrite") == 0 || strcmp(name, "NtfsAdsWriteC") == 0 ||
+      strcmp(name, "SerialWrite") == 0 || strcmp(name, "RegistrySetDword") == 0 ||
+      strcmp(name, "RegistrySetString") == 0 || strcmp(name, "RegistryDeleteValue") == 0) {
     return AKS_CAP_FS_WRITE;
   }
   if (strcmp(name, "ReadFile") == 0 || HasPrefix(name, "ReadFile") ||
       strcmp(name, "ReadBytes") == 0 || strcmp(name, "X509ParseFile") == 0 ||
-      strcmp(name, "BinInspectFile") == 0 || strcmp(name, "PcapRead") == 0) {
+      strcmp(name, "BinInspectFile") == 0 || strcmp(name, "PcapRead") == 0 ||
+      strcmp(name, "exists") == 0 || strcmp(name, "FileOpen") == 0 ||
+      strcmp(name, "FileReadBytes") == 0 || strcmp(name, "FileReadLine") == 0 ||
+      strcmp(name, "DirectIoRead") == 0 || strcmp(name, "NtfsAdsReadC") == 0 ||
+      strcmp(name, "OsSymlinkReadC") == 0 || strcmp(name, "HardLinkGetCount") == 0 ||
+      strcmp(name, "SymLinkIsSymLink") == 0 || strcmp(name, "SymLinkResolve") == 0 ||
+      strcmp(name, "BmpFileParseC") == 0 || strcmp(name, "WavFileParseC") == 0 ||
+      HasPrefix(name, "DiskVolume")) {
     return AKS_CAP_FS_READ;
   }
   if (HasPrefix(name, "FileSystem") || HasPrefix(name, "Directory") ||
@@ -658,9 +690,42 @@ typedef struct {
   int net_cap;
   FILE *trace_fp;
   int trace_atexit_set;
+  int roe_locked;
+  char trace_path[512];
+  char roe_raw[2048];
 } AksCapScopeState;
 
 static AksCapScopeState g_cap_scope = {0};
+
+static void CapAppendRoeLine(const char *prefix, const char *val) {
+  if (!prefix || !val || !*val) return;
+  size_t cur = strlen(g_cap_scope.roe_raw);
+  size_t plen = strlen(prefix);
+  size_t vlen = strlen(val);
+  if (cur + plen + vlen + 3 > sizeof(g_cap_scope.roe_raw)) return;
+  char *dst = g_cap_scope.roe_raw + cur;
+  memcpy(dst, prefix, plen);
+  dst[plen] = '=';
+  memcpy(dst + plen + 1, val, vlen);
+  dst[plen + 1 + vlen] = '\n';
+  dst[plen + 2 + vlen] = '\0';
+}
+
+void AksCapSetRoeLock(int locked) {
+  g_cap_scope.roe_locked = locked ? 1 : 0;
+}
+
+int AksCapIsRoeLocked(void) {
+  return g_cap_scope.roe_locked;
+}
+
+int AksCapBuildRoeString(char *out, size_t cap) {
+  if (!out || cap == 0) return 0;
+  out[0] = '\0';
+  if (!g_cap_scope.roe_raw[0]) return 0;
+  snprintf(out, cap, "%s", g_cap_scope.roe_raw);
+  return 1;
+}
 
 static int CapParseIPv4(const char *s, uint32_t *out_ip) {
   if (!s || !*s || !out_ip) return 0;
@@ -868,6 +933,7 @@ void AksCapResetRules(void) {
 
 int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix) {
   if (!path_prefix || !*path_prefix) {
+    if (g_cap_scope.roe_locked) return 0;
     if (cap_bit == AKS_CAP_FS_READ) g_cap_scope.fs_read_unrestricted = 1;
     if (cap_bit == AKS_CAP_FS_WRITE) g_cap_scope.fs_write_unrestricted = 1;
     return 1;
@@ -875,10 +941,12 @@ int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix) {
   char resolved[4096];
   if (!CapResolveRealPrefix(path_prefix, resolved, sizeof(resolved))) return 0;
   if (cap_bit == AKS_CAP_FS_READ) {
+    CapAppendRoeLine("read", path_prefix);
     return CapAppendStrRule(&g_cap_scope.fs_read_rules, &g_cap_scope.fs_read_count,
                             &g_cap_scope.fs_read_cap, resolved);
   }
   if (cap_bit == AKS_CAP_FS_WRITE) {
+    CapAppendRoeLine("write", path_prefix);
     return CapAppendStrRule(&g_cap_scope.fs_write_rules, &g_cap_scope.fs_write_count,
                             &g_cap_scope.fs_write_cap, resolved);
   }
@@ -919,9 +987,11 @@ static int CapParsePorts(const char *pstr, AksNetScopeRule *r) {
 
 int AksCapAddNetScope(const char *spec) {
   if (!spec || !*spec || strcmp(spec, "*") == 0) {
+    if (g_cap_scope.roe_locked) return 0;
     g_cap_scope.net_unrestricted = 1;
     return 1;
   }
+  CapAppendRoeLine("net", spec);
   char buf[384];
   snprintf(buf, sizeof(buf), "%s", spec);
   char *tok = buf;
@@ -995,6 +1065,8 @@ int AksCapSetTraceFile(const char *path) {
   FILE *f = fopen(path, "wb");
   if (!f) return 0;
   g_cap_scope.trace_fp = f;
+  snprintf(g_cap_scope.trace_path, sizeof(g_cap_scope.trace_path), "%s", path);
+  CapAppendRoeLine("trace", path);
   if (!g_cap_scope.trace_atexit_set) {
     atexit(AksCapCloseTraceFile);
     g_cap_scope.trace_atexit_set = 1;
@@ -1182,6 +1254,17 @@ static void CapExtractTargetAndPort(const char *name, uint32_t req, int argc,
                ValKind(args[0]) == VALINT) {
       snprintf(target, tcap, "0.0.0.0");
       if (port_out) *port_out = (int)ValToInt(args[0]);
+    } else if (strcmp(name, "NetBannerScan") == 0) {
+      AKSValue h0 = (ValKind(args[0]) == VALARR && ValToArr(args[0]) && ValToArr(args[0])->count > 0)
+                        ? ValToArr(args[0])->items[0] : args[0];
+      if (ValKind(h0) == VALSTR && ValToStrPtr(h0)) {
+        snprintf(target, tcap, "%s", ValToStrPtr(h0)->data);
+      }
+      if (port_out && argc >= 2) {
+        AKSValue p0 = (ValKind(args[1]) == VALARR && ValToArr(args[1]) && ValToArr(args[1])->count > 0)
+                          ? ValToArr(args[1])->items[0] : args[1];
+        if (ValKind(p0) == VALINT) *port_out = (int)ValToInt(p0);
+      }
     } else if (ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {
       snprintf(target, tcap, "%s", ValToStrPtr(args[0])->data);
       if (port_out && argc >= 2 && ValKind(args[1]) == VALINT) {
@@ -1200,6 +1283,12 @@ int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
   VMTask *task = (VMTask *)task_ptr;
   if (!task || !name) return 1;
   uint32_t req = AksCapRequiredForStdlib(name);
+  if (strcmp(name, "FileOpen") == 0 && argc >= 2 &&
+      ValKind(((const AKSValue *)args_ptr)[1]) == VALSTR &&
+      ValToStrPtr(((const AKSValue *)args_ptr)[1])) {
+    const char *m = ValToStrPtr(((const AKSValue *)args_ptr)[1])->data;
+    if (strchr(m, 'w') || strchr(m, 'a') || strchr(m, '+')) req = AKS_CAP_FS_WRITE;
+  }
   if (req == AKS_CAP_EMPTY) return 1;
 
   char target[512] = {0};
@@ -1603,8 +1692,33 @@ static uint64_t ReadU64Le(const uint8_t *src) {
  * [48..55] payload_len (u64 LE)
  * [56..119] Ed25519 signature[64] over bytes[0..55] || payload[0..payload_len]
  */
-int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
-                        const uint8_t sk[64], uint32_t cap_mask, int enforce_cap) {
+int AksCapApplyRoeString(const char *roe_text) {
+  if (!roe_text || !*roe_text) return 0;
+  char buf[2048];
+  snprintf(buf, sizeof(buf), "%s", roe_text);
+  char *line = buf;
+  while (line && *line) {
+    char *nl = strchr(line, '\n');
+    if (nl) *nl++ = '\0';
+    size_t ln = strlen(line);
+    while (ln > 0 && line[ln - 1] == '\r') line[--ln] = '\0';
+    if (strncmp(line, "read=", 5) == 0 && line[5]) {
+      AksCapAddFsScope(AKS_CAP_FS_READ, line + 5);
+    } else if (strncmp(line, "write=", 6) == 0 && line[6]) {
+      AksCapAddFsScope(AKS_CAP_FS_WRITE, line + 6);
+    } else if (strncmp(line, "net=", 4) == 0 && line[4]) {
+      if (!AksCapAddNetScope(line + 4)) return 0;
+    } else if (strncmp(line, "trace=", 6) == 0 && line[6]) {
+      AksCapSetTraceFile(line + 6);
+    }
+    line = nl;
+  }
+  return 1;
+}
+
+int AksBytecodeSignFileWithRoe(const char *raw_aksb_path, const char *out_path,
+                               const uint8_t sk[64], uint32_t cap_mask,
+                               int enforce_cap, const char *roe_text) {
   if (!raw_aksb_path || !out_path || !sk) return 0;
   FILE *fi = fopen(raw_aksb_path, "rb");
   if (!fi) return 0;
@@ -1612,18 +1726,27 @@ int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
   long sz_l = ftell(fi);
   fseek(fi, 0, SEEK_SET);
   if (sz_l <= 0 || sz_l > 64L * 1024L * 1024L) { fclose(fi); return 0; }
-  size_t payload_len = (size_t)sz_l;
+  size_t raw_len = (size_t)sz_l;
+  size_t rlen = (roe_text && *roe_text) ? strlen(roe_text) : 0u;
+  size_t roe_hdr = (rlen > 0) ? (12u + rlen) : 0u;
+  size_t payload_len = roe_hdr + raw_len;
   size_t msg_len = 56u + payload_len;
   uint8_t *msg = (uint8_t *)malloc(msg_len);
   uint8_t *sm = (uint8_t *)malloc(msg_len + 64u);
   if (!msg || !sm) { free(msg); free(sm); fclose(fi); return 0; }
-  if (fread(msg + 56, 1, payload_len, fi) != payload_len) {
+  if (rlen > 0) {
+    memcpy(msg + 56, "AKSROE01", 8);
+    WriteU32Le(msg + 64, (uint32_t)rlen);
+    memcpy(msg + 68, roe_text, rlen);
+  }
+  if (fread(msg + 56 + roe_hdr, 1, raw_len, fi) != raw_len) {
     free(msg); free(sm); fclose(fi); return 0;
   }
   fclose(fi);
 
+  uint32_t flags = (enforce_cap ? 1u : 0u) | (rlen > 0 ? 2u : 0u);
   memcpy(msg, "AKSBSEC1", 8);
-  WriteU32Le(msg + 8, enforce_cap ? 1u : 0u);
+  WriteU32Le(msg + 8, flags);
   WriteU32Le(msg + 12, cap_mask & AKS_CAP_ALL);
   memcpy(msg + 16, sk + 32, 32);
   WriteU64Le(msg + 48, (uint64_t)payload_len);
@@ -1648,17 +1771,76 @@ int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
   return ok;
 }
 
-int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
-                            const uint8_t *expected_pk32, int require_signed,
-                            int *out_is_signed, uint32_t *out_cap_mask,
-                            int *out_cap_enforced, size_t *out_payload_off,
-                            size_t *out_payload_len) {
+int AksBytecodeWrapRoeFile(const char *raw_aksb_path, const char *out_path,
+                           uint32_t cap_mask, int enforce_cap, const char *roe_text) {
+  if (!raw_aksb_path || !out_path) return 0;
+  FILE *fi = fopen(raw_aksb_path, "rb");
+  if (!fi) return 0;
+  fseek(fi, 0, SEEK_END);
+  long sz_l = ftell(fi);
+  fseek(fi, 0, SEEK_SET);
+  if (sz_l <= 0 || sz_l > 64L * 1024L * 1024L) { fclose(fi); return 0; }
+  size_t raw_len = (size_t)sz_l;
+  uint8_t *raw = (uint8_t *)malloc(raw_len);
+  if (!raw) { fclose(fi); return 0; }
+  if (fread(raw, 1, raw_len, fi) != raw_len) { free(raw); fclose(fi); return 0; }
+  fclose(fi);
+
+  size_t rlen = (roe_text && *roe_text) ? strlen(roe_text) : 0u;
+  uint8_t hdr[16];
+  memcpy(hdr, "AKSROE01", 8);
+  WriteU32Le(hdr + 8, (uint32_t)rlen);
+  WriteU32Le(hdr + 12, (enforce_cap ? 0x80000000u : 0u) | (cap_mask & AKS_CAP_ALL));
+
+  FILE *fo = fopen(out_path, "wb");
+  int ok = 0;
+  if (fo) {
+    ok = (fwrite(hdr, 1, 16, fo) == 16 &&
+          (rlen == 0 || fwrite(roe_text, 1, rlen, fo) == rlen) &&
+          fwrite(raw, 1, raw_len, fo) == raw_len);
+    if (fclose(fo) != 0) ok = 0;
+  }
+  free(raw);
+  return ok;
+}
+
+int AksBytecodeSignFile(const char *raw_aksb_path, const char *out_path,
+                        const uint8_t sk[64], uint32_t cap_mask, int enforce_cap) {
+  return AksBytecodeSignFileWithRoe(raw_aksb_path, out_path, sk, cap_mask, enforce_cap, NULL);
+}
+
+int AksBytecodeVerifyBufferEx(const uint8_t *buf, size_t len,
+                              const uint8_t *expected_pk32, int require_signed,
+                              int *out_is_signed, uint32_t *out_cap_mask,
+                              int *out_cap_enforced, size_t *out_payload_off,
+                              size_t *out_payload_len, char *out_roe, size_t roe_cap) {
   if (out_is_signed) *out_is_signed = 0;
   if (out_cap_mask) *out_cap_mask = AKS_CAP_ALL;
   if (out_cap_enforced) *out_cap_enforced = 0;
   if (out_payload_off) *out_payload_off = 0;
   if (out_payload_len) *out_payload_len = len;
+  if (out_roe && roe_cap > 0) out_roe[0] = '\0';
   if (!buf || len == 0) return 0;
+
+  if (len >= 16 && memcmp(buf, "AKSROE01", 8) == 0) {
+    if (expected_pk32 || require_signed) {
+      fprintf(stderr, "Security error: unsigned AKSROE01 bytecode rejected (AKSBSEC1 signature required)\n");
+      return 0;
+    }
+    uint32_t rlen = ReadU32Le(buf + 8);
+    uint32_t cap_word = ReadU32Le(buf + 12);
+    if (16u + (size_t)rlen > len || rlen > 16384u) return 0;
+    if (out_roe && roe_cap > 0 && rlen > 0) {
+      size_t cp = rlen < roe_cap - 1 ? (size_t)rlen : roe_cap - 1;
+      memcpy(out_roe, buf + 16, cp);
+      out_roe[cp] = '\0';
+    }
+    if (out_cap_mask) *out_cap_mask = cap_word & AKS_CAP_ALL;
+    if (out_cap_enforced) *out_cap_enforced = (cap_word & 0x80000000u) ? 1 : 0;
+    if (out_payload_off) *out_payload_off = 16u + (size_t)rlen;
+    if (out_payload_len) *out_payload_len = len - (16u + (size_t)rlen);
+    return 1;
+  }
 
   if (len < 8 || memcmp(buf, "AKSBSEC1", 8) != 0) {
     if (expected_pk32 || require_signed) {
@@ -1701,10 +1883,38 @@ int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
     fprintf(stderr, "Security error: AKSBSEC1 Ed25519 signature verification failed\n");
     return 0;
   }
+
+  size_t poff = 120u;
+  size_t raw_len = plen;
+  if ((flags & 2u) && plen >= 12u && memcmp(buf + 120u, "AKSROE01", 8) == 0) {
+    uint32_t rlen = ReadU32Le(buf + 128u);
+    if (12u + (size_t)rlen > plen || rlen > 16384u) {
+      fprintf(stderr, "Security error: AKSBSEC1 malformed ROE metadata\n");
+      return 0;
+    }
+    if (out_roe && roe_cap > 0 && rlen > 0) {
+      size_t cp = rlen < roe_cap - 1 ? (size_t)rlen : roe_cap - 1;
+      memcpy(out_roe, buf + 132u, cp);
+      out_roe[cp] = '\0';
+    }
+    poff += 12u + (size_t)rlen;
+    raw_len -= 12u + (size_t)rlen;
+  }
+
   if (out_is_signed) *out_is_signed = 1;
   if (out_cap_mask) *out_cap_mask = cap_mask;
   if (out_cap_enforced) *out_cap_enforced = (flags & 1u) ? 1 : 0;
-  if (out_payload_off) *out_payload_off = 120u;
-  if (out_payload_len) *out_payload_len = plen;
+  if (out_payload_off) *out_payload_off = poff;
+  if (out_payload_len) *out_payload_len = raw_len;
   return 1;
+}
+
+int AksBytecodeVerifyBuffer(const uint8_t *buf, size_t len,
+                            const uint8_t *expected_pk32, int require_signed,
+                            int *out_is_signed, uint32_t *out_cap_mask,
+                            int *out_cap_enforced, size_t *out_payload_off,
+                            size_t *out_payload_len) {
+  return AksBytecodeVerifyBufferEx(buf, len, expected_pk32, require_signed,
+                                   out_is_signed, out_cap_mask, out_cap_enforced,
+                                   out_payload_off, out_payload_len, NULL, 0);
 }
