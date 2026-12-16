@@ -560,6 +560,32 @@ int AksTtForkCounterfactual(const AksTtSession *sess, uint32_t fork_step,
         }
     }
 
+    /* Replay intermediate deltas when sn->step precedes fork_step */
+    if (!err && sn->step < fork_step && sess->deltas) {
+        for (uint32_t i = 0; i < sess->delta_count; i++) {
+            const AksTtDelta *d = &sess->deltas[i];
+            if (d->step <= sn->step || d->step > fork_step) continue;
+            if (d->delta_kind == TT_DELTA_GLOBAL && d->var_name[0]) {
+                for (int idx = 0; idx < vm2->globalcount; idx++) {
+                    if (vm2->globals[idx].name && strcmp(vm2->globals[idx].name, d->var_name) == 0) {
+                        ValFree(&vm2->globals[idx].val);
+                        vm2->globals[idx].val = TtScalarToVal(&d->new_val, vm2->stackcanary);
+                        break;
+                    }
+                }
+            } else if (d->delta_kind == TT_DELTA_LOCAL) {
+                int f = (int)d->frame_idx;
+                if (f >= 0 && f < t->framecount) {
+                    int abs_slot = t->frames[f].slotsbase + (int)d->slot_idx;
+                    if (abs_slot >= 0 && abs_slot < t->stacktop) {
+                        ValFree(&t->stack[abs_slot]);
+                        t->stack[abs_slot] = TtScalarToVal(&d->new_val, vm2->stackcanary);
+                    }
+                }
+            }
+        }
+    }
+
     /* Apply any counterfactual variable override to BOTH matching global and active local slots */
     int overridden = 0;
     if (!err && var_name && var_name[0]) {

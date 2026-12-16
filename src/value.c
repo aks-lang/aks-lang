@@ -1406,6 +1406,7 @@ void ValFreeFunc(AKSValue *v) {
             if (type == 1) {
               AKSArray *arr = (AKSArray *)ptr;
               if (!arr->invalidated) {
+                AksNotifyWeakFreed(arr);
                 for (int j = 0; j < arr->count; j++)
                   ValFree(&arr->items[j]);
                 free(arr->items);
@@ -1418,6 +1419,7 @@ void ValFreeFunc(AKSValue *v) {
             } else if (type == 2) {
               AKSStruct *obj = (AKSStruct *)ptr;
               if (!obj->invalidated) {
+                AksNotifyWeakFreed(obj);
                 for (int j = 0; j < obj->fieldcount; j++) {
                   if (obj->fieldnames)
                     free(obj->fieldnames[j]);
@@ -1952,11 +1954,12 @@ AKSValue ValToStr(AKSValue a) {
     buf[buflen++] = '(';
     for (int i = 0; i < ValToArr(a)->count; i++) {
       if (i > 0) {
-        while (buflen + 2 + 1 > bufsz) {
-          bufsz *= 2;
-          char *nb = realloc(buf, bufsz);
-          if (nb)
-            buf = nb;
+        while (buflen + 3 > bufsz) {
+          size_t next_sz = bufsz * 2;
+          char *nb = realloc(buf, next_sz);
+          if (!nb) { free(buf); return ValStr("()"); }
+          buf = nb;
+          bufsz = next_sz;
         }
         buf[buflen++] = ',';
         buf[buflen++] = ' ';
@@ -1965,10 +1968,11 @@ AKSValue ValToStr(AKSValue a) {
       AKSString *sp = ValToStrPtr(str_elem);
       size_t elen = (size_t)(sp ? sp->len : 0);
       while (buflen + elen + 4 > bufsz) {
-        bufsz *= 2;
-        char *nb = realloc(buf, bufsz);
-        if (nb)
-          buf = nb;
+        size_t next_sz = bufsz * 2;
+        char *nb = realloc(buf, next_sz);
+        if (!nb) { ValFree(&str_elem); free(buf); return ValStr("()"); }
+        buf = nb;
+        bufsz = next_sz;
       }
       if (sp && sp->data) {
         memcpy(buf + buflen, sp->data, elen);
@@ -1978,18 +1982,20 @@ AKSValue ValToStr(AKSValue a) {
     }
     if (ValToArr(a)->count == 1) {
       while (buflen + 2 > bufsz) {
-        bufsz *= 2;
-        char *nb = realloc(buf, bufsz);
-        if (nb)
-          buf = nb;
+        size_t next_sz = bufsz * 2;
+        char *nb = realloc(buf, next_sz);
+        if (!nb) { free(buf); return ValStr("()"); }
+        buf = nb;
+        bufsz = next_sz;
       }
       buf[buflen++] = ',';
     }
     while (buflen + 2 > bufsz) {
-      bufsz *= 2;
-      char *nb = realloc(buf, bufsz);
-      if (nb)
-        buf = nb;
+      size_t next_sz = bufsz * 2;
+      char *nb = realloc(buf, next_sz);
+      if (!nb) { free(buf); return ValStr("()"); }
+      buf = nb;
+      bufsz = next_sz;
     }
     buf[buflen++] = ')';
     buf[buflen] = '\0';

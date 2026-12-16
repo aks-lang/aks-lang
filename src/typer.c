@@ -1372,9 +1372,11 @@ int TyperConstFold(Compiler *c, Node *n) {
             free(old_R);
             return 1;
         }
-        /* x * 0 or 0 * x -> 0 (only if pure operand) */
+        /* x * 0 or 0 * x -> 0 only when both sides are known integers */
         if (strcmp(op, "*") == 0) {
-            if (R->type == NINT && R->ival == 0 && (L->type == NINT || L->type == NFLOAT || L->type == NIDENT || L->type == NSTR)) {
+            int L_is_int = (L->type == NINT) || (L->stype && L->stype->kind == STYPE_INT);
+            int R_is_int = (R->type == NINT) || (R->stype && R->stype->kind == STYPE_INT);
+            if (R->type == NINT && R->ival == 0 && L_is_int && (L->type == NINT || L->type == NIDENT)) {
                 int saved_line = n->line;
                 free(n->binop.op);
                 NodeFree(L);
@@ -1384,7 +1386,7 @@ int TyperConstFold(Compiler *c, Node *n) {
                 n->stype = StypeInternGet(c, STYPE_INT, "int");
                 return 1;
             }
-            if (L->type == NINT && L->ival == 0 && (R->type == NINT || R->type == NFLOAT || R->type == NIDENT || R->type == NSTR)) {
+            if (L->type == NINT && L->ival == 0 && R_is_int && (R->type == NINT || R->type == NIDENT)) {
                 int saved_line = n->line;
                 free(n->binop.op);
                 NodeFree(L);
@@ -1404,28 +1406,19 @@ int TyperConstFold(Compiler *c, Node *n) {
             free(old_L);
             return 1;
         }
-        /* Strength reduction: x * 2^k -> x << k (release only) */
-        if (strcmp(op, "*") == 0 && R->type == NINT && R->ival > 0) {
-            int64_t v = R->ival;
-            if ((v & (v - 1)) == 0) { /* power of two */
-                int shift = 0;
-                while (v > 1) { v >>= 1; shift++; }
-                R->ival = shift;
-                free(n->binop.op);
-                n->binop.op = strdup("<<");
-                return 1;
-            }
-        }
-        /* x / 2^k -> x >> k */
-        if (strcmp(op, "/") == 0 && R->type == NINT && R->ival > 0) {
+        /* Strength reduction: x * 2^k -> x << k only for typed integer LHS and safe shift */
+        if (strcmp(op, "*") == 0 && R->type == NINT && R->ival > 0 &&
+            ((L->type == NINT) || (L->stype && L->stype->kind == STYPE_INT))) {
             int64_t v = R->ival;
             if ((v & (v - 1)) == 0) {
                 int shift = 0;
                 while (v > 1) { v >>= 1; shift++; }
-                R->ival = shift;
-                free(n->binop.op);
-                n->binop.op = strdup(">>");
-                return 1;
+                if (shift > 0 && shift < 47) {
+                    R->ival = shift;
+                    free(n->binop.op);
+                    n->binop.op = strdup("<<");
+                    return 1;
+                }
             }
         }
 
@@ -1502,8 +1495,7 @@ static int AstAllPathsReturn(const Node *n) {
 
 static SType *TyperCheckAssignable(Compiler *c, SType *expected, SType *actual, int line) {
     if (expected && actual && expected->kind == STYPE_INT && actual->kind == STYPE_FLOAT) {
-        extern int gStrictTypes;
-        if (gStrictTypes || (c && c->is_static_mode)) {
+        if (c && (c->strict_types || c->is_static_mode)) {
             if (c) {
                 fprintf(stderr, "Type error on line %d: cannot implicitly narrow 'float' to 'int'\n", line);
                 c->error_count++;
@@ -1715,8 +1707,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 } else {
                     snprintf(msg, sizeof(msg), "undefined variable '%s'", n->sval);
                 }
-                extern int gStrictTypes;
-                if (gStrictTypes || (c && c->is_static_mode)) {
+                if (c && (c->strict_types || c->is_static_mode)) {
                     TyperError(ctx, n->line, msg);
                 }
                 t = StypeInternGet(c, STYPE_UNKNOWN, "");
@@ -1736,8 +1727,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     if (sugg && strcmp(sugg, n->decl.tname) != 0) {
                         char msg[256];
                         snprintf(msg, sizeof(msg), "unknown type '%s'. Did you mean '%s'?", n->decl.tname, sugg);
-                        extern int gStrictTypes;
-                        if (gStrictTypes || (c && c->is_static_mode)) {
+                        if (c && (c->strict_types || c->is_static_mode)) {
                             TyperError(ctx, n->line, msg);
                         }
                     }
@@ -2060,8 +2050,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     }
                 }
                 if (found && callee_fn_t && callee_fn_t->kind == STYPE_FN) {
-                    extern int gStrictTypes;
-                    if (gStrictTypes || (c && c->is_static_mode)) {
+                    if (c && (c->strict_types || c->is_static_mode)) {
                         if (found_fp && found_fp->ast && found_fp->ast->type == NFNDECL) {
                             if (!found_fp->ast->fn.isvariadic) {
                                 int min_pc = found_fp->paramcount;
@@ -2098,8 +2087,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                     if (sugg && strcmp(sugg, fname) != 0) {
                         char msg[256];
                         snprintf(msg, sizeof(msg), "undefined function '%s'. Did you mean '%s'?", fname, sugg);
-                        extern int gStrictTypes;
-                        if (gStrictTypes || (c && c->is_static_mode)) {
+                        if (c && (c->strict_types || c->is_static_mode)) {
                             TyperError(ctx, n->line, msg);
                         }
                     }
@@ -2132,8 +2120,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             for (int i = 0; i < n->call.argc; i++) {
                 SType *arg_t = InferNode(ctx, env, n->call.args[i]);
                 if (callee_fn_t && callee_fn_t->kind == STYPE_FN && callee_fn_t->params && i < callee_fn_t->param_count) {
-                    extern int gStrictTypes;
-                    if (gStrictTypes || (c && c->is_static_mode)) {
+                    if (c && (c->strict_types || c->is_static_mode)) {
                         SType *pt = callee_fn_t->params[i];
                         if (pt && pt->kind != STYPE_UNKNOWN) {
                             if (!TyperCheckAssignable(c, pt, arg_t, n->line)) {
@@ -2183,8 +2170,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                             }
                         }
                         if (!found_m) {
-                            extern int gStrictTypes;
-                            if (gStrictTypes || (c && c->is_static_mode)) {
+                            if (c && (c->strict_types || c->is_static_mode)) {
                                 char msg[256];
                                 snprintf(msg, sizeof(msg), "trait '%s' has no method '%s'", obj_t->name, n->member.field);
                                 TyperError(ctx, n->line, msg);
@@ -2230,8 +2216,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                                 char msg[256];
                                 snprintf(msg, sizeof(msg), "struct '%s' has no field '%s'. Did you mean '%s'?",
                                          obj_t->name, n->member.field, best_sugg);
-                                extern int gStrictTypes;
-                                if (gStrictTypes || (c && c->is_static_mode)) {
+                                if (c && (c->strict_types || c->is_static_mode)) {
                                     TyperError(ctx, n->line, msg);
                                 }
                             }
@@ -2317,8 +2302,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 ret_t = StypeInternGet(c, STYPE_VOID, "void");
             }
             {
-                extern int gStrictTypes;
-                if ((gStrictTypes || (c && c->is_static_mode)) && n->fn.body &&
+                if (c && (c->strict_types || c->is_static_mode) && n->fn.body &&
                     n->fn.ret && n->fn.ret[0] &&
                     ret_t->kind != STYPE_VOID && ret_t->kind != STYPE_UNKNOWN &&
                     !AstAllPathsReturn(n->fn.body)) {
@@ -2439,8 +2423,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                         if (missingcount > 0) {
                             char warnmsg[1024];
                             snprintf(warnmsg, sizeof(warnmsg), "Non-exhaustive match on enum '%s': missing variant(s): %s", en->name, missingbuf);
-                            extern int gStrictTypes;
-                            if (gStrictTypes) {
+                            if (c && c->strict_types) {
                                 TyperError(ctx, n->line, warnmsg);
                             } else {
                                 TyperWarn(ctx, n->line, warnmsg);
@@ -2515,8 +2498,7 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
                 int ok = (src_t->kind == STYPE_TRAIT && strcmp(src_t->name, result->name) == 0) ||
                          (src_t->kind == STYPE_STRUCT && TyperCheckTraitImpl(c, src_t->name, result->name));
                 if (!ok) {
-                    extern int gStrictTypes;
-                    if (gStrictTypes || (c && c->is_static_mode)) {
+                    if (c && (c->strict_types || c->is_static_mode)) {
                         char sa[64], msg[512];
                         StypeName(src_t, sa, sizeof(sa));
                         snprintf(msg, sizeof(msg), "cannot cast '%.63s' to 'dyn %.127s': struct does not implement trait '%.127s'",
@@ -2836,8 +2818,7 @@ static void TyperPreregister(TyperCtx *ctx, TypeEnv *env, Node *program) {
         }
     }
     /* Verify implemented traits once interfaces & structs are all registered */
-    extern int gStrictTypes;
-    if (gStrictTypes || c->is_static_mode) {
+    if (c && (c->strict_types || c->is_static_mode)) {
         for (int i = 0; i < program->block.count; i++) {
             Node *n = program->block.stmts[i];
             if (n && n->type == NSTRUCTDECL && n->strct.name && n->strct.tpc == 0 && n->strct.ic > 0) {

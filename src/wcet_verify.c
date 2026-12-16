@@ -367,7 +367,8 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                     int callee_idx = FindMirFunc(m, in->sval);
                     if (callee_idx >= 0) {
                         bb_ops += AnalyzeMirFuncWcet(m, callee_idx, visit_state, memo_ops,
-                                                     reachable_backedges, 0, 1, rep);
+                                                     reachable_backedges, ast_unbounded_loops,
+                                                     ast_loop_bound, rep);
                     } else if (!IsSafeLeafBuiltin(in->sval)) {
                         rep->alloc_violations++;
                         if (!rep->first_violation[0]) {
@@ -378,7 +379,7 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                 }
             }
         }
-        int64_t mult = (is_backedge && ast_loop_bound > 1) ? ast_loop_bound : 1;
+        int64_t mult = ((is_backedge || bb->pred_count > 1) && ast_loop_bound > 1) ? ast_loop_bound : 1;
         total_ops += bb_ops * mult;
     }
 

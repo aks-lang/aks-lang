@@ -1311,9 +1311,8 @@ Node *ParseFor(Parser *p) {
     }
     Node *body = ParseBlock(p);
 
-    static int g_forin_id = 0;
     char synth_var[64];
-    snprintf(synth_var, sizeof(synth_var), "__iter_item_%d", ++g_forin_id);
+    snprintf(synth_var, sizeof(synth_var), "__iter_item_%d", ++p->next_forin_id);
 
     Node *destruct = NULL;
     if (is_destruct_arr) {
@@ -1935,9 +1934,8 @@ Node *ParseHandle(Parser *p) {
         hbody = hexpr;
       }
     }
-    static int anonHCount = 0;
     char anonHName[64];
-    snprintf(anonHName, sizeof(anonHName), "__anon_handler_%d", anonHCount++);
+    snprintf(anonHName, sizeof(anonHName), "__anon_handler_%d", p->next_anon_handler_id++);
     Node *handlerfn = NodeNew(NFNDECL, line);
     handlerfn->fn.name = strdup(anonHName);
     handlerfn->fn.pnames = pnames;

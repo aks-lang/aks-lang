@@ -201,7 +201,25 @@ static DpExprInfo AnalyzeDpExpr(DpAnalyzeCtx *ctx, const Node *n) {
             }
             if ((strcmp(cname, "DpReleaseLaplace") == 0 || strcmp(cname, "DpPrivateMean") == 0 ||
                  strcmp(cname, "DpPrivateCount") == 0) && n->call.argc >= 1) {
-                for (int i = 0; i < n->call.argc; i++) AnalyzeDpExpr(ctx, n->call.args[i]);
+                DpExprInfo arg0 = AnalyzeDpExpr(ctx, n->call.args[0]);
+                for (int i = 1; i < n->call.argc; i++) AnalyzeDpExpr(ctx, n->call.args[i]);
+                int bad_eps = (strcmp(cname, "DpReleaseLaplace") == 0 && n->call.argc >= 3 &&
+                               ((n->call.args[2]->type == NFLOAT && n->call.args[2]->fval <= 0.0) ||
+                                (n->call.args[2]->type == NINT && n->call.args[2]->ival <= 0)));
+                int bad_sens = (strcmp(cname, "DpReleaseLaplace") == 0 && n->call.argc >= 2 && arg0.clamped &&
+                                ((n->call.args[1]->type == NFLOAT && n->call.args[1]->fval + 1e-12 < arg0.sensitivity) ||
+                                 (n->call.args[1]->type == NINT && (double)n->call.args[1]->ival + 1e-12 < arg0.sensitivity)));
+                if (bad_eps || bad_sens) {
+                    ctx->leak_count++;
+                    if (ctx->first_leak_line == 0) {
+                        ctx->first_leak_line = n->line;
+                        snprintf(ctx->first_leak_reason, sizeof(ctx->first_leak_reason),
+                                 "Invalid epsilon or under-reported sensitivity in %s()", cname);
+                    }
+                    res.sensitive = arg0.sensitive;
+                    res.noised = 0;
+                    return res;
+                }
                 res.sensitive = 0;
                 res.clamped = 1;
                 res.noised = 1;
@@ -314,15 +332,33 @@ static void AnalyzeDpStmt(DpAnalyzeCtx *ctx, const Node *n) {
                 }
             }
             break;
-        case NIF:
-            AnalyzeDpExpr(ctx, n->ifn.cond);
+        case NIF: {
+            DpExprInfo ci = AnalyzeDpExpr(ctx, n->ifn.cond);
+            if (ci.sensitive && !ci.noised) {
+                ctx->leak_count++;
+                if (ctx->first_leak_line == 0) {
+                    ctx->first_leak_line = n->line;
+                    snprintf(ctx->first_leak_reason, sizeof(ctx->first_leak_reason),
+                             "Branch depends on un-noised sensitive value (implicit DP leak)");
+                }
+            }
             AnalyzeDpStmt(ctx, n->ifn.then);
             AnalyzeDpStmt(ctx, n->ifn.els);
             break;
-        case NWHILE:
-            AnalyzeDpExpr(ctx, n->whilen.cond);
+        }
+        case NWHILE: {
+            DpExprInfo ci = AnalyzeDpExpr(ctx, n->whilen.cond);
+            if (ci.sensitive && !ci.noised) {
+                ctx->leak_count++;
+                if (ctx->first_leak_line == 0) {
+                    ctx->first_leak_line = n->line;
+                    snprintf(ctx->first_leak_reason, sizeof(ctx->first_leak_reason),
+                             "Loop condition depends on un-noised sensitive value (implicit DP leak)");
+                }
+            }
             AnalyzeDpStmt(ctx, n->whilen.body);
             break;
+        }
         case NFOR:
             AnalyzeDpStmt(ctx, n->forn.init);
             AnalyzeDpExpr(ctx, n->forn.cond);
@@ -480,7 +516,8 @@ int AksDpReleaseLaplace(AksDpLedger *lg, double raw_value, double l1_sensitivity
     memset(&rep, 0, sizeof(rep));
     rep.raw_value = raw_value;
     rep.epsilon_cost = epsilon_cost;
-    if (!lg || epsilon_cost <= 0.0 || l1_sensitivity < 0.0) {
+    if (!lg || !isfinite(raw_value) || !isfinite(l1_sensitivity) ||
+        !isfinite(epsilon_cost) || epsilon_cost <= 0.0 || l1_sensitivity < 0.0) {
         if (report_out) *report_out = rep;
         return 0;
     }

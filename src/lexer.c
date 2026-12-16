@@ -250,11 +250,14 @@ Token LexNext(Lexer *l) {
             if(Lc(l)=='"' && l->src[l->pos+1]=='"' && l->src[l->pos+2]=='"') break;
             Adv(l);
         }
+        if(Lc(l)!='"') {
+            return MkTok(TERROR, "Unterminated triple-quoted string literal", line, col);
+        }
         size_t len=l->pos-start;
         char *buf=malloc(len+1);
         if (!buf) return MkTok(TERROR, "", line, col);
         memcpy(buf,l->src+start,len); buf[len]=0;
-        if(Lc(l)=='"') { Adv(l); Adv(l); Adv(l); }
+        Adv(l); Adv(l); Adv(l);
         Token t=MkTok(TSTRLIT,buf,line,col); free(buf);
         return t;
     }
@@ -267,11 +270,14 @@ Token LexNext(Lexer *l) {
             if(Lc(l)=='\\') { Adv(l); if (!Lc(l)) break; }
             Adv(l);
         }
+        if(Lc(l)!='"') {
+            return MkTok(TERROR, "Unterminated string literal", line, col);
+        }
         size_t len=l->pos-start;
         char *buf=malloc(len+1);
         if (!buf) return MkTok(TERROR, "", line, col);
         memcpy(buf,l->src+start,len); buf[len]=0;
-        if(Lc(l)=='"') Adv(l);
+        Adv(l);
         Token t=MkTok(TSTRLIT,buf,line,col); free(buf);
         return t;
     }

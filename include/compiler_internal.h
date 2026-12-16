@@ -114,6 +114,7 @@ FnProto *CompNewFn(Compiler *c, const char *name);
 void CompEmitExpr(Compiler *c, Node *n);
 void CompEmitNode(Compiler *c, Node *n);
 void CompEmitNodeInternal(Compiler *c, Node *n);
+void CompEmitMatchNodeEx(Compiler *c, Node *n, int as_expr);
 void CompSubstituteVarWithConst(Node *node, const char *varname, Node *valnode);
 void CompPreregisterFns(Compiler *c, Node *n);
 void CompPreregisterTypes(Compiler *c, Node *n);

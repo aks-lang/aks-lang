@@ -30,6 +30,11 @@ typedef struct {
   int error_count;
   DelimSpan delim_stack[512];
   int delim_depth;
+  int next_forin_id;
+  int next_anon_handler_id;
+  int next_lambda_id;
+  int next_anon_id;
+  int next_listcomp_id;
 } Parser;
 
 typedef struct {

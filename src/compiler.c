@@ -1738,6 +1738,17 @@ Compiler *CompNew(void) {
     c->contract_check = gContractCheck;
     c->is_static_mode = gStaticMode;
     c->debug_build = gDebugBuild;
+    c->snap_no_bounds_check = c->no_bounds_check;
+    c->snap_strict_ovf = c->strict_ovf;
+    c->snap_type_checking_enabled = c->type_checking_enabled;
+    c->snap_borrow_checker_enabled = c->borrow_checker_enabled;
+    c->snap_immutable_by_default = c->immutable_by_default;
+    c->snap_strict_types = c->strict_types;
+    c->snap_incremental_typing = c->incremental_typing;
+    c->snap_parallel_compilation = c->parallel_compilation;
+    c->snap_contract_check = c->contract_check;
+    c->snap_is_static_mode = c->is_static_mode;
+    c->snap_debug_build = c->debug_build;
     // always create the top-level "main" function
     FnProto *mainfn=CompNewFn(c,"__main__");
     c->current=mainfn;

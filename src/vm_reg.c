@@ -424,7 +424,7 @@ enter_register_interpreter_loop:
         }
         frameslots[curr_inst->dst] = ValCopy(vm->globals[found].val);
       } else {
-        frameslots[curr_inst->dst] = ValNull();
+        frameslots[curr_inst->dst] = VMResolveGlobalFallback(vm, name);
       }
       REG_DISPATCH_FAST();
     }
@@ -1511,19 +1511,10 @@ enter_register_interpreter_loop:
         callee = vm->fns[fnid];
 
         if (callee->isasync) {
-          VMTask *spawned = TaskNew(vm, callee, 0);
-          for (int i = 0; i < argc && i < callee->paramcount; i++) {
-            ValFree(&spawned->stack[i]);
-            spawned->stack[i] = ValCopy(stack_pushed ? *(stacktop - argc + i)
-                                                     : frameslots[dst + i]);
-          }
-          if (stack_pushed) {
-            for (int i = 0; i < argc; i++) {
-              ValFree(--stacktop);
-            }
-          }
-          int targetworker = rand() % vm->workercount;
-          WorkerPushTail(&vm->workers[targetworker], spawned);
+          AKSValue *ab = stack_pushed ? (stacktop - argc) : &frameslots[dst];
+          AKSValue spv = VMRegSpawnTask(vm, task, callee, ab, argc);
+          if (stack_pushed) { for (int i = 0; i < argc; i++) ValFree(--stacktop); }
+          VMTask *spawned = ValToTask(spv);
           ValFree(&frameslots[dst]);
           frameslots[dst] = ValTask(spawned);
           REG_DISPATCH_OR_BREAK();
@@ -2820,6 +2811,10 @@ enter_register_interpreter_loop:
         int callemxreg = callee->maxregisters;
         if (callemxreg == 0)
           callemxreg = callee->localcount;
+        if (callemxreg < argc)
+          callemxreg = argc;
+        STACK_GROW((int)(dest - task->stack) + callemxreg + 1);
+        dest = frameslots;
         for (int i = argc; i < callemxreg; i++) {
           dest[i] = ValNull();
         }
@@ -2851,31 +2846,26 @@ enter_register_interpreter_loop:
       int isdynamic = (curr_inst->targetip == 65535);
       int argc = curr_inst->src2;
       int dst = curr_inst->dst;
-      FnProto *callee = NULL;
-      int argbase;
+      uint16_t fnid = (uint16_t)curr_inst->targetip;
+      int argbase = isdynamic ? (dst - argc) : curr_inst->src1;
       if (isdynamic) {
-        int fnreg = curr_inst->src1;
-        AKSValue calleeval = ValCopy(frameslots[fnreg]);
+        AKSValue calleeval = frameslots[curr_inst->src1];
         ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
         frame->ip = ip;
         task->stacktop = (int)(stacktop - task->stack);
         if (ValKind(calleeval) != VALFN) {
-          ValFree(&calleeval);
-          RaiseX(vm, "Callee is not a function", &ip, &stacktop, &frame,
-                 &frameslots);
+          RaiseX(vm, "Callee is not a function", &ip, &stacktop, &frame, &frameslots);
           continue;
         }
-        callee = vm->fns[ValToFn(calleeval)];
-        ValFree(&calleeval);
-        argbase = dst - argc;
-      } else {
-        uint16_t fnid = (uint16_t)curr_inst->targetip;
-        callee = vm->fns[fnid];
-        argbase = curr_inst->src1;
+        fnid = ValToFn(calleeval);
       }
+      if (fnid >= vm->fncount) {
+        RaiseX(vm, "Invalid spawned function ID", &ip, &stacktop, &frame, &frameslots);
+        continue;
+      }
+      FnProto *callee = vm->fns[fnid];
 
-      AKSValue spawn_res = VMRegSpawnTask(vm, task, callee, &frameslots[argbase],
-                                          argc < 32 ? argc : 32);
+      AKSValue spawn_res = VMRegSpawnTask(vm, task, callee, &frameslots[argbase], argc);
       ValFree(&frameslots[dst]);
       frameslots[dst] = spawn_res;
       REG_DISPATCH_OR_BREAK();
@@ -3096,6 +3086,8 @@ enter_register_interpreter_loop:
         }
         AKSArray *arr = ValToArr(argsval);
         argc = arr->count;
+        STACK_GROW((int)(stacktop - task->stack) + argc + 4);
+        arr = ValToArr(argsval);
         for (int i = 0; i < argc; i++) {
           *stacktop++ = ValCopy(arr->items[i]);
         }
@@ -3186,17 +3178,11 @@ enter_register_interpreter_loop:
         }
         callee = vm->fns[fnid];
         if (callee->isasync) {
-          AKSValue args[32];
-          for (int i = argc - 1; i >= 0; i--) {
-            args[i] = POP();
+          VMTask *spawned = VMSpawnPopArgs(vm, task, callee, argc, &stacktop);
+          if (!spawned) {
+            RaiseX(vm, "Out of memory spawning async task", &ip, &stacktop, &frame, &frameslots);
+            continue;
           }
-          VMTask *spawned = TaskNew(vm, callee, 0);
-          for (int i = 0; i < argc && i < callee->paramcount; i++) {
-            ValFree(&spawned->stack[i]);
-            spawned->stack[i] = args[i];
-          }
-          int targetworker = rand() % vm->workercount;
-          WorkerPushTail(&vm->workers[targetworker], spawned);
           ValFree(&frameslots[dst]);
           frameslots[dst] = ValTask(spawned);
           REG_DISPATCH_OR_BREAK();

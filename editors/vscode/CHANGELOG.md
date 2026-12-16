@@ -2,6 +2,11 @@
 
 All notable changes to the "aks-lang" extension will be documented in this file.
 
+## [1.2.8] - 2026-12-14
+
+### Fixed
+- Removed duplicate relative image header from `README.md` so the Marketplace extension page renders cleanly without a broken image icon.
+
 ## [1.2.7] - 2026-12-14
 
 ### Added

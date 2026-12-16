@@ -564,15 +564,23 @@ typedef struct {
 static BlindedSecretSlot *g_vault = NULL;
 static int g_vault_cap = 0;
 static uint32_t g_next_secret_handle = 1;
+#ifdef _WIN32
 static CRITICAL_SECTION g_vault_lock;
-static int g_vault_lock_init = 0;
-
+static LONG g_vault_lock_once = 0;
 static void VaultEnsureInit(void) {
-    if (!g_vault_lock_init) {
-        InitializeCriticalSection(&g_vault_lock);
-        g_vault_lock_init = 1;
+    while (InterlockedCompareExchange(&g_vault_lock_once, 1, 0) != 2) {
+        if (InterlockedCompareExchange(&g_vault_lock_once, 1, 0) == 1) {
+            InitializeCriticalSection(&g_vault_lock);
+            InterlockedExchange(&g_vault_lock_once, 2);
+            break;
+        }
+        Sleep(0);
     }
 }
+#else
+static pthread_mutex_t g_vault_lock = PTHREAD_MUTEX_INITIALIZER;
+static void VaultEnsureInit(void) {}
+#endif
 
 #define MutexLockNative(p) EnterCriticalSection(p)
 #define MutexUnlockNative(p) LeaveCriticalSection(p)

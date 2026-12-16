@@ -1124,9 +1124,8 @@ static int CheckIsTrailingLambda(Parser *p) {
 /* Parse a trailing lambda: { x => expr } or { x, y => expr }
    Produces an NFNDECL node (anonymous function). */
 static Node *ParseTrailingLambda(Parser *p) {
-  static int lambdacounter = 0;
   char lname[64];
-  snprintf(lname, sizeof(lname), "__lambda_%d", lambdacounter++);
+  snprintf(lname, sizeof(lname), "__lambda_%d", p->next_lambda_id++);
   int line = p->cur.line;
   Token lb = Expect(p, TLBRACE);
   TokFree(&lb);
@@ -1802,9 +1801,8 @@ Node *ParsePrimary(Parser *p) {
     return n;
   }
   if (Check(p, TFN)) {
-    static int anoncounter = 0;
     char anonname[64];
-    snprintf(anonname, sizeof(anonname), "__anon_%d", anoncounter++);
+    snprintf(anonname, sizeof(anonname), "__anon_%d", p->next_anon_id++);
     int fnline = p->cur.line;
     Token kw = Consume(p);
     TokFree(&kw);
@@ -2014,9 +2012,8 @@ Node *ParsePrimary(Parser *p) {
         }
         Token rb = Expect(p, TRBRACKET);
         TokFree(&rb);
-        static int listcompcounter = 0;
         char listname[64];
-        snprintf(listname, sizeof(listname), "__comp_%d", listcompcounter++);
+        snprintf(listname, sizeof(listname), "__comp_%d", p->next_listcomp_id++);
         Node *vardecl = NodeNew(NVARDECL, line);
         vardecl->decl.name = strdup(listname);
         vardecl->decl.tname = NULL;

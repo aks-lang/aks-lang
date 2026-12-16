@@ -15,6 +15,28 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+static pthread_mutex_t g_vk_lib_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_vk_lib_cached = NULL;
+static int g_vk_sess_init = 0;
+static int g_vk_sess_ok = 0;
+static void *g_vk_cached_inst = NULL;
+static void *g_vk_cached_phys = NULL;
+static void *(*g_vk_cached_get_proc)(void *, const char *) = NULL;
+static int g_vk_cached_dev_count = 0;
+static char g_vk_cached_dev_name[128] = {0};
+
+static void *AksVkGetCachedLibPOSIXLocked(void) {
+    if (!g_vk_lib_cached) {
+        int flags = RTLD_LAZY;
+#ifdef RTLD_NODELETE
+        flags |= RTLD_NODELETE;
+#endif
+        g_vk_lib_cached = dlopen("libvulkan.so.1", flags);
+        if (!g_vk_lib_cached) g_vk_lib_cached = dlopen("libMoltenVK.dylib", flags);
+    }
+    return g_vk_lib_cached;
+}
 #endif
 
 static const MIRFunc *FindOffloadFn(const MIRModule *m, const char *name) {
@@ -83,10 +105,14 @@ int MIRAnalyzeOffloadKernel(const MIRModule *m, const char *fn_name,
             case MIR_HANDLE:
             case MIR_RESUME:
             case MIR_THROW:
+            case MIR_CALL:
             case MIR_CALL_INDIRECT:
-                rep.pure_kernel = 0;
-                break;
+            case MIR_STRUCT_INIT:
+            case MIR_ARRAY_INIT:
+            case MIR_CLOSURE:
+            case MIR_CONST_STR:
             default:
+                rep.pure_kernel = 0;
                 break;
             }
         }
@@ -208,7 +234,7 @@ typedef struct {
     void *phys_dev;
 } AksVkSession;
 
-static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
+static int AksVkOpenSessionUncached(AksVkSession *sess, MIROffloadReport *rep) {
     memset(sess, 0, sizeof(*sess));
 #ifdef _WIN32
     sess->lib = LoadLibraryA("vulkan-1.dll");
@@ -218,8 +244,7 @@ static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
     if (sess->get_proc) create_inst = (PfnVkCreateInstance)sess->get_proc(NULL, "vkCreateInstance");
     else { FARPROC fp = GetProcAddress(sess->lib, "vkCreateInstance"); memcpy(&create_inst, &fp, sizeof(create_inst)); }
 #else
-    sess->lib = dlopen("libvulkan.so.1", RTLD_LAZY);
-    if (!sess->lib) sess->lib = dlopen("libMoltenVK.dylib", RTLD_LAZY);
+    sess->lib = AksVkGetCachedLibPOSIXLocked();
     if (!sess->lib) return 0;
     sess->get_proc = (PfnVkGetInstanceProcAddr)dlsym(sess->lib, "vkGetInstanceProcAddr");
     PfnVkCreateInstance create_inst = sess->get_proc ? (PfnVkCreateInstance)sess->get_proc(NULL, "vkCreateInstance")
@@ -228,8 +253,6 @@ static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
     if (!create_inst) {
 #ifdef _WIN32
         FreeLibrary(sess->lib);
-#else
-        dlclose(sess->lib);
 #endif
         sess->lib = NULL;
         return 0;
@@ -241,8 +264,6 @@ static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
     if (create_inst(&ci, NULL, &sess->inst) != 0 || !sess->inst || !sess->get_proc) {
 #ifdef _WIN32
         FreeLibrary(sess->lib);
-#else
-        dlclose(sess->lib);
 #endif
         sess->lib = NULL;
         return 0;
@@ -281,15 +302,49 @@ static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
     return 1;
 }
 
-static void AksVkCloseSession(AksVkSession *sess) {
-    if (sess->inst && sess->destroy_inst) sess->destroy_inst(sess->inst, NULL);
-    if (sess->lib) {
-#ifdef _WIN32
-        FreeLibrary(sess->lib);
-#else
-        dlclose(sess->lib);
-#endif
+#ifndef _WIN32
+static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
+    memset(sess, 0, sizeof(*sess));
+    pthread_mutex_lock(&g_vk_lib_mu);
+    if (!g_vk_sess_init) {
+        MIROffloadReport tmp = {0};
+        AksVkSession s = {0};
+        g_vk_sess_ok = AksVkOpenSessionUncached(&s, &tmp);
+        if (g_vk_sess_ok) {
+            g_vk_cached_inst = s.inst;
+            g_vk_cached_phys = s.phys_dev;
+            g_vk_cached_get_proc = s.get_proc;
+            g_vk_cached_dev_count = tmp.vk_device_count;
+            snprintf(g_vk_cached_dev_name, sizeof(g_vk_cached_dev_name), "%.127s", tmp.device_name);
+        }
+        g_vk_sess_init = 1;
     }
+    int ok = g_vk_sess_ok;
+    if (ok) {
+        sess->lib = g_vk_lib_cached;
+        sess->inst = g_vk_cached_inst;
+        sess->phys_dev = g_vk_cached_phys;
+        sess->get_proc = g_vk_cached_get_proc;
+        if (rep) {
+            rep->vk_loader_present = 1;
+            rep->vk_device_count = g_vk_cached_dev_count;
+            snprintf(rep->device_name, sizeof(rep->device_name), "%.127s", g_vk_cached_dev_name);
+        }
+    }
+    pthread_mutex_unlock(&g_vk_lib_mu);
+    return ok;
+}
+#else
+static int AksVkOpenSession(AksVkSession *sess, MIROffloadReport *rep) {
+    return AksVkOpenSessionUncached(sess, rep);
+}
+#endif
+
+static void AksVkCloseSession(AksVkSession *sess) {
+#ifdef _WIN32
+    if (sess->inst && sess->destroy_inst) sess->destroy_inst(sess->inst, NULL);
+    if (sess->lib) FreeLibrary(sess->lib);
+#endif
     memset(sess, 0, sizeof(*sess));
 }
 

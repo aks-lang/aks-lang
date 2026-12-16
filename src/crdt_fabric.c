@@ -166,6 +166,10 @@ int AksCrdtMergeBytes(AksCrdtReplica *dst, const uint8_t *bytes, size_t len) {
         return 0;
     AksCrdtReplica remote;
     memcpy(&remote, bytes + 8, sizeof(AksCrdtReplica));
+    if (remote.dot_count < 0 || remote.dot_count > CRDT_MAX_OR_DOTS ||
+        remote.map_count < 0 || remote.map_count > CRDT_MAX_MAP_KEYS) {
+        return 0;
+    }
     return AksCrdtMerge(dst, &remote);
 }
 
@@ -185,10 +189,27 @@ static int CmpMaps(const void *a, const void *b) {
 
 void AksCrdtStateHash(const AksCrdtReplica *rep, char out_hex[65]) {
     if (!rep || !out_hex) return;
-    /* Canonicalize copy (order-independent of self_id, seq, and dot/map insertion order!) */
-    AksCrdtReplica canon = *rep;
-    canon.self_id = 0;
-    canon.local_seq = 0;
+    /* Canonicalize copy with zeroed padding/unused slots for order-independent hash */
+    AksCrdtReplica canon;
+    memset(&canon, 0, sizeof(canon));
+    memcpy(canon.p_vec, rep->p_vec, sizeof(canon.p_vec));
+    memcpy(canon.n_vec, rep->n_vec, sizeof(canon.n_vec));
+    int dc = (rep->dot_count > 0 && rep->dot_count <= CRDT_MAX_OR_DOTS) ? rep->dot_count : 0;
+    int mc = (rep->map_count > 0 && rep->map_count <= CRDT_MAX_MAP_KEYS) ? rep->map_count : 0;
+    canon.dot_count = dc;
+    canon.map_count = mc;
+    for (int i = 0; i < dc; i++) {
+        canon.dots[i].replica_id = rep->dots[i].replica_id;
+        canon.dots[i].seq = rep->dots[i].seq;
+        canon.dots[i].removed = rep->dots[i].removed;
+        snprintf(canon.dots[i].elem, sizeof(canon.dots[i].elem), "%.47s", rep->dots[i].elem);
+    }
+    for (int i = 0; i < mc; i++) {
+        canon.maps[i].ts = rep->maps[i].ts;
+        canon.maps[i].replica_id = rep->maps[i].replica_id;
+        snprintf(canon.maps[i].key, sizeof(canon.maps[i].key), "%.47s", rep->maps[i].key);
+        snprintf(canon.maps[i].val, sizeof(canon.maps[i].val), "%.63s", rep->maps[i].val);
+    }
     if (canon.dot_count > 1) qsort(canon.dots, (size_t)canon.dot_count, sizeof(CrdtOrDot), CmpDots);
     if (canon.map_count > 1) qsort(canon.maps, (size_t)canon.map_count, sizeof(CrdtLwwEntry), CmpMaps);
 

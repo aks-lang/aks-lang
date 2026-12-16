@@ -17,6 +17,12 @@
 #include "sec_workbench.h"
 #include "sec_re.h"
 #include "sec_proto.h"
+#include "crdt_fabric.h"
+#include "dp_privacy.h"
+#include "hot_upgrade.h"
+#include "time_travel.h"
+#include "zkvm_prover.h"
+#include <math.h>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -1692,6 +1698,101 @@ int main(void) {
             }
         } else {
             printf("FAIL: [Could not bind loopback socket]\n");
+            g_fail_count++;
+        }
+    }
+
+    /* Core/Beta/Experimental hardening regressions */
+    {
+        /* Core >32-arg async + spread OPAPPLY + Beta Yara nibble wildcards + FheFree ctx isolation */
+        int aks_hard_ok = eco_run_src(
+            "async fn asum(...rest): int {\n"
+            "  let mut s = 0;\n"
+            "  for (x in rest) { s = s + x; }\n"
+            "  return s;\n"
+            "}\n"
+            "fn vsum(...rest): int {\n"
+            "  let mut s = 0;\n"
+            "  for (x in rest) { s = s + x; }\n"
+            "  return s;\n"
+            "}\n"
+            "let t36 = asum(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1);\n"
+            "let a40 = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1];\n"
+            "if (await t36 != 36 || vsum(...a40) != 40) { throw \"var36\"; }\n"
+            "let raw_b = SecBin.HexDecode(\"4d5a1f2b\");\n"
+            "let y_ok = SecBin.YaraScan(raw_b, \"4D ?A 1? 2B\");\n"
+            "let y_no = SecBin.YaraScan(raw_b, \"4D ?B 1? 2B\");\n"
+            "if (!(len(y_ok) == 1 && y_ok[0] == 0 && len(y_no) == 0)) { throw \"yara_nib\"; }\n"
+            "let fk1 = FheKeygen();\n"
+            "let fk2 = FheKeygen();\n"
+            "let fct2 = FheEncrypt(fk2, 77);\n"
+            "FheFree(fk1);\n"
+            "if (FheDecrypt(fk2, fct2) != 77) { throw \"fhe_iso\"; }\n"
+            "FheFree(fk2);\n");
+
+        /* Beta ChaCha20-Poly1305 short key/iv/tag bounds rejection */
+        uint8_t k16[16] = {0}, iv8[8] = {0}, pt4[4] = {1,2,3,4}, ct4[4] = {0}, tag16[16] = {0};
+        uint8_t k32[32] = {0}, iv12[12] = {0};
+        int cc_rej_k = !Chacha20Poly1305EncryptC(k16, 16, iv12, 12, NULL, 0, pt4, 4, ct4, tag16, 16);
+        int cc_rej_iv = !Chacha20Poly1305EncryptC(k32, 32, iv8, 8, NULL, 0, pt4, 4, ct4, tag16, 16);
+        int cc_rej_tag = !Chacha20Poly1305DecryptC(k32, 32, iv12, 12, NULL, 0, ct4, 4, tag16, 8, ct4);
+
+        /* Experimental CRDT state-hash convergence + corrupt payload rejection */
+        AksCrdtReplica cr1, cr2;
+        AksCrdtInit(&cr1, 1);
+        AksCrdtInit(&cr2, 2);
+        AksCrdtMapPut(&cr1, "k1", "value_prefix_0123456789012345678901234567890123456789_A", 10);
+        AksCrdtMapPut(&cr2, "k1", "value_prefix_0123456789012345678901234567890123456789_B", 11);
+        uint8_t *cb1 = NULL, *cb2 = NULL; size_t cl1 = 0, cl2 = 0;
+        AksCrdtSerialize(&cr1, &cb1, &cl1);
+        AksCrdtSerialize(&cr2, &cb2, &cl2);
+        uint8_t bad_crdt[3] = {0x41, 0x4b, 0x53};
+        int cr_bad = !AksCrdtMergeBytes(&cr1, bad_crdt, sizeof(bad_crdt));
+        int cr_m1 = cb2 && AksCrdtMergeBytes(&cr1, cb2, cl2);
+        int cr_m2 = cb1 && AksCrdtMergeBytes(&cr2, cb1, cl1);
+        char h1[65] = {0}, h2[65] = {0};
+        AksCrdtStateHash(&cr1, h1);
+        AksCrdtStateHash(&cr2, h2);
+        free(cb1); free(cb2);
+        int crdt_ok = cr_bad && cr_m1 && cr_m2 && strcmp(h1, h2) == 0;
+
+        /* Experimental @dp NaN release rejection + un-noised branch leak detection */
+        AksDpLedger dpl; AksDpLedgerInit(&dpl, 1.0, 1e-6);
+        AksDpReleaseReport dpr = {0};
+        int dp_nan_rej = !AksDpReleaseLaplace(&dpl, (double)NAN, 10.0, 0.5, &dpr);
+        AksDpAnalyzeReport dpa = {0};
+        int dp_branch_rej = !AksDpAnalyzeProgram(
+            "fn bad_br(priv_x: int): int { if (priv_x > 10) { return 1; } return 0; }\n", &dpa);
+
+        /* Experimental ZK-VM is_arith tamper rejection + HotUpgrade forbidden AST rejection */
+        AksZkExecProof *zpf = (AksZkExecProof *)calloc(1, sizeof(AksZkExecProof));
+        AksZkReport zrp = {0};
+        int zk_p = zpf && AksZkProveProgram("let mut s = 1; s = s + 2; let __aks_zk_ret = s;\n", zpf, &zrp);
+        if (zpf) zpf->boundary_first.row.is_arith ^= 1;
+        int zk_tamper_rej = zk_p && !AksZkVerifyExecProof(zpf, zpf->program_digest, NULL);
+        free(zpf);
+
+        AksHotUpgradeReport hup = {0};
+        int hu_rej = !AksHotUpgradeSimulate(
+            "let mut x = 1;\nfn ok(): int { return x; }\n",
+            "let mut x = 1;\nfn ok(): int { unsafe { asm { \"nop\" }; } return x; }\n",
+            "x", "ok", 0, &hup) && !hup.upgraded && !hup.rolled_back;
+
+        /* Experimental TimeTravel delta replay counterfactual fork */
+        AksTtSession *tts = AksTtRunSession("let mut x = 10; x = x + 5; let y = x * 2;\n");
+        AksTtForkReport tfr = {0};
+        int tt_ok = (tts && tts->step_count > 2 &&
+                     AksTtForkCounterfactual(tts, 1, "x", 100, &tfr) && tfr.forked);
+        AksTtFreeSession(tts);
+
+        if (aks_hard_ok && cc_rej_k && cc_rej_iv && cc_rej_tag &&
+            crdt_ok && dp_nan_rej && dp_branch_rej && zk_tamper_rej && hu_rej && tt_ok) {
+            printf("PASS: [Hardening Regressions: async/apply36, Yara nibble, FheFree, ChaCha, CRDT, DP, ZK, HotUp, TT]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Hardening Regressions] aks=%d cc=%d/%d/%d crdt=%d dp=%d/%d zk=%d hu=%d tt=%d\n",
+                   aks_hard_ok, cc_rej_k, cc_rej_iv, cc_rej_tag, crdt_ok,
+                   dp_nan_rej, dp_branch_rej, zk_tamper_rej, hu_rej, tt_ok);
             g_fail_count++;
         }
     }

@@ -17,6 +17,150 @@ extern int gImmutableByDefault;
 extern int gTypeCheckingEnabled;
 extern int gBorrowCheckerEnabled;
 
+typedef struct {
+  const char *globals[128];
+  int global_count;
+  int has_forbidden;
+  int main_hl_allowed;
+  char fn_names[128][64];
+  int fn_hl_allowed[128];
+  int fn_count;
+} HotAstSafetyCtx;
+
+static int HotIsGlobalName(const HotAstSafetyCtx *ctx, const char *s) {
+  if (!s) return 0;
+  for (int i = 0; i < ctx->global_count; i++) {
+    if (strcmp(ctx->globals[i], s) == 0) return 1;
+  }
+  return 0;
+}
+
+static void HotScanAstNode(const Node *n, HotAstSafetyCtx *ctx, int cur_fn_idx,
+                           const char **locals, int local_count) {
+  if (!n || ctx->has_forbidden) return;
+  switch (n->type) {
+  case NASM:
+  case NERRDEFER:
+  case NTRYCATCH:
+  case NUNSAFE:
+  case NTHROW:
+    ctx->has_forbidden = 1;
+    return;
+  case NNEW:
+    if (cur_fn_idx < 0) ctx->main_hl_allowed++;
+    else ctx->fn_hl_allowed[cur_fn_idx]++;
+    if (n->call.args) {
+      for (int i = 0; i < n->call.argc; i++)
+        HotScanAstNode(n->call.args[i], ctx, cur_fn_idx, locals, local_count);
+    }
+    return;
+  case NIDENT:
+    if (n->sval && cur_fn_idx >= 0) {
+      int shadowed = 0;
+      for (int i = 0; i < local_count; i++) {
+        if (locals[i] && strcmp(locals[i], n->sval) == 0) { shadowed = 1; break; }
+      }
+      if (!shadowed && HotIsGlobalName(ctx, n->sval))
+        ctx->fn_hl_allowed[cur_fn_idx]++;
+    }
+    return;
+  case NBLOCK:
+  case NPROGRAM: {
+    const char *sub_locals[64];
+    int nloc = local_count < 64 ? local_count : 64;
+    for (int i = 0; i < nloc; i++) sub_locals[i] = locals[i];
+    for (int i = 0; i < n->block.count; i++) {
+      const Node *s = n->block.stmts[i];
+      if (!s) continue;
+      if ((s->type == NVARDECL || s->type == NCONSTDECL) && s->decl.name && nloc < 64)
+        sub_locals[nloc++] = s->decl.name;
+      HotScanAstNode(s, ctx, cur_fn_idx, sub_locals, nloc);
+    }
+    return;
+  }
+  case NVARDECL:
+  case NCONSTDECL:
+    HotScanAstNode(n->decl.init, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NASSIGN:
+    if (n->assign.target) {
+      if (n->assign.target->type == NIDENT && cur_fn_idx >= 0 &&
+          n->assign.target->sval && HotIsGlobalName(ctx, n->assign.target->sval)) {
+        ctx->fn_hl_allowed[cur_fn_idx]++;
+      } else {
+        HotScanAstNode(n->assign.target, ctx, cur_fn_idx, locals, local_count);
+      }
+    }
+    HotScanAstNode(n->assign.value, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NBINOP:
+    HotScanAstNode(n->binop.left, ctx, cur_fn_idx, locals, local_count);
+    HotScanAstNode(n->binop.right, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NUNOP:
+    HotScanAstNode(n->unop.operand, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NCALL:
+    HotScanAstNode(n->call.callee, ctx, cur_fn_idx, locals, local_count);
+    if (n->call.args) {
+      for (int i = 0; i < n->call.argc; i++)
+        HotScanAstNode(n->call.args[i], ctx, cur_fn_idx, locals, local_count);
+    }
+    return;
+  case NMEMBER:
+    HotScanAstNode(n->member.obj, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NINDEX:
+    HotScanAstNode(n->index.arr, ctx, cur_fn_idx, locals, local_count);
+    HotScanAstNode(n->index.idx, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NIF:
+    HotScanAstNode(n->ifn.cond, ctx, cur_fn_idx, locals, local_count);
+    HotScanAstNode(n->ifn.then, ctx, cur_fn_idx, locals, local_count);
+    HotScanAstNode(n->ifn.els, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NWHILE:
+    HotScanAstNode(n->whilen.cond, ctx, cur_fn_idx, locals, local_count);
+    HotScanAstNode(n->whilen.body, ctx, cur_fn_idx, locals, local_count);
+    return;
+  case NRETURN:
+  case NEXPRSTMT:
+  case NPRINT:
+  case NDEFER:
+    HotScanAstNode(n->single.expr, ctx, cur_fn_idx, locals, local_count);
+    return;
+  default:
+    return;
+  }
+}
+
+static void HotInspectAstSafety(const Node *root, HotAstSafetyCtx *ctx) {
+  memset(ctx, 0, sizeof(*ctx));
+  if (!root || (root->type != NPROGRAM && root->type != NBLOCK)) return;
+  for (int i = 0; i < root->block.count; i++) {
+    const Node *s = root->block.stmts[i];
+    if (s && (s->type == NVARDECL || s->type == NCONSTDECL) && s->decl.name && ctx->global_count < 128)
+      ctx->globals[ctx->global_count++] = s->decl.name;
+  }
+  for (int i = 0; i < root->block.count && !ctx->has_forbidden; i++) {
+    const Node *s = root->block.stmts[i];
+    if (!s) continue;
+    if (s->type == NFNDECL) {
+      if (ctx->fn_count < 128) {
+        int fi = ctx->fn_count++;
+        snprintf(ctx->fn_names[fi], sizeof(ctx->fn_names[fi]), "%.63s",
+                 s->fn.name ? s->fn.name : "");
+        const char *p_locals[64];
+        int pc = s->fn.pc < 64 ? s->fn.pc : 64;
+        for (int k = 0; k < pc; k++) p_locals[k] = s->fn.pnames ? s->fn.pnames[k] : NULL;
+        HotScanAstNode(s->fn.body, ctx, fi, p_locals, pc);
+      }
+    } else if (s->type != NSTRUCTDECL && s->type != NENUMDECL) {
+      HotScanAstNode(s, ctx, -1, NULL, 0);
+    }
+  }
+}
+
 static int CompileHotVM(const char *src, VM **out_vm) {
   if (!src || !out_vm)
     return 0;
@@ -295,6 +439,16 @@ int AksHotUpgradeSimulate(const char *v1_src, const char *v2_src,
       *report_out = rep;
     return 0;
   }
+  HotAstSafetyCtx hctx;
+  HotInspectAstSafety(v2_ast, &hctx);
+  if (hctx.has_forbidden) {
+    NodeFree(v2_ast);
+    snprintf(rep.error_msg, sizeof(rep.error_msg),
+             "V2 rejected: contains forbidden unsafe/try/asm construct");
+    if (report_out)
+      *report_out = rep;
+    return 0;
+  }
   MIRModule *v2_mir = MIRLowerProgram(v2_ast, NULL);
   NodeFree(v2_ast);
   AksMirSafetyReport srep = {0};
@@ -308,11 +462,24 @@ int AksHotUpgradeSimulate(const char *v1_src, const char *v2_src,
         *report_out = rep;
       return 0;
     }
-    /* Clear unsupported AST marker for high-level struct field ops so
-     * AksMirVerifySafetyGate enforces division-by-zero, shift-range, and CFG
-     * safety checks across all V2 functions */
+    /* Discount only verified NNEW struct instantiations and declared top-level
+     * module global accesses so genuine unsupported AST constructs still fail */
     for (int f = 0; f < v2_mir->func_count; f++) {
-      v2_mir->funcs[f].unsupported_nodes = 0;
+      MIRFunc *mf = &v2_mir->funcs[f];
+      if (mf->unsupported_nodes <= 0 || !mf->name) continue;
+      int allowed = 0;
+      if (strcmp(mf->name, "__main__") == 0) {
+        allowed = hctx.main_hl_allowed;
+      } else {
+        for (int k = 0; k < hctx.fn_count; k++) {
+          if (strcmp(mf->name, hctx.fn_names[k]) == 0) {
+            allowed = hctx.fn_hl_allowed[k];
+            break;
+          }
+        }
+      }
+      if (mf->unsupported_nodes <= allowed)
+        mf->unsupported_nodes = 0;
     }
     int gate_ok = AksMirVerifySafetyGate(v2_mir, NULL, 0, &srep);
     MIRFreeModule(v2_mir);
@@ -536,5 +703,5 @@ int AksHotUpgradeSimulate(const char *v1_src, const char *v2_src,
   VMFree(vm1);
   if (report_out)
     *report_out = rep;
-  return rep.upgraded || rep.rolled_back;
+  return (rep.upgraded || rep.rolled_back) ? 1 : 0;
 }

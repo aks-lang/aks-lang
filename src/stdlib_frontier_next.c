@@ -301,10 +301,10 @@ int ExecuteStdlibFrontierNext(VM *vm, VMTask *task, const char *name,
         AksTtSession *sess = NULL;
         FrontierNextLock();
         if (h >= 0 && h < MAX_NEXT_SLOTS && g_tt_slots[h].in_use) sess = g_tt_slots[h].sess;
+        FrontierNextUnlock();
         if (sess) {
             AksTtForkCounterfactual(sess, (uint32_t)ValToInt(stv), NextCStr(vv), ValToInt(ov), &frep);
         }
-        FrontierNextUnlock();
         ValFree(&hv); ValFree(&stv); ValFree(&vv); ValFree(&ov);
         AKSValue res = ValArr(4);
         AKSArray *ra = ValToArr(res);

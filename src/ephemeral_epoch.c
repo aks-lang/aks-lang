@@ -146,6 +146,28 @@ static void CheckEphStmt(EphCtx *c, const Node *n) {
                 }
             }
             break;
+        case NIF:
+            CheckEphStmt(c, n->ifn.then);
+            CheckEphStmt(c, n->ifn.els);
+            break;
+        case NWHILE:
+            CheckEphStmt(c, n->whilen.body);
+            break;
+        case NFOR:
+            CheckEphStmt(c, n->forn.init);
+            CheckEphStmt(c, n->forn.body);
+            break;
+        case NFORIN:
+            CheckEphStmt(c, n->forin.body);
+            break;
+        case NMATCH:
+            for (int i = 0; i < n->match.count; i++) CheckEphStmt(c, n->match.bodies[i]);
+            break;
+        case NTRYCATCH:
+            CheckEphStmt(c, n->trycatch.tryblock);
+            CheckEphStmt(c, n->trycatch.catchblock);
+            CheckEphStmt(c, n->trycatch.finallyblock);
+            break;
         case NEXPRSTMT:
             if (n->single.expr && n->single.expr->type == NCALL) {
                 const Node *cl = n->single.expr;

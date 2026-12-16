@@ -20,8 +20,8 @@ See [`docs/CONFORMANCE.md`](docs/CONFORMANCE.md) for the conformance & different
 
 | Tier | Subsystems | Verification Status |
 | :--- | :--- | :--- |
-| **Stable** | Lexer, parser, typechecker, borrow/ownership checker, stack & register VM, ARC + cycle GC, core stdlib, LSP/DAP, `aksfmt`, `akslint`, `pkg` | Conformance suite, `BorrowCheckerTests`, `TypeSystemTests`, `FuzzTargets`, ASan+UBSan+LSan |
-| **Beta** | Two-tier SSA JIT (x86-64 / ARM64), C99 AOT, LLVM IR, NoStd C, WASM/WASI, MLIR, Vulkan/SPIR-V offload, autodiff, custom crypto/TLS, sandbox | Differential oracle (`DiffOracleTests`), `StaticModeTests` (103 checks), Node WASM / Vulkan `llvmpipe` CI |
+| **Stable** | Lexer, parser, typechecker, borrow/ownership checker, stack & register VM, ARC + cycle GC, core stdlib, LSP/DAP, `aksfmt`, `akslint`, `pkg` | Conformance suite, `BorrowCheckerTests` (28), `TypeSystemTests` (20), `StdlibTests` (10), `FuzzTargets`, ASan+UBSan+LSan |
+| **Beta** | Two-tier SSA JIT (x86-64 / ARM64), C99 AOT, LLVM IR, NoStd C, WASM/WASI, MLIR, Vulkan/SPIR-V offload, autodiff, custom crypto/TLS, sandbox & ROE binary tooling | Differential oracle (`DiffOracleTests`, 10), `StaticModeTests` (113), `EcosystemTests` (21), Node WASM / Vulkan `llvmpipe` CI |
 | **Experimental** | ZK-VM prover (`@zkprove`), Ring-LWE BFV FHE, differential privacy (`@dp`), `@ephemeral`, `@realtime` WCET, CEGIS, session choreographies, distributed worker teleportation | Prototype test coverage only; cryptographic & formal claims are **not** independently audited (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)) |
 
 ---

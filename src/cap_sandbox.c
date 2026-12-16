@@ -1325,7 +1325,18 @@ int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
     }
     if ((req & AKS_CAP_FS_WRITE) && !g_cap_scope.fs_write_unrestricted &&
         g_cap_scope.fs_write_count > 0) {
-      if (!target[0] || !CapMatchFsScopeList(g_cap_scope.fs_write_rules,
+      int extra_dst_bad = 0;
+      const char *dst2 = "";
+      if ((strcmp(name, "FileSystemCopy") == 0 || strcmp(name, "OsSymlinkCreate") == 0 ||
+           strcmp(name, "HardLinkCreate") == 0) && argc >= 2 &&
+          ValKind(((const AKSValue *)args_ptr)[1]) == VALSTR &&
+          ValToStrPtr(((const AKSValue *)args_ptr)[1])) {
+        dst2 = ValToStrPtr(((const AKSValue *)args_ptr)[1])->data;
+        if (!CapMatchFsScopeList(g_cap_scope.fs_write_rules, g_cap_scope.fs_write_count, dst2)) {
+          extra_dst_bad = 1;
+        }
+      }
+      if (!target[0] || extra_dst_bad || !CapMatchFsScopeList(g_cap_scope.fs_write_rules,
                                              g_cap_scope.fs_write_count, target)) {
         snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
                  "Capability denied: write path '%.200s' is outside --allow-write scope",

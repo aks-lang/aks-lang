@@ -112,13 +112,20 @@ static SOCKET ConnectTcpTimeout(const char *host, int port, int timeout_ms, char
     int in_prog = (errno == EINPROGRESS);
 #endif
     if (in_prog) {
-      fd_set wfds;
-      FD_ZERO(&wfds);
-      FD_SET(s, &wfds);
-      struct timeval tv;
-      tv.tv_sec = timeout_ms / 1000;
-      tv.tv_usec = (timeout_ms % 1000) * 1000;
-      int sel = select((int)s + 1, NULL, &wfds, NULL, &tv);
+#ifndef _WIN32
+      int sel = ((int)s >= 0 && (int)s < FD_SETSIZE) ? 0 : -1;
+#else
+      int sel = 0;
+#endif
+      if (sel == 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        sel = select((int)s + 1, NULL, &wfds, NULL, &tv);
+      }
       if (sel > 0) {
         int soerr = 0;
         socklen_t slen = (socklen_t)sizeof(soerr);

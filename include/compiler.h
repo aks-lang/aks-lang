@@ -470,6 +470,19 @@ typedef struct {
     int parallel_compilation;
     int contract_check;
     int debug_build;
+    /* Snapshots from CompNew/sync so explicit per-instance overrides stick */
+    int snap_no_bounds_check;
+    int snap_strict_ovf;
+    int snap_type_checking_enabled;
+    int snap_borrow_checker_enabled;
+    int snap_immutable_by_default;
+    int snap_strict_types;
+    int snap_incremental_typing;
+    int snap_parallel_compilation;
+    int snap_contract_check;
+    int snap_is_static_mode;
+    int snap_debug_build;
+    int next_anon_fn_id;
     int is_prelude_compile;
     AksSecretVerifyReport last_secret_report;
     int has_secret_leak;

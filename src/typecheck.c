@@ -506,7 +506,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
         case NCONSTDECL: {
             char ValKind[128] = "any";
             if (n->decl.init) {
-                if (gBorrowCheckerEnabled && n->decl.init->type == NIDENT) {
+                if (c->borrow_checker_enabled && n->decl.init->type == NIDENT) {
                     if (GetEnvMoved(env, n->decl.init->sval)) {
                         Diagnostic diag;
                         char dmsg[256];
@@ -526,14 +526,14 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                     }
                 }
                 NodeCheck(c, ctx, n->decl.init, env, ValKind, sizeof(ValKind));
-                if (gBorrowCheckerEnabled && n->decl.init->type == NIDENT) {
+                if (c->borrow_checker_enabled && n->decl.init->type == NIDENT) {
                     if (CompIsNonPrimitiveType(ValKind) && !CompIsCopyTypeName(ValKind)) {
                         SetEnvMoved(c, env, n->decl.init->sval, 1);
                     }
                 }
             }
             int isconst = n->decl.isconstflag;
-            if (n->type == NVARDECL && gImmutableByDefault) {
+            if (n->type == NVARDECL && c->immutable_by_default) {
                 isconst = 1;
             }
             const char *decltype = n->decl.tname;
@@ -740,7 +740,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
         }
         case NASSIGN: {
             char ValKind[128] = "any";
-            if (gBorrowCheckerEnabled && n->assign.value->type == NIDENT) {
+            if (c->borrow_checker_enabled && n->assign.value->type == NIDENT) {
                 if (GetEnvMoved(env, n->assign.value->sval)) {
                     Diagnostic diag;
                     char dmsg[256];
@@ -766,7 +766,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                     snprintf(buf, sizeof(buf), "ConstError: cannot assign to immutable variable '%s'", n->assign.target->sval);
                     CompError(c, n->line, buf);
                 }
-                if (gBorrowCheckerEnabled && n->assign.value->type == NIDENT) {
+                if (c->borrow_checker_enabled && n->assign.value->type == NIDENT) {
                     if (CompIsNonPrimitiveType(ValKind) && !CompIsCopyTypeName(ValKind)) {
                         SetEnvMoved(c, env, n->assign.value->sval, 1);
                     }
@@ -793,7 +793,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
                                     c->structs[i].ftypes[j] = strdup(ValKind);
                                 } else {
                                     if (!Unify(c, ctx, c->structs[i].ftypes[j], ValKind)) {
-                                        if (gStrictTypes) {
+                                        if (c->strict_types) {
                                             char msg[512];
                                             snprintf(msg, sizeof(msg), "TypeError: field '%s' expects type '%s', got '%s'", fieldname, c->structs[i].ftypes[j], ValKind);
                                             CompError(c, n->line, msg);
@@ -817,7 +817,7 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             if (c->current) {
                 if (c->current->rettype[0] != '\0' && strcmp(c->current->rettype, "any") != 0 && strcmp(c->current->rettype, "void") != 0) {
                     if (!Unify(c, ctx, c->current->rettype, ValKind)) {
-                        if (gStrictTypes) {
+                        if (c->strict_types) {
                             char msg[512];
                             snprintf(msg, sizeof(msg), "TypeError: function return type expects '%s', got '%s'", c->current->rettype, ValKind);
                             CompError(c, n->line, msg);
@@ -892,7 +892,7 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                 CompSafeCopy(outtype, outsize, "any");
                 break;
             }
-            if (gBorrowCheckerEnabled) {
+            if (c->borrow_checker_enabled) {
                 if (GetEnvMoved(env, n->sval)) {
                     Diagnostic diag;
                     char dmsg[256];
@@ -957,8 +957,7 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
                 int is_str_concat = (strcmp(op, "+") == 0 &&
                     ((lst && lst->kind == STYPE_STR) || (rst && rst->kind == STYPE_STR)));
                 if (!is_str_concat && !UnifySTypes(c, ctx, lst, rst, lt, rt)) {
-                    extern int gStrictTypes;
-                    if ((gStrictTypes || c->is_static_mode) && lst && rst &&
+                    if ((c->strict_types || c->is_static_mode) && lst && rst &&
                         lst->kind != STYPE_UNKNOWN && rst->kind != STYPE_UNKNOWN &&
                         lst->kind != STYPE_GENERIC && rst->kind != STYPE_GENERIC) {
                         char msg[320];

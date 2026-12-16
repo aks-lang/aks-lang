@@ -73,7 +73,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   if (gcompiletarget && strcmp(gcompiletarget, "android") == 0) {
     fprintf(f, "// Target Mobile: Android\n");
     fprintf(f, "#include <android/log.h>\n");
-    fprintf(f, "#define printf(...) __android_log_print(ANDROIDLOGINFO, "
+    fprintf(f, "#define printf(...) __android_log_print(ANDROID_LOG_INFO, "
                "\"AKSAOT\", __VA_ARGS__)\n\n");
   } else if (gcompiletarget && strcmp(gcompiletarget, "ios") == 0) {
     fprintf(f, "// Target Mobile: iOS\n");
@@ -825,9 +825,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    if(!v) return;\n");
   fprintf(f, "    switch(valtype(*v)) {\n");
   fprintf(f, "        case VALSTR:\n");
-  fprintf(
-      f, "            if(valtostrptr(*v)->data) { free(valtostrptr(*v)->data); "
-         "valtostrptr(*v)->data=NULL; gActiveStrs--; }\n");
+  fprintf(f, "            if(valtostrptr(*v) && InterlockedDecrement(&valtostrptr(*v)->refcount) <= 0) { if(valtostrptr(*v)->data) free(valtostrptr(*v)->data); free(valtostrptr(*v)); InterlockedDecrement(&gActiveStrs); }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALARR:\n");
   fprintf(f, "            if(valtoarr(*v) && --valtoarr(*v)->refcount<=0) {\n");
@@ -854,14 +852,9 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "            break;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        case VALBOUNDMETHOD:\n");
-  fprintf(f, "            if (valtoboundmethod(*v)) {\n");
-  fprintf(f, "                if (valtoboundmethod(*v)->receiver) {\n");
-  fprintf(f, "                    valfree(valtoboundmethod(*v)->receiver);\n");
-  fprintf(f, "                    free(valtoboundmethod(*v)->receiver);\n");
-  fprintf(f, "                }\n");
-  fprintf(f, "                if (valtoboundmethod(*v)->name) {\n");
-  fprintf(f, "                    free(valtoboundmethod(*v)->name);\n");
-  fprintf(f, "                }\n");
+  fprintf(f, "            if (valtoboundmethod(*v) && InterlockedDecrement(&valtoboundmethod(*v)->refcount) <= 0) {\n");
+  fprintf(f, "                if (valtoboundmethod(*v)->receiver) { valfree(valtoboundmethod(*v)->receiver); free(valtoboundmethod(*v)->receiver); }\n");
+  fprintf(f, "                free(valtoboundmethod(*v)->name); free(valtoboundmethod(*v));\n");
   fprintf(f, "            }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALCHANNEL:\n");
@@ -3212,9 +3205,10 @@ int CompAot(Compiler *c, const char *outputpath) {
         uint16_t fnid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
         uint8_t argc = fn->chunk.code[ip + 3];
         fprintf(f, "    {\n");
-        fprintf(f, "        SpawnThreadArgs *args = "
-                   "malloc(sizeof(SpawnThreadArgs));\n");
-        fprintf(f, "        args->argc = %d;\n", argc);
+        int safe_argc = (argc < 32) ? argc : 32;
+        fprintf(f, "        SpawnThreadArgs *args = malloc(sizeof(SpawnThreadArgs));\n");
+        fprintf(f, "        if (!args) abort();\n");
+        fprintf(f, "        args->argc = %d;\n", safe_argc);
         if (fnid == 65535) {
           fprintf(f, "        AKSValue calleeval = r%d;\n", d - 1);
           fprintf(f, "        if (valtype(calleeval) != VALFN) {\n");
@@ -3226,7 +3220,7 @@ int CompAot(Compiler *c, const char *outputpath) {
         } else {
           fprintf(f, "        args->fnid = %d;\n", fnid);
         }
-        for (int k = 0; k < argc; k++) {
+        for (int k = 0; k < safe_argc; k++) {
           int baseidx = (fnid == 65535) ? (d - argc - 1) : (d - argc);
           fprintf(f, "        args->args[%d] = valcopy(r%d);\n", k,
                   baseidx + k);

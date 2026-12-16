@@ -446,16 +446,19 @@ static AKSValue YaraHexScan(const uint8_t *buf, size_t len, const char *pat) {
   for (const char *p = pat; *p && plen < 256; ) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (!*p) break;
+    if (!p[1]) return arrv;
     if (p[0] == '?' && p[1] == '?') {
       vals[plen] = 0; masks[plen] = 0x00; plen++; p += 2;
+    } else if (p[0] == '?') {
+      int l = HexVal(p[1]); if (l < 0) return arrv;
+      vals[plen] = (uint8_t)l; masks[plen] = 0x0F; plen++; p += 2;
+    } else if (p[1] == '?') {
+      int h = HexVal(p[0]); if (h < 0) return arrv;
+      vals[plen] = (uint8_t)(h << 4); masks[plen] = 0xF0; plen++; p += 2;
     } else {
-      int h = HexVal(p[0]), l = p[1] ? HexVal(p[1]) : -1;
+      int h = HexVal(p[0]), l = HexVal(p[1]);
       if (h < 0 || l < 0) return arrv;
-      uint8_t v = 0, m = 0;
-      if (p[0] == '?') { l = HexVal(p[1]); if (l < 0) return arrv; v = (uint8_t)l; m = 0x0F; }
-      else if (p[1] == '?') { v = (uint8_t)(h << 4); m = 0xF0; }
-      else { v = (uint8_t)((h << 4) | l); m = 0xFF; }
-      vals[plen] = v; masks[plen] = m; plen++; p += 2;
+      vals[plen] = (uint8_t)((h << 4) | l); masks[plen] = 0xFF; plen++; p += 2;
     }
   }
   if (plen == 0 || len < plen) return arrv;

@@ -174,7 +174,12 @@ static uint64_t EvalAirConstraint(const AksZkTraceRow *r,
   uint64_t a2 = AksZkFpMul(alpha, alpha);
   uint64_t acc = 0;
 
-  if (r->is_arith) {
+  int op_is_arith = (r->op == OPPUSHINT || r->op == OPADD || r->op == OPSUB ||
+                     r->op == OPMUL || r->op == OPNEG);
+  if ((r->is_arith ? 1 : 0) != op_is_arith) {
+    return 1;
+  }
+  if (op_is_arith) {
     if (r->op == OPPUSHINT) {
       /* sp_post == sp_pre + 1 and res == imm */
       uint64_t c_sp = AksZkFpSub(AksZkFpFromI64(r->sp_post),
@@ -761,16 +766,19 @@ int AksZkProveProgram(const char *src, AksZkExecProof *proof_out,
   }
 
   int64_t final_res = 0;
+  int has_zk_out = 0;
   for (int g = vm->globalcount - 1; g >= 0; g--) {
     if (vm->globals[g].name &&
         strcmp(vm->globals[g].name, "__aks_zk_out") == 0) {
       AKSValue gv = vm->globals[g].val;
-      if (ValKind(gv) == VALINT || ValKind(gv) == VALBOOL)
+      if (ValKind(gv) == VALINT || ValKind(gv) == VALBOOL) {
         final_res = ValToInt(gv);
+        has_zk_out = 1;
+      }
       break;
     }
   }
-  if (final_res == 0 && ValKind(vm->maintask->result) == VALINT) {
+  if (!has_zk_out && ValKind(vm->maintask->result) == VALINT) {
     final_res = ValToInt(vm->maintask->result);
   }
 

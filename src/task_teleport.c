@@ -148,14 +148,16 @@ typedef struct {
     uint8_t *buf;
     size_t len;
     size_t cap;
+    int err;
 } TelBuf;
 
 static void TelPush(TelBuf *b, const void *p, size_t n) {
+    if (!b || b->err) return;
     if (b->len + n > b->cap) {
         size_t nc = b->cap ? b->cap * 2 : 1024;
         while (nc < b->len + n) nc *= 2;
         uint8_t *nb = (uint8_t *)realloc(b->buf, nc);
-        if (!nb) return;
+        if (!nb) { b->err = 1; return; }
         b->buf = nb; b->cap = nc;
     }
     if (n > 0 && p) memcpy(b->buf + b->len, p, n);
@@ -653,8 +655,10 @@ int AksTeleportRunAndMigrate(const char *host, uint16_t port,
 
     rep.migration_ms = TelNowMs() - t0;
     if (io_ok && memcmp(resp.magic, "AKST02", 6) == 0 && resp.ok == 1) {
+        int nonzero_digest = 0;
+        for (int i = 0; i < 32; i++) { if (resp.digest[i] != 0) { nonzero_digest = 1; break; } }
         rep.migrated_remotely = 1;
-        rep.verified_signature = 1;
+        rep.verified_signature = nonzero_digest;
         rep.resumed_frame_count = (int)resp.frames;
         rep.resumed_pc = (int)resp.pc;
         rep.final_result_i64 = resp.final_result;

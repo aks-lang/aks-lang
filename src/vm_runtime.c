@@ -201,12 +201,13 @@ static AKSValue AksJPParseString(AksJP *p) {
     if (bi + 6 >= cap) {
       int new_cap = cap * 2 + 16;
       char *nb = (buf == stackbuf) ? malloc(new_cap) : realloc(buf, new_cap);
-      if (nb) {
-        if (buf == stackbuf)
-          memcpy(nb, stackbuf, bi);
-        buf = nb;
-        cap = new_cap;
+      if (!nb) {
+        if (buf != stackbuf) free(buf);
+        return ValNull();
       }
+      if (buf == stackbuf) memcpy(nb, stackbuf, bi);
+      buf = nb;
+      cap = new_cap;
     }
     if (p->s[p->pos] == '\\') {
       p->pos++;

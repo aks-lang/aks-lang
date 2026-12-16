@@ -599,23 +599,34 @@ static void MarkStaticSafeNodes(Node *n) {
   }
 }
 
+#define COMP_SYNC_GLOBAL_FLAG(comp, field, snap, gvar) \
+  do { \
+    if ((comp)->field == (comp)->snap && (gvar) != (comp)->snap) { \
+      (comp)->field = (gvar); \
+      (comp)->snap = (gvar); \
+    } \
+  } while (0)
+
 int CompCompile(Compiler *c, Node *program) {
-  c->type_checking_enabled = gTypeCheckingEnabled;
-  c->borrow_checker_enabled = gBorrowCheckerEnabled;
-  c->immutable_by_default = gImmutableByDefault;
-  c->strict_types = gStrictTypes;
-  c->incremental_typing = gIncrementalTyping;
-  c->contract_check = gContractCheck;
-  c->is_static_mode = gStaticMode;
-  c->debug_build = gDebugBuild;
-  if (gParallelCompilation <= 0) {
+  COMP_SYNC_GLOBAL_FLAG(c, no_bounds_check, snap_no_bounds_check, gNoBoundsCheck);
+  COMP_SYNC_GLOBAL_FLAG(c, strict_ovf, snap_strict_ovf, gStrictOvf);
+  COMP_SYNC_GLOBAL_FLAG(c, type_checking_enabled, snap_type_checking_enabled, gTypeCheckingEnabled);
+  COMP_SYNC_GLOBAL_FLAG(c, borrow_checker_enabled, snap_borrow_checker_enabled, gBorrowCheckerEnabled);
+  COMP_SYNC_GLOBAL_FLAG(c, immutable_by_default, snap_immutable_by_default, gImmutableByDefault);
+  COMP_SYNC_GLOBAL_FLAG(c, strict_types, snap_strict_types, gStrictTypes);
+  COMP_SYNC_GLOBAL_FLAG(c, incremental_typing, snap_incremental_typing, gIncrementalTyping);
+  COMP_SYNC_GLOBAL_FLAG(c, parallel_compilation, snap_parallel_compilation, gParallelCompilation);
+  COMP_SYNC_GLOBAL_FLAG(c, contract_check, snap_contract_check, gContractCheck);
+  COMP_SYNC_GLOBAL_FLAG(c, is_static_mode, snap_is_static_mode, gStaticMode);
+  COMP_SYNC_GLOBAL_FLAG(c, debug_build, snap_debug_build, gDebugBuild);
+#undef COMP_SYNC_GLOBAL_FLAG
+  if (c->parallel_compilation <= 0) {
     const char *env_par = getenv("AKSPARALLEL");
     if (!env_par)
       env_par = getenv("AKS_JOBS");
     if (env_par) {
-      gParallelCompilation = atoi(env_par);
-      if (gParallelCompilation <= 0)
-        gParallelCompilation = 1;
+      int par_val = atoi(env_par);
+      c->parallel_compilation = (par_val <= 0) ? 1 : par_val;
     }
   }
   if (program && program->type == NPROGRAM) {
@@ -653,7 +664,7 @@ int CompCompile(Compiler *c, Node *program) {
           free(resolved);
       }
     }
-    if (mod_count > 1 || (gParallelCompilation && mod_count > 0)) {
+    if (mod_count > 1 || (c->parallel_compilation && mod_count > 0)) {
       CompilerParallelCompileModules(c, mod_paths, mod_count);
       int topo_order[256];
       int topo_count = 0;
@@ -673,7 +684,7 @@ int CompCompile(Compiler *c, Node *program) {
     ShapesCheckProgram(c, program);
     EffectsCheckProgram(c, program);
     VerifierCheckProgram(c, program);
-    if (gIncrementalTyping || gStrictTypes || c->is_static_mode) {
+    if (c->incremental_typing || c->strict_types || c->is_static_mode) {
       if (!TyperRun(c, program)) {
         c->haderror = 1;
       }
@@ -690,9 +701,9 @@ int CompCompile(Compiler *c, Node *program) {
       CompError(c, srep.first_leak_line > 0 ? srep.first_leak_line : 1, sbuf);
     }
   }
-  if (gBorrowCheckerEnabled || c->is_static_mode) {
+  if (c->borrow_checker_enabled || c->is_static_mode) {
     CompResetBorrowState(c);
-    if (gBorrowCheckerEnabled)
+    if (c->borrow_checker_enabled)
       CompCheckBorrows(c, program, program);
     if (!c->haderror) {
       MarkStaticSafeNodes(program);

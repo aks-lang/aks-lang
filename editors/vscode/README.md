@@ -1,10 +1,6 @@
-<p align="center">
-  <img src="images/icon.png" alt="AKS Logo" width="160" />
-</p>
-
 # AKS Compiler & Security for Visual Studio Code
 
-Official Visual Studio Code extension for the **AKS Programming Language** — combining native LSP intelligence, integrated DAP debugging, compile-time secret-taint analysis (`@secret`), capability sandboxing (`@cap`), and formatting (`aksfmt`).
+Official Visual Studio Code extension for the **AKS Programming Language**, combining native LSP intelligence, integrated DAP debugging, compile-time secret-taint analysis (`@secret`), capability sandboxing (`@cap`), and formatting (`aksfmt`).
 
 ---
 

@@ -96,6 +96,7 @@ int ECCSignData(LPCWSTR alg_id, LPCWSTR curve_name, const char *priv_pem,
   use_ed25519 = 1;
 #endif
   if (use_ed25519) {
+    if (!priv_pem || !hash || !sig || !sig_len || *sig_len < 64) return 0;
     DWORD der_len = 0;
     uint8_t *der = PEMToDER(priv_pem, &der_len);
     if (!der || der_len < 104) {
@@ -176,6 +177,7 @@ int ECCVerifyData(LPCWSTR alg_id, LPCWSTR curve_name, const char *pub_pem,
   use_ed25519 = 1;
 #endif
   if (use_ed25519) {
+    if (!pub_pem || !hash || !sig || sig_len != 64) return 0;
     DWORD der_len = 0;
     uint8_t *der = PEMToDER(pub_pem, &der_len);
     if (!der || der_len < 72) {

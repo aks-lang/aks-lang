@@ -1101,7 +1101,7 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int ta
                     for (int a = 0; a < in->argc; a++) {
                         int av = in->args[a];
                         MIRTypeKind ak = (av >= 0 && av < nv) ? vty[av] : MIR_TY_I64;
-                        fprintf(f, "      local.get $__ptr\n");
+                        fprintf(f, "      local.get $__ptr\n      i32.wrap_i64\n");
                         if (ak == MIR_TY_F64) {
                             fprintf(f, "      local.get $v%d\n      f64.store offset=%d\n", av, a * 8);
                         } else {
@@ -1178,8 +1178,10 @@ static void EmitWasmMIRFunc(FILE *f, const MIRFunc *fn, char **table_fns, int ta
                     break;
                 }
                 case MIR_LOG_AND: case MIR_LOG_OR:
-                    fprintf(f, "      local.get $v%d\n      local.get $v%d\n      %s\n      local.set $v%d\n",
-                            in->lhs, in->rhs, (in->op == MIR_LOG_AND) ? "i64.and" : "i64.or", in->dst);
+                    fprintf(f, "      local.get $v%d\n      i64.const 0\n      i64.ne\n"
+                               "      local.get $v%d\n      i64.const 0\n      i64.ne\n"
+                               "      %s\n      i64.extend_i32_u\n      local.set $v%d\n",
+                            in->lhs, in->rhs, (in->op == MIR_LOG_AND) ? "i32.and" : "i32.or", in->dst);
                     break;
                 case MIR_NEG:
                     if (dk == MIR_TY_F64) {

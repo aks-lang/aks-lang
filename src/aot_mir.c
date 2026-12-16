@@ -206,7 +206,6 @@ int AotGetStackEffect(uint8_t op, uint8_t *ip) {
   case OPAND:
   case OPOR:
   case OPJUMPIFFALSE:
-  case OPJUMPIFNULL:
   case OPARRGET:
   case OPSETFIELD:
   case OPCOALESCE:

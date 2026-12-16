@@ -408,6 +408,19 @@ int VMRegAwaitTask(VM *vm, VMTask *task, AKSValue *dstslot,
                    AKSValue *taskval_ptr, const char **err_out);
 AKSValue VMRegSpawnTask(VM *vm, VMTask *parent, FnProto *callee,
                         const AKSValue *args, int argc);
+VMTask *VMSpawnPopArgs(VM *vm, VMTask *parent, FnProto *callee, int argc,
+                       AKSValue **stacktopptr);
+static inline AKSValue VMResolveGlobalFallback(VM *vm, const char *name) {
+  if (vm && name) {
+    for (uint16_t k = 0; k < vm->fncount; k++) {
+      if (vm->fns[k] && vm->fns[k]->name[0] &&
+          strcmp(vm->fns[k]->name, name) == 0) {
+        return ValFn(k);
+      }
+    }
+  }
+  return ValNull();
+}
 
 static inline void VMSetBlockedStdlib(VMTask *task, const char *callee_name,
                                       int argc) {

@@ -249,6 +249,26 @@ static void WalkStmtLinear(const Node *n, LinEnv *env, AksAssetVerifyReport *rep
             }
             break;
         }
+        case NWHILE:
+        case NFOR:
+        case NFORIN: {
+            LinEnv loop_before = *env;
+            WalkStmtLinear(n->type == NWHILE ? n->whilen.body : (n->type == NFOR ? n->forn.body : n->forin.body), env, rep);
+            for (int i = 0; i < loop_before.count; i++) {
+                const LinVarSlot *lv = EnvFind(env, loop_before.vars[i].name);
+                if (lv && loop_before.vars[i].state == LIN_OWNED && lv->state != LIN_OWNED) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "Linear asset violation: loop may double-consume '%.64s'", loop_before.vars[i].name);
+                    RecordAssetViolation(rep, n->line, msg);
+                }
+            }
+            break;
+        }
+        case NTRYCATCH:
+            WalkStmtLinear(n->trycatch.tryblock, env, rep);
+            WalkStmtLinear(n->trycatch.catchblock, env, rep);
+            WalkStmtLinear(n->trycatch.finallyblock, env, rep);
+            break;
         case NFNDECL: {
             LinEnv fn_env;
             memset(&fn_env, 0, sizeof(fn_env));

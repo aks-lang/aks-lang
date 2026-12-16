@@ -42,6 +42,7 @@ typedef struct {
 } FheCtxSlot;
 typedef struct {
     int in_use;
+    int ctx_id;
     FheCiphertext ct;
 } FheCtSlot;
 static FheCtxSlot g_fhe_ctxs[MAX_FHE_CTX];
@@ -133,6 +134,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { ch = i; break; }
             if (ch >= 0) {
                 g_fhe_cts[ch].in_use = 1;
+                g_fhe_cts[ch].ctx_id = h;
                 AksFheEncrypt(&g_fhe_ctxs[h].ek, m, &g_fhe_cts[ch].ct);
             }
         }
@@ -153,6 +155,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { out = i; break; }
             if (out >= 0) {
                 g_fhe_cts[out].in_use = 1;
+                g_fhe_cts[out].ctx_id = g_fhe_cts[a].ctx_id;
                 AksFheAdd(&g_fhe_cts[a].ct, &g_fhe_cts[b].ct, &g_fhe_cts[out].ct);
             }
         }
@@ -175,6 +178,7 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { out = i; break; }
             if (out >= 0) {
                 g_fhe_cts[out].in_use = 1;
+                g_fhe_cts[out].ctx_id = h;
                 AksFheMul(&g_fhe_ctxs[h].ek, &g_fhe_cts[a].ct, &g_fhe_cts[b].ct, &g_fhe_cts[out].ct);
             }
         }
@@ -206,8 +210,12 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX) {
             AksCryptoSecureZero(&g_fhe_ctxs[h], sizeof(g_fhe_ctxs[h]));
+            for (int i = 0; i < MAX_FHE_CTS; i++) {
+                if (g_fhe_cts[i].in_use && g_fhe_cts[i].ctx_id == h) {
+                    AksCryptoSecureZero(&g_fhe_cts[i], sizeof(g_fhe_cts[i]));
+                }
+            }
         }
-        for (int i = 0; i < MAX_FHE_CTS; i++) g_fhe_cts[i].in_use = 0;
         FrontierExtUnlock();
         *(*stacktopptr)++ = ValBool(1);
         return 1;

@@ -1728,9 +1728,10 @@ int Chacha20Poly1305EncryptC(const uint8_t *key, size_t key_len,
                              const uint8_t *aad, size_t aad_len,
                              const uint8_t *pt, size_t pt_len, uint8_t *ct,
                              uint8_t *tag, size_t tag_len) {
-  (void)key_len;
-  (void)iv_len;
-  (void)tag_len;
+  if (!key || !iv || !tag || key_len != 32 || iv_len != 12 || tag_len < 16 ||
+      (pt_len > 0 && (!pt || !ct))) {
+    return 0;
+  }
   /* Generate Poly1305 one-time key from counter=0 block */
   uint8_t poly_key[64];
   Chacha20Block(key, 0, iv, poly_key);
@@ -1751,9 +1752,10 @@ int Chacha20Poly1305DecryptC(const uint8_t *key, size_t key_len,
                              const uint8_t *aad, size_t aad_len,
                              const uint8_t *ct, size_t ct_len,
                              const uint8_t *tag, size_t tag_len, uint8_t *pt) {
-  (void)key_len;
-  (void)iv_len;
-  (void)tag_len;
+  if (!key || !iv || !tag || key_len != 32 || iv_len != 12 || tag_len < 16 ||
+      (ct_len > 0 && (!ct || !pt))) {
+    return 0;
+  }
   /* Regenerate Poly1305 key from counter=0 block */
   uint8_t poly_key[64];
   Chacha20Block(key, 0, iv, poly_key);
@@ -2273,10 +2275,15 @@ int RSASignData(const char *priv_pem, const uint8_t *hash, size_t hash_len,
   ULONG cbSig = 0;
   status = BCryptSignHash(hKey, &padInfo, (PUCHAR)hash, (ULONG)hash_len, NULL,
                           0, &cbSig, BCRYPT_PAD_PKCS1);
-  if (status == 0 && cbSig <= *sig_len) {
-    status = BCryptSignHash(hKey, &padInfo, (PUCHAR)hash, (ULONG)hash_len, sig,
-                            (ULONG)*sig_len, &cbSig, BCRYPT_PAD_PKCS1);
-    *sig_len = cbSig;
+  if (status == 0) {
+    if (cbSig <= *sig_len) {
+      status = BCryptSignHash(hKey, &padInfo, (PUCHAR)hash, (ULONG)hash_len, sig,
+                              (ULONG)*sig_len, &cbSig, BCRYPT_PAD_PKCS1);
+      *sig_len = cbSig;
+    } else {
+      *sig_len = cbSig;
+      status = -1;
+    }
   }
 
   BCryptDestroyKey(hKey);

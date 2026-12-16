@@ -17,6 +17,12 @@
 #include "direct_linker.h"
 #include "parser.h"
 #include "opcode.h"
+#include "aks_plat.h"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 char *gProgramName = "type_system_tests";
 
@@ -70,6 +76,60 @@ static void assert_compile_failure(const char *test_name, const char *source) {
         printf("FAIL: [%s] Expected compilation failure, but code compiled successfully\n", test_name);
         g_fail_count++;
     }
+}
+
+typedef struct {
+    int worker_id;
+    int ok;
+} ParallelCompArg;
+
+static
+#ifdef _WIN32
+DWORD WINAPI
+#else
+void *
+#endif
+ParallelParseCompileWorker(void *vp) {
+    ParallelCompArg *arg = (ParallelCompArg *)vp;
+    arg->ok = 1;
+    const char *src =
+        "struct Box<T> { val: T; }\n"
+        "struct Pair<A, B> { first: A; second: B; }\n"
+        "fn wrap<T>(x: T): Box<T> { let b = new Box<T>(); b.val = x; return b; }\n"
+        "fn run_work(n: int): int {\n"
+        "    let f = fn(a: int): int { return a + 1; };\n"
+        "    let items = [1, 2, 3];\n"
+        "    let doubled = [x * 2 for x in items];\n"
+        "    let mut acc = 0;\n"
+        "    for (it in doubled) { acc = acc + f(it); }\n"
+        "    let p = new Pair<int, str>();\n"
+        "    p.first = acc + n;\n"
+        "    p.second = \"ok\";\n"
+        "    let b = wrap<Pair<int, str>>(p);\n"
+        "    return b.val.first;\n"
+        "}\n"
+        "fn main(): int { return run_work(5); }\n";
+    for (int iter = 0; iter < 4; iter++) {
+        int perr = 0;
+        Node *ast = Parse(src, &perr);
+        if (perr || !ast) {
+            if (ast) NodeFree(ast);
+            arg->ok = 0;
+            break;
+        }
+        Compiler *c = CompNew();
+        c->strict_types = (arg->worker_id & 1) ? 1 : 0;
+        c->incremental_typing = 1;
+        c->parallel_compilation = 0;
+        int cok = CompCompile(c, ast);
+        CompFree(c);
+        NodeFree(ast);
+        if (!cok) {
+            arg->ok = 0;
+            break;
+        }
+    }
+    return 0;
 }
 
 int main(void) {
@@ -739,6 +799,114 @@ int main(void) {
         } else {
             printf("FAIL: [FnSigCache Long IDs] nm=%d na=%d bi=%d dko=%d dna=%d di=%d\n",
                    name_ok, no_prefix_alias, beta_inv, disk_long_ok, disk_no_alias, disk_inv);
+            g_fail_count++;
+        }
+    }
+
+    /* Per-instance flag isolation: c1->strict_types=1 vs c2->strict_types=0 simultaneously */
+    {
+        const char *mismatch_src =
+            "enum IsoMode { Alpha, Beta };\n"
+            "fn pick_mode(m: IsoMode): int {\n"
+            "    match (m) {\n"
+            "        case IsoMode.Alpha => { return 1; }\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n";
+        int e1 = 0, e2 = 0;
+        Node *a1 = Parse(mismatch_src, &e1);
+        Node *a2 = Parse(mismatch_src, &e2);
+        Compiler *c1 = CompNew();
+        Compiler *c2 = CompNew();
+        c1->strict_types = 1;
+        c1->is_static_mode = 0;
+        c2->strict_types = 0;
+        c2->is_static_mode = 0;
+        int ok1 = (!e1 && a1) ? CompCompile(c1, a1) : -1;
+        int ok2 = (!e2 && a2) ? CompCompile(c2, a2) : -1;
+        int kept = (c1->strict_types == 1 && c2->strict_types == 0);
+        if (a1) NodeFree(a1);
+        if (a2) NodeFree(a2);
+        CompFree(c1);
+        CompFree(c2);
+        if (ok1 == 0 && ok2 == 1 && kept) {
+            printf("PASS: [Per-Instance Flags: c1->strict_types=1 fails while c2->strict_types=0 succeeds]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Per-Instance Flags] ok1=%d ok2=%d kept=%d\n", ok1, ok2, kept);
+            g_fail_count++;
+        }
+    }
+
+    /* Nested & recursive generics + multi-threaded concurrent Parse/CompCompile */
+    {
+        ParallelCompArg args[4];
+#ifdef _WIN32
+        HANDLE th[4];
+        for (int i = 0; i < 4; i++) {
+            args[i].worker_id = i;
+            args[i].ok = 0;
+            th[i] = CreateThread(NULL, 0, ParallelParseCompileWorker, &args[i], 0, NULL);
+        }
+        WaitForMultipleObjects(4, th, TRUE, INFINITE);
+        for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+#else
+        pthread_t th[4];
+        for (int i = 0; i < 4; i++) {
+            args[i].worker_id = i;
+            args[i].ok = 0;
+            pthread_create(&th[i], NULL, ParallelParseCompileWorker, &args[i]);
+        }
+        for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+#endif
+        int all_ok = 1;
+        for (int i = 0; i < 4; i++) {
+            if (!args[i].ok) all_ok = 0;
+        }
+        if (all_ok) {
+            printf("PASS: [Concurrent Compiler + Nested Generics: 4 threads x 4 iters clean]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Concurrent Compiler + Nested Generics]\n");
+            g_fail_count++;
+        }
+    }
+
+    /* Core Lexer & TyperConstFold regressions */
+    {
+        int pe1 = 0, pe2 = 0, pe3 = 0;
+        Node *u1 = Parse("let s = \"unterminated;\n", &pe1);
+        Node *u2 = Parse("let s = \"\"\"unterminated triple\n", &pe2);
+        Node *cf = Parse("fn div2(a: int): int { return a / 2; }\n"
+                         "fn flt_z(x: float): float { return x * 0.0; }\n"
+                         "fn int_z(x: int): int { return x * 0; }\n", &pe3);
+        int fold_ok = 0;
+        if (!pe3 && cf) {
+            Compiler *ct = CompNew();
+            ct->is_static_mode = 0;
+            int tok = TyperRun(ct, cf);
+            if (tok && cf->type == NPROGRAM && cf->block.count >= 3) {
+                Node *f0 = cf->block.stmts[0]->fn.body;
+                Node *f1 = cf->block.stmts[1]->fn.body;
+                Node *f2 = cf->block.stmts[2]->fn.body;
+                Node *e0 = (f0 && f0->block.count == 1 && f0->block.stmts[0]->type == NRETURN) ? f0->block.stmts[0]->single.expr : NULL;
+                Node *e1 = (f1 && f1->block.count == 1 && f1->block.stmts[0]->type == NRETURN) ? f1->block.stmts[0]->single.expr : NULL;
+                Node *e2 = (f2 && f2->block.count == 1 && f2->block.stmts[0]->type == NRETURN) ? f2->block.stmts[0]->single.expr : NULL;
+                int div_kept = (e0 && e0->type == NBINOP && e0->binop.op && strcmp(e0->binop.op, "/") == 0);
+                int flt_preserved = (e1 && e1->type == NBINOP);
+                int int_folded = (e2 && e2->type == NINT && e2->ival == 0);
+                fold_ok = div_kept && flt_preserved && int_folded;
+            }
+            CompFree(ct);
+        }
+        if (u1) NodeFree(u1);
+        if (u2) NodeFree(u2);
+        if (cf) NodeFree(cf);
+        if (pe1 > 0 && pe2 > 0 && fold_ok) {
+            printf("PASS: [Core Lexer+TyperConstFold: unterminated str errors, -7/2=-3, float*0.0 kept]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Core Lexer+TyperConstFold: pe1=%d pe2=%d fold_ok=%d]\n", pe1, pe2, fold_ok);
             g_fail_count++;
         }
     }

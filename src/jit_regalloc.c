@@ -2,6 +2,7 @@
 #include "jit_regalloc.h"
 #include "vm_internal.h"
 #include "opcode.h"
+#include "cap_sandbox.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -238,21 +239,32 @@ static int JitInstClobbersCallerRegs(const JitIRInst *inst) {
         case JIR_CASTFLOAT:
         case JIR_CASTBOOL:
             return 1;
+        case JIR_SHL:
+        case JIR_SHR:
+        case JIR_BITAND:
+        case JIR_BITOR:
+        case JIR_BITXOR:
+        case JIR_BITNOT:
+        case JIR_AND:
+        case JIR_OR:
+        case JIR_NOT:
+            return 1;
+        case JIR_DIV:
+        case JIR_MOD:
+            return (inst->vtype != JVT_FLOAT);
+        case JIR_EQ:
+        case JIR_NEQ:
+        case JIR_NEG:
+        case JIR_INC:
+        case JIR_DEC:
+            return (inst->vtype != JVT_INT);
         case JIR_ADD:
         case JIR_SUB:
         case JIR_MUL:
-        case JIR_DIV:
-        case JIR_MOD:
-        case JIR_EQ:
-        case JIR_NEQ:
         case JIR_LT:
         case JIR_GT:
         case JIR_LTE:
         case JIR_GTE:
-        case JIR_NEG:
-        case JIR_INC:
-        case JIR_DEC:
-            return (inst->vtype == JVT_ANY);
         case JIR_JIF:
             return (inst->vtype == JVT_ANY);
         default:
@@ -1369,10 +1381,9 @@ static void JitRangeFoldSSA(JitMethodSSA *ssa) {
         for (int i = 0; i < blk->inst_count; i++) {
             JitIRInst *in = &blk->insts[i];
             if (in->kind == JIR_NOP) continue;
-            if ((in->kind == JIR_CONST_INT || in->kind == JIR_CONST_BOOL) && in->dst >= 0 && in->dst < V) {
-                int64_t cv = (in->kind == JIR_CONST_BOOL) ? (in->ival ? 1 : 0) : in->ival;
-                lo[in->dst] = cv;
-                hi[in->dst] = cv;
+            if (in->kind == JIR_CONST_INT && in->dst >= 0 && in->dst < V) {
+                lo[in->dst] = in->ival;
+                hi[in->dst] = in->ival;
             } else if (in->kind == JIR_ADD && in->dst >= 0 && in->src1 >= 0 && in->src2 >= 0 &&
                        lo[in->src1] > -LIM && hi[in->src1] < LIM && lo[in->src2] > -LIM && hi[in->src2] < LIM) {
                 lo[in->dst] = lo[in->src1] + lo[in->src2];
@@ -1494,19 +1505,22 @@ static void JitOptimizeMethodSSA(JitMethodSSA *ssa) {
                         is_ci[inst->dst] = is_b ? 2 : 1;
                         ci[inst->dst] = res;
                     }
-                } else if (c2 && ((inst->kind == JIR_ADD && ci[inst->src2] == 0) ||
-                                  (inst->kind == JIR_SUB && ci[inst->src2] == 0) ||
-                                  (inst->kind == JIR_MUL && ci[inst->src2] == 1) ||
-                                  (inst->kind == JIR_BITOR && ci[inst->src2] == 0) ||
-                                  (inst->kind == JIR_BITXOR && ci[inst->src2] == 0))) {
+                } else if (inst->vtype == JVT_INT && c2 &&
+                           ((inst->kind == JIR_ADD && ci[inst->src2] == 0) ||
+                            (inst->kind == JIR_SUB && ci[inst->src2] == 0) ||
+                            (inst->kind == JIR_MUL && ci[inst->src2] == 1) ||
+                            (inst->kind == JIR_BITOR && ci[inst->src2] == 0) ||
+                            (inst->kind == JIR_BITXOR && ci[inst->src2] == 0))) {
                     inst->kind = JIR_MOV;
                     inst->src2 = -1;
-                } else if (c1 && ((inst->kind == JIR_ADD && ci[inst->src1] == 0) ||
-                                  (inst->kind == JIR_MUL && ci[inst->src1] == 1))) {
+                } else if (inst->vtype == JVT_INT && c1 &&
+                           ((inst->kind == JIR_ADD && ci[inst->src1] == 0) ||
+                            (inst->kind == JIR_MUL && ci[inst->src1] == 1))) {
                     inst->kind = JIR_MOV;
                     inst->src1 = inst->src2;
                     inst->src2 = -1;
-                } else if (((c2 && ci[inst->src2] == 0) || (c1 && ci[inst->src1] == 0)) &&
+                } else if (inst->vtype == JVT_INT &&
+                           ((c2 && ci[inst->src2] == 0) || (c1 && ci[inst->src1] == 0)) &&
                            inst->kind == JIR_MUL && inst->dst >= 0 && inst->dst < V) {
                     inst->kind = JIR_CONST_INT;
                     inst->ival = 0;
@@ -1685,7 +1699,7 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
         raw_count++;
         ip += olen;
     }
-    if (raw_count == 0 || max_slot > 256) {
+    if (raw_count == 0 || max_slot > 60) {
         free(raw); free(is_leader);
         return NULL;
     }
@@ -2180,11 +2194,18 @@ AKSValue JitMethodCallFn(VM *vm, int64_t fnid, int64_t argc, AKSValue *argv) {
         VMTask tmp;
         AKSValue stk[64];
         memset(&tmp, 0, sizeof(tmp));
+        tmp.cap_enforced = vm->maintask ? vm->maintask->cap_enforced : vm->default_cap_enforced;
+        tmp.cap_mask = vm->maintask ? vm->maintask->cap_mask : vm->default_cap_mask;
         for (int i = 0; i < (int)argc; i++) stk[i] = ValCopy(argv[i]);
         tmp.stack = stk;
         tmp.stackcap = 64;
         tmp.stacktop = (int)argc;
         AKSValue *sp = stk + (int)argc;
+        if (!AksCapCheckCallAndAudit(&tmp, callee->name, (int)argc, stk)) {
+            while (sp > stk) { --sp; ValFree(sp); }
+            if (vm->maintask) vm->maintask->haserror = 1;
+            return ValNull();
+        }
         int rc = AksExecuteStdlibHashed(vm, &tmp, callee, callee->name, (int)argc, &sp);
         if (rc > 0 && sp > stk) {
             AKSValue ret = *--sp;

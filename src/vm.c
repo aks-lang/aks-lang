@@ -1254,17 +1254,11 @@ enter_stack_interpreter:
       FnProto *callee = vm->fns[fnid];
 
       if (callee->isasync) {
-        AKSValue args[32];
-        for (int i = argc - 1; i >= 0; i--) {
-          args[i] = POP();
+        VMTask *spawned = VMSpawnPopArgs(vm, task, callee, argc, &stacktop);
+        if (!spawned) {
+          RaiseX(vm, "Out of memory spawning async task", &ip, &stacktop, &frame, &frameslots);
+          continue;
         }
-        VMTask *spawned = TaskNew(vm, callee, 0);
-        for (int i = 0; i < argc && i < callee->paramcount; i++) {
-          ValFree(&spawned->stack[i]);
-          spawned->stack[i] = args[i];
-        }
-        int targetworker = rand() % vm->workercount;
-        WorkerPushTail(&vm->workers[targetworker], spawned);
         PUSH(ValTask(spawned));
         break;
       }
@@ -1532,17 +1526,11 @@ enter_stack_interpreter:
       FnProto *callee = vm->fns[fnid];
 
       if (callee->isasync) {
-        AKSValue args[32];
-        for (int i = argc - 1; i >= 0; i--) {
-          args[i] = POP();
+        VMTask *spawned = VMSpawnPopArgs(vm, task, callee, argc, &stacktop);
+        if (!spawned) {
+          RaiseX(vm, "Out of memory spawning async task", &ip, &stacktop, &frame, &frameslots);
+          continue;
         }
-        VMTask *spawned = TaskNew(vm, callee, 0);
-        for (int i = 0; i < argc && i < callee->paramcount; i++) {
-          ValFree(&spawned->stack[i]);
-          spawned->stack[i] = args[i];
-        }
-        int targetworker = rand() % vm->workercount;
-        WorkerPushTail(&vm->workers[targetworker], spawned);
         PUSH(ValTask(spawned));
         break;
       }
@@ -1641,10 +1629,19 @@ enter_stack_interpreter:
         frame->ip = ip;
         FRAME_GROW();
         CallFrame *newframe = &task->frames[task->framecount++];
+        VM_ENTER_FRAME();
         newframe->fn = callee;
         newframe->ip = callee->chunk.code;
         newframe->slotsbase = (int)(stacktop - task->stack) - argc;
         newframe->argc = argc; VMFramePushCap(task, newframe, callee);
+        int maxreg = callee->maxregisters > argc
+                         ? callee->maxregisters
+                         : (callee->localcount > argc ? callee->localcount : argc);
+        STACK_GROW(newframe->slotsbase + maxreg + 1);
+        for (int i = argc; i < maxreg; i++) {
+          task->stack[newframe->slotsbase + i] = ValNull();
+        }
+        stacktop = task->stack + newframe->slotsbase + maxreg;
         frame = newframe;
         ip = frame->ip;
         frameslots = task->stack + frame->slotsbase;
@@ -1886,17 +1883,11 @@ enter_stack_interpreter:
       FnProto *callee = vm->fns[fnid];
 
       if (callee->isasync) {
-        AKSValue args[32];
-        for (int i = argc - 1; i >= 0; i--) {
-          args[i] = POP();
+        VMTask *spawned = VMSpawnPopArgs(vm, task, callee, argc, &stacktop);
+        if (!spawned) {
+          RaiseX(vm, "Out of memory spawning async task", &ip, &stacktop, &frame, &frameslots);
+          continue;
         }
-        VMTask *spawned = TaskNew(vm, callee, 0);
-        for (int i = 0; i < argc && i < callee->paramcount; i++) {
-          ValFree(&spawned->stack[i]);
-          spawned->stack[i] = args[i];
-        }
-        int targetworker = rand() % vm->workercount;
-        WorkerPushTail(&vm->workers[targetworker], spawned);
         PUSH(ValTask(spawned));
         break;
       }
@@ -3202,23 +3193,25 @@ enter_stack_interpreter:
                  &frameslots);
           continue;
         }
-        callee = vm->fns[ValToFn(calleeval)];
+        uint16_t dyn_fnid = ValToFn(calleeval);
+        ValFree(&calleeval);
+        if (dyn_fnid >= vm->fncount) {
+          RaiseX(vm, "Invalid spawned function ID", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
+        callee = vm->fns[dyn_fnid];
       } else {
+        if (fnid >= vm->fncount) {
+          RaiseX(vm, "Invalid spawned function ID", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
         callee = vm->fns[fnid];
       }
-      AKSValue args[32];
-      for (int i = argc - 1; i >= 0; i--) {
-        args[i] = POP();
+      VMTask *spawned = VMSpawnPopArgs(vm, task, callee, argc, &stacktop);
+      if (!spawned) {
+        RaiseX(vm, "Out of memory spawning task", &ip, &stacktop, &frame, &frameslots);
+        continue;
       }
-      VMTask *spawned = TaskNew(vm, callee, 0);
-      for (int i = 0; i < argc && i < callee->paramcount; i++) {
-        ValFree(&spawned->stack[i]);
-        spawned->stack[i] = args[i];
-      }
-      if (vm->sanitize_thread)
-        AksSanOnSpawn(vm, task, spawned);
-      int targetworker = rand() % vm->workercount;
-      WorkerPushTail(&vm->workers[targetworker], spawned);
       PUSH(ValTask(spawned));
       break;
     }

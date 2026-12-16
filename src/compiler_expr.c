@@ -1788,10 +1788,23 @@ void CompEmitExpr(Compiler *c, Node *n) {
       break;
     }
     VerifyFnContracts(c, n);
-    if (!n->fn.name) {
-      static int anonFnCount = 0;
+    if (!n->fn.name ||
+        strncmp(n->fn.name, "__anon_", 7) == 0 ||
+        strncmp(n->fn.name, "__lambda_", 9) == 0) {
       char anonName[64];
-      snprintf(anonName, sizeof(anonName), "__anon_fn_%d", anonFnCount++);
+      for (;;) {
+        snprintf(anonName, sizeof(anonName), "__anon_fn_%d", c->next_anon_fn_id++);
+        int clash = 0;
+        for (int i = 0; i < c->fncount; i++) {
+          if (c->fns[i] && c->fns[i]->name[0] &&
+              strcmp(c->fns[i]->name, anonName) == 0) {
+            clash = 1;
+            break;
+          }
+        }
+        if (!clash) break;
+      }
+      free(n->fn.name);
       n->fn.name = strdup(anonName);
     }
     FnProto *parent = c->current;
@@ -1840,14 +1853,14 @@ void CompEmitExpr(Compiler *c, Node *n) {
     }
     c->current = fn;
     fn->scopedepth = 0;
-    for (int i = 0; i < n->fn.pc; i++) {
+    for (int i = 0; i < lpc; i++) {
       int slot = CompAddLocal(c, n->fn.pnames[i], 0);
       if (slot >= 0) {
         strncpy(c->current->locals[slot].typename, fn->paramtypes[i], 63);
       }
     }
     CompCheckBorrows(c, n->fn.body, n->fn.body);
-    for (int i = 0; i < n->fn.pc; i++) {
+    for (int i = 0; i < lpc; i++) {
       if (n->fn.pdefaults && n->fn.pdefaults[i]) {
         int slot = CompResolveLocal(c, n->fn.pnames[i]);
         if (slot >= 0) {
@@ -2109,8 +2122,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
   }
   case NNURSERY:
   case NREGION:
-  case NMATCH:
     CompEmitNode(c, n);
+    break;
+  case NMATCH:
+    CompEmitMatchNodeEx(c, n, 1);
     break;
   case NTERNARY: {
     CompEmitExpr(c, n->ternary.cond);

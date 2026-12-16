@@ -1185,11 +1185,14 @@ static void JITEmitInlineArrGet(JITBuffer *buf, int regArr, int regIdx, int regD
     JITEmitQword(buf, 0x0000FFFFFFFFFFFFULL);
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0x21, 0xC8}, 3);
 
-    // Sign extend index rdx
-    JITEmitBytes(buf, (const uint8_t[]){0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10}, 8);
+    // Reject invalidated arrays: cmp dword [rax + 20], 0; jne fallback
+    JITEmitBytes(buf, (const uint8_t[]){0x83, 0x78, 0x14, 0x00, 0x0F, 0x85}, 6);
+    int patch_fb_inv = buf->size;
+    JITEmitDword(buf, 0);
 
-    // Bounds check: cmp edx, [rax + 8]; jae fallback
-    JITEmitBytes(buf, (const uint8_t[]){0x3B, 0x50, 0x08, 0x0F, 0x83}, 5);
+    // Sign extend index rdx and compare 64-bit unsigned against arr->count (catches negative & >count)
+    JITEmitBytes(buf, (const uint8_t[]){0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10}, 8);
+    JITEmitBytes(buf, (const uint8_t[]){0x48, 0x63, 0x48, 0x08, 0x48, 0x39, 0xCA, 0x0F, 0x83}, 9);
     int patch_fb3 = buf->size;
     JITEmitDword(buf, 0);
 
@@ -1218,6 +1221,7 @@ static void JITEmitInlineArrGet(JITBuffer *buf, int regArr, int regIdx, int regD
     int fb_target = buf->size;
     JITPatchI32(buf->code, patch_fb1, (int32_t)(fb_target - patch_fb1 - 4));
     JITPatchI32(buf->code, patch_fb2, (int32_t)(fb_target - patch_fb2 - 4));
+    JITPatchI32(buf->code, patch_fb_inv, (int32_t)(fb_target - patch_fb_inv - 4));
     JITPatchI32(buf->code, patch_fb3, (int32_t)(fb_target - patch_fb3 - 4));
 
     JITEmitLoadArg(buf, regArr, 0);
@@ -1258,11 +1262,14 @@ static void JITEmitInlineArrSet(JITBuffer *buf, int regVal, int regArr, int regI
     JITEmitQword(buf, 0x0000FFFFFFFFFFFFULL);
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0x21, 0xC8}, 3);
 
-    // Sign extend index rdx
-    JITEmitBytes(buf, (const uint8_t[]){0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10}, 8);
+    // Reject invalidated arrays: cmp dword [rax + 20], 0; jne fallback
+    JITEmitBytes(buf, (const uint8_t[]){0x83, 0x78, 0x14, 0x00, 0x0F, 0x85}, 6);
+    int patch_fb_inv = buf->size;
+    JITEmitDword(buf, 0);
 
-    // Bounds check: cmp edx, [rax + 8]; jae fallback
-    JITEmitBytes(buf, (const uint8_t[]){0x3B, 0x50, 0x08, 0x0F, 0x83}, 5);
+    // Sign extend index rdx and compare 64-bit unsigned against arr->count
+    JITEmitBytes(buf, (const uint8_t[]){0x48, 0xC1, 0xE2, 0x10, 0x48, 0xC1, 0xFA, 0x10}, 8);
+    JITEmitBytes(buf, (const uint8_t[]){0x48, 0x63, 0x48, 0x08, 0x48, 0x39, 0xCA, 0x0F, 0x83}, 9);
     int patch_fb3 = buf->size;
     JITEmitDword(buf, 0);
 
@@ -1292,6 +1299,7 @@ static void JITEmitInlineArrSet(JITBuffer *buf, int regVal, int regArr, int regI
     int fb_target = buf->size;
     JITPatchI32(buf->code, patch_fb1, (int32_t)(fb_target - patch_fb1 - 4));
     JITPatchI32(buf->code, patch_fb2, (int32_t)(fb_target - patch_fb2 - 4));
+    JITPatchI32(buf->code, patch_fb_inv, (int32_t)(fb_target - patch_fb_inv - 4));
     JITPatchI32(buf->code, patch_fb3, (int32_t)(fb_target - patch_fb3 - 4));
     JITPatchI32(buf->code, patch_fb4, (int32_t)(fb_target - patch_fb4 - 4));
     JITPatchI32(buf->code, patch_fb5, (int32_t)(fb_target - patch_fb5 - 4));
@@ -1477,8 +1485,13 @@ static void JITEmitInlineCmp(JITBuffer *buf, int regA, int regB, uint8_t setcc_b
     else if (setcc_byte == 0x9F) float_setcc = 0x97; // g -> a
     else if (setcc_byte == 0x9D) float_setcc = 0x93; // ge -> ae
 
-    // setcc al
+    // setcc al with IEEE-754 NaN parity adjustment
     JITEmitBytes(buf, (const uint8_t[]){0x0F, float_setcc, 0xC0}, 3);
+    if (setcc_byte == 0x95) {
+        JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x9A, 0xC1, 0x08, 0xC8}, 5); /* setp cl; or al, cl */
+    } else if (setcc_byte == 0x94 || setcc_byte == 0x9C || setcc_byte == 0x9E) {
+        JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x9B, 0xC1, 0x20, 0xC8}, 5); /* setnp cl; and al, cl */
+    }
     // movzx rax, al
     JITEmitBytes(buf, (const uint8_t[]){0x48, 0x0F, 0xB6, 0xC0}, 4);
     // Tag boolean: mov rdx, 0xFFF2000000000000; or rax, rdx
@@ -1515,14 +1528,14 @@ static void JITEmitBranchOrBailout(JITBuffer *buf, int targetoffset, int interna
             int rel = step_buf_offsets[internal_step] - (buf->size + 5);
             JITEmitByte(buf, 0xE9);
             JITEmitDword(buf, (uint32_t)rel);
-        } else {
+        } else if (*fixup_count < 2048) {
             JITEmitByte(buf, 0xE9);
             fixups[*fixup_count].patch_offset = buf->size;
             fixups[*fixup_count].target_step = internal_step;
             (*fixup_count)++;
             JITEmitDword(buf, 0);
         }
-    } else {
+    } else if (*patchcount < 2048) {
         JITEmitStoreAbsoluteVtop(buf, vtop_after);
         JITEmitByte(buf, 0xB8);
         JITEmitDword(buf, (uint32_t)targetoffset);
@@ -1635,11 +1648,26 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
         default: break;
     }
 
+    // IEEE-754 NaN handling for unordered ucomisd flags (PF=1)
+    int patch_nan_ok = -1, patch_nan_false = -1;
+    if (cmp_op == OPNEQ) {
+        JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x8A}, 2);
+        patch_nan_ok = buf->size;
+        JITEmitDword(buf, 0);
+    } else if (cmp_op == OPEQ || cmp_op == OPLT || cmp_op == OPLTE) {
+        JITEmitBytes(buf, (const uint8_t[]){0x0F, 0x8A}, 2);
+        patch_nan_false = buf->size;
+        JITEmitDword(buf, 0);
+    }
+
     // Branch to ok_target when condition holds
     JITEmitByte(buf, 0x0F);
     JITEmitByte(buf, float_branch_cc);
     int patch_float_branch_ok = buf->size;
     JITEmitDword(buf, 0);
+    if (patch_nan_false >= 0) {
+        JITPatchI32(buf->code, patch_nan_false, (int32_t)(buf->size - patch_nan_false - 4));
+    }
 
     // Bailout or internal jump path when float comparison condition is false:
     JITEmitBranchOrBailout(buf, targetoffset, internal_step, vtop_after, patches, patchcount, step_buf_offsets, fixups, fixup_count);
@@ -1649,6 +1677,9 @@ static void JITEmitFusedCmpBranch(JITBuffer *buf, uint8_t cmp_op, TraceStep *jum
     JITPatchI32(buf->code, patch_fb_fcmp1, (int32_t)(helper_target - patch_fb_fcmp1 - 4));
     JITPatchI32(buf->code, patch_fb_fcmp2, (int32_t)(helper_target - patch_fb_fcmp2 - 4));
     JITPatchI32(buf->code, patch_float_branch_ok, (int32_t)(ok_target - patch_float_branch_ok - 4));
+    if (patch_nan_ok >= 0) {
+        JITPatchI32(buf->code, patch_nan_ok, (int32_t)(ok_target - patch_nan_ok - 4));
+    }
 
     JITEmitLoadArg(buf, regA, 0);
     JITEmitLoadArg(buf, regB, 1);

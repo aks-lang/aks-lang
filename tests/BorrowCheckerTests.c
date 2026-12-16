@@ -380,6 +380,58 @@ int main(void) {
         }
     }
 
+    /* Per-instance c->immutable_by_default = 1 rejects reassignment without global toggle */
+    {
+        const char *imm_src =
+            "fn mut_test() {\n"
+            "    let x = 10;\n"
+            "    x = 20;\n"
+            "}\n"
+            "mut_test();\n";
+        int perr = 0;
+        Node *ast = Parse(imm_src, &perr);
+        Compiler *c = CompNew();
+        c->immutable_by_default = 1;
+        int ok = (!perr && ast) ? CompCompile(c, ast) : -1;
+        if (ast) NodeFree(ast);
+        CompFree(c);
+        if (ok == 0) {
+            printf("PASS: [BorrowChecker: per-instance c->immutable_by_default=1 enforces ConstError]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [BorrowChecker: per-instance c->immutable_by_default=1] ok=%d\n", ok);
+            g_fail_count++;
+        }
+    }
+
+    /* Static ownership mode: passing non-Copy struct by value inside branch moves it */
+    {
+        const char *branch_src =
+            "struct OwnBuf { v: int; }\n"
+            "fn consume_buf(b: OwnBuf) -> int { return b.v; }\n"
+            "fn test_branch_move(flag: bool) -> int {\n"
+            "    let b = OwnBuf { v: 7 };\n"
+            "    if (flag) { consume_buf(b); }\n"
+            "    return b.v;\n"
+            "}\n"
+            "test_branch_move(true);\n";
+        int perr = 0;
+        Node *ast = Parse(branch_src, &perr);
+        Compiler *c = CompNew();
+        c->is_static_mode = 1;
+        c->borrow_checker_enabled = 1;
+        int ok = (!perr && ast) ? CompCompile(c, ast) : -1;
+        if (ast) NodeFree(ast);
+        CompFree(c);
+        if (ok == 0) {
+            printf("PASS: [Static ownership: branch call-by-value move followed by field read rejected]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Static ownership: branch call-by-value move] ok=%d\n", ok);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

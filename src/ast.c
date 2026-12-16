@@ -455,26 +455,20 @@ void NodeFree(Node *n) {
     free(n);
 }
 
-static int copy_depth = 0;
-Node *NodeCopyInternal(Node *n);
+static Node *NodeCopyDepth(Node *n, int depth);
 
 Node *NodeCopy(Node *n) {
+  return NodeCopyDepth(n, 0);
+}
+
+static Node *NodeCopyDepth(Node *n, int depth) {
   if (!n)
     return NULL;
-  if (copy_depth >= 512) {
+  if (depth >= 512) {
     fprintf(stderr, "Error: maximum AST copy recursion depth exceeded: type=%d, line=%d\n",
             n->type, n->line);
     return NULL;
   }
-  copy_depth++;
-  Node *res = NodeCopyInternal(n);
-  copy_depth--;
-  return res;
-}
-
-Node *NodeCopyInternal(Node *n) {
-  if (!n)
-    return NULL;
   Node *copy = NodeNew(n->type, n->line);
   if (!copy)
     return NULL;
@@ -507,24 +501,24 @@ Node *NodeCopyInternal(Node *n) {
     break;
   case NBINOP:
     copy->binop.op = n->binop.op ? strdup(n->binop.op) : NULL;
-    copy->binop.left = NodeCopy(n->binop.left);
-    copy->binop.right = NodeCopy(n->binop.right);
+    copy->binop.left = NodeCopyDepth(n->binop.left, depth + 1);
+    copy->binop.right = NodeCopyDepth(n->binop.right, depth + 1);
     break;
   case NUNOP:
     copy->unop.op = n->unop.op ? strdup(n->unop.op) : NULL;
-    copy->unop.operand = NodeCopy(n->unop.operand);
+    copy->unop.operand = NodeCopyDepth(n->unop.operand, depth + 1);
     break;
   case NREF:
   case NMUTREF:
-    copy->refnode.expr = NodeCopy(n->refnode.expr);
+    copy->refnode.expr = NodeCopyDepth(n->refnode.expr, depth + 1);
     copy->refnode.is_mutable = n->refnode.is_mutable;
     break;
   case NVARDECL:
   case NCONSTDECL:
     copy->decl.name = n->decl.name ? strdup(n->decl.name) : NULL;
     copy->decl.tname = n->decl.tname ? strdup(n->decl.tname) : NULL;
-    copy->decl.init = NodeCopy(n->decl.init);
-    copy->decl.isconst = NodeCopy(n->decl.isconst);
+    copy->decl.init = NodeCopyDepth(n->decl.init, depth + 1);
+    copy->decl.isconst = NodeCopyDepth(n->decl.isconst, depth + 1);
     copy->decl.isconstflag = n->decl.isconstflag;
     copy->decl.visibility = n->decl.visibility;
     copy->decl.is_secret = n->decl.is_secret;
@@ -565,7 +559,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->fn.pdefaults) {
       copy->fn.pdefaults = malloc(sizeof(Node *) * n->fn.pc);
       for (int i = 0; i < n->fn.pc; i++)
-        copy->fn.pdefaults[i] = NodeCopy(n->fn.pdefaults[i]);
+        copy->fn.pdefaults[i] = NodeCopyDepth(n->fn.pdefaults[i], depth + 1);
     } else {
       copy->fn.pdefaults = NULL;
     }
@@ -573,7 +567,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->fn.req_count > 0 && n->fn.requires) {
       copy->fn.requires = malloc(sizeof(Node *) * n->fn.req_count);
       for (int i = 0; i < n->fn.req_count; i++)
-        copy->fn.requires[i] = NodeCopy(n->fn.requires[i]);
+        copy->fn.requires[i] = NodeCopyDepth(n->fn.requires[i], depth + 1);
     } else {
       copy->fn.requires = NULL;
     }
@@ -581,11 +575,11 @@ Node *NodeCopyInternal(Node *n) {
     if (n->fn.ens_count > 0 && n->fn.ensures) {
       copy->fn.ensures = malloc(sizeof(Node *) * n->fn.ens_count);
       for (int i = 0; i < n->fn.ens_count; i++)
-        copy->fn.ensures[i] = NodeCopy(n->fn.ensures[i]);
+        copy->fn.ensures[i] = NodeCopyDepth(n->fn.ensures[i], depth + 1);
     } else {
       copy->fn.ensures = NULL;
     }
-    copy->fn.body = NodeCopy(n->fn.body);
+    copy->fn.body = NodeCopyDepth(n->fn.body, depth + 1);
     copy->fn.tparams = NULL;
     copy->fn.tpc = n->fn.tpc;
     if (n->fn.tpc > 0 && n->fn.tparams) {
@@ -601,51 +595,51 @@ Node *NodeCopyInternal(Node *n) {
     if (n->block.count > 0) {
       copy->block.stmts = malloc(sizeof(Node *) * n->block.count);
       for (int i = 0; i < n->block.count; i++)
-        copy->block.stmts[i] = NodeCopy(n->block.stmts[i]);
+        copy->block.stmts[i] = NodeCopyDepth(n->block.stmts[i], depth + 1);
     } else {
       copy->block.stmts = NULL;
     }
     break;
   case NIF:
-    copy->ifn.cond = NodeCopy(n->ifn.cond);
-    copy->ifn.then = NodeCopy(n->ifn.then);
-    copy->ifn.els = NodeCopy(n->ifn.els);
+    copy->ifn.cond = NodeCopyDepth(n->ifn.cond, depth + 1);
+    copy->ifn.then = NodeCopyDepth(n->ifn.then, depth + 1);
+    copy->ifn.els = NodeCopyDepth(n->ifn.els, depth + 1);
     break;
   case NTERNARY:
-    copy->ternary.cond = NodeCopy(n->ternary.cond);
-    copy->ternary.tval = NodeCopy(n->ternary.tval);
-    copy->ternary.fval = NodeCopy(n->ternary.fval);
+    copy->ternary.cond = NodeCopyDepth(n->ternary.cond, depth + 1);
+    copy->ternary.tval = NodeCopyDepth(n->ternary.tval, depth + 1);
+    copy->ternary.fval = NodeCopyDepth(n->ternary.fval, depth + 1);
     break;
   case NWHILE:
-    copy->whilen.cond = NodeCopy(n->whilen.cond);
-    copy->whilen.body = NodeCopy(n->whilen.body);
+    copy->whilen.cond = NodeCopyDepth(n->whilen.cond, depth + 1);
+    copy->whilen.body = NodeCopyDepth(n->whilen.body, depth + 1);
     copy->whilen.inv_count = n->whilen.inv_count;
     if (n->whilen.inv_count > 0 && n->whilen.invariants) {
       copy->whilen.invariants = malloc(sizeof(Node *) * n->whilen.inv_count);
       for (int i = 0; i < n->whilen.inv_count; i++)
-        copy->whilen.invariants[i] = NodeCopy(n->whilen.invariants[i]);
+        copy->whilen.invariants[i] = NodeCopyDepth(n->whilen.invariants[i], depth + 1);
     } else {
       copy->whilen.invariants = NULL;
     }
     break;
   case NFOR:
-    copy->forn.init = NodeCopy(n->forn.init);
-    copy->forn.cond = NodeCopy(n->forn.cond);
-    copy->forn.post = NodeCopy(n->forn.post);
-    copy->forn.body = NodeCopy(n->forn.body);
+    copy->forn.init = NodeCopyDepth(n->forn.init, depth + 1);
+    copy->forn.cond = NodeCopyDepth(n->forn.cond, depth + 1);
+    copy->forn.post = NodeCopyDepth(n->forn.post, depth + 1);
+    copy->forn.body = NodeCopyDepth(n->forn.body, depth + 1);
     copy->forn.inv_count = n->forn.inv_count;
     if (n->forn.inv_count > 0 && n->forn.invariants) {
       copy->forn.invariants = malloc(sizeof(Node *) * n->forn.inv_count);
       for (int i = 0; i < n->forn.inv_count; i++)
-        copy->forn.invariants[i] = NodeCopy(n->forn.invariants[i]);
+        copy->forn.invariants[i] = NodeCopyDepth(n->forn.invariants[i], depth + 1);
     } else {
       copy->forn.invariants = NULL;
     }
     break;
   case NFORIN:
     copy->forin.var = n->forin.var ? strdup(n->forin.var) : NULL;
-    copy->forin.iter = NodeCopy(n->forin.iter);
-    copy->forin.body = NodeCopy(n->forin.body);
+    copy->forin.iter = NodeCopyDepth(n->forin.iter, depth + 1);
+    copy->forin.body = NodeCopyDepth(n->forin.body, depth + 1);
     copy->forin.isasync = n->forin.isasync;
     break;
   case NSELECT:
@@ -654,14 +648,14 @@ Node *NodeCopyInternal(Node *n) {
       copy->selectn.cases = malloc(sizeof(Node *) * n->selectn.count);
       copy->selectn.bodies = malloc(sizeof(Node *) * n->selectn.count);
       for (int i = 0; i < n->selectn.count; i++) {
-        copy->selectn.cases[i] = NodeCopy(n->selectn.cases[i]);
-        copy->selectn.bodies[i] = NodeCopy(n->selectn.bodies[i]);
+        copy->selectn.cases[i] = NodeCopyDepth(n->selectn.cases[i], depth + 1);
+        copy->selectn.bodies[i] = NodeCopyDepth(n->selectn.bodies[i], depth + 1);
       }
     } else {
       copy->selectn.cases = NULL;
       copy->selectn.bodies = NULL;
     }
-    copy->selectn.defaultbody = NodeCopy(n->selectn.defaultbody);
+    copy->selectn.defaultbody = NodeCopyDepth(n->selectn.defaultbody, depth + 1);
     break;
   case NRETURN:
   case NPRINT:
@@ -671,11 +665,11 @@ Node *NodeCopyInternal(Node *n) {
   case NERRDEFER:
   case NUNSAFE:
   case NCONST_EVAL:
-    copy->single.expr = NodeCopy(n->single.expr);
+    copy->single.expr = NodeCopyDepth(n->single.expr, depth + 1);
     copy->single.var = n->single.var ? strdup(n->single.var) : NULL;
     break;
   case NIMPORT:
-    copy->single.expr = NodeCopy(n->single.expr);
+    copy->single.expr = NodeCopyDepth(n->single.expr, depth + 1);
     copy->single.var = n->single.var ? strdup(n->single.var) : NULL;
     copy->single.as_alias =
         n->single.as_alias ? strdup(n->single.as_alias) : NULL;
@@ -683,13 +677,13 @@ Node *NodeCopyInternal(Node *n) {
     copy->decl.isconstflag = n->decl.isconstflag;
     break;
   case NCAST:
-    copy->cast.expr = NodeCopy(n->cast.expr);
+    copy->cast.expr = NodeCopyDepth(n->cast.expr, depth + 1);
     copy->cast.targettype =
         n->cast.targettype ? strdup(n->cast.targettype) : NULL;
     break;
   case NMODULE:
     copy->single.var = n->single.var ? strdup(n->single.var) : NULL;
-    copy->single.expr = NodeCopy(n->single.expr);
+    copy->single.expr = NodeCopyDepth(n->single.expr, depth + 1);
     copy->decl.visibility = n->decl.visibility;
     break;
   case NUSE:
@@ -699,36 +693,36 @@ Node *NodeCopyInternal(Node *n) {
     copy->decl.visibility = n->decl.visibility;
     break;
   case NTRYCATCH:
-    copy->trycatch.tryblock = NodeCopy(n->trycatch.tryblock);
+    copy->trycatch.tryblock = NodeCopyDepth(n->trycatch.tryblock, depth + 1);
     copy->trycatch.errvar =
         n->trycatch.errvar ? strdup(n->trycatch.errvar) : NULL;
-    copy->trycatch.catchblock = NodeCopy(n->trycatch.catchblock);
-    copy->trycatch.finallyblock = NodeCopy(n->trycatch.finallyblock);
+    copy->trycatch.catchblock = NodeCopyDepth(n->trycatch.catchblock, depth + 1);
+    copy->trycatch.finallyblock = NodeCopyDepth(n->trycatch.finallyblock, depth + 1);
     break;
   case NTHROW:
-    copy->throwstmt.expr = NodeCopy(n->throwstmt.expr);
+    copy->throwstmt.expr = NodeCopyDepth(n->throwstmt.expr, depth + 1);
     break;
   case NCOALESCE:
-    copy->coalesce.left = NodeCopy(n->coalesce.left);
-    copy->coalesce.right = NodeCopy(n->coalesce.right);
+    copy->coalesce.left = NodeCopyDepth(n->coalesce.left, depth + 1);
+    copy->coalesce.right = NodeCopyDepth(n->coalesce.right, depth + 1);
     break;
   case NOPTCHAIN:
-    copy->optchain.obj = NodeCopy(n->optchain.obj);
+    copy->optchain.obj = NodeCopyDepth(n->optchain.obj, depth + 1);
     copy->optchain.field = n->optchain.field ? strdup(n->optchain.field) : NULL;
-    copy->optchain.idx = NodeCopy(n->optchain.idx);
+    copy->optchain.idx = NodeCopyDepth(n->optchain.idx, depth + 1);
     break;
   case NSTRUCTINIT:
     copy->structinit.typename =
         n->structinit.typename ? strdup(n->structinit.typename) : NULL;
     copy->structinit.spread =
-        n->structinit.spread ? NodeCopy(n->structinit.spread) : NULL;
+        n->structinit.spread ? NodeCopyDepth(n->structinit.spread, depth + 1) : NULL;
     copy->structinit.fc = n->structinit.fc;
     if (n->structinit.fc > 0) {
       copy->structinit.fnames = malloc(n->structinit.fc * sizeof(char *));
       copy->structinit.fvals = malloc(n->structinit.fc * sizeof(Node *));
       for (int i = 0; i < n->structinit.fc; i++) {
         copy->structinit.fnames[i] = strdup(n->structinit.fnames[i]);
-        copy->structinit.fvals[i] = NodeCopy(n->structinit.fvals[i]);
+        copy->structinit.fvals[i] = NodeCopyDepth(n->structinit.fvals[i], depth + 1);
       }
     } else {
       copy->structinit.fnames = NULL;
@@ -739,7 +733,7 @@ Node *NodeCopyInternal(Node *n) {
     copy->chainedcmp.count = n->chainedcmp.count;
     copy->chainedcmp.exprs = malloc(n->chainedcmp.count * sizeof(Node *));
     for (int i = 0; i < n->chainedcmp.count; i++) {
-      copy->chainedcmp.exprs[i] = NodeCopy(n->chainedcmp.exprs[i]);
+      copy->chainedcmp.exprs[i] = NodeCopyDepth(n->chainedcmp.exprs[i], depth + 1);
     }
     copy->chainedcmp.ops = malloc((n->chainedcmp.count - 1) * sizeof(char *));
     for (int i = 0; i < n->chainedcmp.count - 1; i++) {
@@ -747,23 +741,23 @@ Node *NodeCopyInternal(Node *n) {
     }
     break;
   case NRANGE:
-    copy->range.start = NodeCopy(n->range.start);
-    copy->range.end = NodeCopy(n->range.end);
+    copy->range.start = NodeCopyDepth(n->range.start, depth + 1);
+    copy->range.end = NodeCopyDepth(n->range.end, depth + 1);
     break;
   case NASSIGN:
-    copy->assign.target = NodeCopy(n->assign.target);
-    copy->assign.value = NodeCopy(n->assign.value);
+    copy->assign.target = NodeCopyDepth(n->assign.target, depth + 1);
+    copy->assign.value = NodeCopyDepth(n->assign.value, depth + 1);
     break;
   case NCALL:
   case NMACROCALL:
   case NTEMPLATECALL:
-    copy->call.callee = NodeCopy(n->call.callee);
+    copy->call.callee = NodeCopyDepth(n->call.callee, depth + 1);
     copy->call.argc = n->call.argc;
     if (n->call.argc > 0) {
       copy->call.args = malloc(sizeof(Node *) * n->call.argc);
       copy->call.isspread = malloc(sizeof(int) * n->call.argc);
       for (int i = 0; i < n->call.argc; i++) {
-        copy->call.args[i] = NodeCopy(n->call.args[i]);
+        copy->call.args[i] = NodeCopyDepth(n->call.args[i], depth + 1);
         copy->call.isspread[i] = n->call.isspread ? n->call.isspread[i] : 0;
       }
     } else {
@@ -781,11 +775,11 @@ Node *NodeCopyInternal(Node *n) {
     }
     break;
   case NINDEX:
-    copy->index.arr = NodeCopy(n->index.arr);
-    copy->index.idx = NodeCopy(n->index.idx);
+    copy->index.arr = NodeCopyDepth(n->index.arr, depth + 1);
+    copy->index.idx = NodeCopyDepth(n->index.idx, depth + 1);
     break;
   case NMEMBER:
-    copy->member.obj = NodeCopy(n->member.obj);
+    copy->member.obj = NodeCopyDepth(n->member.obj, depth + 1);
     copy->member.field = n->member.field ? strdup(n->member.field) : NULL;
     break;
   case NARRLIT:
@@ -794,7 +788,7 @@ Node *NodeCopyInternal(Node *n) {
       copy->arrlit.elems = malloc(sizeof(Node *) * n->arrlit.count);
       copy->arrlit.isspread = malloc(sizeof(int) * n->arrlit.count);
       for (int i = 0; i < n->arrlit.count; i++) {
-        copy->arrlit.elems[i] = NodeCopy(n->arrlit.elems[i]);
+        copy->arrlit.elems[i] = NodeCopyDepth(n->arrlit.elems[i], depth + 1);
         copy->arrlit.isspread[i] =
             n->arrlit.isspread ? n->arrlit.isspread[i] : 0;
       }
@@ -811,7 +805,7 @@ Node *NodeCopyInternal(Node *n) {
       for (int i = 0; i < n->maplit.count; i++) {
         copy->maplit.keys[i] =
             n->maplit.keys[i] ? strdup(n->maplit.keys[i]) : NULL;
-        copy->maplit.vals[i] = NodeCopy(n->maplit.vals[i]);
+        copy->maplit.vals[i] = NodeCopyDepth(n->maplit.vals[i], depth + 1);
       }
     } else {
       copy->maplit.keys = NULL;
@@ -868,17 +862,17 @@ Node *NodeCopyInternal(Node *n) {
     }
     break;
   case NMATCH:
-    copy->match.expr = NodeCopy(n->match.expr);
+    copy->match.expr = NodeCopyDepth(n->match.expr, depth + 1);
     copy->match.count = n->match.count;
     if (n->match.count > 0) {
       copy->match.patterns = malloc(sizeof(Node *) * n->match.count);
       copy->match.bodies = malloc(sizeof(Node *) * n->match.count);
       copy->match.guards = malloc(sizeof(Node *) * n->match.count);
       for (int i = 0; i < n->match.count; i++) {
-        copy->match.patterns[i] = NodeCopy(n->match.patterns[i]);
-        copy->match.bodies[i] = NodeCopy(n->match.bodies[i]);
+        copy->match.patterns[i] = NodeCopyDepth(n->match.patterns[i], depth + 1);
+        copy->match.bodies[i] = NodeCopyDepth(n->match.bodies[i], depth + 1);
         copy->match.guards[i] =
-            n->match.guards[i] ? NodeCopy(n->match.guards[i]) : NULL;
+            n->match.guards[i] ? NodeCopyDepth(n->match.guards[i], depth + 1) : NULL;
       }
     } else {
       copy->match.patterns = NULL;
@@ -891,7 +885,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->tuple.count > 0) {
       copy->tuple.elems = malloc(sizeof(Node *) * n->tuple.count);
       for (int i = 0; i < n->tuple.count; i++) {
-        copy->tuple.elems[i] = NodeCopy(n->tuple.elems[i]);
+        copy->tuple.elems[i] = NodeCopyDepth(n->tuple.elems[i], depth + 1);
       }
     } else {
       copy->tuple.elems = NULL;
@@ -902,7 +896,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->tuplepat.count > 0) {
       copy->tuplepat.patterns = malloc(sizeof(Node *) * n->tuplepat.count);
       for (int i = 0; i < n->tuplepat.count; i++) {
-        copy->tuplepat.patterns[i] = NodeCopy(n->tuplepat.patterns[i]);
+        copy->tuplepat.patterns[i] = NodeCopyDepth(n->tuplepat.patterns[i], depth + 1);
       }
     } else {
       copy->tuplepat.patterns = NULL;
@@ -916,7 +910,7 @@ Node *NodeCopyInternal(Node *n) {
       copy->structpat.patterns = malloc(sizeof(Node *) * n->structpat.count);
       for (int i = 0; i < n->structpat.count; i++) {
         copy->structpat.fields[i] = strdup(n->structpat.fields[i]);
-        copy->structpat.patterns[i] = NodeCopy(n->structpat.patterns[i]);
+        copy->structpat.patterns[i] = NodeCopyDepth(n->structpat.patterns[i], depth + 1);
       }
     } else {
       copy->structpat.fields = NULL;
@@ -924,8 +918,8 @@ Node *NodeCopyInternal(Node *n) {
     }
     break;
   case NORPAT:
-    copy->orpat.left = NodeCopy(n->orpat.left);
-    copy->orpat.right = NodeCopy(n->orpat.right);
+    copy->orpat.left = NodeCopyDepth(n->orpat.left, depth + 1);
+    copy->orpat.right = NodeCopyDepth(n->orpat.right, depth + 1);
     break;
   case NINTERFACEDECL:
     copy->interfacedecl.name =
@@ -962,7 +956,7 @@ Node *NodeCopyInternal(Node *n) {
         if (n->interfacedecl.hasdefault) {
           copy->interfacedecl.hasdefault[i] = n->interfacedecl.hasdefault[i];
           copy->interfacedecl.defaultbodies[i] =
-              NodeCopy(n->interfacedecl.defaultbodies[i]);
+              NodeCopyDepth(n->interfacedecl.defaultbodies[i], depth + 1);
         }
         int pc = n->interfacedecl.paramcounts[i];
         if (pc > 0) {
@@ -1017,17 +1011,17 @@ Node *NodeCopyInternal(Node *n) {
     break;
   case NINC:
   case NDEC:
-    copy->incdec.expr = NodeCopy(n->incdec.expr);
+    copy->incdec.expr = NodeCopyDepth(n->incdec.expr, depth + 1);
     break;
   case NAWAIT:
-    copy->awaitn.expr = NodeCopy(n->awaitn.expr);
-    copy->awaitn.timeout = NodeCopy(n->awaitn.timeout);
+    copy->awaitn.expr = NodeCopyDepth(n->awaitn.expr, depth + 1);
+    copy->awaitn.timeout = NodeCopyDepth(n->awaitn.timeout, depth + 1);
     break;
   case NSPAWN:
-    copy->spawnn.expr = NodeCopy(n->spawnn.expr);
+    copy->spawnn.expr = NodeCopyDepth(n->spawnn.expr, depth + 1);
     break;
   case NTRYPROPAGATE:
-    copy->single.expr = NodeCopy(n->single.expr);
+    copy->single.expr = NodeCopyDepth(n->single.expr, depth + 1);
     break;
   case NENUMDECL:
     copy->enumdecl.name = n->enumdecl.name ? strdup(n->enumdecl.name) : NULL;
@@ -1064,20 +1058,20 @@ Node *NodeCopyInternal(Node *n) {
     }
     break;
   case NYIELD:
-    copy->yieldstmt.expr = NodeCopy(n->yieldstmt.expr);
+    copy->yieldstmt.expr = NodeCopyDepth(n->yieldstmt.expr, depth + 1);
     break;
   case NMULTIRETURN:
     copy->multiret.count = n->multiret.count;
     if (n->multiret.count > 0) {
       copy->multiret.exprs = malloc(sizeof(Node *) * n->multiret.count);
       for (int i = 0; i < n->multiret.count; i++)
-        copy->multiret.exprs[i] = NodeCopy(n->multiret.exprs[i]);
+        copy->multiret.exprs[i] = NodeCopyDepth(n->multiret.exprs[i], depth + 1);
     } else {
       copy->multiret.exprs = NULL;
     }
     break;
   case NSPREAD:
-    copy->spread.expr = NodeCopy(n->spread.expr);
+    copy->spread.expr = NodeCopyDepth(n->spread.expr, depth + 1);
     break;
   case NDESTRUCTARR:
     copy->destructarr.count = n->destructarr.count;
@@ -1090,7 +1084,7 @@ Node *NodeCopyInternal(Node *n) {
     } else {
       copy->destructarr.names = NULL;
     }
-    copy->destructarr.value = NodeCopy(n->destructarr.value);
+    copy->destructarr.value = NodeCopyDepth(n->destructarr.value, depth + 1);
     break;
   case NDESTRUCTOBJ:
     copy->destructobj.count = n->destructobj.count;
@@ -1108,15 +1102,15 @@ Node *NodeCopyInternal(Node *n) {
       copy->destructobj.keys = NULL;
       copy->destructobj.aliases = NULL;
     }
-    copy->destructobj.value = NodeCopy(n->destructobj.value);
+    copy->destructobj.value = NodeCopyDepth(n->destructobj.value, depth + 1);
     break;
   case NNURSERY:
     copy->nursery.name = n->nursery.name ? strdup(n->nursery.name) : NULL;
-    copy->nursery.body = NodeCopy(n->nursery.body);
+    copy->nursery.body = NodeCopyDepth(n->nursery.body, depth + 1);
     break;
   case NREGION:
     copy->region.name = n->region.name ? strdup(n->region.name) : NULL;
-    copy->region.body = NodeCopy(n->region.body);
+    copy->region.body = NodeCopyDepth(n->region.body, depth + 1);
     break;
   case NARRPAT:
     copy->arrpat.count = n->arrpat.count;
@@ -1125,7 +1119,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->arrpat.count > 0) {
       copy->arrpat.patterns = malloc(sizeof(Node *) * n->arrpat.count);
       for (int i = 0; i < n->arrpat.count; i++) {
-        copy->arrpat.patterns[i] = NodeCopy(n->arrpat.patterns[i]);
+        copy->arrpat.patterns[i] = NodeCopyDepth(n->arrpat.patterns[i], depth + 1);
       }
     } else {
       copy->arrpat.patterns = NULL;
@@ -1144,7 +1138,7 @@ Node *NodeCopyInternal(Node *n) {
         copy->actordecl.ftypes[i] =
             n->actordecl.ftypes[i] ? strdup(n->actordecl.ftypes[i]) : NULL;
         copy->actordecl.fdefaults[i] = n->actordecl.fdefaults[i]
-                                           ? NodeCopy(n->actordecl.fdefaults[i])
+                                           ? NodeCopyDepth(n->actordecl.fdefaults[i], depth + 1)
                                            : NULL;
       }
     } else {
@@ -1156,7 +1150,7 @@ Node *NodeCopyInternal(Node *n) {
     if (n->actordecl.mc > 0) {
       copy->actordecl.methods = malloc(sizeof(Node *) * n->actordecl.mc);
       for (int i = 0; i < n->actordecl.mc; i++) {
-        copy->actordecl.methods[i] = NodeCopy(n->actordecl.methods[i]);
+        copy->actordecl.methods[i] = NodeCopyDepth(n->actordecl.methods[i], depth + 1);
       }
     } else {
       copy->actordecl.methods = NULL;
@@ -1211,12 +1205,12 @@ Node *NodeCopyInternal(Node *n) {
     if (n->performn.argcount > 0 && n->performn.args) {
       copy->performn.args = malloc(sizeof(Node *) * n->performn.argcount);
       for (int i = 0; i < n->performn.argcount; i++) {
-        copy->performn.args[i] = NodeCopy(n->performn.args[i]);
+        copy->performn.args[i] = NodeCopyDepth(n->performn.args[i], depth + 1);
       }
     }
     break;
   case NHANDLE:
-    copy->handlen.body = NodeCopy(n->handlen.body);
+    copy->handlen.body = NodeCopyDepth(n->handlen.body, depth + 1);
     copy->handlen.count = n->handlen.count;
     if (n->handlen.count > 0) {
       copy->handlen.opnames = malloc(sizeof(char *) * n->handlen.count);
@@ -1227,16 +1221,16 @@ Node *NodeCopyInternal(Node *n) {
                                        : NULL;
         copy->handlen.handlers[i] =
             (n->handlen.handlers && n->handlen.handlers[i])
-                ? NodeCopy(n->handlen.handlers[i])
+                ? NodeCopyDepth(n->handlen.handlers[i], depth + 1)
                 : NULL;
       }
     }
     break;
   case NRESUME:
-    copy->resumen.expr = NodeCopy(n->resumen.expr);
+    copy->resumen.expr = NodeCopyDepth(n->resumen.expr, depth + 1);
     break;
   case NATOMIC:
-    copy->atomicn.body = NodeCopy(n->atomicn.body);
+    copy->atomicn.body = NodeCopyDepth(n->atomicn.body, depth + 1);
     break;
   case NASM:
     copy->asmstmt.code = n->asmstmt.code ? strdup(n->asmstmt.code) : NULL;

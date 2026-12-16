@@ -80,7 +80,9 @@ VMTask *TaskNew(VM *vm, FnProto *fn, int startipoffset) {
   t->stackarena_size = allocated_size;
   t->stackarenatop = 0;
 
-  t->stackcap = MINSTACK;
+  int need_stack = (fn->maxregisters > fn->localcount) ? fn->maxregisters : fn->localcount;
+  if (fn->paramcount > need_stack) need_stack = fn->paramcount;
+  t->stackcap = (need_stack + 32 > MINSTACK) ? (need_stack + 32) : MINSTACK;
   t->stack = calloc(t->stackcap, sizeof(AKSValue));
   t->framecap = MINFRAMES;
   t->frames = calloc(t->framecap, sizeof(CallFrame));
@@ -1626,16 +1628,75 @@ int VMRegAwaitTask(VM *vm, VMTask *task, AKSValue *dstslot,
   return 2;
 }
 
+static void VMEnsureSpawnStack(VMTask *spawned, int needed) {
+  if (!spawned || needed <= spawned->stackcap) return;
+  int ncap = spawned->stackcap ? spawned->stackcap : MINSTACK;
+  while (ncap < needed) ncap *= 2;
+  AKSValue *ns = (AKSValue *)realloc(spawned->stack, (size_t)ncap * sizeof(AKSValue));
+  if (!ns) return;
+  for (int i = spawned->stackcap; i < ncap; i++) ns[i] = ValNull();
+  spawned->stack = ns;
+  spawned->stackcap = ncap;
+}
+
+static int VMFnHasRestArgs(const FnProto *fn) {
+  if (!fn || !fn->chunk.code || fn->chunk.count <= 0) return 0;
+  for (int ip = 0; ip < fn->chunk.count;) {
+    if (fn->chunk.code[ip] == OPRESTARGS) return 1;
+    int sz = VMGetInstrLen(fn->chunk.code[ip], &fn->chunk.code[ip]);
+    ip += (sz > 0) ? sz : 1;
+  }
+  return 0;
+}
+
+VMTask *VMSpawnPopArgs(VM *vm, VMTask *parent, FnProto *callee, int argc,
+                       AKSValue **stacktopptr) {
+  AKSValue *base = *stacktopptr - argc;
+  *stacktopptr = base;
+  VMTask *spawned = TaskNew(vm, callee, 0);
+  if (!spawned) {
+    for (int i = 0; i < argc; i++) ValFree(&base[i]);
+    return NULL;
+  }
+  int keep = VMFnHasRestArgs(callee) ? argc : (argc < callee->paramcount ? argc : callee->paramcount);
+  int need = keep + 4;
+  if (callee->maxregisters > need) need = callee->maxregisters + 4;
+  VMEnsureSpawnStack(spawned, need);
+  int copy_n = (keep < spawned->stackcap) ? keep : spawned->stackcap;
+  for (int i = 0; i < copy_n; i++) {
+    ValFree(&spawned->stack[i]);
+    spawned->stack[i] = base[i];
+  }
+  for (int i = copy_n; i < argc; i++) {
+    ValFree(&base[i]);
+  }
+  spawned->frames[0].argc = copy_n;
+  if (copy_n > spawned->stacktop) spawned->stacktop = copy_n;
+  if (vm->sanitize_thread)
+    AksSanOnSpawn(vm, parent, spawned);
+  int targetworker = (vm->workercount > 0) ? (rand() % vm->workercount) : 0;
+  WorkerPushTail(&vm->workers[targetworker], spawned);
+  return spawned;
+}
+
 AKSValue VMRegSpawnTask(VM *vm, VMTask *parent, FnProto *callee,
                         const AKSValue *args, int argc) {
   VMTask *spawned = TaskNew(vm, callee, 0);
-  for (int i = 0; i < argc && i < callee->paramcount; i++) {
+  if (!spawned) return ValNull();
+  int keep = VMFnHasRestArgs(callee) ? argc : (argc < callee->paramcount ? argc : callee->paramcount);
+  int need = keep + 4;
+  if (callee->maxregisters > need) need = callee->maxregisters + 4;
+  VMEnsureSpawnStack(spawned, need);
+  int copy_n = (keep < spawned->stackcap) ? keep : spawned->stackcap;
+  for (int i = 0; i < copy_n; i++) {
     ValFree(&spawned->stack[i]);
     spawned->stack[i] = ValCopy(args[i]);
   }
+  spawned->frames[0].argc = copy_n;
+  if (copy_n > spawned->stacktop) spawned->stacktop = copy_n;
   if (vm->sanitize_thread)
     AksSanOnSpawn(vm, parent, spawned);
-  int targetworker = rand() % vm->workercount;
+  int targetworker = (vm->workercount > 0) ? (rand() % vm->workercount) : 0;
   WorkerPushTail(&vm->workers[targetworker], spawned);
   return ValTask(spawned);
 }

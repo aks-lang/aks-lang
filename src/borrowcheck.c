@@ -1685,6 +1685,10 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             PopScopeSyms(c, saved_syms);
             size_t then_cnt = 0;
             MovedVarEntry *moved_then = SnapshotMoves(c, 0, &then_cnt, n->line);
+            if (c->ownership.move_count > 0 && !moved_then) {
+                free(before_moves);
+                break;
+            }
 
             if (n->ifn.els) {
                 (void)RestoreMoves(c, before_moves, before_cnt, n->line);
@@ -1692,13 +1696,12 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                 PopScopeSyms(c, saved_syms);
                 size_t els_cnt = 0;
                 MovedVarEntry *moved_els = SnapshotMoves(c, 0, &els_cnt, n->line);
-
-                (void)RestoreMoves(c, moved_then, then_cnt, n->line);
-                MergeUniqueMoves(c, moved_els, els_cnt);
+                if (moved_then) (void)RestoreMoves(c, moved_then, then_cnt, n->line);
+                if (moved_els) MergeUniqueMoves(c, moved_els, els_cnt);
                 free(moved_els);
             } else {
                 (void)RestoreMoves(c, before_moves, before_cnt, n->line);
-                MergeUniqueMoves(c, moved_then, then_cnt);
+                if (moved_then) MergeUniqueMoves(c, moved_then, then_cnt);
             }
             free(moved_then);
             free(before_moves);

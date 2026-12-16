@@ -219,7 +219,103 @@ int main(void) {
        "    return acc;\n"
        "}\n"
        "let diff_out = safe_ratio(25);\n",
-       505}};
+       505},
+      {"Higher-Order Function Values & Indirect Calls",
+       "fn step_lin(x: int): int { return x * 3 + 5; }\n"
+       "fn step_quad(x: int): int { return x * x + 1; }\n"
+       "fn pick_step(flag: int) {\n"
+       "    if (flag == 0) { return step_lin; }\n"
+       "    return step_quad;\n"
+       "}\n"
+       "fn apply_two(f, g, x: int): int { return f(x) + g(x); }\n"
+       "fn eval_chain(): int {\n"
+       "    let f1 = pick_step(0);\n"
+       "    let f2 = pick_step(1);\n"
+       "    let mut acc = 0;\n"
+       "    for (i in 0..10) { acc = acc + apply_two(f1, f2, i); }\n"
+       "    return acc;\n"
+       "}\n"
+       "let diff_out = eval_chain();\n",
+       480},
+      {"Bitwise Shifts, Masks & Arithmetic Negation",
+       "fn bit_mix(n: int): int {\n"
+       "    let mut h = 17;\n"
+       "    for (i in 1..n) {\n"
+       "        let s = ((i << 2) ^ (i >> 1)) + (~i & 63);\n"
+       "        h = (h * 5 + s) & 65535;\n"
+       "    }\n"
+       "    return h;\n"
+       "}\n"
+       "let diff_out = bit_mix(64);\n",
+       28970},
+      {"Try/Catch/Finally & Defer Stack Unwinding",
+       "let mut g_trace = 0;\n"
+       "fn inner_work(fail: bool): int {\n"
+       "    defer { g_trace = g_trace + 10; }\n"
+       "    if (fail) { throw 99; }\n"
+       "    return 4;\n"
+       "}\n"
+       "fn unwind_driver(): int {\n"
+       "    let mut total = inner_work(false);\n"
+       "    try {\n"
+       "        total = total + inner_work(true);\n"
+       "    } catch (e) {\n"
+       "        total = total + 100;\n"
+       "    } finally {\n"
+       "        total = total + 7;\n"
+       "    }\n"
+       "    return total + g_trace;\n"
+       "}\n"
+       "let diff_out = unwind_driver();\n",
+       131},
+      {"Array Reduction with Break & Continue",
+       "fn fold_filtered(n: int): int {\n"
+       "    let mut arr = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];\n"
+       "    let mut sum = 0;\n"
+       "    for (i in 0..10) {\n"
+       "        let v = arr[i];\n"
+       "        if (v % 2 == 0) { continue; }\n"
+       "        if (v > n) { break; }\n"
+       "        sum = sum + v * v;\n"
+       "    }\n"
+       "    return sum;\n"
+       "}\n"
+       "let diff_out = fold_filtered(8);\n",
+       84},
+      {"Struct State & Loop Mutation",
+       "struct Accum { val: int; }\n"
+       "fn run_struct_loop(): int {\n"
+       "    let mut a = Accum { val: 1 };\n"
+       "    for (i in 1..8) {\n"
+       "        a.val = a.val + i * 3;\n"
+       "    }\n"
+       "    return a.val;\n"
+       "}\n"
+       "let diff_out = run_struct_loop();\n",
+       85},
+      {"Match Expr+Stmt & Neg Div",
+       "fn eval_match(x: int): int {\n"
+       "    let mut acc = match (x) {\n"
+       "        case 1 => { 10; }\n"
+       "        case 2 => 20\n"
+       "        default => 0\n"
+       "    };\n"
+       "    match (x) {\n"
+       "        case 2 => { acc = acc + 5; }\n"
+       "        default => { acc = acc + 1; }\n"
+       "    }\n"
+       "    return acc + ((-7) / 2);\n"
+       "}\n"
+       "let diff_out = eval_match(2);\n",
+       22},
+      {"Coalesce OPJUMPIFNULL Parity",
+       "fn check_coal(a: any, b: any): int {\n"
+       "    let x = a ?? 42;\n"
+       "    let y = b ?? 99;\n"
+       "    return x + y;\n"
+       "}\n"
+       "let diff_out = check_coal(null, 7);\n",
+       49}};
 
   int passed = 0, failed = 0;
   int count = (int)(sizeof(cases) / sizeof(cases[0]));

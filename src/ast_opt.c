@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "ast.h"
 #include "value.h"
+#include "aks_plat.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -333,7 +334,7 @@ static int ExprInvalidatedByStmt(Node *expr, Node *stmt) {
   return 0;
 }
 
-static int gcsecounter = 0;
+static volatile int gcsecounter = 0;
 
 Node *NodeCseOpt(Node *n) {
   if (!n)
@@ -411,7 +412,8 @@ Node *NodeCseOpt(Node *n) {
           }
           if (dupindex != -1) {
             char tmpname[64];
-            snprintf(tmpname, sizeof(tmpname), "csetmp%d", gcsecounter++);
+            int cse_id = AtomicIncrement(&gcsecounter) - 1;
+            snprintf(tmpname, sizeof(tmpname), "csetmp%d", cse_id);
             Node *decl = NodeNew(NVARDECL, expr1->line);
             decl->decl.name = strdup(tmpname);
             decl->decl.init = expr1;

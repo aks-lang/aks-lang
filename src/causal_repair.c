@@ -45,7 +45,7 @@ static void TraceEvalMirFunc(const MIRFunc *fn, int64_t arg0, CausalTrace *tr) {
     }
     if (fn->param_count > 0 && nv > 0 && regs[0] == 0) regs[0] = arg0;
 
-    int bb_idx = 0;
+    int bb_idx = 0, prev_bb = -1;
     int steps = 0;
     while (bb_idx >= 0 && bb_idx < fn->block_count && steps < 200000) {
         if (bb_idx < 32) tr->bb_mask |= (1u << bb_idx);
@@ -58,6 +58,17 @@ static void TraceEvalMirFunc(const MIRFunc *fn, int64_t arg0, CausalTrace *tr) {
             int64_t rv = (in->rhs >= 0 && in->rhs < nv) ? regs[in->rhs] : 0;
             switch (in->op) {
                 case MIR_NOP: break;
+                case MIR_PHI: {
+                    if (d >= 0 && in->argc > 0 && in->args) {
+                        int pi = 0;
+                        for (int p = 0; p < bb->pred_count; p++) {
+                            if (bb->preds[p] == prev_bb) { pi = p; break; }
+                        }
+                        int av = (pi < in->argc) ? in->args[pi] : in->args[0];
+                        regs[d] = (av >= 0 && av < nv) ? regs[av] : 0;
+                    }
+                    break;
+                }
                 case MIR_CONST_INT:
                 case MIR_CONST_BOOL:
                     if (d >= 0) regs[d] = in->ival;
@@ -112,11 +123,13 @@ static void TraceEvalMirFunc(const MIRFunc *fn, int64_t arg0, CausalTrace *tr) {
                 case MIR_GTE:    if (d >= 0) regs[d] = (lv >= rv); break;
                 case MIR_CAST:   if (d >= 0) regs[d] = lv; break;
                 case MIR_BR:
+                    prev_bb = bb_idx;
                     bb_idx = in->target_bb;
                     jumped = 1;
                     break;
                 case MIR_CONDBR: {
                     int64_t cv = (in->cond >= 0 && in->cond < nv) ? regs[in->cond] : 0;
+                    prev_bb = bb_idx;
                     bb_idx = cv ? in->target_bb : in->else_bb;
                     jumped = 1;
                     break;
@@ -131,7 +144,7 @@ static void TraceEvalMirFunc(const MIRFunc *fn, int64_t arg0, CausalTrace *tr) {
             }
             if (jumped) break;
         }
-        if (!jumped) bb_idx++;
+        if (!jumped) { prev_bb = bb_idx; bb_idx++; }
     }
 
     free(regs);
@@ -218,6 +231,23 @@ static int PatchMirZeroGuardAt(MIRFunc *fn, int fault_bb, int fault_inst,
 
     MIRBlock *cb = &fn->blocks[cont_bb];
     for (int i = 0; i < tail_cnt; i++) AppendMirInst(cb, tail[i]);
+    if (src_b->succ_count > 0 && src_b->succs) {
+        int *cs = (int *)malloc((size_t)src_b->succ_count * sizeof(int));
+        if (cs) {
+            memcpy(cs, src_b->succs, (size_t)src_b->succ_count * sizeof(int));
+            cb->succs = cs;
+            cb->succ_count = src_b->succ_count;
+        }
+    }
+    int *ss = (int *)realloc(src_b->succs, 2 * sizeof(int));
+    if (ss) {
+        src_b->succs = ss;
+        src_b->succ_count = 2;
+        src_b->succs[0] = guard_bb;
+        src_b->succs[1] = cont_bb;
+    } else {
+        src_b->succ_count = 0;
+    }
     free(tail);
     return 1;
 }

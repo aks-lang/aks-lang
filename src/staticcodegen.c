@@ -1593,7 +1593,9 @@ static int FnIsPureScan(Node *n) {
                               FnIsPureScan(n->binop.right);
         case NUNOP:    return FnIsPureScan(n->unop.operand);
         case NVARDECL: return FnIsPureScan(n->decl.init);
-        default:       return 1; /* literals, identifiers: pure */
+        case NINT: case NFLOAT: case NSTR: case NBOOL: case NNULL: case NIDENT:
+            return 1;
+        default:       return 0;
     }
 }
 

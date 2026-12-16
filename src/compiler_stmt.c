@@ -14,7 +14,7 @@
 #define COMP_NOINLINE
 #endif
 
-static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n);
+
 static COMP_NOINLINE void CompEmitImportNode(Compiler *c, Node *n);
 
 void CompEmitNodeInternal(Compiler *c, Node *n) {
@@ -136,7 +136,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     break;
   }
   case NMATCH:
-    CompEmitMatchNode(c, n);
+    CompEmitMatchNodeEx(c, n, 0);
     break;
   case NNURSERY: {
     const char *nvar = (n->nursery.name && strlen(n->nursery.name) > 0)
@@ -341,7 +341,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
   case NVARDECL:
   case NCONSTDECL: {
     int isconst = n->decl.isconstflag;
-    if (n->type == NVARDECL && gImmutableByDefault) {
+    if (n->type == NVARDECL && c->immutable_by_default) {
       isconst = 1;
     }
     if (isconst && n->decl.name) {
@@ -1134,13 +1134,13 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     c->current = fn;
     fn->scopedepth = 0;
     // register params as local slots
-    for (int i = 0; i < n->fn.pc; i++) {
+    for (int i = 0; i < pcnt; i++) {
       int slot = CompAddLocal(c, n->fn.pnames[i], 0);
       if (slot >= 0) {
         strncpy(c->current->locals[slot].typename, fn->paramtypes[i], 63);
       }
     }
-    for (int i = 0; i < n->fn.pc; i++) {
+    for (int i = 0; i < pcnt; i++) {
       if (n->fn.pdefaults && n->fn.pdefaults[i]) {
         int slot = CompResolveLocal(c, n->fn.pnames[i]);
         if (slot >= 0) {
@@ -1443,7 +1443,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                 char implfn[256];
                 snprintf(implfn, sizeof(implfn), "%s.%s", s->name,
                          inf->fnames[j]);
-                if (CompResolveGlobal(c, implfn, 0) < 0 && gStrictTypes) {
+                if (CompResolveGlobal(c, implfn, 0) < 0 && c->strict_types) {
                   char msg[512];
                   snprintf(msg, sizeof(msg),
                            "TypeError: struct '%s' does not implement required "
@@ -2582,7 +2582,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
   }
 }
 
-static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
+void CompEmitMatchNodeEx(Compiler *c, Node *n, int as_expr) {
   Chunk *ch = &c->current->chunk;
   const char *exprtype = CompInferExprType(c, n->match.expr);
   int enumidx = -1;
@@ -2629,7 +2629,7 @@ static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
         snprintf(warnmsg, sizeof(warnmsg),
                  "Non-exhaustive match on '%s': missing variants: %s", en->name,
                  missingbuf);
-        if (gStrictTypes) {
+        if (c->strict_types) {
           CompError(c, n->line, warnmsg);
         } else {
           CompWarning(c, n->line, warnmsg);
@@ -2667,10 +2667,17 @@ static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
     }
 
     Node *bnode = n->match.bodies[i];
-    if (bnode->type == NEXPRSTMT) {
-      CompEmitExpr(c, bnode->single.expr);
+    if (as_expr) {
+      if (bnode && bnode->type == NEXPRSTMT) {
+        CompEmitExpr(c, bnode->single.expr);
+      } else if (bnode && bnode->type == NBLOCK) {
+        CompEmitExpr(c, bnode);
+      } else {
+        if (bnode) CompEmitNode(c, bnode);
+        ChunkWrite(ch, OPPUSHNULL, n->line);
+      }
     } else {
-      CompEmitNode(c, bnode);
+      if (bnode) CompEmitNode(c, bnode);
     }
 
     endjumps[endjumpcount++] = ChunkEmitJump(ch, OPJUMP, n->line);
@@ -2682,6 +2689,9 @@ static COMP_NOINLINE void CompEmitMatchNode(Compiler *c, Node *n) {
     c->current->localcount = localstart;
   }
 
+  if (as_expr) {
+    ChunkWrite(ch, OPPUSHNULL, n->line);
+  }
   for (int j = 0; j < endjumpcount; j++) {
     ChunkPatchJump(ch, endjumps[j]);
   }
