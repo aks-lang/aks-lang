@@ -106,6 +106,12 @@ int ECCSignData(LPCWSTR alg_id, LPCWSTR curve_name, const char *priv_pem,
     }
 
     BCRYPT_ECCKEY_BLOB *ecc = (BCRYPT_ECCKEY_BLOB *)der;
+    if (ecc->dwMagic != 0x56445345 || ecc->cbKey != 32 ||
+        der_len < sizeof(BCRYPT_ECCKEY_BLOB) + 96) {
+      AksCryptoSecureZero(der, der_len);
+      free(der);
+      return 0;
+    }
     uint8_t *p = (uint8_t *)(ecc + 1);
     uint8_t *pub_x = p;
     uint8_t *priv_d = p + 64;
@@ -121,6 +127,8 @@ int ECCSignData(LPCWSTR alg_id, LPCWSTR curve_name, const char *priv_pem,
     memcpy(sig, sm, 64);
     *sig_len = 64;
 
+    AksCryptoSecureZero(sk, sizeof(sk));
+    AksCryptoSecureZero(der, der_len);
     free(sm);
     free(der);
     return 1;
@@ -187,6 +195,11 @@ int ECCVerifyData(LPCWSTR alg_id, LPCWSTR curve_name, const char *pub_pem,
     }
 
     BCRYPT_ECCKEY_BLOB *ecc = (BCRYPT_ECCKEY_BLOB *)der;
+    if (ecc->dwMagic != 0x50445345 || ecc->cbKey != 32 ||
+        der_len < sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
+      free(der);
+      return 0;
+    }
     uint8_t *pub_x = (uint8_t *)(ecc + 1);
 
     u8 *sm = malloc(sig_len + hash_len);
@@ -507,8 +520,8 @@ int CryptoPoly1305(const uint8_t *key, const uint8_t *msg, size_t msg_len, uint8
   } while (0)
 
 uint64_t CryptoSipHash64(const uint8_t key[16], const uint8_t *in, size_t inlen) {
-  uint64_t k0 = ((const uint64_t *)key)[0];
-  uint64_t k1 = ((const uint64_t *)key)[1];
+  uint64_t k0 = 0, k1 = 0;
+  memcpy(&k0, key, 8); memcpy(&k1, key + 8, 8);
 
   uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
   uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
@@ -520,7 +533,7 @@ uint64_t CryptoSipHash64(const uint8_t key[16], const uint8_t *in, size_t inlen)
   uint64_t b = ((uint64_t)inlen) << 56;
 
   for (; in != end; in += 8) {
-    uint64_t m = ((const uint64_t *)in)[0];
+    uint64_t m = 0; memcpy(&m, in, 8);
     v3 ^= m;
     SIPROUND;
     SIPROUND;
@@ -553,8 +566,8 @@ uint64_t CryptoSipHash64(const uint8_t key[16], const uint8_t *in, size_t inlen)
 }
 
 void CryptoSipHash128(const uint8_t key[16], const uint8_t *in, size_t inlen, uint8_t out[16]) {
-  uint64_t k0 = ((const uint64_t *)key)[0];
-  uint64_t k1 = ((const uint64_t *)key)[1];
+  uint64_t k0 = 0, k1 = 0;
+  memcpy(&k0, key, 8); memcpy(&k1, key + 8, 8);
 
   uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
   uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
@@ -566,7 +579,7 @@ void CryptoSipHash128(const uint8_t key[16], const uint8_t *in, size_t inlen, ui
   uint64_t b = ((uint64_t)inlen) << 56;
 
   for (; in != end; in += 8) {
-    uint64_t m = ((const uint64_t *)in)[0];
+    uint64_t m = 0; memcpy(&m, in, 8);
     v3 ^= m;
     SIPROUND;
     SIPROUND;

@@ -105,14 +105,67 @@ static void PqPolyMul(const PqPoly *a, const PqPoly *b, PqPoly *out) {
   AksCryptoSecureZero(sub_acc, sizeof(sub_acc));
 }
 
+static void PqSampleNoiseSeeded(PqPoly *p, const uint8_t seed[32], uint8_t dom) {
+  uint8_t blk_in[36], stream[PQ_RING_N];
+  memcpy(blk_in, seed, 32);
+  blk_in[32] = dom;
+  for (uint32_t off = 0; off < PQ_RING_N; off += 64) {
+    blk_in[33] = (uint8_t)(off & 0xFF);
+    blk_in[34] = (uint8_t)((off >> 8) & 0xFF);
+    blk_in[35] = 0;
+    Blake2b(blk_in, sizeof(blk_in), stream + off, 64);
+  }
+  for (int i = 0; i < PQ_RING_N; i++) {
+    int a = ((stream[i] >> 0) & 1) + ((stream[i] >> 1) & 1);
+    int b = ((stream[i] >> 2) & 1) + ((stream[i] >> 3) & 1);
+    int d = a - b;
+    p->coeff[i] = (uint16_t)((d < 0) ? ((int)PQ_MOD_Q + d) : d);
+  }
+  AksCryptoSecureZero(blk_in, sizeof(blk_in));
+  AksCryptoSecureZero(stream, sizeof(stream));
+}
+
+static void PqEncryptWithMsg(const PqKemPublicKey *pk, const uint8_t m[PQ_RING_N / 8],
+                             PqKemCiphertext *ct_out, uint8_t seed_out[32]) {
+  uint8_t h_in[PQ_RING_N / 8 + sizeof(PqKemPublicKey)];
+  memcpy(h_in, m, PQ_RING_N / 8);
+  memcpy(h_in + PQ_RING_N / 8, pk, sizeof(PqKemPublicKey));
+  Blake2b(h_in, sizeof(h_in), seed_out, 32);
+  PqPoly r, e1, e2, ar, br, enc_m;
+  PqSampleNoiseSeeded(&r, seed_out, 0x11);
+  PqSampleNoiseSeeded(&e1, seed_out, 0x22);
+  PqSampleNoiseSeeded(&e2, seed_out, 0x33);
+  PqPolyMul(&pk->a, &r, &ar);
+  PqPolyAdd(&ar, &e1, &ct_out->u);
+  for (int i = 0; i < PQ_RING_N; i++) {
+    uint8_t bit = (uint8_t)((m[i >> 3] >> (i & 7)) & 1u);
+    enc_m.coeff[i] = bit ? (uint16_t)(PQ_MOD_Q / 2U) : 0U;
+  }
+  PqPolyMul(&pk->b, &r, &br);
+  PqPolyAdd(&br, &e2, &ct_out->v);
+  PqPolyAdd(&ct_out->v, &enc_m, &ct_out->v);
+  AksCryptoSecureZero(h_in, sizeof(h_in));
+  AksCryptoSecureZero(&r, sizeof(r));
+  AksCryptoSecureZero(&e1, sizeof(e1));
+  AksCryptoSecureZero(&e2, sizeof(e2));
+  AksCryptoSecureZero(&ar, sizeof(ar));
+  AksCryptoSecureZero(&br, sizeof(br));
+}
+
 static void DeriveKemSharedSecret(const uint8_t msg[32],
-                                  const PqKemPublicKey *pk, uint8_t out[32]) {
-  uint8_t buf[16 + 32 + sizeof(PqKemPublicKey)];
-  memcpy(buf, "AKS-PQ-RLWE-V1:", 15);
-  buf[15] = 0x01;
+                                  const PqKemPublicKey *pk,
+                                  const PqKemCiphertext *ct,
+                                  uint8_t out[32]) {
+  uint8_t cth[32];
+  Blake2b(ct, sizeof(*ct), cth, 32);
+  uint8_t buf[16 + 32 + 32 + sizeof(PqKemPublicKey)];
+  memcpy(buf, "AKS-PQ-RLWE-V2:", 15);
+  buf[15] = 0x02;
   memcpy(buf + 16, msg, 32);
-  memcpy(buf + 48, pk, sizeof(PqKemPublicKey));
+  memcpy(buf + 48, cth, 32);
+  memcpy(buf + 80, pk, sizeof(PqKemPublicKey));
   Blake2b(buf, sizeof(buf), out, 32);
+  AksCryptoSecureZero(cth, sizeof(cth));
   AksCryptoSecureZero(buf, sizeof(buf));
 }
 
@@ -133,35 +186,12 @@ void AksPqKemEncaps(const PqKemPublicKey *pk, PqKemCiphertext *ct_out,
                     uint8_t shared_secret_out[32]) {
   if (!pk || !ct_out || !shared_secret_out)
     return;
-  uint8_t m[PQ_RING_N / 8];
+  uint8_t m[PQ_RING_N / 8], seed32[32];
   AksCryptoRandomBytes(m, sizeof(m));
-
-  PqPoly r, e1, e2, ar, br, enc_m;
-  PqSampleNoise(&r);
-  PqSampleNoise(&e1);
-  PqSampleNoise(&e2);
-  PqPolyMul(&pk->a, &r, &ar);
-  PqPolyAdd(&ar, &e1, &ct_out->u);
-
-  for (int i = 0; i < PQ_RING_N; i++) {
-    uint8_t bit = (uint8_t)((m[i >> 3] >> (i & 7)) & 1u);
-    enc_m.coeff[i] = bit ? (uint16_t)(PQ_MOD_Q / 2U) : 0U;
-  }
-  PqPolyMul(&pk->b, &r, &br);
-  PqPolyAdd(&br, &e2, &ct_out->v);
-  PqPolyAdd(&ct_out->v, &enc_m, &ct_out->v);
-
-  /* Hash full PQ_RING_N/8 seed into 32-byte KEM shared secret */
-  uint8_t digest32[32];
-  Blake2b(m, sizeof(m), digest32, 32);
-  DeriveKemSharedSecret(digest32, pk, shared_secret_out);
-  AksCryptoSecureZero(digest32, sizeof(digest32));
+  PqEncryptWithMsg(pk, m, ct_out, seed32);
+  DeriveKemSharedSecret(seed32, pk, ct_out, shared_secret_out);
+  AksCryptoSecureZero(seed32, sizeof(seed32));
   AksCryptoSecureZero(m, sizeof(m));
-  AksCryptoSecureZero(&r, sizeof(r));
-  AksCryptoSecureZero(&e1, sizeof(e1));
-  AksCryptoSecureZero(&e2, sizeof(e2));
-  AksCryptoSecureZero(&ar, sizeof(ar));
-  AksCryptoSecureZero(&br, sizeof(br));
 }
 
 void AksPqKemDecaps(const PqKemSecretKey *sk, const PqKemPublicKey *pk,
@@ -171,7 +201,6 @@ void AksPqKemDecaps(const PqKemSecretKey *sk, const PqKemPublicKey *pk,
   PqPoly us, w;
   PqPolyMul(&ct->u, &sk->s, &us);
   PqPolySub(&ct->v, &us, &w);
-
   uint8_t m[PQ_RING_N / 8];
   memset(m, 0, sizeof(m));
   uint32_t half = PQ_MOD_Q / 2U;
@@ -183,10 +212,22 @@ void AksPqKemDecaps(const PqKemSecretKey *sk, const PqKemPublicKey *pk,
       m[i >> 3] |= (uint8_t)(1u << (i & 7));
     }
   }
-  uint8_t digest32[32];
-  Blake2b(m, sizeof(m), digest32, 32);
-  DeriveKemSharedSecret(digest32, pk, shared_secret_out);
-  AksCryptoSecureZero(digest32, sizeof(digest32));
+  PqKemCiphertext re_ct;
+  uint8_t seed32[32], k_real[32], k_rej[32], sk_digest[32];
+  PqEncryptWithMsg(pk, m, &re_ct, seed32);
+  int ok = AksCryptoConstTimeMemEq(&re_ct, ct, sizeof(PqKemCiphertext));
+  DeriveKemSharedSecret(seed32, pk, ct, k_real);
+  Blake2b(&sk->s, sizeof(sk->s), sk_digest, 32);
+  DeriveKemSharedSecret(sk_digest, pk, ct, k_rej);
+  uint8_t mask = (uint8_t)(0u - (uint8_t)(ok ? 1 : 0));
+  for (int k = 0; k < 32; k++) {
+    shared_secret_out[k] = (uint8_t)((k_real[k] & mask) | (k_rej[k] & (uint8_t)~mask));
+  }
+  AksCryptoSecureZero(seed32, sizeof(seed32));
+  AksCryptoSecureZero(k_real, sizeof(k_real));
+  AksCryptoSecureZero(k_rej, sizeof(k_rej));
+  AksCryptoSecureZero(sk_digest, sizeof(sk_digest));
+  AksCryptoSecureZero(&re_ct, sizeof(re_ct));
   AksCryptoSecureZero(m, sizeof(m));
   AksCryptoSecureZero(&us, sizeof(us));
   AksCryptoSecureZero(&w, sizeof(w));
@@ -280,6 +321,10 @@ int AksZkPqRegisterUser(const char *username, const uint8_t pk_id[32]) {
   int idx = -1;
   for (int i = 0; i < g_zk_users_cap; i++) {
     if (g_zk_users[i].in_use && strcmp(g_zk_users[i].username, username) == 0) {
+      if (memcmp(g_zk_users[i].pk_id, pk_id, 32) != 0) {
+        ZkUnlock();
+        return 0;
+      }
       idx = i;
       break;
     }

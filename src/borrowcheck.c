@@ -893,6 +893,26 @@ static int ExtractRefTargetSym(const Node *expr, int *out_is_mut, int *out_sym_i
     return 0;
 }
 
+static int ExtractRefTargetSymEx(const Compiler *c, const Node *expr,
+                                 int *out_is_mut, int *out_sym_id) {
+    if (ExtractRefTargetSym(expr, out_is_mut, out_sym_id)) return 1;
+    if (c && expr && expr->type == NIDENT && expr->sval) {
+        for (size_t i = c->ownership.borrow_count; i > 0; i--) {
+            const BorrowTracker *b = &c->ownership.borrows[i - 1];
+            if ((expr->borrow_sym_id > 0 && b->borrower_sym_id == expr->borrow_sym_id) ||
+                (b->borrower_sym_id <= 0 && b->borrower[0] &&
+                 strcmp(b->borrower, expr->sval) == 0)) {
+                if (b->target_sym_id > 0) {
+                    if (out_is_mut) *out_is_mut = b->is_mutable;
+                    if (out_sym_id) *out_sym_id = b->target_sym_id;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static void CheckConflicts(Compiler *c, Node *n, int target_sym_id, const char *borrowedvar,
                            int startline, int ismutborrow,
                            int borrower_sym_id, const char *borrowvar,
@@ -930,6 +950,23 @@ static void CheckConflicts(Compiler *c, Node *n, int target_sym_id, const char *
                 DiagnosticEmit(&diag);
                 char buf[320];
                 snprintf(buf, sizeof(buf), "error[E0596]: %s", dmsg);
+                BorrowEmitError(c, n->line, buf);
+            }
+            int otherismut = 0, ref_tid = 0;
+            if (n->assign.value && ExtractRefTargetSym(n->assign.value, &otherismut, &ref_tid) &&
+                ref_tid == target_sym_id && (ismutborrow || otherismut)) {
+                const char *code_code = (ismutborrow && otherismut) ? "E0499" : "E0502";
+                char dmsg[256];
+                snprintf(dmsg, sizeof(dmsg),
+                         (ismutborrow && otherismut)
+                             ? "cannot borrow `%s` as mutable more than once at a time"
+                             : "cannot borrow `%s` mutably while it's immutably borrowed",
+                         diag_target);
+                Diagnostic diag;
+                DiagnosticInit(&diag, DIAG_ERROR, code_code, dmsg);
+                DiagnosticEmit(&diag);
+                char buf[320];
+                snprintf(buf, sizeof(buf), "error[%s]: %s", code_code, dmsg);
                 BorrowEmitError(c, n->line, buf);
             }
             if (n->assign.value && n->assign.value->type == NIDENT &&
@@ -1269,7 +1306,8 @@ static int IsPinNedType(Compiler *c, const char *typename) {
 static int IsMovableTypeName(Compiler *c, const char *srctype) {
     if (!srctype || !srctype[0]) return 0;
     if (CompIsCopyTypeName(srctype)) return 0;
-    return IsStructType(c, srctype) || IsPinNedType(c, srctype) || strcmp(srctype, "string") == 0;
+    return IsStructType(c, srctype) || IsPinNedType(c, srctype) ||
+           strcmp(srctype, "string") == 0 || strcmp(srctype, "str") == 0;
 }
 
 static void RecordMoveSym(Compiler *c, int sym_id, const char *varname, int line, const char *target) {
@@ -1572,6 +1610,10 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
         case NUNOP:
             CompCheckBorrows(c, n->unop.operand, root);
             break;
+        case NREF:
+        case NMUTREF:
+            if (n->refnode.expr) CompCheckBorrows(c, n->refnode.expr, root);
+            break;
         case NVARDECL:
         case NCONSTDECL: {
             const char *decl_tname = (n->decl.tname && n->decl.tname[0])
@@ -1580,19 +1622,29 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             Node *init = n->decl.init;
             if (init) {
                 CompCheckBorrows(c, init, root);
-                if (init->type == NIDENT && init->sval) {
-                    int src_id = init->borrow_sym_id;
-                    BorrowSym *src_sym = (src_id > 0) ? ResolveBorrowSymById(c, src_id) : ResolveBorrowSym(c, init->sval);
+                Node *mv_nodes[2] = { NULL, NULL };
+                int mv_n = 0;
+                if (init->type == NIDENT && init->sval) mv_nodes[mv_n++] = init;
+                else if (init->type == NTERNARY) {
+                    if (init->ternary.tval && init->ternary.tval->type == NIDENT && init->ternary.tval->sval)
+                        mv_nodes[mv_n++] = init->ternary.tval;
+                    if (init->ternary.fval && init->ternary.fval->type == NIDENT && init->ternary.fval->sval)
+                        mv_nodes[mv_n++] = init->ternary.fval;
+                }
+                for (int mi = 0; mi < mv_n; mi++) {
+                    Node *mn = mv_nodes[mi];
+                    int src_id = mn->borrow_sym_id;
+                    BorrowSym *src_sym = (src_id > 0) ? ResolveBorrowSymById(c, src_id) : ResolveBorrowSym(c, mn->sval);
                     if (src_id <= 0 && src_sym) src_id = src_sym->sym_id;
-                    const char *srctype = GetIdentTypeSym(c, init);
+                    const char *srctype = GetIdentTypeSym(c, mn);
                     if (srctype && IsPinNedType(c, srctype)) {
                         char buf[256];
-                        snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", init->sval);
+                        snprintf(buf, sizeof(buf), "PinError: cannot move pinned value or self-referential structure '%s'", mn->sval);
                         BorrowEmitError(c, n->line, buf);
                     }
-                    int is_fn = (src_id <= 0) && (CompResolveGlobal(c, init->sval, 0) >= 0);
+                    int is_fn = (src_id <= 0) && (CompResolveGlobal(c, mn->sval, 0) >= 0);
                     if (!is_fn && src_id > 0 && IsMovableTypeName(c, srctype)) {
-                        RecordMoveSym(c, src_id, init->sval, n->line, n->decl.name);
+                        RecordMoveSym(c, src_id, mn->sval, n->line, n->decl.name);
                     }
                 }
             }
@@ -1707,11 +1759,25 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             free(before_moves);
             break;
         }
-        case NTERNARY:
+        case NTERNARY: {
             CompCheckBorrows(c, n->ternary.cond, root);
+            size_t before_cnt = 0;
+            MovedVarEntry *before_moves = SnapshotMoves(c, 0, &before_cnt, n->line);
+            if (c->ownership.move_count > 0 && !before_moves) break;
             CompCheckBorrows(c, n->ternary.tval, root);
+            size_t t_cnt = 0;
+            MovedVarEntry *t_moves = SnapshotMoves(c, 0, &t_cnt, n->line);
+            (void)RestoreMoves(c, before_moves, before_cnt, n->line);
             CompCheckBorrows(c, n->ternary.fval, root);
+            size_t f_cnt = 0;
+            MovedVarEntry *f_moves = SnapshotMoves(c, 0, &f_cnt, n->line);
+            if (t_moves) (void)RestoreMoves(c, t_moves, t_cnt, n->line);
+            if (f_moves) MergeUniqueMoves(c, f_moves, f_cnt);
+            free(t_moves);
+            free(f_moves);
+            free(before_moves);
             break;
+        }
         case NWHILE:
             RunLoopFixedPoint(c, n->whilen.cond, n->whilen.body, NULL, root, n->line);
             break;
@@ -1775,15 +1841,42 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                     }
                 }
             }
+            if (n->assign.target && n->assign.target->type == NIDENT && n->assign.value &&
+                (n->assign.value->type == NREF || n->assign.value->type == NMUTREF ||
+                 (n->assign.value->type == NUNOP && n->assign.value->unop.op &&
+                  (!strcmp(n->assign.value->unop.op, "&") ||
+                   !strcmp(n->assign.value->unop.op, "&mut"))))) {
+                int ismutborrow = 0, target_id = 0;
+                if (ExtractRefTargetSym(n->assign.value, &ismutborrow, &target_id)) {
+                    int bid = n->assign.target->borrow_sym_id;
+                    if (bid <= 0) {
+                        BorrowSym *bs = ResolveBorrowSym(c, n->assign.target->sval);
+                        if (bs) bid = bs->sym_id;
+                    }
+                    BorrowSym *ts = ResolveBorrowSymById(c, target_id);
+                    const char *borrowedvar = ts ? ts->name : "value";
+                    const char *borrowvar = n->assign.target->sval ? n->assign.target->sval : "ref";
+                    RecordBorrowSym(c, bid, target_id, borrowvar, borrowedvar,
+                                    c->ownership.scope_depth, ismutborrow, n->line);
+                    if (!c->ownership.suppress_diagnostics && bid > 0) {
+                        int seen_decl = 0;
+                        Node *last_node = NULL;
+                        (void)FindLastUse(root, bid, n->line, n, &seen_decl, &last_node);
+                        int phase = 0;
+                        CheckConflicts(c, root, target_id, borrowedvar, n->line,
+                                       ismutborrow, bid, borrowvar, n, last_node, &phase);
+                    }
+                }
+            }
             break;
         case NCALL: {
             CompCheckBorrows(c, n->call.callee, root);
             for (int i = 0; i < n->call.argc && !c->ownership.suppress_diagnostics; i++) {
                 int m1 = 0, s1 = 0;
-                if (ExtractRefTargetSym(n->call.args[i], &m1, &s1)) {
+                if (ExtractRefTargetSymEx(c, n->call.args[i], &m1, &s1)) {
                     for (int j = i + 1; j < n->call.argc; j++) {
                         int m2 = 0, s2 = 0;
-                        if (ExtractRefTargetSym(n->call.args[j], &m2, &s2) && s1 == s2 && (m1 || m2)) {
+                        if (ExtractRefTargetSymEx(c, n->call.args[j], &m2, &s2) && s1 == s2 && (m1 || m2)) {
                             const char *cc = (m1 && m2) ? "E0499" : "E0502";
                             BorrowSym *bs = ResolveBorrowSymById(c, s1);
                             const char *nm = (bs && bs->name[0]) ? bs->name : "value";
@@ -1843,14 +1936,33 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
                 CompCheckBorrows(c, n->maplit.vals[i], root);
             }
             break;
-        case NMATCH:
+        case NMATCH: {
             CompCheckBorrows(c, n->match.expr, root);
+            size_t before_cnt = 0;
+            MovedVarEntry *before_moves = SnapshotMoves(c, 0, &before_cnt, n->line);
+            if (c->ownership.move_count > 0 && !before_moves) break;
+            size_t merged_cnt = before_cnt;
+            MovedVarEntry *merged_moves = SnapshotMoves(c, 0, &merged_cnt, n->line);
+            size_t saved_syms = c->ownership.sym_count;
             for (int i = 0; i < n->match.count; i++) {
-                CompCheckBorrows(c, n->match.patterns[i], root);
-                CompCheckBorrows(c, n->match.bodies[i], root);
+                (void)RestoreMoves(c, before_moves, before_cnt, n->line);
+                if (n->match.patterns) CompCheckBorrows(c, n->match.patterns[i], root);
                 if (n->match.guards && n->match.guards[i]) CompCheckBorrows(c, n->match.guards[i], root);
+                if (n->match.bodies) CompCheckBorrows(c, n->match.bodies[i], root);
+                PopScopeSyms(c, saved_syms);
+                size_t arm_cnt = 0;
+                MovedVarEntry *arm_moves = SnapshotMoves(c, 0, &arm_cnt, n->line);
+                if (merged_moves) (void)RestoreMoves(c, merged_moves, merged_cnt, n->line);
+                if (arm_moves) MergeUniqueMoves(c, arm_moves, arm_cnt);
+                free(arm_moves);
+                free(merged_moves);
+                merged_moves = SnapshotMoves(c, 0, &merged_cnt, n->line);
             }
+            if (merged_moves) (void)RestoreMoves(c, merged_moves, merged_cnt, n->line);
+            free(merged_moves);
+            free(before_moves);
             break;
+        }
         case NAWAIT:
             CompCheckBorrows(c, n->awaitn.expr, root);
             break;
@@ -1892,11 +2004,30 @@ void CompCheckBorrows(Compiler *c, Node *n, Node *root) {
             c->ownership.scope_depth--;
             break;
         }
-        case NTRYCATCH:
+        case NTRYCATCH: {
+            size_t before_cnt = 0;
+            MovedVarEntry *before_moves = SnapshotMoves(c, 0, &before_cnt, n->line);
             CompCheckBorrows(c, n->trycatch.tryblock, root);
-            if (n->trycatch.catchblock) CompCheckBorrows(c, n->trycatch.catchblock, root);
+            size_t try_cnt = 0;
+            MovedVarEntry *try_moves = SnapshotMoves(c, 0, &try_cnt, n->line);
+            if (n->trycatch.catchblock) {
+                (void)RestoreMoves(c, before_moves, before_cnt, n->line);
+                size_t saved_syms = c->ownership.sym_count;
+                c->ownership.scope_depth++;
+                if (n->trycatch.errvar && n->trycatch.errvar[0]) {
+                    PushBorrowSymWithId(c, 0, n->trycatch.errvar, "string", n->line);
+                }
+                CompCheckBorrows(c, n->trycatch.catchblock, root);
+                ExitScopeBorrows(c, c->ownership.scope_depth);
+                PopScopeSyms(c, saved_syms);
+                c->ownership.scope_depth--;
+            }
+            if (try_moves) MergeUniqueMoves(c, try_moves, try_cnt);
+            free(try_moves);
+            free(before_moves);
             if (n->trycatch.finallyblock) CompCheckBorrows(c, n->trycatch.finallyblock, root);
             break;
+        }
         case NHANDLE:
             CompCheckBorrows(c, n->handlen.body, root);
             for (int i = 0; i < n->handlen.count; i++) {

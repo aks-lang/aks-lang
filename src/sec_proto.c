@@ -435,7 +435,8 @@ size_t AksFuzzMutateWithMode(const char *mode, const AksFuzzSeed *corpus,
     uint8_t tag = (uint8_t)(rand() % 16);
     size_t pay = (size_t)(rand() % 32);
     if (4 + pay > max_len) pay = max_len - 4;
-    uint16_t hdr_len = (rand() % 3 == 0) ? (uint16_t)(pay + (rand() % 8) - 4) : (uint16_t)pay;
+    int64_t fuzzed_l = (int64_t)pay + (rand() % 8) - 4;
+    uint16_t hdr_len = (rand() % 3 == 0) ? (uint16_t)(fuzzed_l < 0 ? 0 : fuzzed_l) : (uint16_t)pay;
     out[0] = tag; out[1] = 0;
     out[2] = (uint8_t)((hdr_len >> 8) & 0xFF); out[3] = (uint8_t)(hdr_len & 0xFF);
     for (size_t k = 0; k < pay; k++) out[4 + k] = (uint8_t)(rand() % 256);

@@ -391,7 +391,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     return 0;
   }
 
-  if (magic == 0x42534B41 && size >= sizeof(BcaHeader) + 16) {
+  if (magic == 0x42534B41 && size >= sizeof(BcaHeader) && size - sizeof(BcaHeader) >= 16) {
     /* Buffer has AKSBCA01 cache header; skip past it to read bytecode payload */
     r.offset = sizeof(BcaHeader);
     if (!BufRead(&r, &magic, 4) || !BufRead(&r, &version, 2) ||
@@ -530,6 +530,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
           fn->chunk.fieldcache[k] = -1;
       }
       fn->chunk.loopcounters = calloc(codesize, sizeof(int));
+      fn->chunk.executed = calloc(codesize, sizeof(uint8_t));
     }
 
     uint8_t isasync = 0;
@@ -537,7 +538,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       fprintf(stderr, "Error: failed to read isasync from buffer\n");
       free(code);
       free(fn->chunk.lines); free(fn->chunk.globalcache);
-      free(fn->chunk.fieldcache); free(fn->chunk.loopcounters);
+      free(fn->chunk.fieldcache); free(fn->chunk.loopcounters); free(fn->chunk.executed);
       free(fn->locals); free(fn);
       return 0;
     }
@@ -643,6 +644,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
       fprintf(stderr, "Error: structcount exceeds safe limits\n");
       return 0;
     }
+    VMEnsureStructCap(vm, (int)structcount);
     for (uint32_t i = 0; i < structcount; i++) {
       uint32_t namelen = 0;
       if (!BufRead(&r, &namelen, 4) || (size_t)namelen > r.size - r.offset)
@@ -714,6 +716,17 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
 
       if (success) {
         VMRegisterStruct(vm, sname, (int)fc, fnames, ftypes);
+        if (vm->structcount < vm->structcap) {
+          int si = vm->structcount++;
+          snprintf(vm->structs[si].name, sizeof(vm->structs[si].name), "%s", sname);
+          vm->structs[si].fc = (int)fc;
+          vm->structs[si].fnames = fc > 0 ? malloc(((size_t)fc + 1) * sizeof(char *)) : NULL;
+          vm->structs[si].ftypes = fc > 0 ? malloc(((size_t)fc + 1) * sizeof(char *)) : NULL;
+          for (uint32_t j = 0; j < fc; j++) {
+            if (vm->structs[si].fnames) vm->structs[si].fnames[j] = fnames && fnames[j] ? strdup(fnames[j]) : strdup("");
+            if (vm->structs[si].ftypes) vm->structs[si].ftypes[j] = ftypes && ftypes[j] ? strdup(ftypes[j]) : strdup("any");
+          }
+        }
       }
 
       for (uint32_t j = 0; j < fc; j++) {

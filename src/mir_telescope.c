@@ -639,9 +639,14 @@ int AksMirSemanticHash(MIRModule *m, const char *fn_name,
             SemPushU32(&sb, (uint32_t)cc);
             SemPushU32(&sb, (uint32_t)in->target_bb);
             SemPushU32(&sb, (uint32_t)in->else_bb);
+            SemPushU32(&sb, (uint32_t)CanonId(canon, &next_id, nv, in->val));
+            SemPushU32(&sb, (uint32_t)in->argc);
             for (int a = 0; a < in->argc; a++) {
                 SemPushU32(&sb, (uint32_t)CanonId(canon, &next_id, nv, in->args[a]));
             }
+            uint32_t sl = in->sval ? (uint32_t)strlen(in->sval) : 0u;
+            SemPushU32(&sb, sl);
+            for (uint32_t k = 0; k < sl; k++) SemPushU32(&sb, (uint32_t)(uint8_t)in->sval[k]);
         }
     }
 

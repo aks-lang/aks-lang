@@ -486,10 +486,17 @@ int RunWasmBinary(const char *wasmpath) {
     int codelen = 0;
     
     while (fread(&secid, 1, 1, f) == 1) {
-        // read size
-        uint8_t szbyte;
-        if (fread(&szbyte, 1, 1, f) != 1) break;
-        secsz = szbyte; // single-byte WASM section size
+        // read unsigned LEB128 section size
+        secsz = 0;
+        int shift = 0, leb_ok = 0;
+        while (shift < 35) {
+            uint8_t szbyte = 0;
+            if (fread(&szbyte, 1, 1, f) != 1) break;
+            secsz |= (uint32_t)(szbyte & 0x7Fu) << shift;
+            if ((szbyte & 0x80u) == 0) { leb_ok = 1; break; }
+            shift += 7;
+        }
+        if (!leb_ok) break;
         
         if (secid == 0x0a) {
             // read code payload

@@ -452,7 +452,12 @@ int AksHotUpgradeSimulate(const char *v1_src, const char *v2_src,
   MIRModule *v2_mir = MIRLowerProgram(v2_ast, NULL);
   NodeFree(v2_ast);
   AksMirSafetyReport srep = {0};
-  if (v2_mir) {
+  if (!v2_mir) {
+    snprintf(rep.error_msg, sizeof(rep.error_msg), "V2 MIR lowering failed");
+    if (report_out) *report_out = rep;
+    return 0;
+  }
+  {
     int verify_ok = MIRVerify(v2_mir, NULL);
     if (!verify_ok) {
       MIRFreeModule(v2_mir);

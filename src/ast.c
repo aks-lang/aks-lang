@@ -67,6 +67,10 @@ void NodeFree(Node *n) {
                 for (int i=0;i<n->fn.tpc;i++) free(n->fn.tparams[i]);
                 free(n->fn.tparams);
             }
+            if (n->fn.lifetime_count > 0 && n->fn.lifetimes) {
+                for (int i=0;i<n->fn.lifetime_count;i++) free(n->fn.lifetimes[i]);
+                free(n->fn.lifetimes);
+            }
             break;
         case NBLOCK: case NPROGRAM:
             for(int i=0;i<n->block.count;i++) NodeFree(n->block.stmts[i]);
@@ -585,7 +589,15 @@ static Node *NodeCopyDepth(Node *n, int depth) {
     if (n->fn.tpc > 0 && n->fn.tparams) {
       copy->fn.tparams = malloc(sizeof(char *) * n->fn.tpc);
       for (int i = 0; i < n->fn.tpc; i++) {
-        copy->fn.tparams[i] = strdup(n->fn.tparams[i]);
+        copy->fn.tparams[i] = n->fn.tparams[i] ? strdup(n->fn.tparams[i]) : NULL;
+      }
+    }
+    copy->fn.lifetimes = NULL;
+    copy->fn.lifetime_count = n->fn.lifetime_count;
+    if (n->fn.lifetime_count > 0 && n->fn.lifetimes) {
+      copy->fn.lifetimes = malloc(sizeof(char *) * n->fn.lifetime_count);
+      for (int i = 0; i < n->fn.lifetime_count; i++) {
+        copy->fn.lifetimes[i] = n->fn.lifetimes[i] ? strdup(n->fn.lifetimes[i]) : NULL;
       }
     }
     break;

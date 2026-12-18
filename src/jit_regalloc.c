@@ -44,7 +44,7 @@ static int JitOpLen(uint8_t op) {
         case OPCOALESCE: case OPJUMPIFNULL:
         case OPDEFERPUSH: case OPERRDEFERPUSH:
             return 5;
-        case OPCALL: case OPTAILCALL: case OPSPAWN:
+        case OPCALL: case OPTAILCALL: case OPSPAWN: case OP_EFFECT_PERFORM:
             return 4;
         case OPRETURN: case OPRETURNVAL:
         case OPARRGET: case OPARRSET:
@@ -54,10 +54,11 @@ static int JitOpLen(uint8_t op) {
         case OPAPPLY: case OPTYPEOF:
         case OPCASTINT: case OPCASTFLOAT: case OPCASTBOOL: case OPCASTSTR:
         case OP_STATIC_RELEASE: case OPISERR: case OPUNWRAP:
-        case OP_EFFECT_POP: case OP_EFFECT_RESUME: case OPASM:
+        case OPDEFERPOP: case OPDEFERRET: case OPDEREF: case OPCLONESTRUCT:
+        case OP_EFFECT_PUSH: case OP_EFFECT_POP: case OP_EFFECT_RESUME:
             return 1;
         case OPNEWARR: case OPNEWSTRUCT: case OPGETFIELD: case OPSETFIELD:
-        case OPPUSHFN:
+        case OPPUSHFN: case OPPUSHREF: case OPINVALIDATE: case OPNEWTUPLE: case OPASM:
             return 3;
         case OPCALLDYNAMIC: case OPRESTARGS:
             return 2;
@@ -265,6 +266,7 @@ static int JitInstClobbersCallerRegs(const JitIRInst *inst) {
         case JIR_GT:
         case JIR_LTE:
         case JIR_GTE:
+            return (inst->vtype != JVT_INT);
         case JIR_JIF:
             return (inst->vtype == JVT_ANY);
         default:

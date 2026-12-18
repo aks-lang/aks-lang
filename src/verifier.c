@@ -242,11 +242,21 @@ static Interval EvalIv(const VerifyEnv *env, Node *n) {
 }
 
 static void AssumeCond(VerifyEnv *env, Node *cond, int truth) {
-  if (!cond || cond->type != NBINOP || !cond->binop.op)
+  if (!cond) return;
+  if (cond->type == NUNOP && cond->unop.op && strcmp(cond->unop.op, "!") == 0) {
+    AssumeCond(env, cond->unop.operand, !truth);
+    return;
+  }
+  if (cond->type != NBINOP || !cond->binop.op)
     return;
   if (strcmp(cond->binop.op, "&&") == 0 && truth) {
     AssumeCond(env, cond->binop.left, 1);
     AssumeCond(env, cond->binop.right, 1);
+    return;
+  }
+  if (strcmp(cond->binop.op, "||") == 0 && !truth) {
+    AssumeCond(env, cond->binop.left, 0);
+    AssumeCond(env, cond->binop.right, 0);
     return;
   }
   if (!cond->binop.left || cond->binop.left->type != NIDENT ||
@@ -672,6 +682,12 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     VerifyEnv body_env;
     VerifyEnvCopy(&body_env, env);
     AssumeCond(&body_env, n->whilen.cond, 1);
+    for (int iv = 0; iv < n->whilen.inv_count; iv++) {
+      if (n->whilen.invariants && n->whilen.invariants[iv]) {
+        VerifyNode(c, env, n->whilen.invariants[iv], current_fn);
+        AssumeCond(&body_env, n->whilen.invariants[iv], 1);
+      }
+    }
     VerifyNode(c, &body_env, n->whilen.body, current_fn);
     VerifyEnvFree(&body_env);
     WidenLoopModifiedVars(env, n->whilen.body);
@@ -686,6 +702,12 @@ static void VerifyNode(Compiler *c, VerifyEnv *env, Node *n, Node *current_fn) {
     VerifyEnv body_env;
     VerifyEnvCopy(&body_env, env);
     AssumeCond(&body_env, n->forn.cond, 1);
+    for (int iv = 0; iv < n->forn.inv_count; iv++) {
+      if (n->forn.invariants && n->forn.invariants[iv]) {
+        VerifyNode(c, env, n->forn.invariants[iv], current_fn);
+        AssumeCond(&body_env, n->forn.invariants[iv], 1);
+      }
+    }
     VerifyNode(c, &body_env, n->forn.body, current_fn);
     VerifyNode(c, &body_env, n->forn.post, current_fn);
     VerifyEnvFree(&body_env);

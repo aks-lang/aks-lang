@@ -269,8 +269,6 @@ int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr,
   task->blockedontype = 5;
   SYNC_OUT();
   return 2;
-  SYNC_OUT();
-  return 1;
 #undef SYNC_OUT
 #undef PUSH
 #undef POP
@@ -689,7 +687,22 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
       memcpy(dest->locals, src->locals,
              (size_t)src->localcount * sizeof(Local));
     }
+    dest->paramcount = src->paramcount;
+    dest->maxregisters = src->maxregisters;
     dest->scopedepth = src->scopedepth;
+    dest->isasync = src->isasync;
+    dest->is_simd = src->is_simd;
+    dest->is_adaptive = src->is_adaptive;
+    dest->sec_flags = src->sec_flags;
+    dest->cap_mask = src->cap_mask;
+    dest->has_cap_spec = src->has_cap_spec;
+    dest->is_zkprove = src->is_zkprove;
+    dest->is_dp = src->is_dp;
+    dest->is_ephemeral = src->is_ephemeral;
+    dest->is_realtime = src->is_realtime;
+    dest->realtime_budget = src->realtime_budget;
+    memcpy(dest->rettype, src->rettype, sizeof(dest->rettype));
+    memcpy(dest->paramtypes, src->paramtypes, sizeof(dest->paramtypes));
 
     if (dest->chunk.code)
       free(dest->chunk.code);
@@ -701,23 +714,29 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
       free(dest->chunk.fieldcache);
     if (dest->chunk.loopcounters)
       free(dest->chunk.loopcounters);
+    if (dest->chunk.executed)
+      free(dest->chunk.executed);
 
+    int scnt = src->chunk.count > 0 ? src->chunk.count : 1;
     dest->chunk.count = src->chunk.count;
-    dest->chunk.cap = src->chunk.cap;
-    dest->chunk.code = malloc(src->chunk.count);
-    memcpy(dest->chunk.code, src->chunk.code, src->chunk.count);
+    dest->chunk.cap = src->chunk.cap > 0 ? src->chunk.cap : scnt;
+    dest->chunk.code = calloc((size_t)scnt, 1);
+    if (src->chunk.count > 0 && src->chunk.code)
+      memcpy(dest->chunk.code, src->chunk.code, (size_t)src->chunk.count);
 
-    dest->chunk.lines = malloc(src->chunk.count * sizeof(int));
-    memcpy(dest->chunk.lines, src->chunk.lines, src->chunk.count * sizeof(int));
+    dest->chunk.lines = calloc((size_t)scnt, sizeof(int));
+    if (src->chunk.count > 0 && src->chunk.lines)
+      memcpy(dest->chunk.lines, src->chunk.lines, (size_t)src->chunk.count * sizeof(int));
 
-    dest->chunk.globalcache = malloc(src->chunk.count * sizeof(int));
-    for (int k = 0; k < src->chunk.count; k++)
-      dest->chunk.globalcache[k] = -1;
-    dest->chunk.fieldcache = malloc(src->chunk.count * sizeof(int));
-    for (int k = 0; k < src->chunk.count; k++)
-      dest->chunk.fieldcache[k] = -1;
+    dest->chunk.globalcache = malloc((size_t)scnt * sizeof(int));
+    if (dest->chunk.globalcache)
+      for (int k = 0; k < scnt; k++) dest->chunk.globalcache[k] = -1;
+    dest->chunk.fieldcache = malloc((size_t)scnt * sizeof(int));
+    if (dest->chunk.fieldcache)
+      for (int k = 0; k < scnt; k++) dest->chunk.fieldcache[k] = -1;
 
-    dest->chunk.loopcounters = calloc(src->chunk.count, sizeof(int));
+    dest->chunk.loopcounters = calloc((size_t)scnt, sizeof(int));
+    dest->chunk.executed = calloc((size_t)scnt, sizeof(uint8_t));
   }
 
   if (!VMEnsureFnCap(vm, c->fncount))
@@ -742,6 +761,19 @@ void VMSync(VM *vm, Compiler *c, int syncmain) {
     }
     destfn->maxregisters = srcfn->maxregisters;
     destfn->scopedepth = srcfn->scopedepth;
+    destfn->isasync = srcfn->isasync;
+    destfn->is_simd = srcfn->is_simd;
+    destfn->is_adaptive = srcfn->is_adaptive;
+    destfn->sec_flags = srcfn->sec_flags;
+    destfn->cap_mask = srcfn->cap_mask;
+    destfn->has_cap_spec = srcfn->has_cap_spec;
+    destfn->is_zkprove = srcfn->is_zkprove;
+    destfn->is_dp = srcfn->is_dp;
+    destfn->is_ephemeral = srcfn->is_ephemeral;
+    destfn->is_realtime = srcfn->is_realtime;
+    destfn->realtime_budget = srcfn->realtime_budget;
+    memcpy(destfn->rettype, srcfn->rettype, sizeof(destfn->rettype));
+    memcpy(destfn->paramtypes, srcfn->paramtypes, sizeof(destfn->paramtypes));
 
     int cnt = srcfn->chunk.count > 0 ? srcfn->chunk.count : 1;
     destfn->chunk.count = srcfn->chunk.count;

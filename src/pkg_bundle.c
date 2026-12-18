@@ -1042,7 +1042,7 @@ int PkgExtractBundle(const char *bundle_path, const char *dest_dir, char *out_sh
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     rewind(f);
-    if (sz < 80) { fclose(f); return 0; }
+    if (sz < 80 || (uint64_t)sz > 256ULL * 1024ULL * 1024ULL) { fclose(f); return 0; }
     uint8_t *data = (uint8_t *)malloc((size_t)sz + 1);
     if (!data) { fclose(f); return 0; }
     size_t nr = fread(data, 1, (size_t)sz, f);
@@ -1063,9 +1063,15 @@ int PkgExtractBundle(const char *bundle_path, const char *dest_dir, char *out_sh
         size_t next_pos = (size_t)(nl1 - (const char *)data) + 1;
         const char *nl2 = (const char *)memchr(data + next_pos, '\n', nr - next_pos);
         if (!nl2) { free(data); return 0; }
+        size_t len_chars = (size_t)(nl2 - (const char *)(data + next_pos));
+        if (len_chars == 0 || len_chars > 20) { free(data); return 0; }
+        for (size_t li = 0; li < len_chars; li++) {
+            unsigned char dc = data[next_pos + li];
+            if (dc < '0' || dc > '9') { free(data); return 0; }
+        }
         size_t flen = (size_t)strtoull((const char *)(data + next_pos), NULL, 10);
         size_t data_start = (size_t)(nl2 - (const char *)data) + 1;
-        if (flen > nr - data_start || data_start + flen + 1 > nr) { free(data); return 0; }
+        if (flen > 256ULL * 1024ULL * 1024ULL || flen > nr - data_start || data_start + flen + 1 > nr) { free(data); return 0; }
         pos = data_start + flen + 1;
     }
     if (pos + 7 + 64 > nr || memcmp(data + pos, "SHA256 ", 7) != 0) {

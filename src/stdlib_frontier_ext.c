@@ -151,7 +151,8 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int out = -1;
         FrontierExtLock();
         if (a >= 0 && a < MAX_FHE_CTS && g_fhe_cts[a].in_use &&
-            b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use) {
+            b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use &&
+            g_fhe_cts[a].ctx_id == g_fhe_cts[b].ctx_id) {
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { out = i; break; }
             if (out >= 0) {
                 g_fhe_cts[out].in_use = 1;
@@ -174,7 +175,8 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX && g_fhe_ctxs[h].in_use &&
             a >= 0 && a < MAX_FHE_CTS && g_fhe_cts[a].in_use &&
-            b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use) {
+            b >= 0 && b < MAX_FHE_CTS && g_fhe_cts[b].in_use &&
+            g_fhe_cts[a].ctx_id == h && g_fhe_cts[b].ctx_id == h) {
             for (int i = 0; i < MAX_FHE_CTS; i++) if (!g_fhe_cts[i].in_use) { out = i; break; }
             if (out >= 0) {
                 g_fhe_cts[out].in_use = 1;
@@ -195,7 +197,8 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         int64_t val = 0;
         FrontierExtLock();
         if (h >= 0 && h < MAX_FHE_CTX && g_fhe_ctxs[h].in_use &&
-            c >= 0 && c < MAX_FHE_CTS && g_fhe_cts[c].in_use) {
+            c >= 0 && c < MAX_FHE_CTS && g_fhe_cts[c].in_use &&
+            g_fhe_cts[c].ctx_id == h) {
             val = AksFheDecrypt(&g_fhe_ctxs[h].sk, &g_fhe_cts[c].ct);
         }
         FrontierExtUnlock();

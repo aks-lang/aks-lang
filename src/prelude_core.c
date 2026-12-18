@@ -57,7 +57,7 @@ const char *AKS_PRELUDE_CORE =
     "fn Result.UnwrapOr(self, fallback) { match (self) { Result.Ok(x) => return x, Result.Err(e) => return fallback } }\n"
     "fn Result.Expect(self, msg) { match (self) { Result.Ok(x) => return x, Result.Err(e) => return panic(msg + \": \" + String(e)) } }\n"
     "fn Result.MapErr(self, f) { match (self) { Result.Ok(x) => return Result.Ok(x), Result.Err(e) => return Result.Err(f(e)) } }\n"
-    "fn __GenNext(self, name, args) { print(name); if (name == \"next\") { let val = Receive(self.chan); return val; } return null; }\n"
+    "fn __GenNext(self, name, args) { if (name == \"next\") { let val = Receive(self.chan); return val; } return null; }\n"
     "struct CancellationToken {\n"
     "    _cancelled: bool;\n"
     "    _listeners: array;\n"

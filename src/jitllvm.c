@@ -81,7 +81,12 @@ static int GetLLVMOpLen(uint8_t op) {
         case OPBITNOT: return 1;
         case OPAPPLY: return 1;
         case OPRESTARGS: return 2;
-        case OPTYPEOF: return 1;
+        case OPTYPEOF: case OPCLONESTRUCT: case OPDEREF:
+        case OPCASTINT: case OPCASTFLOAT: case OPCASTBOOL: case OPCASTSTR:
+        case OP_STATIC_RELEASE: case OPISERR: case OPUNWRAP:
+        case OP_EFFECT_PUSH: case OP_EFFECT_POP: case OP_EFFECT_RESUME: return 1;
+        case OPPUSHREF: case OPINVALIDATE: case OPASM: case OPNEWTUPLE: return 3;
+        case OP_EFFECT_PERFORM: return 4;
         default: return 1;
     }
 }
@@ -391,7 +396,7 @@ void *CompileLLVMTrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, i
                 break;
             }
             case OPJUMP: {
-                int targetoffset = step->jumpoffset < 0 ? (step->ipoffset + 5 + step->jumpoffset) : (step->ipoffset + 5);
+                int targetoffset = step->ipoffset + 5 + step->jumpoffset;
                 void *targetfn = GetJITCompiledFn(vm, fn, targetoffset);
                 fprintf(f, "  %%absvtop%d = add i32 %%slotsbasei32, %d\n", i, vtop);
                 fprintf(f, "  store i32 %%absvtop%d, i32* %%stacktop\n", i);
@@ -468,7 +473,7 @@ void *CompileLLVMTrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, i
                 fprintf(f, "  %%clfn%d = inttoptr i64 %lld to void (i64*, i64*, i64)*\n", i, (long long)(intptr_t)JITCleanupFrame);
                 fprintf(f, "  call void %%clfn%d(i64* %%stack, i64* %%locals, i64 %d)\n", i, vtop);
                 fprintf(f, "  store i32 %%slotsbasei32, i32* %%stacktop\n");
-                fprintf(f, "  ret i32 0\n");
+                fprintf(f, "  ret i32 -1\n");
                 break;
             }
             case OPRETURN: {
@@ -477,7 +482,7 @@ void *CompileLLVMTrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, i
                 fprintf(f, "  %%clfn%d = inttoptr i64 %lld to void (i64*, i64*, i64)*\n", i, (long long)(intptr_t)JITCleanupFrame);
                 fprintf(f, "  call void %%clfn%d(i64* %%stack, i64* %%locals, i64 %d)\n", i, vtop);
                 fprintf(f, "  store i32 %%slotsbasei32, i32* %%stacktop\n");
-                fprintf(f, "  ret i32 0\n");
+                fprintf(f, "  ret i32 -1\n");
                 break;
             }
 

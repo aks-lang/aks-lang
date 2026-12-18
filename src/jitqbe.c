@@ -81,7 +81,12 @@ static int GetQBEOpLen(uint8_t op) {
         case OPBITNOT: return 1;
         case OPAPPLY: return 1;
         case OPRESTARGS: return 2;
-        case OPTYPEOF: return 1;
+        case OPTYPEOF: case OPCLONESTRUCT: case OPDEREF:
+        case OPCASTINT: case OPCASTFLOAT: case OPCASTBOOL: case OPCASTSTR:
+        case OP_STATIC_RELEASE: case OPISERR: case OPUNWRAP:
+        case OP_EFFECT_PUSH: case OP_EFFECT_POP: case OP_EFFECT_RESUME: return 1;
+        case OPPUSHREF: case OPINVALIDATE: case OPASM: case OPNEWTUPLE: return 3;
+        case OP_EFFECT_PERFORM: return 4;
         default: return 1;
     }
 }
@@ -403,7 +408,7 @@ void *CompileQBETrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 break;
             }
             case OPJUMP: {
-                int targetoffset = step->jumpoffset < 0 ? (step->ipoffset + 5 + step->jumpoffset) : (step->ipoffset + 5);
+                int targetoffset = step->ipoffset + 5 + step->jumpoffset;
                 void *targetfn = GetJITCompiledFn(vm, fn, targetoffset);
                 fprintf(f, "  %%absvtop%d =l add %%slotsbase, %d\n", i, vtop);
                 fprintf(f, "  storew %%absvtop%d, %%stacktop\n", i);
@@ -482,7 +487,7 @@ void *CompileQBETrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 fprintf(f, "  %%clfn%d =l copy %lld\n", i, (long long)(intptr_t)JITCleanupFrame);
                 fprintf(f, "  call %%clfn%d(l %%stack, l %%locals, l %d)\n", i, vtop);
                 fprintf(f, "  storew %%slotsbase, %%stacktop\n");
-                fprintf(f, "  ret 0\n");
+                fprintf(f, "  ret -1\n");
                 break;
             }
             case OPRETURN: {
@@ -491,7 +496,7 @@ void *CompileQBETrace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, in
                 fprintf(f, "  %%clfn%d =l copy %lld\n", i, (long long)(intptr_t)JITCleanupFrame);
                 fprintf(f, "  call %%clfn%d(l %%stack, l %%locals, l %d)\n", i, vtop);
                 fprintf(f, "  storew %%slotsbase, %%stacktop\n");
-                fprintf(f, "  ret 0\n");
+                fprintf(f, "  ret -1\n");
                 break;
             }
 

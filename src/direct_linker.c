@@ -294,7 +294,7 @@ int CreateDirectExecutableWithSecurity(const char *sourcepath, const char *outpu
 #else
     ssize_t hlen = readlink("/proc/self/exe", hostpath, sizeof(hostpath) - 1);
     if (hlen > 0) hostpath[hlen] = '\0';
-    else strncpy(hostpath, "aks", sizeof(hostpath) - 1);
+    else { strncpy(hostpath, "aks", sizeof(hostpath) - 1); hostpath[sizeof(hostpath) - 1] = '\0'; }
 #endif
 
     size_t host_size = 0;

@@ -576,6 +576,7 @@ void TranslateToRegister(VM *vm, FnProto *fn) {
     while (ip < fn->chunk.count) {
       uint8_t op = bytecode[ip];
       if (op == OPSELECT || op == OPAWAIT || op == OPISERR || op == OPUNWRAP ||
+          op == OPPUSHREF || op == OPDEREF || op == OPINVALIDATE || op == OPASM ||
           op == OP_EFFECT_PUSH || op == OP_EFFECT_POP ||
           op == OP_EFFECT_PERFORM || op == OP_EFFECT_RESUME) {
         fn->regcode = NULL;
@@ -1525,19 +1526,10 @@ void *WorkerThreadFunc(void *lpParam) {
 #endif
 }
 
-int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg,
-                     uint8_t **ipptr, AKSValue **stptr,
-                     CallFrame **frptr, AKSValue **fsptr,
-                     RegInst **regipptr, int *io_instructionsrun,
-                     int instructionsrun) {
-  const char *actual_msg = msg;
-  if (strcmp(actual_msg, "Standard library call error") == 0 &&
-      task->stdlib_error_message[0]) {
-    actual_msg = task->stdlib_error_message;
-  }
-  VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);
-  if (task->stdlib_error_message[0])
-    task->stdlib_error_message[0] = '\0';
+static int VMRegSyncAfterRaise(VMTask *task, uint8_t **ipptr, AKSValue **stptr,
+                               CallFrame **frptr, AKSValue **fsptr,
+                               RegInst **regipptr, int *io_instructionsrun,
+                               int instructionsrun) {
   if (task->state != 3) {
     CallFrame *frame = *frptr;
     if (frame->fn->regcode) {
@@ -1575,6 +1567,79 @@ int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg,
     }
   }
   return 0;
+}
+
+int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg,
+                     uint8_t **ipptr, AKSValue **stptr,
+                     CallFrame **frptr, AKSValue **fsptr,
+                     RegInst **regipptr, int *io_instructionsrun,
+                     int instructionsrun) {
+  const char *actual_msg = msg;
+  if (strcmp(actual_msg, "Standard library call error") == 0 &&
+      task->stdlib_error_message[0]) {
+    actual_msg = task->stdlib_error_message;
+  }
+  VMRaiseEx(vmptr, task, actual_msg, ipptr, stptr, frptr, fsptr);
+  if (task->stdlib_error_message[0])
+    task->stdlib_error_message[0] = '\0';
+  return VMRegSyncAfterRaise(task, ipptr, stptr, frptr, fsptr, regipptr,
+                             io_instructionsrun, instructionsrun);
+}
+
+int VMRegRaiseValueHelper(VM *vmptr, VMTask *task, AKSValue err,
+                          uint8_t **ipptr, AKSValue **stptr,
+                          CallFrame **frptr, AKSValue **fsptr,
+                          RegInst **regipptr, int *io_instructionsrun,
+                          int instructionsrun) {
+  VMRaiseExceptionValue(vmptr, task, err, ipptr, stptr, frptr, fsptr);
+  return VMRegSyncAfterRaise(task, ipptr, stptr, frptr, fsptr, regipptr,
+                             io_instructionsrun, instructionsrun);
+}
+
+void VMRegBumpHotCall(VM *vm, VMTask *task, FnProto *callee) {
+  if (!vm || !callee || callee->id < 0)
+    return;
+  VMEnsureFnCountCap(vm, callee->id + 1);
+  if (callee->id < vm->fncallcounts_cap) {
+    vm->fncallcounts[callee->id]++;
+    if (DetectHotFunction(vm, callee) && !VMHasJITCompiled(callee, -1, vm)) {
+      VMTriggerMethodJIT(vm, task, callee);
+    }
+  }
+}
+
+RegInst *VMPrepareRegReturn(VM *vm, CallFrame *frame, AKSValue *frameslots,
+                            AKSValue retval, uint8_t **ipp) {
+  (void)vm;
+  uint8_t *call_ip = NULL;
+  uint8_t *ip_val = frame->ip;
+  if (ip_val >= frame->fn->chunk.code &&
+      ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
+    if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC)
+      call_ip = ip_val;
+  }
+  if (!call_ip) {
+    if (ip_val - 4 >= frame->fn->chunk.code && *(ip_val - 4) == OPCALL)
+      call_ip = ip_val - 4;
+    else if (ip_val - 2 >= frame->fn->chunk.code && *(ip_val - 2) == OPCALLDYNAMIC)
+      call_ip = ip_val - 2;
+  }
+  if (call_ip) {
+    int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
+    int regoffset = frame->fn->offsettomap[call_bytecode_offset];
+    RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+    ValFree(&frameslots[callinst->dst]);
+    frameslots[callinst->dst] = retval;
+    frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
+    *ipp = frame->ip;
+    return callinst + 1;
+  }
+  int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
+  int regoffset = frame->fn->offsettomap[bytecodeoffset];
+  RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
+  ValFree(&frameslots[callinst->dst]);
+  frameslots[callinst->dst] = retval;
+  return callinst + 1;
 }
 
 void VMRegBlockOnStdlib(VMTask *task, int was_blocked, const char *callee_name,

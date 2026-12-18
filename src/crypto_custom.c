@@ -448,9 +448,10 @@ static const uint8_t aes_sbox[256] = {
 
 static int PosixAesKeyExpand(const uint8_t *key, size_t key_len,
                              uint8_t rk[240]) {
+  if (!key || (key_len != 16 && key_len != 24 && key_len != 32)) return 0;
   static const uint8_t rcon[11] = {0x00, 0x01, 0x02, 0x04, 0x08, 0x10,
                                    0x20, 0x40, 0x80, 0x1b, 0x36};
-  int nk = (key_len >= 32) ? 8 : (key_len >= 24 ? 6 : 4);
+  int nk = (key_len == 32) ? 8 : (key_len == 24 ? 6 : 4);
   int nr = nk + 6;
   memcpy(rk, key, (size_t)nk * 4);
   int rci = 1;
@@ -477,6 +478,7 @@ void AksPosixAesEncryptBlock(const uint8_t *key, size_t key_len,
                              const uint8_t in[16], uint8_t out[16]) {
   uint8_t rk[240];
   int nr = PosixAesKeyExpand(key, key_len, rk);
+  if (nr <= 0) { AksCryptoSecureZero(rk, sizeof(rk)); memset(out, 0, 16); return; }
   uint8_t s[16];
   for (int i = 0; i < 16; i++)
     s[i] = in[i] ^ rk[i];
@@ -650,6 +652,8 @@ static int PosixAesGcmCrypt(int encrypt, const uint8_t *key, size_t key_len,
                             const uint8_t *aad, size_t aad_len,
                             const uint8_t *in, size_t len, uint8_t *out,
                             uint8_t *tag, size_t tag_len) {
+  if (!key || (key_len != 16 && key_len != 24 && key_len != 32) || !tag || tag_len < 12)
+    return 0;
   uint8_t H[16] = {0}, zeros[16] = {0}, J0[16] = {0};
   AksPosixAesEncryptBlock(key, key_len, zeros, H);
   if (iv_len == 12) {
@@ -683,6 +687,12 @@ static int PosixAesGcmCrypt(int encrypt, const uint8_t *key, size_t key_len,
   uint8_t diff = 0;
   for (size_t k = 0; k < tlen; k++)
     diff |= (uint8_t)(computed[k] ^ tag[k]);
+  AksCryptoSecureZero(H, sizeof(H));
+  AksCryptoSecureZero(J0, sizeof(J0));
+  AksCryptoSecureZero(cb, sizeof(cb));
+  AksCryptoSecureZero(stream, sizeof(stream));
+  AksCryptoSecureZero(ej0, sizeof(ej0));
+  AksCryptoSecureZero(computed, sizeof(computed));
   return (diff == 0);
 }
 #endif
@@ -818,7 +828,7 @@ static void Blake2bCompress(blake2b_ctx *ctx, int last) {
   if (last)
     v[14] ^= 0xFFFFFFFFFFFFFFFFULL;
   for (int i = 0; i < 16; i++) {
-    m[i] = ((uint64_t *)ctx->buf)[i];
+    memcpy(&m[i], ctx->buf + i * 8, 8);
   }
   for (int r = 0; r < 12; r++) {
     BlakeG(v[0], v[4], v[8], v[12], m[aks_blake2b_sigma[r][0]],
@@ -887,7 +897,7 @@ int Blake2bFinal(blake2b_ctx *ctx, void *out, size_t outlen) {
   Blake2bCompress(ctx, 1);
   uint8_t outbuf[64];
   for (int i = 0; i < 8; i++) {
-    ((uint64_t *)outbuf)[i] = ctx->h[i];
+    memcpy(outbuf + i * 8, &ctx->h[i], 8);
   }
   memcpy(out, outbuf, outlen);
   return 0;
@@ -984,6 +994,10 @@ static void ScryptRoMix(uint32_t *B, int r, uint64_t N, uint32_t *V,
 int CryptoScrypt(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
                  size_t salt_len, uint64_t N, uint32_t r, uint32_t p,
                  uint8_t *dk, size_t dk_len) {
+  if (!dk || dk_len == 0 || N < 2 || (N & (N - 1)) != 0 || r == 0 || p == 0)
+    return 0;
+  if (N > SIZE_MAX / (128ULL * (uint64_t)r) || (uint64_t)p > SIZE_MAX / (128ULL * (uint64_t)r))
+    return 0;
 #ifdef _WIN32
   BCRYPT_ALG_HANDLE hAlg = NULL;
   if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL,
@@ -1028,6 +1042,9 @@ int CryptoScrypt(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
   int res = (BCryptDeriveKeyPBKDF2(hAlg, (PUCHAR)pwd, (ULONG)pwd_len, (PUCHAR)B,
                                    (ULONG)B_len, 1, dk, (ULONG)dk_len, 0) == 0);
 
+  AksCryptoSecureZero(V, N * 128 * r);
+  AksCryptoSecureZero(XY, 2 * 128 * r);
+  AksCryptoSecureZero(B, B_len);
   free(V);
   free(XY);
   free(B);
@@ -1058,6 +1075,9 @@ int CryptoScrypt(const uint8_t *pwd, size_t pwd_len, const uint8_t *salt,
   }
   int res = AksPosixPbkdf2Sha256(pwd, pwd_len, (const uint8_t *)B, B_len, 1, dk,
                                  dk_len);
+  AksCryptoSecureZero(V, N * 128 * r);
+  AksCryptoSecureZero(XY, 2 * 128 * r);
+  AksCryptoSecureZero(B, B_len);
   free(V);
   free(XY);
   free(B);
@@ -1931,25 +1951,15 @@ static void BnMontPow(uint32_t *out, const uint32_t *base, const uint32_t *exp,
   BnMontMul(resM, one, r2, n, nw, n0p);
   BnMontMul(baseM, base, r2, n, nw, n0p);
 
-  int top_bit = -1;
-  for (int i = exp_words - 1; i >= 0 && top_bit < 0; i--) {
-    if (exp[i]) {
-      for (int bit = 31; bit >= 0; bit--) {
-        if ((exp[i] >> bit) & 1u) {
-          top_bit = i * 32 + bit;
-          break;
-        }
-      }
-    }
-  }
+  int top_bit = exp_words * 32 - 1;
   for (int b = top_bit; b >= 0; b--) {
-    uint32_t sq[RSA_MAX_WORDS];
+    uint32_t sq[RSA_MAX_WORDS], mul[RSA_MAX_WORDS];
     BnMontMul(sq, resM, resM, n, nw, n0p);
-    memcpy(resM, sq, (size_t)nw * sizeof(uint32_t));
-    if ((exp[b >> 5] >> (b & 31)) & 1u) {
-      uint32_t mul[RSA_MAX_WORDS];
-      BnMontMul(mul, resM, baseM, n, nw, n0p);
-      memcpy(resM, mul, (size_t)nw * sizeof(uint32_t));
+    BnMontMul(mul, sq, baseM, n, nw, n0p);
+    uint32_t bit_set = (exp[b >> 5] >> (b & 31)) & 1u;
+    uint32_t mask = (uint32_t)(0u - bit_set);
+    for (int k = 0; k < nw; k++) {
+      resM[k] = (sq[k] & ~mask) | (mul[k] & mask);
     }
   }
   BnMontMul(out, resM, one, n, nw, n0p);

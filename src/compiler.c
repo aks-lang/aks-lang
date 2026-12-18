@@ -430,7 +430,7 @@ void ChkEffects(Compiler *c, Node *n, const char *eff) {
             break;
         }
         case NBINOP: {
-            ChkEffects(c, n->unop.operand, eff);
+            ChkEffects(c, n->binop.left, eff);
             ChkEffects(c, n->binop.right, eff);
             break;
         }
@@ -601,7 +601,7 @@ static Node *TransformGenBody(Node *n) {
             break;
         }
         case NCHAINEDCMP: {
-            for (int i = 0; i < n->chainedcmp.count + 1; i++) {
+            for (int i = 0; i < n->chainedcmp.count; i++) {
                 n->chainedcmp.exprs[i] = TransformGenBody(n->chainedcmp.exprs[i]);
             }
             break;

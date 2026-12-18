@@ -197,7 +197,7 @@ static AKSValue ExtractSections(const uint8_t *buf, size_t len) {
             char nm[17] = {0}; memcpy(nm, buf + sp, 16);
             uint64_t va = ReRd64(buf + sp + 32, be), sz = ReRd64(buf + sp + 40, be);
             uint32_t foff = ReRd32(buf + sp + 48, be), fl = ReRd32(buf + sp + 64, be);
-            char rwx[4] = {'r', (fl & 0x80000000u) ? 'x' : '-', (fl & 0x400u) ? 'x' : '-', 0};
+            char rwx[4] = {'r', (fl & 0x80000400u) ? '-' : 'w', (fl & 0x80000400u) ? 'x' : '-', 0};
             double ent = (foff < len && (uint64_t)foff + sz <= len && sz > 0) ? ReEntropy(buf + foff, (size_t)sz) : 0.0;
             AddSecObj(arr, nm, va, foff, sz, ent, rwx);
           }
@@ -491,6 +491,10 @@ static void FormatModRmMem(char *out, size_t cap, uint8_t mod, uint8_t rm, uint8
       snprintf(out, cap, "[%s*%d+0x%x]", idx == 4 ? "0" : kR64[idx], sc, (unsigned)d);
     } else if (mod == 1 && *pos < len) {
       int8_t d = (int8_t)buf[(*pos)++];
+      if (idx == 4) snprintf(out, cap, "[%s%+d]", kR64[base], (int)d);
+      else snprintf(out, cap, "[%s+%s*%d%+d]", kR64[base], kR64[idx], sc, (int)d);
+    } else if (mod == 2 && *pos + 4 <= len) {
+      int32_t d = (int32_t)ReRd32(buf + *pos, 0); *pos += 4;
       if (idx == 4) snprintf(out, cap, "[%s%+d]", kR64[base], (int)d);
       else snprintf(out, cap, "[%s+%s*%d%+d]", kR64[base], kR64[idx], sc, (int)d);
     } else {

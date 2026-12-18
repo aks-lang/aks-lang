@@ -47,12 +47,19 @@ static void HashCanonicalMirModule(const MIRModule *m, uint8_t out_digest[64]) {
       PccPush(&pb, &ic, 4);
       for (int i = 0; i < bb->inst_count; i++) {
         const MIRInst *in = &bb->insts[i];
-        uint32_t ops[7] = {(uint32_t)in->op,     (uint32_t)in->ty.kind,
-                           (uint32_t)in->dst,    (uint32_t)in->lhs,
-                           (uint32_t)in->rhs,    (uint32_t)in->target_bb,
-                           (uint32_t)in->else_bb};
+        uint32_t ops[10] = {(uint32_t)in->op,      (uint32_t)in->ty.kind,
+                            (uint32_t)in->dst,     (uint32_t)in->lhs,
+                            (uint32_t)in->rhs,     (uint32_t)in->cond,
+                            (uint32_t)in->val,     (uint32_t)in->target_bb,
+                            (uint32_t)in->else_bb, (uint32_t)in->argc};
         PccPush(&pb, ops, sizeof(ops));
         PccPush(&pb, &in->ival, 8);
+        uint64_t fb = 0; memcpy(&fb, &in->fval, 8);
+        PccPush(&pb, &fb, 8);
+        if (in->argc > 0 && in->args) PccPush(&pb, in->args, (size_t)in->argc * sizeof(int));
+        uint32_t sl = in->sval ? (uint32_t)strlen(in->sval) : 0u;
+        PccPush(&pb, &sl, 4);
+        if (sl > 0) PccPush(&pb, in->sval, sl);
       }
     }
   }
@@ -345,6 +352,10 @@ int AksPccVerifyCertificateWithKey(const MIRModule *m, const uint8_t *cert,
           in->ival != wits[w].max_v) {
         return 0;
       }
+    } else if (wits[w].kind == PCC_WITNESS_ASSUME_ELIDE) {
+      if (wits[w].min_v > wits[w].max_v) return 0;
+    } else {
+      return 0;
     }
   }
 

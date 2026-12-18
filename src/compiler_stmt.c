@@ -612,6 +612,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             char dropname[256];
             snprintf(dropname, sizeof(dropname), "%s.drop", l->typename);
             int fnid = CompResolveGlobal(c, dropname, 0);
+            if (fnid < 0) {
+              snprintf(dropname, sizeof(dropname), "%s.Drop", l->typename);
+              fnid = CompResolveGlobal(c, dropname, 0);
+            }
             if (fnid >= 0) {
               ChunkWrite(ch, OPLOAD, n->line);
               ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
@@ -657,6 +661,10 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
             char dropname[256];
             snprintf(dropname, sizeof(dropname), "%s.drop", l->typename);
             int fnid = CompResolveGlobal(c, dropname, 0);
+            if (fnid < 0) {
+              snprintf(dropname, sizeof(dropname), "%s.Drop", l->typename);
+              fnid = CompResolveGlobal(c, dropname, 0);
+            }
             if (fnid >= 0) {
               ChunkWrite(ch, OPLOAD, n->line);
               ChunkWriteU16(ch, (uint16_t)l->slot, n->line);
@@ -1707,6 +1715,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
                  en->members[i]);
 
         int paramcount = n->enumdecl.membertypecounts[i];
+        if (paramcount > 32) paramcount = 32;
         FnProto *fn = CompNewFn(c, constructorname);
         if (!fn)
           continue;

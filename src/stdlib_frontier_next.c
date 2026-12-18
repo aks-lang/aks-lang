@@ -140,15 +140,22 @@ int ExecuteStdlibFrontierNext(VM *vm, VMTask *task, const char *name,
         return 1;
     }
     if (strcmp(name, "ZkVerifyExec") == 0 && argc >= 1) {
-        AKSValue hv = (*stacktopptr)[-1];
-        *stacktopptr -= 1;
+        AKSValue dv = (argc >= 2) ? (*stacktopptr)[-1] : ValNull();
+        AKSValue hv = (*stacktopptr)[(argc >= 2) ? -2 : -1];
+        *stacktopptr -= (argc >= 2) ? 2 : 1;
         int h = (int)ValToInt(hv);
-        ValFree(&hv);
+        uint8_t exp_dig[32]; int has_exp = 0;
+        if (argc >= 2 && ValKind(dv) == VALSTR && ValToStrPtr(dv) && ValToStrPtr(dv)->len == 64) {
+            has_exp = HexDecodeC(ValToStrPtr(dv)->data, exp_dig);
+        }
+        ValFree(&hv); ValFree(&dv);
         int ok = 0;
         FrontierNextLock();
-        if (h >= 0 && h < MAX_NEXT_SLOTS && g_zk_exec_slots[h].in_use && g_zk_exec_slots[h].proof) {
+        if (h >= 0 && h < MAX_NEXT_SLOTS && g_zk_exec_slots[h].in_use && g_zk_exec_slots[h].proof &&
+            (argc == 1 || has_exp)) {
             AksZkReport rep = {0};
-            ok = AksZkVerifyExecProof(g_zk_exec_slots[h].proof, g_zk_exec_slots[h].proof->program_digest, &rep);
+            const uint8_t *dig = has_exp ? exp_dig : g_zk_exec_slots[h].proof->program_digest;
+            ok = AksZkVerifyExecProof(g_zk_exec_slots[h].proof, dig, &rep);
         }
         FrontierNextUnlock();
         *(*stacktopptr)++ = ValBool(ok);

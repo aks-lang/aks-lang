@@ -432,6 +432,44 @@ int main(void) {
         }
     }
 
+    /* Borrow through NREF/NMUTREF of moved var & ternary conditional move */
+    {
+        const char *ref_moved_src =
+            "fn bad_ref_move() {\n"
+            "    let s: string = \"secret\";\n"
+            "    let t = s;\n"
+            "    let r = &s;\n"
+            "    print(t + r);\n"
+            "}\n"
+            "bad_ref_move();\n";
+        const char *tern_moved_src =
+            "struct BoxStr { s: string; }\n"
+            "fn take_box(v: BoxStr) -> int { return 1; }\n"
+            "fn bad_tern(flag: bool) {\n"
+            "    let b: BoxStr = BoxStr { s: \"hi\" };\n"
+            "    let x = flag ? take_box(b) : 0;\n"
+            "    print(b.s);\n"
+            "}\n"
+            "bad_tern(true);\n";
+        int p1 = 0, p2 = 0;
+        Node *a1 = Parse(ref_moved_src, &p1), *a2 = Parse(tern_moved_src, &p2);
+        Compiler *c1 = CompNew(), *c2 = CompNew();
+        c1->is_static_mode = 1; c1->borrow_checker_enabled = 1;
+        c2->is_static_mode = 1; c2->borrow_checker_enabled = 1;
+        int ok1 = (!p1 && a1) ? CompCompile(c1, a1) : -1;
+        int ok2 = (!p2 && a2) ? CompCompile(c2, a2) : -1;
+        if (a1) NodeFree(a1);
+        if (a2) NodeFree(a2);
+        CompFree(c1); CompFree(c2);
+        if (ok1 == 0 && ok2 == 0) {
+            printf("PASS: [BorrowChecker C3: NREF on moved var & NTERNARY branch move caught]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [BorrowChecker C3: ok1=%d ok2=%d]\n", ok1, ok2);
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

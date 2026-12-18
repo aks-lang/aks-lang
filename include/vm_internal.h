@@ -401,6 +401,13 @@ int VMRegRaiseHelper(VM *vmptr, VMTask *task, const char *msg, uint8_t **ipptr,
                      AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
                      RegInst **regipptr, int *io_instructionsrun,
                      int instructionsrun);
+int VMRegRaiseValueHelper(VM *vmptr, VMTask *task, AKSValue err, uint8_t **ipptr,
+                          AKSValue **stptr, CallFrame **frptr, AKSValue **fsptr,
+                          RegInst **regipptr, int *io_instructionsrun,
+                          int instructionsrun);
+RegInst *VMPrepareRegReturn(VM *vm, CallFrame *frame, AKSValue *frameslots,
+                            AKSValue retval, uint8_t **ipp);
+void VMRegBumpHotCall(VM *vm, VMTask *task, FnProto *callee);
 void VMRegBlockOnStdlib(VMTask *task, int was_blocked, const char *callee_name,
                         int argc, RegInst **regip_ptr, AKSValue *stacktop,
                         int *io_instructionsrun, int instructionsrun);

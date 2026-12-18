@@ -1,7 +1,7 @@
 # Cryptographic & Verification Subsystem Security Analysis
 
 > [!IMPORTANT]
-> Both the ZK-VM trace prover (`src/zkvm_prover.c`) and the BFV Ring-LWE FHE engine (`src/fhe_compute.c`) are **experimental research modules** (`docs/THREAT_MODEL.md`). Neither subsystem has undergone an independent cryptographic audit. Do **not** deploy either module for production confidentiality or zero-knowledge guarantees without independent cryptographic review and parameter hardening.
+> Both the ZK-VM trace prover (`src/zkvm_prover.c`) and the BFV Ring-LWE FHE engine (`src/fhe_compute.c`) are **experimental research modules** (`docs/ThreatModel.md`). Neither subsystem has undergone an independent cryptographic audit. Do **not** deploy either module for production confidentiality or zero-knowledge guarantees without independent cryptographic review and parameter hardening.
 
 ---
 

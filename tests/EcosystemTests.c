@@ -22,6 +22,7 @@
 #include "hot_upgrade.h"
 #include "time_travel.h"
 #include "zkvm_prover.h"
+#include "zk_pq_auth.h"
 #include <math.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -1785,7 +1786,47 @@ int main(void) {
                      AksTtForkCounterfactual(tts, 1, "x", 100, &tfr) && tfr.forked);
         AksTtFreeSession(tts);
 
-        if (aks_hard_ok && cc_rej_k && cc_rej_iv && cc_rej_tag &&
+        /* Beta B2 CryptoScrypt validation + JWT alg-confusion + CapSandbox port=0 guard */
+        uint8_t dk_bad[16] = {0};
+        int sc_bad_n = !CryptoScrypt((const uint8_t *)"p", 1, (const uint8_t *)"s", 1, 1000, 8, 1, dk_bad, 16);
+        int jwt_none_rej = eco_run_src(
+            "let none_tok = \"eyJhbGciOiJub25lIn0.eyJhZG1pbiI6dHJ1ZX0.YWJj\";\n"
+            "if (SecJwt.VerifyHs256(none_tok, \"secret\")) { throw \"jwt_none\"; }\n");
+        eco_reset_sec();
+        AksCapResetRules();
+        gLockdownMode = 1;
+        gCapAllowMask = AKS_CAP_NET;
+        AksCapAddNetScope("127.0.0.1:443");
+        int net_p0_ok = eco_run_src(
+            "let blk = 0; try { SecNet.BannerScan([\"127.0.0.1\"], [80], 50, \"\"); } catch (e) { blk = 1; }\n"
+            "if (blk != 1) { throw \"net_p0\"; }\n");
+        AksCapResetRules();
+        eco_reset_sec();
+        if (!(sc_bad_n && jwt_none_rej && net_p0_ok)) {
+            printf("FAIL: [Beta B1/B2 guards sc=%d jwt=%d]\n", sc_bad_n, jwt_none_rej);
+            g_fail_count++;
+        }
+
+        /* Phase 3 Experimental regressions: FO KEM tamper rejection, ZkPq no-overwrite, FHE ctx isolation, CRDT >16 replica IDs */
+        PqKemPublicKey pk_fo; PqKemSecretKey sk_fo; PqKemCiphertext ct_fo;
+        uint8_t k_enc[32] = {0}, k_dec_ok[32] = {0}, k_dec_bad[32] = {0};
+        AksPqKemKeygen(&pk_fo, &sk_fo);
+        AksPqKemEncaps(&pk_fo, &ct_fo, k_enc);
+        AksPqKemDecaps(&sk_fo, &pk_fo, &ct_fo, k_dec_ok);
+        ct_fo.v.coeff[0] ^= 1u;
+        AksPqKemDecaps(&sk_fo, &pk_fo, &ct_fo, k_dec_bad);
+        int kem_fo_ok = (memcmp(k_enc, k_dec_ok, 32) == 0 && memcmp(k_enc, k_dec_bad, 32) != 0);
+        uint8_t u1_pk[32] = {1}, u2_pk[32] = {2};
+        int zku_ok = AksZkPqRegisterUser("alice_p3", u1_pk) && !AksZkPqRegisterUser("alice_p3", u2_pk);
+        int fhe_ctx_iso = eco_run_src(
+            "let k1 = FheKeygen(); let k2 = FheKeygen();\n"
+            "let c1 = FheEncrypt(k1, 5); let c2 = FheEncrypt(k2, 7);\n"
+            "if (FheAdd(c1, c2) != -1 || FheDecrypt(k2, c1) != 0) { throw \"fhe_ctx\"; }\n"
+            "FheFree(k1); FheFree(k2);\n");
+        AksCrdtReplica cr17; AksCrdtInit(&cr17, 17);
+        int crdt_id_ok = (cr17.self_id == 17);
+
+        if (kem_fo_ok && zku_ok && fhe_ctx_iso && crdt_id_ok && sc_bad_n && jwt_none_rej && net_p0_ok && aks_hard_ok && cc_rej_k && cc_rej_iv && cc_rej_tag &&
             crdt_ok && dp_nan_rej && dp_branch_rej && zk_tamper_rej && hu_rej && tt_ok) {
             printf("PASS: [Hardening Regressions: async/apply36, Yara nibble, FheFree, ChaCha, CRDT, DP, ZK, HotUp, TT]\n");
             g_pass_count++;

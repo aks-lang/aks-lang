@@ -305,26 +305,16 @@ static void EGApplyRewritesFP(EGraph *eg, ENode n, int ec, int ca, int cb,
   } else if (n.op == EOP_SUB) {
     if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0)
       EGMerge(eg, ec, ca);
-    if (ca == cb)
-      EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
   } else if (n.op == EOP_MUL) {
     if (cb >= 0 && eg->has_const[cb]) {
       double cv = eg->const_fval[cb];
-      if (cv == 0.0)
-        EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
-      else if (cv == 1.0)
-        EGMerge(eg, ec, ca);
-      else if (cv == -1.0)
-        EGMerge(eg, ec, EGAddNode(eg, EOP_NEG, ca, -1, 0));
+      if (cv == 1.0) EGMerge(eg, ec, ca);
+      else if (cv == -1.0) EGMerge(eg, ec, EGAddNode(eg, EOP_NEG, ca, -1, 0));
     }
     if (ca >= 0 && eg->has_const[ca]) {
       double cv = eg->const_fval[ca];
-      if (cv == 0.0)
-        EGMerge(eg, ec, EGAddConstF64(eg, 0.0));
-      else if (cv == 1.0)
-        EGMerge(eg, ec, cb);
-      else if (cv == -1.0)
-        EGMerge(eg, ec, EGAddNode(eg, EOP_NEG, cb, -1, 0));
+      if (cv == 1.0) EGMerge(eg, ec, cb);
+      else if (cv == -1.0) EGMerge(eg, ec, EGAddNode(eg, EOP_NEG, cb, -1, 0));
     }
   } else if (n.op == EOP_DIV) {
     if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 1.0)

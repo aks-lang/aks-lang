@@ -131,6 +131,7 @@ int AksDstRunSingleSeed(const char *src, uint64_t seed, int chaos_pct, AksDstRep
 
     AksDstContext dctx;
     AksDstInit(&dctx, seed, chaos_pct);
+    vm->disable_reg_vm = 1;
     vm->dst_ctx = &dctx;
 
     int run_ok = VMRun(vm);

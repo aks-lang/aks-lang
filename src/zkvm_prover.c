@@ -420,13 +420,18 @@ static int VerifyAuthPath(const uint8_t root[32], const uint8_t leaf[32],
 static void ComputeProgramDigest(const VM *vm, uint8_t out[32]) {
   uint8_t acc[32] = {0};
   for (int i = 0; i < vm->fncount; i++) {
-    if (!vm->fns[i])
-      continue;
+    if (!vm->fns[i]) continue;
     uint8_t fh[32] = {0};
     if (vm->fns[i]->chunk.code && vm->fns[i]->chunk.count > 0) {
       Blake2b(vm->fns[i]->chunk.code, (size_t)vm->fns[i]->chunk.count, fh, 32);
     }
     HashMerkleNode(acc, fh, acc);
+  }
+  for (int s = 0; s < vm->strcount; s++) {
+    const char *sp = (vm->strpool && vm->strpool[s]) ? vm->strpool[s] : "";
+    uint8_t sh[32] = {0};
+    Blake2b((const uint8_t *)sp, strlen(sp), sh, 32);
+    HashMerkleNode(acc, sh, acc);
   }
   memcpy(out, acc, 32);
 }

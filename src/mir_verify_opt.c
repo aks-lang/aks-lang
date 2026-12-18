@@ -556,7 +556,7 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
     case MIR_GT:
         if (rf.min_v >= IV_INF_MIN && rf.min_v < IV_INF_MAX && rf.min_v + 1 > lf.min_v)
             lf.min_v = rf.min_v + 1;
-        if (lf.max_v > IV_INF_MIN && rf.max_v <= IV_INF_MAX && lf.max_v - 1 < rf.max_v)
+        if (lf.max_v > IV_INF_MIN && lf.max_v <= IV_INF_MAX && lf.max_v - 1 < rf.max_v)
             rf.max_v = lf.max_v - 1;
         break;
     case MIR_GTE:

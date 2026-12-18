@@ -540,7 +540,7 @@ static void MarkStaticSafeNodes(Node *n) {
   n->is_static_safe = 1;
   switch (n->type) {
   case NBINOP:
-    MarkStaticSafeNodes(n->unop.operand);
+    MarkStaticSafeNodes(n->binop.left);
     MarkStaticSafeNodes(n->binop.right);
     break;
   case NUNOP:

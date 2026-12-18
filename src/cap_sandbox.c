@@ -1211,7 +1211,8 @@ static int CapMatchNetRule(const AksNetScopeRule *r, const char *host, int port)
     host_ok = 1;
   }
   if (!host_ok) return 0;
-  if (r->any_port || port <= 0) return 1;
+  if (r->any_port) return 1;
+  if (port <= 0) return 0;
   for (int i = 0; i < r->port_count; i++) {
     if (port >= (int)r->port_min[i] && port <= (int)r->port_max[i]) return 1;
   }
@@ -1327,7 +1328,9 @@ int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
         g_cap_scope.fs_write_count > 0) {
       int extra_dst_bad = 0;
       const char *dst2 = "";
-      if ((strcmp(name, "FileSystemCopy") == 0 || strcmp(name, "OsSymlinkCreate") == 0 ||
+      if ((strcmp(name, "FileSystemCopy") == 0 || strcmp(name, "FileSystemMove") == 0 ||
+           strcmp(name, "FileSystemRename") == 0 || strcmp(name, "OsSymlinkCreate") == 0 ||
+           strcmp(name, "SymLinkCreate") == 0 || strcmp(name, "OsHardLink") == 0 ||
            strcmp(name, "HardLinkCreate") == 0) && argc >= 2 &&
           ValKind(((const AKSValue *)args_ptr)[1]) == VALSTR &&
           ValToStrPtr(((const AKSValue *)args_ptr)[1])) {
@@ -1403,7 +1406,8 @@ int AksCapMintLease(uint32_t cap_mask, int64_t ttl_ms, uint8_t **out_lease,
   uint8_t *blob = (uint8_t *)calloc(1, 56);
   if (!blob)
     return 0;
-  int64_t exp_ms = ttl_ms > 0 ? (CapNowUnixMs() + ttl_ms) : 0;
+  if (ttl_ms <= 0) return 0;
+  int64_t exp_ms = CapNowUnixMs() + ttl_ms;
   uint32_t masked = cap_mask & AKS_CAP_ALL;
   uint32_t flags = 1u;
   memcpy(blob, "AKSCAP01", 8);
@@ -1714,9 +1718,9 @@ int AksCapApplyRoeString(const char *roe_text) {
     size_t ln = strlen(line);
     while (ln > 0 && line[ln - 1] == '\r') line[--ln] = '\0';
     if (strncmp(line, "read=", 5) == 0 && line[5]) {
-      AksCapAddFsScope(AKS_CAP_FS_READ, line + 5);
+      if (!AksCapAddFsScope(AKS_CAP_FS_READ, line + 5)) return 0;
     } else if (strncmp(line, "write=", 6) == 0 && line[6]) {
-      AksCapAddFsScope(AKS_CAP_FS_WRITE, line + 6);
+      if (!AksCapAddFsScope(AKS_CAP_FS_WRITE, line + 6)) return 0;
     } else if (strncmp(line, "net=", 4) == 0 && line[4]) {
       if (!AksCapAddNetScope(line + 4)) return 0;
     } else if (strncmp(line, "trace=", 6) == 0 && line[6]) {

@@ -8,7 +8,7 @@
 void AksCrdtInit(AksCrdtReplica *rep, uint32_t replica_id) {
     if (!rep) return;
     memset(rep, 0, sizeof(*rep));
-    rep->self_id = replica_id % CRDT_MAX_REPLICAS;
+    rep->self_id = replica_id;
 }
 
 void AksCrdtCounterAdd(AksCrdtReplica *rep, int64_t delta) {

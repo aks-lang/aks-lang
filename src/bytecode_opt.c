@@ -77,6 +77,8 @@ static int GetInstructionSize(uint8_t *code, int count, int ip) {
         case OP_EFFECT_PUSH:
         case OP_EFFECT_POP:
         case OP_EFFECT_RESUME:
+        case OPDEFERPOP:
+        case OPDEFERRET:
             return 1;
 
         case OPPUSHBOOL:
@@ -524,14 +526,15 @@ static void *ParallelBytecodeWorkerPOSIX(void *param) {
 void CompilerParallelOptimizeBytecode(Compiler *c) {
     if (!c || c->fncount <= 0) return;
     int num_fns = c->fncount;
-    if (num_fns < 4 || gParallelCompilation <= 1) {
+    int pcomp = c->parallel_compilation > 0 ? c->parallel_compilation : gParallelCompilation;
+    if (num_fns < 4 || pcomp <= 1) {
         for (int i = 0; i < num_fns; i++) {
             if (c->fns[i]) CompOptBytecode(&c->fns[i]->chunk);
         }
         return;
     }
 
-    int nthreads = gParallelCompilation > 0 ? gParallelCompilation : 4;
+    int nthreads = pcomp > 0 ? pcomp : 4;
     if (nthreads > 16) nthreads = 16;
     if (nthreads > num_fns) nthreads = num_fns;
 

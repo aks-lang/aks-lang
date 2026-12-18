@@ -110,24 +110,29 @@ static AKSValue JITArm64HelperMul(AKSValue a, AKSValue b) {
 
 static AKSValue JITArm64HelperDiv(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t lhs = ValToInt(a);
         int64_t div = ValToInt(b);
-        if (div != 0) return ValInt(ValToInt(a) / div);
-        return ValInt(0);
+        if (div == 0) return ValNull();
+        if (lhs == AKS_INT48_MIN && div == -1) return ValInt(AKS_INT48_MIN);
+        return ValInt(lhs / div);
     }
     double divisor = (ValKind(b) == VALFLOAT) ? ValToFloat(b) : (double)ValToInt(b);
     if (divisor != 0.0) {
         double fa = (ValKind(a) == VALFLOAT) ? ValToFloat(a) : (double)ValToInt(a);
         return ValFloat(fa / divisor);
     }
-    return ValFloat(0.0);
+    return ValNull();
 }
 
 static AKSValue JITArm64HelperMod(AKSValue a, AKSValue b) {
     if (ValKind(a) == VALINT && ValKind(b) == VALINT) {
+        int64_t lhs = ValToInt(a);
         int64_t div = ValToInt(b);
-        if (div != 0) return ValInt(ValToInt(a) % div);
+        if (div == 0) return ValNull();
+        if (lhs == AKS_INT48_MIN && div == -1) return ValInt(0);
+        return ValInt(lhs % div);
     }
-    return ValInt(0);
+    return ValNull();
 }
 
 static AKSValue JITArm64HelperLt(AKSValue a, AKSValue b) {
@@ -698,7 +703,7 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                     } else {
                         EmitStoreAbsoluteVtop(&buf, vtop);
                         EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                        patches[patchcount++] = buf.size;
+                        if (patchcount < 256) patches[patchcount++] = buf.size;
                         EmitB(&buf, 0);
                     }
                 }
@@ -714,11 +719,12 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 for (int k = 0; k < stepcount; k++) {
                     if (trace[k].ipoffset == targetoffset) { internal_step = k; break; }
                 }
-                // If truthy (W0 != 0), jump over bailout block
+                // Skip bailout if trace prediction matches runtime truthiness (W0 != 0)
+                uint32_t br_op = (step->guardoutcome == 1) ? 0x35000000u : 0x34000000u;
                 int cbnz_pos = buf.size;
-                JITArm64Emit32(&buf, 0x35000000);
+                JITArm64Emit32(&buf, br_op);
 
-                // False / guard path:
+                // Guard miss path:
                 if (internal_step >= 0 && step_buf_offsets[internal_step] >= 0) {
                     EmitB(&buf, (step_buf_offsets[internal_step] - buf.size) / 4);
                 } else if (internal_step >= 0 && fixup_count < 256) {
@@ -729,14 +735,13 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 } else {
                     EmitStoreAbsoluteVtop(&buf, vtop);
                     EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                    patches[patchcount++] = buf.size;
+                    if (patchcount < 256) patches[patchcount++] = buf.size;
                     EmitB(&buf, 0);
                 }
 
-                // Patch CBNZ with exact relative branch offset
                 int target_pos = buf.size;
                 int diff_words = (target_pos - cbnz_pos) / 4;
-                *(uint32_t *)(buf.code + cbnz_pos) = 0x35000000 | ((diff_words & 0x7FFFF) << 5) | 0;
+                *(uint32_t *)(buf.code + cbnz_pos) = br_op | ((diff_words & 0x7FFFF) << 5) | 0;
                 break;
             }
             default:

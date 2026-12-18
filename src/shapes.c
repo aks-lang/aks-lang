@@ -561,6 +561,44 @@ static void CheckNodeShapes(Compiler *c, ShapeEnv *env, Node *n) {
     case NNURSERY:
         CheckNodeShapes(c, env, n->nursery.body);
         break;
+    case NCOALESCE:
+        CheckNodeShapes(c, env, n->coalesce.left);
+        CheckNodeShapes(c, env, n->coalesce.right);
+        break;
+    case NOPTCHAIN:
+        CheckNodeShapes(c, env, n->optchain.obj);
+        CheckNodeShapes(c, env, n->optchain.idx);
+        break;
+    case NRANGE:
+        CheckNodeShapes(c, env, n->range.start);
+        CheckNodeShapes(c, env, n->range.end);
+        break;
+    case NCHAINEDCMP:
+        for (int i = 0; i < n->chainedcmp.count; i++) CheckNodeShapes(c, env, n->chainedcmp.exprs[i]);
+        break;
+    case NCAST:
+        CheckNodeShapes(c, env, n->cast.expr);
+        break;
+    case NREF:
+    case NMUTREF:
+        CheckNodeShapes(c, env, n->refnode.expr);
+        break;
+    case NINC:
+    case NDEC:
+        CheckNodeShapes(c, env, n->incdec.expr);
+        break;
+    case NAWAIT:
+        CheckNodeShapes(c, env, n->awaitn.expr);
+        break;
+    case NSPAWN:
+        CheckNodeShapes(c, env, n->spawnn.expr);
+        break;
+    case NTHROW:
+        CheckNodeShapes(c, env, n->throwstmt.expr);
+        break;
+    case NTRYPROPAGATE:
+        CheckNodeShapes(c, env, n->single.expr);
+        break;
     default:
         break;
     }

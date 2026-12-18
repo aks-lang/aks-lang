@@ -832,7 +832,8 @@ int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
     const uint8_t *ptr = NULL; size_t len = 0; uint8_t *owned = NULL;
     if (!SecReadBytesArg(dv, &ptr, &len, &owned)) { ValFree(&bv); ValFree(&dv); return -1; }
     size_t rows = (len + 15u) / 16u;
-    size_t cap = rows * 84u + 16u;
+    if (rows > SIZE_MAX / 96u) { free(owned); ValFree(&bv); ValFree(&dv); return -1; }
+    size_t cap = rows * 96u + 32u;
     char *out = (char *)malloc(cap);
     if (!out) { free(owned); ValFree(&bv); ValFree(&dv); return -1; }
     size_t pos = 0;
@@ -1139,17 +1140,21 @@ int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
     const char *p1, *p2, *p3; size_t l1, l2, l3;
     int valid = 0;
     if (SplitJwtToken(tok, &p1, &l1, &p2, &l2, &p3, &l3) && l3 > 0) {
-      char *b3 = B64UrlToStd(p3, l3);
+      char *b1 = B64UrlToStd(p1, l1);
+      size_t hlen = 0;
+      uint8_t *hdr = b1 ? Base64DecodeStr(b1, &hlen) : NULL;
+      int alg_ok = (hdr && hlen > 0 && strstr((const char *)hdr, "\"HS256\"") != NULL);
+      char *b3 = alg_ok ? B64UrlToStd(p3, l3) : NULL;
       size_t slen = 0;
       uint8_t *sig = b3 ? Base64DecodeStr(b3, &slen) : NULL;
       uint8_t mac[32];
       size_t msg_len = l1 + 1u + l2;
-      if (sig && slen == 32 &&
+      if (alg_ok && sig && slen == 32 &&
           CryptoHMAC(BCRYPT_SHA256_ALGORITHM, kptr, klen,
                      (const uint8_t *)tok, msg_len, mac, 32)) {
         valid = AksCryptoConstTimeMemEq(mac, sig, 32);
       }
-      free(b3); free(sig);
+      free(b1); free(hdr); free(b3); free(sig);
     }
     free(kown); ValFree(&sec_v); ValFree(&tok_v);
     PUSH(ValBool(valid));
@@ -1172,7 +1177,11 @@ int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
     const char *p1, *p2, *p3; size_t l1, l2, l3;
     int valid = 0;
     if (pk_ok && SplitJwtToken(tok, &p1, &l1, &p2, &l2, &p3, &l3) && l3 > 0) {
-      char *b3 = B64UrlToStd(p3, l3);
+      char *b1 = B64UrlToStd(p1, l1);
+      size_t hlen = 0;
+      uint8_t *hdr = b1 ? Base64DecodeStr(b1, &hlen) : NULL;
+      int alg_ok = (hdr && hlen > 0 && strstr((const char *)hdr, "\"EdDSA\"") != NULL);
+      char *b3 = alg_ok ? B64UrlToStd(p3, l3) : NULL;
       size_t slen = 0;
       uint8_t *sig = b3 ? Base64DecodeStr(b3, &slen) : NULL;
       size_t msg_len = l1 + 1u + l2;
@@ -1191,7 +1200,7 @@ int ExecuteStdlibSecWorkbench(VM *vm, VMTask *task, const char *name, int argc,
         }
         free(sm); free(opened);
       }
-      free(b3); free(sig);
+      free(b1); free(hdr); free(b3); free(sig);
     }
     ValFree(&pk_v); ValFree(&tok_v);
     PUSH(ValBool(valid));

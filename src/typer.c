@@ -813,8 +813,8 @@ static int StypeHasTopChar(const SType *t, char sep) {
         if (*p == '{') brace_depth++;
         else if (*p == '}' && brace_depth > 0) brace_depth--;
         else if (brace_depth == 0) {
-            if (*p == '<' || *p == '(') depth++;
-            else if ((*p == '>' || *p == ')') && depth > 0) depth--;
+            if (*p == '<' || *p == '(' || *p == '[') depth++;
+            else if ((*p == '>' || *p == ')' || *p == ']') && depth > 0) depth--;
             else if (*p == sep && depth == 0) return 1;
         }
     }
@@ -829,8 +829,8 @@ static int StypeSplitTopChar(const char *s, char sep, char out[16][128]) {
         if (*p == '{') brace_depth++;
         else if (*p == '}' && brace_depth > 0) brace_depth--;
         else if (brace_depth == 0) {
-            if (*p == '<' || *p == '(') depth++;
-            else if ((*p == '>' || *p == ')') && depth > 0) depth--;
+            if (*p == '<' || *p == '(' || *p == '[') depth++;
+            else if ((*p == '>' || *p == ')' || *p == ']') && depth > 0) depth--;
             else if (*p == sep && depth == 0) {
                 int len = (int)(p - start);
                 if (len > 127) len = 127;
@@ -1247,11 +1247,15 @@ int TyperConstFold(Compiler *c, Node *n) {
         if (L->type == NINT && R->type == NINT) {
             int64_t a = L->ival, b = R->ival, res = 0;
             int folded = 1;
-            if      (strcmp(op, "+") == 0)             res = a + b;
-            else if (strcmp(op, "-") == 0)             res = a - b;
-            else if (strcmp(op, "*") == 0)             res = a * b;
-            else if (strcmp(op, "/") == 0 && b != 0)  res = a / b;
-            else if (strcmp(op, "%") == 0 && b != 0)  res = a % b;
+            if (a < AKS_INT48_MIN || a > AKS_INT48_MAX || b < AKS_INT48_MIN || b > AKS_INT48_MAX) {
+                folded = 0;
+            }
+            if      (!folded) {}
+            else if (strcmp(op, "+") == 0)             folded = !ChkAddOvf(a, b, &res);
+            else if (strcmp(op, "-") == 0)             folded = !ChkSubOvf(a, b, &res);
+            else if (strcmp(op, "*") == 0)             folded = !ChkMulOvf(a, b, &res);
+            else if (strcmp(op, "/") == 0 && b != 0 && !(a == AKS_INT48_MIN && b == -1)) res = a / b;
+            else if (strcmp(op, "%") == 0 && b != 0 && !(a == AKS_INT48_MIN && b == -1)) res = a % b;
             else if (strcmp(op, "&") == 0)             res = a & b;
             else if (strcmp(op, "|") == 0)             res = a | b;
             else if (strcmp(op, "^") == 0)             res = a ^ b;
@@ -1327,48 +1331,68 @@ int TyperConstFold(Compiler *c, Node *n) {
         }
 
         /* Identity element elimination (algebraic simplifications) */
-        /* x + 0 -> x */
-        if (strcmp(op, "+") == 0 && R->type == NINT && R->ival == 0) {
+        /* x + 0 / 0 + x -> x only when non-string numeric */
+        if (strcmp(op, "+") == 0 && R->type == NINT && R->ival == 0 &&
+            (L->type == NINT || L->type == NFLOAT ||
+             (L->stype && (L->stype->kind == STYPE_INT || L->stype->kind == STYPE_FLOAT)))) {
+            int saved_col = n->col, saved_end = n->end_line;
             Node *old_L = L;
             free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
+            if (!n->col) n->col = saved_col;
+            if (!n->end_line) n->end_line = saved_end;
             free(old_L);
             return 1;
         }
-        /* 0 + x -> x */
-        if (strcmp(op, "+") == 0 && L->type == NINT && L->ival == 0) {
+        if (strcmp(op, "+") == 0 && L->type == NINT && L->ival == 0 &&
+            (R->type == NINT || R->type == NFLOAT ||
+             (R->stype && (R->stype->kind == STYPE_INT || R->stype->kind == STYPE_FLOAT)))) {
+            int saved_col = n->col, saved_end = n->end_line;
             Node *old_R = R;
             free(n->binop.op);
             NodeFree(L);
             *n = *old_R;
+            if (!n->col) n->col = saved_col;
+            if (!n->end_line) n->end_line = saved_end;
             free(old_R);
             return 1;
         }
         /* x - 0 -> x */
-        if (strcmp(op, "-") == 0 && R->type == NINT && R->ival == 0) {
+        if (strcmp(op, "-") == 0 && R->type == NINT && R->ival == 0 &&
+            (L->type == NINT || L->type == NFLOAT ||
+             (L->stype && (L->stype->kind == STYPE_INT || L->stype->kind == STYPE_FLOAT)))) {
+            int saved_col = n->col, saved_end = n->end_line;
             Node *old_L = L;
             free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
+            if (!n->col) n->col = saved_col;
+            if (!n->end_line) n->end_line = saved_end;
             free(old_L);
             return 1;
         }
         /* x * 1 -> x */
         if (strcmp(op, "*") == 0 && R->type == NINT && R->ival == 1) {
+            int saved_col = n->col, saved_end = n->end_line;
             Node *old_L = L;
             free(n->binop.op);
             NodeFree(R);
             *n = *old_L;
+            if (!n->col) n->col = saved_col;
+            if (!n->end_line) n->end_line = saved_end;
             free(old_L);
             return 1;
         }
         /* 1 * x -> x */
         if (strcmp(op, "*") == 0 && L->type == NINT && L->ival == 1) {
+            int saved_col = n->col, saved_end = n->end_line;
             Node *old_R = R;
             free(n->binop.op);
             NodeFree(L);
             *n = *old_R;
+            if (!n->col) n->col = saved_col;
+            if (!n->end_line) n->end_line = saved_end;
             free(old_R);
             return 1;
         }
@@ -1432,7 +1456,7 @@ int TyperConstFold(Compiler *c, Node *n) {
         Node *operand = n->unop.operand;
         const char *op = n->unop.op;
         if (op && strcmp(op, "-") == 0) {
-            if (operand->type == NINT) {
+            if (operand->type == NINT && operand->ival > AKS_INT48_MIN && operand->ival <= AKS_INT48_MAX) {
                 int64_t val = -operand->ival;
                 free(n->unop.op);
                 NodeFree(operand);
@@ -2619,6 +2643,65 @@ static SType *InferNode(TyperCtx *ctx, TypeEnv *env, Node *n) {
             result = n->resumen.expr ? InferNode(ctx, env, n->resumen.expr) : StypeInternGet(c, STYPE_VOID, "void");
             break;
 
+        case NMAPLIT:
+            for (int i = 0; i < n->maplit.count; i++) {
+                if (n->maplit.vals && n->maplit.vals[i]) InferNode(ctx, env, n->maplit.vals[i]);
+            }
+            result = StypeResolve(c, "Object");
+            break;
+
+        case NCOALESCE: {
+            SType *lt = InferNode(ctx, env, n->coalesce.left);
+            SType *rt = InferNode(ctx, env, n->coalesce.right);
+            result = (lt && lt->kind != STYPE_UNKNOWN && lt->kind != STYPE_VOID)
+                         ? lt
+                         : (rt ? rt : StypeInternGet(c, STYPE_UNKNOWN, ""));
+            break;
+        }
+
+        case NOPTCHAIN:
+            if (n->optchain.obj) InferNode(ctx, env, n->optchain.obj);
+            if (n->optchain.idx) InferNode(ctx, env, n->optchain.idx);
+            result = StypeInternGet(c, STYPE_UNKNOWN, "");
+            break;
+
+        case NRANGE:
+            if (n->range.start) CheckNode(ctx, env, n->range.start, StypeInternGet(c, STYPE_INT, "int"));
+            if (n->range.end) CheckNode(ctx, env, n->range.end, StypeInternGet(c, STYPE_INT, "int"));
+            result = StypeMakeArray(c, StypeInternGet(c, STYPE_INT, "int"), -1);
+            break;
+
+        case NTRYCATCH:
+            if (n->trycatch.tryblock) InferNode(ctx, env, n->trycatch.tryblock);
+            if (n->trycatch.catchblock) {
+                TypeEnv *ce = EnvPush(env);
+                if (n->trycatch.errvar) EnvSet(ce, n->trycatch.errvar, StypeInternGet(c, STYPE_STR, "str"));
+                InferNode(ctx, ce, n->trycatch.catchblock);
+                EnvFreeLocal(ce); EnvPop(ce);
+            }
+            if (n->trycatch.finallyblock) InferNode(ctx, env, n->trycatch.finallyblock);
+            result = StypeInternGet(c, STYPE_VOID, "void");
+            break;
+
+        case NTHROW:
+            if (n->throwstmt.expr) InferNode(ctx, env, n->throwstmt.expr);
+            result = StypeInternGet(c, STYPE_VOID, "void");
+            break;
+
+        case NNURSERY:
+            if (n->nursery.body) {
+                TypeEnv *ne = EnvPush(env);
+                InferNode(ctx, ne, n->nursery.body);
+                EnvFreeLocal(ne); EnvPop(ne);
+            }
+            result = StypeInternGet(c, STYPE_VOID, "void");
+            break;
+
+        case NATOMIC:
+            if (n->atomicn.body) InferNode(ctx, env, n->atomicn.body);
+            result = StypeInternGet(c, STYPE_VOID, "void");
+            break;
+
         default:
             /* For all other node types, recursively infer children */
             result = StypeInternGet(c, STYPE_VOID, "void");
@@ -2670,12 +2753,22 @@ static void TyperOptimizeAST(Node *n) {
             TyperOptimizeAST(n->ifn.els);
             /* Simplify constant boolean branch */
             if (n->ifn.cond && n->ifn.cond->type == NBOOL) {
-                if (n->ifn.cond->ival) {
-                    /* Replace if(true) with then-branch */
-                    if (n->ifn.then) *n = *n->ifn.then;
+                int take_then = (n->ifn.cond->ival != 0);
+                Node *kept = take_then ? n->ifn.then : n->ifn.els;
+                Node *drop = take_then ? n->ifn.els : n->ifn.then;
+                int saved_line = n->line;
+                if (kept) {
+                    Node tmp = *kept;
+                    NodeFree(n->ifn.cond);
+                    if (drop) NodeFree(drop);
+                    free(kept);
+                    *n = tmp;
                 } else {
-                    /* Replace if(false) with else-branch (or empty block if no else) */
-                    if (n->ifn.els) *n = *n->ifn.els;
+                    NodeFree(n->ifn.cond);
+                    if (drop) NodeFree(drop);
+                    memset(n, 0, sizeof(Node));
+                    n->type = NBLOCK;
+                    n->line = saved_line;
                 }
             }
             break;

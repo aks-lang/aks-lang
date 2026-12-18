@@ -659,6 +659,10 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             break;
         }
         case NWHILE: {
+            if (n->whilen.cond) {
+                char ct[128] = "bool";
+                NodeCheck(c, ctx, n->whilen.cond, env, ct, sizeof(ct));
+            }
             SymbolEnv loopenv;
             CopyEnvType(&loopenv, env);
             ApplyNarrowing(c, n->whilen.cond, &loopenv, 1);
@@ -671,7 +675,11 @@ static void TypeCheckStmt(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env
             SymbolEnv forenv;
             CopyEnvType(&forenv, env);
             if (n->forn.init) TypeCheckStmt(c, ctx, n->forn.init, &forenv);
-            if (n->forn.cond) ApplyNarrowing(c, n->forn.cond, &forenv, 1);
+            if (n->forn.cond) {
+                char ct[128] = "bool";
+                NodeCheck(c, ctx, n->forn.cond, &forenv, ct, sizeof(ct));
+                ApplyNarrowing(c, n->forn.cond, &forenv, 1);
+            }
             TypeCheckStmt(c, ctx, n->forn.body, &forenv);
             if (n->forn.post) TypeCheckStmt(c, ctx, n->forn.post, &forenv);
             MergeEnvTypeInternal(c, env, &forenv, env, 1);
@@ -851,9 +859,17 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
         case NARRLIT: {
             char elemtype[128] = "any";
             SType *est = StypeInternGet(c, STYPE_UNKNOWN, "any");
-            if (n->arrlit.count > 0) {
-                NodeCheck(c, ctx, n->arrlit.elems[0], env, elemtype, sizeof(elemtype));
-                if (n->arrlit.elems[0]->stype) est = n->arrlit.elems[0]->stype;
+            for (int i = 0; i < n->arrlit.count; i++) {
+                char et[128] = "any";
+                NodeCheck(c, ctx, n->arrlit.elems[i], env, et, sizeof(et));
+                SType *cur = n->arrlit.elems[i]->stype ? n->arrlit.elems[i]->stype : StypeResolve(c, et);
+                if (i == 0) {
+                    est = cur;
+                    CompSafeCopy(elemtype, sizeof(elemtype), et);
+                } else {
+                    est = StypeJoin(c, est, cur);
+                    if (strcmp(elemtype, et) != 0) StypeName(est, elemtype, sizeof(elemtype));
+                }
             }
             n->stype = StypeMakeArray(c, est, n->arrlit.count);
             snprintf(outtype, outsize, "Array<%s,%d>", elemtype, n->arrlit.count);
@@ -1095,6 +1111,60 @@ static void NodeCheck(Compiler *c, TypeContext *ctx, Node *n, SymbolEnv *env, ch
             StypeName(n->stype, outtype, (int)outsize);
             break;
         }
+        case NCOALESCE: {
+            char lt[128] = "any", rt[128] = "any";
+            NodeCheck(c, ctx, n->coalesce.left, env, lt, sizeof(lt));
+            NodeCheck(c, ctx, n->coalesce.right, env, rt, sizeof(rt));
+            SType *lst = n->coalesce.left ? n->coalesce.left->stype : NULL;
+            SType *rst = n->coalesce.right ? n->coalesce.right->stype : NULL;
+            n->stype = StypeJoin(c, lst, rst);
+            CompSafeCopy(outtype, outsize, (strcmp(lt, "null") == 0 || strcmp(lt, "any") == 0) ? rt : lt);
+            break;
+        }
+        case NOPTCHAIN:
+            if (n->optchain.obj) NodeCheck(c, ctx, n->optchain.obj, env, outtype, outsize);
+            if (n->optchain.idx) { char it[64] = ""; NodeCheck(c, ctx, n->optchain.idx, env, it, sizeof(it)); }
+            n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            CompSafeCopy(outtype, outsize, "any");
+            break;
+        case NRANGE:
+            if (n->range.start) { char st[64] = ""; NodeCheck(c, ctx, n->range.start, env, st, sizeof(st)); }
+            if (n->range.end) { char et[64] = ""; NodeCheck(c, ctx, n->range.end, env, et, sizeof(et)); }
+            n->stype = StypeMakeArray(c, StypeInternGet(c, STYPE_INT, "int"), -1);
+            CompSafeCopy(outtype, outsize, "Array<int>");
+            break;
+        case NTRYPROPAGATE: {
+            char sub[128] = "any";
+            SType *sst = NULL;
+            if (n->single.expr) {
+                NodeCheck(c, ctx, n->single.expr, env, sub, sizeof(sub));
+                sst = n->single.expr->stype ? n->single.expr->stype : StypeResolve(c, sub);
+            }
+            if (sst && (sst->kind == STYPE_OPTION || sst->kind == STYPE_RESULT) && sst->inner) {
+                n->stype = sst->inner;
+                StypeName(sst->inner, outtype, (int)outsize);
+            } else {
+                const char *pt = CompGetPayLoadType(c, sub);
+                CompSafeCopy(outtype, outsize, pt);
+                n->stype = StypeResolve(c, pt);
+            }
+            break;
+        }
+        case NAWAIT:
+        case NSPAWN:
+            if (n->type == NAWAIT && n->awaitn.expr) NodeCheck(c, ctx, n->awaitn.expr, env, outtype, outsize);
+            else if (n->type == NSPAWN && n->spawnn.expr) NodeCheck(c, ctx, n->spawnn.expr, env, outtype, outsize);
+            n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
+            CompSafeCopy(outtype, outsize, "any");
+            break;
+        case NCHAINEDCMP:
+            for (int i = 0; i < n->chainedcmp.count; i++) {
+                char et[128] = "";
+                if (n->chainedcmp.exprs[i]) NodeCheck(c, ctx, n->chainedcmp.exprs[i], env, et, sizeof(et));
+            }
+            n->stype = StypeInternGet(c, STYPE_BOOL, "bool");
+            CompSafeCopy(outtype, outsize, "bool");
+            break;
         default:
             n->stype = StypeInternGet(c, STYPE_UNKNOWN, "any");
             CompSafeCopy(outtype, outsize, "any");

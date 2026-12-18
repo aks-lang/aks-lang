@@ -2269,6 +2269,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        return -1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFILoad\") == 0) {\n");
+  fprintf(f, "        if (!(vm->permissions & 16)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        AKSValue cap = valnull();\n");
   fprintf(f, "        if (argc == 2) cap = POP();\n");
   fprintf(f, "        else if (argc != 1) return -1;\n");
@@ -2305,6 +2306,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
              "return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFICall\") == 0) {\n");
+  fprintf(f, "        if (!(vm->permissions & 16)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        if (argc != 4) return -1;\n");
   fprintf(f, "        AKSValue argsarrval = POP(); AKSValue sigval = POP(); "
              "AKSValue symval = POP(); AKSValue handleval = POP();\n");
@@ -2380,17 +2382,25 @@ void AotEmitStdlibTailAndCall(FILE *f) {
       "(mask&2)?fa[1].d:(double)fa[1].i); else rv.i = ((int64_t (*)(int64_t, "
       "int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, "
       "(mask&2)?(int64_t)fa[1].d:fa[1].i); } }\n");
+  fprintf(f, "        else if (paramcount >= 3 && paramcount <= 6 && mask == 0) { "
+             "if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))proc)(fa[0].i,fa[1].i,fa[2].i,paramcount>3?fa[3].i:0,paramcount>4?fa[4].i:0,paramcount>5?fa[5].i:0); "
+             "else rv.i = ((int64_t (*)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t))proc)(fa[0].i,fa[1].i,fa[2].i,paramcount>3?fa[3].i:0,paramcount>4?fa[4].i:0,paramcount>5?fa[5].i:0); }\n");
+  fprintf(f, "        else if (paramcount >= 3 && paramcount <= 6 && mask == ((1 << paramcount) - 1)) { "
+             "if (rettype == 'd' || rettype == 'f') rv.d = ((double (*)(double,double,double,double,double,double))proc)(fa[0].d,fa[1].d,fa[2].d,paramcount>3?fa[3].d:0.0,paramcount>4?fa[4].d:0.0,paramcount>5?fa[5].d:0.0); "
+             "else rv.i = ((int64_t (*)(double,double,double,double,double,double))proc)(fa[0].d,fa[1].d,fa[2].d,paramcount>3?fa[3].d:0.0,paramcount>4?fa[4].d:0.0,paramcount>5?fa[5].d:0.0); }\n");
   fprintf(f, "        else { if (rettype == 'd' || rettype == 'f') rv.d = "
-             "((double (*)(double, double, double, "
-             "double))proc)((mask&1)?fa[0].d:(double)fa[0].i, "
+             "((double (*)(double, double, double, double, double, double))proc)((mask&1)?fa[0].d:(double)fa[0].i, "
              "(mask&2)?fa[1].d:(double)fa[1].i, "
              "paramcount>2?((mask&4)?fa[2].d:(double)fa[2].i):0.0, "
-             "paramcount>3?((mask&8)?fa[3].d:(double)fa[3].i):0.0); else rv.i "
-             "= ((int64_t (*)(int64_t, int64_t, int64_t, "
-             "int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, "
+             "paramcount>3?((mask&8)?fa[3].d:(double)fa[3].i):0.0, "
+             "paramcount>4?((mask&16)?fa[4].d:(double)fa[4].i):0.0, "
+             "paramcount>5?((mask&32)?fa[5].d:(double)fa[5].i):0.0); else rv.i "
+             "= ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))proc)((mask&1)?(int64_t)fa[0].d:fa[0].i, "
              "(mask&2)?(int64_t)fa[1].d:fa[1].i, "
              "paramcount>2?((mask&4)?(int64_t)fa[2].d:fa[2].i):0, "
-             "paramcount>3?((mask&8)?(int64_t)fa[3].d:fa[3].i):0); }\n");
+             "paramcount>3?((mask&8)?(int64_t)fa[3].d:fa[3].i):0, "
+             "paramcount>4?((mask&16)?(int64_t)fa[4].d:fa[4].i):0, "
+             "paramcount>5?((mask&32)?(int64_t)fa[5].d:fa[5].i):0); }\n");
   fprintf(f, "        if (rettype == 'v') PUSH(valnull());\n");
   fprintf(f, "        else if (rettype == 'd' || rettype == 'f') "
              "PUSH(valfloat(rv.d));\n");
@@ -2417,7 +2427,8 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    task.stacktop = argc;\n");
   fprintf(f, "    VM vm;\n");
   fprintf(f, "    memset(&vm, 0, sizeof(vm));\n");
-  fprintf(f, "    vm.permissions = 0xFFFFFFFF;\n");
+  fprintf(f, "    vm.permissions = 0xFFFFFFFFu;\n");
+  fprintf(f, "    { const char *cm = getenv(\"AKS_CAP_MASK\"); if (cm && *cm) vm.permissions = (uint32_t)strtoul(cm, NULL, 0); }\n");
   fprintf(f, "    AKSValue *stacktop = task.stack + task.stacktop;\n");
   fprintf(
       f,

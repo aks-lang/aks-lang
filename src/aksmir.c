@@ -838,6 +838,18 @@ static int MIRLowerExpr(MIRBuilder *b, Node *n, MIRType *out_ty) {
     return i ? i->dst : -1;
   }
   case NBINOP: {
+    if (n->binop.op && strcmp(n->binop.op, "as") == 0) {
+      MIRType sty;
+      int val = MIRLowerExpr(b, n->binop.left, &sty);
+      MIRType tty = (n->binop.right && n->binop.right->sval)
+                        ? MIRTypeFromName(b->mod, n->binop.right->sval)
+                        : ty;
+      if (tty.kind == MIR_TY_VOID) tty = sty;
+      *out_ty = tty;
+      MIRInst *ci = MIREmitRaw(b, MIR_CAST, tty, n->line);
+      if (ci) ci->lhs = val;
+      return ci ? ci->dst : -1;
+    }
     MIRType lty, rty;
     int lhs = MIRLowerExpr(b, n->binop.left, &lty);
     int rhs = MIRLowerExpr(b, n->binop.right, &rty);
@@ -1911,8 +1923,10 @@ static void MIRLowerStmt(MIRBuilder *b, Node *n) {
     break;
   case NTRYCATCH: {
     b->fn->unsupported_nodes++;
+    int try_entry_bb = b->cur_bb;
     int catch_bb = MIRNewBlock(b->fn, "try_catch");
     int fin_bb = MIRNewBlock(b->fn, "try_end");
+    MIRBlockAddEdge(b->fn, try_entry_bb, catch_bb);
     if (n->trycatch.tryblock)
       MIRLowerStmt(b, n->trycatch.tryblock);
     if (!b->fn->blocks[b->cur_bb].terminated) {

@@ -780,12 +780,79 @@ void CompEmitExpr(Compiler *c, Node *n) {
       CompEmitExpr(c, n->call.callee);
       ChunkWrite(ch, OPAPPLY, n->line);
     } else {
-      for (int i = 0; i < n->call.argc; i++)
-        CompEmitExpr(c, n->call.args[i]);
-      int fnid = -1;
-      if (n->call.callee->type == NIDENT) {
+      int isadtcall = 0;
+      int adt_fnid = -1;
+      int adt_pass_self = 0;
+      if (n->call.callee->type == NMEMBER &&
+          n->call.callee->member.obj->type == NIDENT) {
+        for (int i = 0; i < c->enumcount; i++) {
+          if (strcmp(c->enums[i].name, n->call.callee->member.obj->sval) == 0) {
+            char constructorname[256];
+            snprintf(constructorname, sizeof(constructorname), "%s.%s",
+                     c->enums[i].name, n->call.callee->member.field);
+            int cfnid = CompResolveGlobal(c, constructorname, n->line);
+            if (cfnid >= 0) {
+              adt_fnid = cfnid;
+              isadtcall = 1;
+            }
+            break;
+          }
+        }
+        if (!isadtcall) {
+          const char *objname = n->call.callee->member.obj->sval;
+          int slot = CompResolveLocal(c, objname);
+          char self_type_buf[128];
+          const char *tname =
+              (slot >= 0) ? c->current->locals[slot].typename : objname;
+          if (slot >= 0 &&
+              (strcmp(tname, "any") == 0 || strcmp(tname, "") == 0) &&
+              strcmp(objname, "self") == 0 && c->current &&
+              strchr(c->current->name, '.')) {
+            const char *dot = strchr(c->current->name, '.');
+            size_t tlen = (size_t)(dot - c->current->name);
+            if (tlen < sizeof(self_type_buf)) {
+              strncpy(self_type_buf, c->current->name, tlen);
+              self_type_buf[tlen] = '\0';
+              tname = self_type_buf;
+            }
+          }
+          char fullname[512];
+          snprintf(fullname, sizeof(fullname), "%s.%s", tname,
+                   n->call.callee->member.field);
+          int mfnid = CompResolveGlobal(c, fullname, n->line);
+          if (mfnid < 0) {
+            const char *seps[] = {".", "<", "::", "_"};
+            for (int si = 0; si < 4 && mfnid < 0; si++) {
+              const char *sep = strstr(tname, seps[si]);
+              if (sep && sep > tname) {
+                char basetname[128];
+                size_t blen = (size_t)(sep - tname);
+                if (blen < sizeof(basetname)) {
+                  memcpy(basetname, tname, blen);
+                  basetname[blen] = '\0';
+                  snprintf(fullname, sizeof(fullname), "%s.%s", basetname,
+                           n->call.callee->member.field);
+                  mfnid = CompResolveGlobal(c, fullname, n->line);
+                }
+              }
+            }
+          }
+          if (mfnid >= 0) {
+            adt_fnid = mfnid;
+            adt_pass_self = (slot >= 0 && c->fns[mfnid]->paramcount == n->call.argc + 1);
+            isadtcall = 1;
+          }
+        }
+      }
+      int fnid = isadtcall ? adt_fnid : -1;
+      if (!isadtcall && n->call.callee->type == NIDENT) {
         fnid = CompResolveGlobal(c, n->call.callee->sval, n->line);
       }
+      if (adt_pass_self) {
+        CompEmitExpr(c, n->call.callee->member.obj);
+      }
+      for (int i = 0; i < n->call.argc; i++)
+        CompEmitExpr(c, n->call.args[i]);
       for (int i = 0; i < n->call.argc; i++) {
         if (n->call.args[i]->type == NIDENT) {
           int rslot = CompResolveLocal(c, n->call.args[i]->sval);
@@ -793,8 +860,9 @@ void CompEmitExpr(Compiler *c, Node *n) {
             const char *type = c->current->locals[rslot].typename;
             if (CompIsNonPrimitiveType(type)) {
               int shouldmove = 0;
-              if (fnid >= 0 && i < c->fns[fnid]->paramcount) {
-                const char *ptype = c->fns[fnid]->paramtypes[i];
+              int p_idx = adt_pass_self ? (i + 1) : i;
+              if (fnid >= 0 && p_idx < c->fns[fnid]->paramcount) {
+                const char *ptype = c->fns[fnid]->paramtypes[p_idx];
                 if (ptype && ptype[0] != '\0' && ptype[0] != '&' &&
                     strcmp(ptype, "any") != 0) {
                   shouldmove = 1;
@@ -807,83 +875,10 @@ void CompEmitExpr(Compiler *c, Node *n) {
           }
         }
       }
-      int isadtcall = 0;
-      if (n->call.callee->type == NMEMBER &&
-          n->call.callee->member.obj->type == NIDENT) {
-        for (int i = 0; i < c->enumcount; i++) {
-          if (strcmp(c->enums[i].name, n->call.callee->member.obj->sval) == 0) {
-            char constructorname[256];
-            snprintf(constructorname, sizeof(constructorname), "%s.%s",
-                     c->enums[i].name, n->call.callee->member.field);
-            int fnid = CompResolveGlobal(c, constructorname, n->line);
-            if (fnid >= 0) {
-              ChunkWrite(ch, OPCALL, n->line);
-              ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-              ChunkWrite(ch, (uint8_t)n->call.argc, n->line);
-              isadtcall = 1;
-            }
-            break;
-          }
-        }
-        if (!isadtcall) {
-          const char *objname = n->call.callee->member.obj->sval;
-          int slot = CompResolveLocal(c, objname);
-          const char *tname =
-              (slot >= 0) ? c->current->locals[slot].typename : objname;
-          if (slot >= 0 &&
-              (strcmp(tname, "any") == 0 || strcmp(tname, "") == 0) &&
-              strcmp(objname, "self") == 0 && c->current &&
-              strchr(c->current->name, '.')) {
-            static char self_type_buf[128];
-            const char *dot = strchr(c->current->name, '.');
-            size_t tlen = (size_t)(dot - c->current->name);
-            if (tlen < sizeof(self_type_buf)) {
-              strncpy(self_type_buf, c->current->name, tlen);
-              self_type_buf[tlen] = '\0';
-              tname = self_type_buf;
-            }
-          }
-          char fullname[512];
-          snprintf(fullname, sizeof(fullname), "%s.%s", tname,
-                   n->call.callee->member.field);
-          int fnid = CompResolveGlobal(c, fullname, n->line);
-          if (fnid < 0) {
-            const char *seps[] = {".", "<", "::", "_"};
-            for (int si = 0; si < 4 && fnid < 0; si++) {
-              const char *sep = strstr(tname, seps[si]);
-              if (sep && sep > tname) {
-                char basetname[128];
-                size_t blen = (size_t)(sep - tname);
-                if (blen < sizeof(basetname)) {
-                  memcpy(basetname, tname, blen);
-                  basetname[blen] = '\0';
-                  snprintf(fullname, sizeof(fullname), "%s.%s", basetname,
-                           n->call.callee->member.field);
-                  fnid = CompResolveGlobal(c, fullname, n->line);
-                }
-              }
-            }
-          }
-          if (fnid >= 0) {
-            if (slot >= 0 && c->fns[fnid]->paramcount == n->call.argc + 1) {
-              CompEmitExpr(c, n->call.callee->member.obj);
-              for (int a = 0; a < n->call.argc; a++) {
-                CompEmitExpr(c, n->call.args[a]);
-              }
-              ChunkWrite(ch, OPCALL, n->line);
-              ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-              ChunkWrite(ch, (uint8_t)(n->call.argc + 1), n->line);
-            } else {
-              for (int a = 0; a < n->call.argc; a++) {
-                CompEmitExpr(c, n->call.args[a]);
-              }
-              ChunkWrite(ch, OPCALL, n->line);
-              ChunkWriteU16(ch, (uint16_t)fnid, n->line);
-              ChunkWrite(ch, (uint8_t)n->call.argc, n->line);
-            }
-            isadtcall = 1;
-          }
-        }
+      if (isadtcall && adt_fnid >= 0) {
+        ChunkWrite(ch, OPCALL, n->line);
+        ChunkWriteU16(ch, (uint16_t)adt_fnid, n->line);
+        ChunkWrite(ch, (uint8_t)(adt_pass_self ? (n->call.argc + 1) : n->call.argc), n->line);
       }
       if (isadtcall) {
       } else if (n->call.callee->type == NIDENT) {
@@ -1356,7 +1351,16 @@ void CompEmitExpr(Compiler *c, Node *n) {
             break;
           }
         }
+        int gsid = AddStr(c, n->incdec.expr->sval);
+        ChunkWrite(ch, OPLOADGLOBAL, n->line);
+        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
+        ChunkWrite(ch, OPDUP, n->line);
+        ChunkWrite(ch, OPINC, n->line);
+        ChunkWrite(ch, OPSTOREGLOBAL, n->line);
+        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
       }
+    } else {
+      ChunkWrite(ch, OPPUSHNULL, n->line);
     }
     break;
   }
@@ -1386,7 +1390,16 @@ void CompEmitExpr(Compiler *c, Node *n) {
             break;
           }
         }
+        int gsid = AddStr(c, n->incdec.expr->sval);
+        ChunkWrite(ch, OPLOADGLOBAL, n->line);
+        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
+        ChunkWrite(ch, OPDUP, n->line);
+        ChunkWrite(ch, OPDEC, n->line);
+        ChunkWrite(ch, OPSTOREGLOBAL, n->line);
+        ChunkWriteU16(ch, (uint16_t)gsid, n->line);
       }
+    } else {
+      ChunkWrite(ch, OPPUSHNULL, n->line);
     }
     break;
   }

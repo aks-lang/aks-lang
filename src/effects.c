@@ -67,18 +67,25 @@ void EffectsFormatMask(uint32_t mask, char *buf, size_t buflen) {
 static uint32_t BuiltinEffects(const char *fn_name) {
     if (!fn_name) return EFF_NONE;
     if (strcmp(fn_name, "print") == 0 || strcmp(fn_name, "println") == 0 ||
-        strcmp(fn_name, "printf") == 0 || strcmp(fn_name, "input") == 0)
+        strcmp(fn_name, "printf") == 0 || strcmp(fn_name, "input") == 0 ||
+        strcmp(fn_name, "Print") == 0 || strcmp(fn_name, "Println") == 0 ||
+        strcmp(fn_name, "Input") == 0)
         return EFF_IO;
-    if (strcmp(fn_name, "panic") == 0 || strcmp(fn_name, "assert") == 0)
+    if (strcmp(fn_name, "panic") == 0 || strcmp(fn_name, "assert") == 0 ||
+        strcmp(fn_name, "Panic") == 0)
         return EFF_MAY_FAIL;
     if (strcmp(fn_name, "read_file") == 0 || strcmp(fn_name, "write_file") == 0 ||
-        strcmp(fn_name, "fopen") == 0)
+        strcmp(fn_name, "fopen") == 0 || strcmp(fn_name, "ReadFile") == 0 ||
+        strcmp(fn_name, "WriteFile") == 0 || strcmp(fn_name, "AppendFile") == 0 ||
+        strcmp(fn_name, "DeleteFile") == 0 || strcmp(fn_name, "RemoveFile") == 0)
         return EFF_FS | EFF_IO | EFF_MAY_FAIL;
     if (strcmp(fn_name, "http_get") == 0 || strcmp(fn_name, "http_post") == 0 ||
-        strcmp(fn_name, "socket_connect") == 0)
+        strcmp(fn_name, "socket_connect") == 0 || strcmp(fn_name, "HttpGet") == 0 ||
+        strcmp(fn_name, "HttpPost") == 0 || strcmp(fn_name, "HttpFetch") == 0 ||
+        strcmp(fn_name, "SocketConnect") == 0 || strcmp(fn_name, "TcpConnect") == 0)
         return EFF_NET | EFF_IO | EFF_MAY_FAIL;
     if (strcmp(fn_name, "malloc") == 0 || strcmp(fn_name, "calloc") == 0 ||
-        strcmp(fn_name, "alloc") == 0)
+        strcmp(fn_name, "alloc") == 0 || strcmp(fn_name, "Alloc") == 0)
         return EFF_ALLOC;
     return EFF_NONE;
 }
@@ -576,6 +583,11 @@ static void CheckNodeEffects(Compiler *c, Node *n, int has_spec, uint32_t allowe
             CheckNodeEffects(c, n->block.stmts[i], has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);
         }
         break;
+    case NMODULE:
+        if (n->single.expr) {
+            CheckNodeEffects(c, n->single.expr, has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);
+        }
+        break;
     case NFNDECL:
         if (n->fn.has_effects_spec) {
             uint32_t mask = EffectsParseMask(n->fn.effect);
@@ -637,12 +649,33 @@ static void CheckNodeEffects(Compiler *c, Node *n, int has_spec, uint32_t allowe
             if (n->match.bodies) CheckNodeEffects(c, n->match.bodies[i], has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);
         }
         break;
-    case NHANDLE:
-        CheckNodeEffects(c, n->handlen.body, has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);
+    case NHANDLE: {
+        uint32_t body_mask = allowed_mask;
+        char extra_custom[512];
+        snprintf(extra_custom, sizeof(extra_custom), "%s", allowed_custom ? allowed_custom : "");
+        for (int i = 0; i < n->handlen.count; i++) {
+            const char *opn = (n->handlen.opnames && n->handlen.opnames[i]) ? n->handlen.opnames[i] : NULL;
+            if (opn && opn[0]) {
+                char eff[128];
+                const char *dot = strchr(opn, '.');
+                size_t len = dot ? (size_t)(dot - opn) : strlen(opn);
+                if (len >= sizeof(eff)) len = sizeof(eff) - 1;
+                memcpy(eff, opn, len);
+                eff[len] = '\0';
+                body_mask |= EffectBitForName(eff);
+                size_t cur = strlen(extra_custom);
+                if (cur + len + 2 < sizeof(extra_custom)) {
+                    if (cur > 0) extra_custom[cur++] = ',';
+                    memcpy(extra_custom + cur, eff, len + 1);
+                }
+            }
+        }
+        CheckNodeEffects(c, n->handlen.body, has_spec, body_mask, extra_custom, fn_name, fn_effs, nf);
         for (int i = 0; i < n->handlen.count; i++) {
             if (n->handlen.handlers) CheckNodeEffects(c, n->handlen.handlers[i], has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);
         }
         break;
+    }
     case NPERFORM:
         for (int i = 0; i < n->performn.argcount; i++) {
             CheckNodeEffects(c, n->performn.args[i], has_spec, allowed_mask, allowed_custom, fn_name, fn_effs, nf);

@@ -379,7 +379,7 @@ static int64_t AnalyzeMirFuncWcet(const MIRModule *m, int fidx, uint8_t *visit_s
                 }
             }
         }
-        int64_t mult = ((is_backedge || bb->pred_count > 1) && ast_loop_bound > 1) ? ast_loop_bound : 1;
+        int64_t mult = (is_backedge && ast_loop_bound > 1) ? ast_loop_bound : 1;
         total_ops += bb_ops * mult;
     }
 

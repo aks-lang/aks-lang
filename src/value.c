@@ -957,29 +957,26 @@ static void GcVisitChildren(void *ptr, int kind, GcWorkList *wl,
 }
 
 void AksGcCollectIfReady(void) {
-  if (t_is_gc_worker)
-    return;
   if (g_gc_root_count >= AKS_GC_SUSPECT_THRESHOLD && !g_gc_collecting) {
     AksCollectCycles();
   }
 }
 
-void AksCollectCycles(void) {
-  if (t_is_gc_worker)
-    return;
-  g_gc_pause_requested = 1;
-  while (g_gc_active_workers > 0) {
+static int GcTryAcquirePause(void) {
 #ifdef _WIN32
-    Sleep(0);
+  return InterlockedCompareExchange((volatile LONG *)&g_gc_pause_requested, 1, 0) == 0;
 #else
-    sched_yield();
+  int expected = 0;
+  return __atomic_compare_exchange_n(&g_gc_pause_requested, &expected, 1, 0,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 #endif
-  }
+}
+
+static void AksCollectCyclesBody(void) {
   for (int pass = 0; pass < 8; pass++) {
     GcLock();
     if (g_gc_collecting || g_gc_root_count == 0) {
       GcUnlock();
-      g_gc_pause_requested = 0;
       return;
     }
     g_gc_collecting = 1;
@@ -1020,7 +1017,6 @@ void AksCollectCycles(void) {
       free(subgraph.kinds);
       g_gc_collecting = 0;
       GcUnlock();
-      g_gc_pause_requested = 0;
       return;
     }
 
@@ -1209,7 +1205,28 @@ void AksCollectCycles(void) {
     }
     GcUnlock();
   }
+}
+
+void AksCollectCycles(void) {
+  int was_worker = t_is_gc_worker;
+  if (was_worker)
+    AksGcWorkerLeaveSlice();
+  if (!GcTryAcquirePause()) {
+    if (was_worker)
+      AksGcWorkerEnterSlice();
+    return;
+  }
+  while (g_gc_active_workers > 0) {
+#ifdef _WIN32
+    Sleep(0);
+#else
+    sched_yield();
+#endif
+  }
+  AksCollectCyclesBody();
   g_gc_pause_requested = 0;
+  if (was_worker)
+    AksGcWorkerEnterSlice();
 }
 
 void ValFreeFunc(AKSValue *v) {
@@ -1601,6 +1618,14 @@ static AKSValue ValDeepCloneCtx(AKSValue v, DeepCloneCtx *ctx, int depth) {
             }
             return clone_val;
         }
+        case VALBOUNDMETHOD: {
+            AKSBoundMethod *bm = ValToBoundMethod(v);
+            if (!bm || !bm->receiver || !bm->name) return ValNull();
+            AKSValue rc = ValDeepCloneCtx(*bm->receiver, ctx, depth + 1);
+            AKSValue res = ValBoundmethod(rc, bm->name);
+            ValFree(&rc);
+            return res;
+        }
         case VALARENA:
             /* Lexical arenas cannot safely alias across threads/channels. */
             return ValNull();
@@ -1769,8 +1794,12 @@ AKSValue ValMod(AKSValue a, AKSValue b) {
 
 AKSValue ValNeg(AKSValue a) {
   ValType ta = ValKind(a);
-  if (ta == VALINT)
-    return ValInt(-ValToInt(a));
+  if (ta == VALINT) {
+    int64_t iv = ValToInt(a);
+    if (iv == AKS_INT48_MIN)
+      return ValFloat(-(double)AKS_INT48_MIN);
+    return ValInt(-iv);
+  }
   if (ta == VALFLOAT)
     return ValFloat(-ValToFloat(a));
   return ValNull();
@@ -2161,7 +2190,8 @@ AKSValue ValCastInt(AKSValue val, int *ok) {
     int64_t res = strtoll(s, &endptr, 10);
     return ValInt(res);
   }
-  return ValInt(ValToInt(val));
+  if (ok) *ok = 0;
+  return ValInt(0);
 }
 
 AKSValue ValCastFloat(AKSValue val, int *ok) {
@@ -2193,7 +2223,8 @@ AKSValue ValCastFloat(AKSValue val, int *ok) {
     }
     return ValFloat(res);
   }
-  return ValFloat(ValToFloat(val));
+  if (ok) *ok = 0;
+  return ValFloat(0.0);
 }
 
 AKSValue ValCastBool(AKSValue val, int *ok) {
@@ -2225,7 +2256,8 @@ AKSValue ValCastBool(AKSValue val, int *ok) {
       *ok = 0;
     return ValBool(0);
   }
-  return ValBool(ValToBool(val));
+  if (ok) *ok = 0;
+  return ValBool(0);
 }
 
 AKSValue ValCastStr(AKSValue val) { return ValToStr(val); }

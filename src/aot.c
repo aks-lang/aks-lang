@@ -111,6 +111,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "struct AKSBoundMethod {\n");
   fprintf(f, "    AKSValue *receiver;\n");
   fprintf(f, "    char *name;\n");
+  fprintf(f, "    LONG refcount;\n");
   fprintf(f, "};\n\n");
   fprintf(f, "struct AKSArena {\n");
   fprintf(f, "    int refcount;\n");
@@ -420,6 +421,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    bm->receiver = malloc(sizeof(AKSValue));\n");
   fprintf(f, "    *bm->receiver = valcopy(receiver);\n");
   fprintf(f, "    bm->name = name ? strdup(name) : NULL;\n");
+  fprintf(f, "    bm->refcount = 1;\n");
   fprintf(f, "    return ((uint64_t)0xFFFC << 48) | ((uintptr_t)bm & "
              "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "}\n\n");

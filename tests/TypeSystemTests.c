@@ -911,6 +911,31 @@ int main(void) {
         }
     }
 
+    /* C3 TypeSystem regression: while/for condition checks & heterogenous array joining */
+    {
+        const char *c3_src =
+            "fn c3_check(): int {\n"
+            "    let xs = [1, 2.5];\n"
+            "    let i = 0;\n"
+            "    while (i < 2) { i = i + 1; }\n"
+            "    return Length(xs);\n"
+            "}\n";
+        int p = 0;
+        Node *a = Parse(c3_src, &p);
+        Compiler *c = CompNew();
+        c->is_static_mode = 1;
+        int ok = (!p && a) ? TyperRun(c, a) : 0;
+        if (a) NodeFree(a);
+        CompFree(c);
+        if (ok) {
+            printf("PASS: [TypeSystem C3: heterogenous array & loop condition type check]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [TypeSystem C3]\n");
+            g_fail_count++;
+        }
+    }
+
     printf("\nTest Results: %d Passed, %d Failed\n", g_pass_count, g_fail_count);
     return g_fail_count > 0 ? 1 : 0;
 }

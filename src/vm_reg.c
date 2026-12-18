@@ -64,6 +64,16 @@ int VMRunRegSlice(VM *vm, VMTask *task, int maxinstructions,
     if (_rrc == 3)                                                             \
       return 3;                                                                \
   } while (0)
+#define RaiseValX(vmptr, errval, ipptr, stptr, frptr, fsptr)                 \
+  do {                                                                         \
+    int _rrc = VMRegRaiseValueHelper((vmptr), task, (errval), (ipptr),         \
+                                     (stptr), (frptr), (fsptr), &regip,        \
+                                     io_instructionsrun, instructionsrun);     \
+    if (_rrc == 1)                                                             \
+      goto enter_register_interpreter_loop;                                    \
+    if (_rrc == 3)                                                             \
+      return 3;                                                                \
+  } while (0)
 #define RAISE_UNHANDLED_BUILTIN(callee_fn, call_argc)                          \
   do {                                                                         \
     char _ub_msg[192];                                                         \
@@ -1228,13 +1238,24 @@ enter_register_interpreter_loop:
 #else
   case regopjmp: {
 #endif
-      int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
-      if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-        AksGcCollectIfReady();
-        RegInst *ti = (RegInst *)frame->fn->regcode + curr_inst->targetip;
-        VMRegHotLoopStep(vm, task, &regip, &stacktop, &frame, &frameslots, &ip, ti, curr_inst);
+      int tip = curr_inst->targetip;
+      if (tip < 0 || tip >= frame->fn->regcount) {
+        if (tip == frame->fn->regcount && frame->fn->regcount > 0 &&
+            ((RegInst *)frame->fn->regcode)[frame->fn->regcount - 1].op == regophalt) {
+          regip = (RegInst *)frame->fn->regcode + frame->fn->regcount - 1;
+        } else {
+          RaiseX(vm, "Bytecode jump target out of bounds", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
       } else {
-        regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+        int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
+        if (tip <= curr_idx && frame->fn->chunk.loopcounters) {
+          AksGcCollectIfReady();
+          RegInst *ti = (RegInst *)frame->fn->regcode + tip;
+          VMRegHotLoopStep(vm, task, &regip, &stacktop, &frame, &frameslots, &ip, ti, curr_inst);
+        } else {
+          regip = (RegInst *)frame->fn->regcode + tip;
+        }
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -1245,12 +1266,17 @@ enter_register_interpreter_loop:
   case regopjmpiffalse: {
 #endif
       if (!ValIsTruthy(frameslots[curr_inst->src1])) {
+        int tip = curr_inst->targetip;
+        if (tip < 0 || tip >= frame->fn->regcount) {
+          RaiseX(vm, "Bytecode conditional jump target out of bounds", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
         int curr_idx = (int)(regip - (RegInst *)frame->fn->regcode);
-        if (curr_inst->targetip <= curr_idx && frame->fn->chunk.loopcounters) {
-          RegInst *ti = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+        if (tip <= curr_idx && frame->fn->chunk.loopcounters) {
+          RegInst *ti = (RegInst *)frame->fn->regcode + tip;
           VMRegHotLoopStep(vm, task, &regip, &stacktop, &frame, &frameslots, &ip, ti, curr_inst);
         } else {
-          regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+          regip = (RegInst *)frame->fn->regcode + tip;
         }
       }
       REG_DISPATCH_OR_BREAK();
@@ -1262,7 +1288,12 @@ enter_register_interpreter_loop:
   case regopjmpifnull: {
 #endif
       if (ValKind(frameslots[curr_inst->src1]) == VALNULL) {
-        regip = (RegInst *)frame->fn->regcode + curr_inst->targetip;
+        int tip = curr_inst->targetip;
+        if (tip < 0 || tip >= frame->fn->regcount) {
+          RaiseX(vm, "Bytecode null-jump target out of bounds", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
+        regip = (RegInst *)frame->fn->regcode + tip;
       }
       REG_DISPATCH_OR_BREAK();
     }
@@ -1322,14 +1353,7 @@ enter_register_interpreter_loop:
           RAISE_UNHANDLED_BUILTIN(callee, argc);
           continue;
         }
-        VMEnsureFnCountCap(vm, fnid);
-        if (fnid < vm->fncallcounts_cap) {
-          vm->fncallcounts[fnid]++;
-          if (DetectHotFunction(vm, callee) &&
-              !VMHasJITCompiled(callee, -1, vm)) {
-            VMTriggerMethodJIT(vm, task, callee);
-          }
-        }
+        VMRegBumpHotCall(vm, task, callee);
         if (VMHasJITCompiled(callee, -1, vm)) {
           AKSValue *canarypos = stacktop - argc;
           for (AKSValue *p = stacktop; p > canarypos; p--) {
@@ -1494,10 +1518,30 @@ enter_register_interpreter_loop:
             stack_pushed = 1;
           }
         }
+        if (ValKind(calleeval) == VALSTR && ValToStrPtr(calleeval)) {
+          char *stdname = strdup(ValToStrPtr(calleeval)->data);
+          ValFree(&calleeval);
+          if (!stack_pushed) {
+            for (int i = 0; i < argc; i++) *stacktop++ = ValCopy(frameslots[dst + i]);
+          }
+          int sres = stdname ? VMExecuteStdlib(vm, stdname, argc, &stacktop) : -1;
+          free(stdname);
+          if (sres == 1) {
+            AKSValue ret = POP();
+            ValFree(&frameslots[dst]);
+            frameslots[dst] = ret;
+            REG_DISPATCH_OR_BREAK();
+          } else if (sres >= 0) {
+            ValFree(&frameslots[dst]);
+            frameslots[dst] = ValNull();
+            REG_DISPATCH_OR_BREAK();
+          }
+          RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame, &frameslots);
+          continue;
+        }
         if (ValKind(calleeval) != VALFN) {
           ValFree(&calleeval);
-          RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame,
-                 &frameslots);
+          RaiseX(vm, "expression is not a function", &ip, &stacktop, &frame, &frameslots);
           continue;
         }
         uint16_t fnid = ValToFn(calleeval);
@@ -1549,13 +1593,7 @@ enter_register_interpreter_loop:
           RAISE_UNHANDLED_BUILTIN(callee, argc);
           continue;
         }
-        if (callee && callee->id < 4096) {
-          vm->fncallcounts[callee->id]++;
-          if (DetectHotFunction(vm, callee) &&
-              !VMHasJITCompiled(callee, -1, vm)) {
-            VMTriggerMethodJIT(vm, task, callee);
-          }
-        }
+        VMRegBumpHotCall(vm, task, callee);
         if (VMHasJITCompiled(callee, -1, vm)) {
           AKSValue *canarypos = stacktop - argc;
           for (AKSValue *p = stacktop; p > canarypos; p--) {
@@ -1666,38 +1704,7 @@ enter_register_interpreter_loop:
         frame = prevframe;
         frameslots = task->stack + frame->slotsbase;
         if (frame->fn->regcode) {
-          uint8_t *call_ip = NULL;
-          uint8_t *ip_val = frame->ip;
-          if (ip_val >= frame->fn->chunk.code &&
-              ip_val < frame->fn->chunk.count + frame->fn->chunk.code) {
-            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-              call_ip = ip_val;
-            }
-          }
-          if (!call_ip) {
-            if (ip_val - 4 >= frame->fn->chunk.code &&
-                *(ip_val - 4) == OPCALL) {
-              call_ip = ip_val - 4;
-            } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                       *(ip_val - 2) == OPCALLDYNAMIC) {
-              call_ip = ip_val - 2;
-            }
-          }
-          if (call_ip) {
-            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ValNull();
-          } else {
-            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[bytecodeoffset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ValNull();
-          }
+          regip = VMPrepareRegReturn(vm, frame, frameslots, ValNull(), &ip);
         } else {
           ip = frame->ip;
           PUSH(ValNull());
@@ -1757,38 +1764,7 @@ enter_register_interpreter_loop:
         frame = prevframe;
         frameslots = task->stack + frame->slotsbase;
         if (frame->fn->regcode) {
-          uint8_t *call_ip = NULL;
-          uint8_t *ip_val = frame->ip;
-          if (ip_val >= frame->fn->chunk.code &&
-              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
-            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-              call_ip = ip_val;
-            }
-          }
-          if (!call_ip) {
-            if (ip_val - 4 >= frame->fn->chunk.code &&
-                *(ip_val - 4) == OPCALL) {
-              call_ip = ip_val - 4;
-            } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                       *(ip_val - 2) == OPCALLDYNAMIC) {
-              call_ip = ip_val - 2;
-            }
-          }
-          if (call_ip) {
-            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ret;
-          } else {
-            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[bytecodeoffset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ret;
-          }
+          regip = VMPrepareRegReturn(vm, frame, frameslots, ret, &ip);
         } else {
           ip = frame->ip;
           PUSH(ret);
@@ -2551,20 +2527,11 @@ enter_register_interpreter_loop:
   case regopthrow: {
 #endif
       AKSValue err = ValCopy(frameslots[curr_inst->src1]);
-      char msgbuf[512];
-      if (ValKind(err) == VALSTR && ValToStrPtr(err)) {
-        snprintf(msgbuf, sizeof(msgbuf), "%s", ValToStrPtr(err)->data);
-      } else {
-        AKSValue strval = ValToStr(err);
-        snprintf(msgbuf, sizeof(msgbuf), "%s",
-                 ValToStrPtr(strval) ? ValToStrPtr(strval)->data : "Error");
-        ValFree(&strval);
-      }
-      ValFree(&err);
       ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      RaiseX(vm, msgbuf, &ip, &stacktop, &frame, &frameslots);
+      RaiseValX(vm, err, &ip, &stacktop, &frame, &frameslots);
+      ValFree(&err);
       continue;
       REG_DISPATCH_OR_BREAK();
     }

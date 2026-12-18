@@ -144,8 +144,11 @@ int RunTaskSlice(VM *vm, VMTask *task, int maxinstructions) {
 #define POP() (*--stacktop)
 #define PEEK() (*(stacktop - 1))
 
+#define AKS_CAN_USE_REG_VM(v, fr) \
+  ((fr)->fn->regcode && ((v)->jitmode == 0 || (v)->jitmode == 1) && \
+   !(v)->disable_reg_vm && !(v)->zk_trace && !(v)->tt_ctx && !(v)->dst_ctx)
   RegInst *regip = NULL;
-  if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
+  if (AKS_CAN_USE_REG_VM(vm, frame)) {
     goto enter_register_interpreter;
   }
 
@@ -182,7 +185,7 @@ enter_stack_interpreter:
         task->stackarenatop = task->arenatops[lastframecount];
       }
     }
-    if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
+    if (AKS_CAN_USE_REG_VM(vm, frame)) {
       goto enter_register_interpreter;
     }
     if (task->state == 3) {
@@ -308,6 +311,12 @@ enter_stack_interpreter:
           exit(1);
         }
 
+        if (AKS_CAN_USE_REG_VM(vm, frame)) {
+          regip = VMPrepareRegReturn(vm, frame, frameslots, ValNull(), &ip);
+          int maxreg = frame->fn->maxregisters ? frame->fn->maxregisters : frame->fn->localcount;
+          stacktop = task->stack + frame->slotsbase + maxreg;
+          goto enter_register_interpreter_loop;
+        }
         PUSH(ValNull());
       } else {
         task->result = ValNull();
@@ -2116,48 +2125,11 @@ enter_stack_interpreter:
           exit(1);
         }
 
-        if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
-          uint8_t *call_ip = NULL;
-          uint8_t *ip_val = frame->ip;
-          if (ip_val >= frame->fn->chunk.code &&
-              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
-            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-              call_ip = ip_val;
-            }
-          }
-          if (!call_ip) {
-            if (ip_val - 4 >= frame->fn->chunk.code &&
-                *(ip_val - 4) == OPCALL) {
-              call_ip = ip_val - 4;
-            } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                       *(ip_val - 2) == OPCALLDYNAMIC) {
-              call_ip = ip_val - 2;
-            }
-          }
-          if (call_ip) {
-            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ValNull();
-            frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
-            ip = frame->ip;
-          } else {
-            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[bytecodeoffset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ValNull();
-          }
-          if (vm->jitmode == 0 || vm->jitmode == 1) {
-            int maxreg = frame->fn->maxregisters;
-            if (maxreg == 0)
-              maxreg = frame->fn->localcount;
-            stacktop = task->stack + frame->slotsbase + maxreg;
-            goto enter_register_interpreter_loop;
-          }
+        if (AKS_CAN_USE_REG_VM(vm, frame)) {
+          regip = VMPrepareRegReturn(vm, frame, frameslots, ValNull(), &ip);
+          int maxreg = frame->fn->maxregisters ? frame->fn->maxregisters : frame->fn->localcount;
+          stacktop = task->stack + frame->slotsbase + maxreg;
+          goto enter_register_interpreter_loop;
         } else {
           PUSH(ValNull());
         }
@@ -2210,48 +2182,11 @@ enter_stack_interpreter:
           exit(1);
         }
 
-        if (frame->fn->regcode && (vm->jitmode == 0 || vm->jitmode == 1) && !vm->disable_reg_vm) {
-          uint8_t *call_ip = NULL;
-          uint8_t *ip_val = frame->ip;
-          if (ip_val >= frame->fn->chunk.code &&
-              ip_val < frame->fn->chunk.code + frame->fn->chunk.count) {
-            if (*ip_val == OPCALL || *ip_val == OPCALLDYNAMIC) {
-              call_ip = ip_val;
-            }
-          }
-          if (!call_ip) {
-            if (ip_val - 4 >= frame->fn->chunk.code &&
-                *(ip_val - 4) == OPCALL) {
-              call_ip = ip_val - 4;
-            } else if (ip_val - 2 >= frame->fn->chunk.code &&
-                       *(ip_val - 2) == OPCALLDYNAMIC) {
-              call_ip = ip_val - 2;
-            }
-          }
-          if (call_ip) {
-            int call_bytecode_offset = (int)(call_ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[call_bytecode_offset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ret;
-            frame->ip = call_ip + (*call_ip == OPCALL ? 4 : 2);
-            ip = frame->ip;
-          } else {
-            int bytecodeoffset = (int)(frame->ip - frame->fn->chunk.code);
-            int regoffset = frame->fn->offsettomap[bytecodeoffset];
-            regip = (RegInst *)frame->fn->regcode + regoffset + 1;
-            RegInst *callinst = (RegInst *)frame->fn->regcode + regoffset;
-            ValFree(&frameslots[callinst->dst]);
-            frameslots[callinst->dst] = ret;
-          }
-          if (vm->jitmode == 0 || vm->jitmode == 1) {
-            int maxreg = frame->fn->maxregisters;
-            if (maxreg == 0)
-              maxreg = frame->fn->localcount;
-            stacktop = task->stack + frame->slotsbase + maxreg;
-            goto enter_register_interpreter_loop;
-          }
+        if (AKS_CAN_USE_REG_VM(vm, frame)) {
+          regip = VMPrepareRegReturn(vm, frame, frameslots, ret, &ip);
+          int maxreg = frame->fn->maxregisters ? frame->fn->maxregisters : frame->fn->localcount;
+          stacktop = task->stack + frame->slotsbase + maxreg;
+          goto enter_register_interpreter_loop;
         } else {
           PUSH(ret);
         }
@@ -2995,7 +2930,7 @@ enter_stack_interpreter:
     case OPINC: {
       if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
         int64_t v = ValToIntUnchecked(*(stacktop - 1));
-        if (v < INT64_MAX) {
+        if (v < AKS_INT48_MAX) {
           *(stacktop - 1) = ValInt(v + 1);
           break;
         }
@@ -3030,7 +2965,7 @@ enter_stack_interpreter:
     case OPDEC: {
       if (stacktop > frameslots && ValKind(*(stacktop - 1)) == VALINT) {
         int64_t v = ValToIntUnchecked(*(stacktop - 1));
-        if (v > INT64_MIN) {
+        if (v > AKS_INT48_MIN) {
           *(stacktop - 1) = ValInt(v - 1);
           break;
         }

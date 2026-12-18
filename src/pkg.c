@@ -14,6 +14,7 @@
 #include <direct.h>
 #include <io.h>
 #include <windows.h>
+#include <process.h>
 #include <winhttp.h>
 #define MkDirNative(path) _mkdir(path)
 #define AccessNative(path, mode) _access(path, mode)
@@ -180,7 +181,10 @@ static void ParseLockfile(void) {
                     p++;
                     char depname[128] = "";
                     int idx = 0;
-                    while (*p && *p != '"') depname[idx++] = *p++;
+                    while (*p && *p != '"') {
+                        if (idx < (int)sizeof(depname) - 1) depname[idx++] = *p;
+                        p++;
+                    }
                     depname[idx] = '\0';
                     if (*p == '"') p++;
                     
@@ -194,14 +198,20 @@ static void ParseLockfile(void) {
                                 p += 9;
                                 while (*p == ' ' || *p == ':' || *p == '\t' || *p == '"') p++;
                                 int vidx = 0;
-                                while (*p && *p != '"') ver[vidx++] = *p++;
+                                while (*p && *p != '"') {
+                                    if (vidx < (int)sizeof(ver) - 1) ver[vidx++] = *p;
+                                    p++;
+                                }
                                 ver[vidx] = '\0';
                                 if (*p == '"') p++;
                             } else if (strncmp(p, "\"hash\"", 6) == 0) {
                                 p += 6;
                                 while (*p == ' ' || *p == ':' || *p == '\t' || *p == '"') p++;
                                 int hidx = 0;
-                                while (*p && *p != '"') hash[hidx++] = *p++;
+                                while (*p && *p != '"') {
+                                    if (hidx < (int)sizeof(hash) - 1) hash[hidx++] = *p;
+                                    p++;
+                                }
                                 hash[hidx] = '\0';
                                 if (*p == '"') p++;
                             } else {
@@ -209,22 +219,25 @@ static void ParseLockfile(void) {
                             }
                         }
                         if (glockdepscount < 128) {
-                            strcpy(glockdeps[glockdepscount].name, depname);
-                            strcpy(glockdeps[glockdepscount].version, ver);
-                            strcpy(glockdeps[glockdepscount].hash, hash);
+                            snprintf(glockdeps[glockdepscount].name, sizeof(glockdeps[glockdepscount].name), "%s", depname);
+                            snprintf(glockdeps[glockdepscount].version, sizeof(glockdeps[glockdepscount].version), "%s", ver);
+                            snprintf(glockdeps[glockdepscount].hash, sizeof(glockdeps[glockdepscount].hash), "%s", hash);
                             glockdepscount++;
                         }
                     } else if (*p == '"') {
                         p++;
                         char ver[64] = "";
                         int vidx = 0;
-                        while (*p && *p != '"') ver[vidx++] = *p++;
+                        while (*p && *p != '"') {
+                            if (vidx < (int)sizeof(ver) - 1) ver[vidx++] = *p;
+                            p++;
+                        }
                         ver[vidx] = '\0';
                         if (*p == '"') p++;
                         if (glockdepscount < 128) {
-                            strcpy(glockdeps[glockdepscount].name, depname);
-                            strcpy(glockdeps[glockdepscount].version, ver);
-                            strcpy(glockdeps[glockdepscount].hash, "");
+                            snprintf(glockdeps[glockdepscount].name, sizeof(glockdeps[glockdepscount].name), "%s", depname);
+                            snprintf(glockdeps[glockdepscount].version, sizeof(glockdeps[glockdepscount].version), "%s", ver);
+                            glockdeps[glockdepscount].hash[0] = '\0';
                             glockdepscount++;
                         }
                     }
@@ -1737,26 +1750,37 @@ int PkgAdd(const char *pkgspec) {
     fprintf(f, "\"dependencies\": {\n");
     fprintf(f, "    \"%s\": \"%s\"", pkgname, pkgversion);
     
-    // extract existing dependencies if any
+    // extract existing dependencies using balanced brace scan (handles nested git/path objects)
     const char *brace = strchr(deppos, '{');
+    const char *enddep = NULL;
     if (brace) {
-        brace++;
-        while (*brace == ' ' || *brace == '\t' || *brace == '\r' || *brace == '\n') brace++;
-        if (*brace != '}') {
-            fprintf(f, ",\n    ");
-            // output remainder of existing deps
-            const char *endbrace = strchr(brace, '}');
-            if (endbrace) {
-                fwrite(brace, 1, endbrace - brace, f);
+        int depth = 1, in_str = 0, esc = 0;
+        const char *q = brace + 1;
+        while (*q && depth > 0) {
+            if (esc) { esc = 0; q++; continue; }
+            if (*q == '\\' && in_str) { esc = 1; q++; continue; }
+            if (*q == '"') { in_str = !in_str; }
+            else if (!in_str) {
+                if (*q == '{') depth++;
+                else if (*q == '}') { depth--; if (depth == 0) { enddep = q; break; } }
+            }
+            q++;
+        }
+        const char *inner = brace + 1;
+        while (*inner == ' ' || *inner == '\t' || *inner == '\r' || *inner == '\n') inner++;
+        if (enddep && inner < enddep) {
+            const char *endtrim = enddep;
+            while (endtrim > inner && (endtrim[-1] == ' ' || endtrim[-1] == '\t' || endtrim[-1] == '\r' || endtrim[-1] == '\n')) endtrim--;
+            if (endtrim > inner) {
+                fprintf(f, ",\n    ");
+                fwrite(inner, 1, (size_t)(endtrim - inner), f);
             }
         }
     }
-    
-    // output remainder of json
-    const char *enddep = strchr(deppos, '}');
     if (enddep) {
-        fprintf(f, "\n  }");
-        fprintf(f, "%s", enddep + 1);
+        fprintf(f, "\n  }%s", enddep + 1);
+    } else {
+        fprintf(f, "\n  }\n}");
     }
     
     fclose(f);
@@ -1777,6 +1801,14 @@ static ResolvedDep gresolved[128];
 static int gresolvedcount = 0;
 
 static int ResolvePackage(const char *name, const char *constraint) {
+    if (!PkgIsSafeSingleSeg(name)) {
+        fprintf(stderr, "Security Alert: Unsafe package name '%s' rejected.\n", name ? name : "");
+        return 0;
+    }
+    if (gresolvedcount >= 128) {
+        fprintf(stderr, "Dependency Error: Maximum resolved package limit (128) exceeded.\n");
+        return 0;
+    }
     for (int i = 0; i < gresolvedcount; i++) {
         if (strcmp(gresolved[i].name, name) == 0) {
             SemVer ver;
@@ -1832,10 +1864,10 @@ static int ResolvePackage(const char *name, const char *constraint) {
             }
         }
         
-        strcpy(gresolved[gresolvedcount].name, name);
+        snprintf(gresolved[gresolvedcount].name, sizeof(gresolved[gresolvedcount].name), "%s", name);
         snprintf(gresolved[gresolvedcount].version, sizeof(gresolved[gresolvedcount].version),
                  "path:%s", srcpath);
-        strcpy(gresolved[gresolvedcount].hash, computed_hash);
+        snprintf(gresolved[gresolvedcount].hash, sizeof(gresolved[gresolvedcount].hash), "%s", computed_hash);
         gresolved[gresolvedcount].is_git = 1;
         gresolvedcount++;
         printf("Installed path package '%s@path:%s' (SHA-256: %s) to local environment.\n",
@@ -1875,9 +1907,9 @@ static int ResolvePackage(const char *name, const char *constraint) {
             fprintf(stderr, "Security Error: .akspkg bundle verification failed for '%s'\n", name);
             return 0;
         }
-        strcpy(gresolved[gresolvedcount].name, name);
+        snprintf(gresolved[gresolvedcount].name, sizeof(gresolved[gresolvedcount].name), "%s", name);
         snprintf(gresolved[gresolvedcount].version, sizeof(gresolved[gresolvedcount].version), "%s", "http");
-        strcpy(gresolved[gresolvedcount].hash, computed_hash);
+        snprintf(gresolved[gresolvedcount].hash, sizeof(gresolved[gresolvedcount].hash), "%s", computed_hash);
         gresolved[gresolvedcount].is_git = 1;
         gresolvedcount++;
         printf("Installed HTTP bundle '%s' (SHA-256: %s) to local environment.\n", name, computed_hash);
@@ -1951,10 +1983,10 @@ static int ResolvePackage(const char *name, const char *constraint) {
             }
         }
         
-        strcpy(gresolved[gresolvedcount].name, name);
+        snprintf(gresolved[gresolvedcount].name, sizeof(gresolved[gresolvedcount].name), "%s", name);
         snprintf(gresolved[gresolvedcount].version, sizeof(gresolved[gresolvedcount].version),
                  "git:%.59s", strlen(gitref) > 0 ? gitref : "HEAD");
-        strcpy(gresolved[gresolvedcount].hash, computed_hash);
+        snprintf(gresolved[gresolvedcount].hash, sizeof(gresolved[gresolvedcount].hash), "%s", computed_hash);
         gresolved[gresolvedcount].is_git = 1;
         gresolvedcount++;
         return 1;
@@ -2060,8 +2092,14 @@ static int ResolvePackage(const char *name, const char *constraint) {
         return 0;
     }
 
-    strcpy(gresolved[gresolvedcount].name, name);
-    strcpy(gresolved[gresolvedcount].version, foundversion);
+    if (gresolvedcount >= 128) {
+        fprintf(stderr, "Dependency Error: Maximum resolved package limit (128) exceeded.\n");
+        return 0;
+    }
+    snprintf(gresolved[gresolvedcount].name, sizeof(gresolved[gresolvedcount].name), "%s", name);
+    snprintf(gresolved[gresolvedcount].version, sizeof(gresolved[gresolvedcount].version), "%s", foundversion);
+    gresolved[gresolvedcount].hash[0] = '\0';
+    gresolved[gresolvedcount].is_git = 0;
     gresolvedcount++;
 
     char chkpath[1200];
@@ -2076,7 +2114,10 @@ static int ResolvePackage(const char *name, const char *constraint) {
                     p++;
                     char depname[128] = "";
                     int idx = 0;
-                    while (*p && *p != '"') depname[idx++] = *p++;
+                    while (*p && *p != '"') {
+                        if (idx < (int)sizeof(depname) - 1) depname[idx++] = *p;
+                        p++;
+                    }
                     depname[idx] = '\0';
                     if (*p == '"') p++;
                     while (*p == ' ' || *p == ':' || *p == '\t') p++;
@@ -2084,7 +2125,10 @@ static int ResolvePackage(const char *name, const char *constraint) {
                         p++;
                         char depconstraint[128] = "";
                         int cidx = 0;
-                        while (*p && *p != '"') depconstraint[cidx++] = *p++;
+                        while (*p && *p != '"') {
+                            if (cidx < (int)sizeof(depconstraint) - 1) depconstraint[cidx++] = *p;
+                            p++;
+                        }
                         depconstraint[cidx] = '\0';
                         if (!ResolvePackage(depname, depconstraint)) {
                             free(subjson);
@@ -2193,6 +2237,16 @@ int PkgInstall(void) {
     MkDirp(".akspackages");
     for (int i = 0; i < gresolvedcount; i++) {
         if (gresolved[i].is_git) {
+            for (int j = 0; j < glockdepscount; j++) {
+                if (strcmp(glockdeps[j].name, gresolved[i].name) == 0) {
+                    if (strlen(glockdeps[j].hash) > 0 && strcmp(glockdeps[j].hash, gresolved[i].hash) != 0) {
+                        fprintf(stderr, "Security Alert: SHA-256 hash mismatch for package '%s'! Expected '%s', got '%s'. Install aborted.\n",
+                                gresolved[i].name, glockdeps[j].hash, gresolved[i].hash);
+                        return 1;
+                    }
+                    break;
+                }
+            }
             continue;
         }
         char regpkgdir[1024];
@@ -2315,9 +2369,22 @@ int PkgRun(int argc, char **argv) {
     free(json);
     
     printf("Running package entrypoint '%s'\n", entrypoint);
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s run %s", argv[0], entrypoint);
-    return system(cmd);
+    (void)argc;
+#ifdef _WIN32
+    const char *spawn_args[4] = { argv[0], "run", entrypoint, NULL };
+    return (int)_spawnvp(_P_WAIT, argv[0], spawn_args);
+#else
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *exec_args[4] = { argv[0], "run", entrypoint, NULL };
+        execvp(argv[0], exec_args);
+        _exit(127);
+    }
+    if (pid < 0) return 1;
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+#endif
 }
 
 // single-file bundler recursive helper
@@ -2349,7 +2416,10 @@ static void BundleFile(FILE *out, const char *path, char bundledfiles[64][256], 
                 p++;
                 char importpath[256] = "";
                 int idx = 0;
-                while (*p && *p != '"') importpath[idx++] = *p++;
+                while (*p && *p != '"') {
+                    if (idx < (int)sizeof(importpath) - 1) importpath[idx++] = *p;
+                    p++;
+                }
                 importpath[idx] = '\0';
                 if (*p == '"') p++;
                 
@@ -2627,7 +2697,13 @@ int PkgExtractBytecodeCache(const char *cache_path, const char *dest_path) {
         fclose(f);
         return 0;
     }
-    if (memcmp(hdr.magic, BCA_MAGIC, 8) != 0 || hdr.version != BCA_VERSION) {
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, (long)sizeof(BcaHeader), SEEK_SET);
+    if (memcmp(hdr.magic, BCA_MAGIC, 8) != 0 || hdr.version != BCA_VERSION ||
+        fsz < (long)sizeof(BcaHeader) ||
+        hdr.data_size > 64ULL * 1024ULL * 1024ULL ||
+        (uint64_t)(fsz - (long)sizeof(BcaHeader)) != hdr.data_size) {
         fclose(f);
         return 0;
     }
@@ -2739,6 +2815,11 @@ int PkgKeygen(const char *prefix) {
     }
     fputs(priv_pem, privf);
     fclose(privf);
+#ifndef _WIN32
+    chmod(privpath, 0600);
+#else
+    _chmod(privpath, _S_IREAD | _S_IWRITE);
+#endif
     
     FILE *pubf = fopen(pubpath, "w");
     if (!pubf) {
@@ -2750,6 +2831,7 @@ int PkgKeygen(const char *prefix) {
     fputs(pub_pem, pubf);
     fclose(pubf);
     
+    memset(priv_pem, 0, strlen(priv_pem));
     free(priv_pem);
     free(pub_pem);
     printf("Generated ECDSA P-256 keypair successfully:\n  Private key: %s\n  Public key:  %s\n", privpath, pubpath);

@@ -22,7 +22,7 @@ AKS enforces defense-in-depth across static analysis, MIR proof verification, ru
 
 ## Formal Threat Model & Maturity Classification
 
-For trust boundaries (`source`, `.aksb` bytecode, capability sandboxes, crypto/taint, worker mesh), explicit non-goals, and an honest breakdown of **Stable**, **Beta**, and **Experimental** subsystems, see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md).
+For trust boundaries (`source`, `.aksb` bytecode, capability sandboxes, crypto/taint, worker mesh), explicit non-goals, and an honest breakdown of **Stable**, **Beta**, and **Experimental** subsystems, see [`docs/ThreatModel.md`](docs/ThreatModel.md).
 
 ## Reporting a Vulnerability
 
