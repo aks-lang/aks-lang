@@ -1,7 +1,7 @@
 class Aks < Formula
   desc "Systems and application programming language with a unified native toolchain"
   homepage "https://github.com/aks-lang/aks-lang"
-  url "https://github.com/aks-lang/aks-lang/archive/refs/tags/v1.2.7.tar.gz"
+  url "https://github.com/aks-lang/aks-lang/archive/refs/tags/v1.2.8.tar.gz"
   license "MIT"
   head "https://github.com/aks-lang/aks-lang.git", branch: "main"
 

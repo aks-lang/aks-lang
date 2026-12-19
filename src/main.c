@@ -3353,12 +3353,9 @@ int main(int argc, char **argv) {
       return 0;
     } else if (strcmp(command, "notebook") == 0) {
       int port = (argc >= 3) ? atoi(argv[2]) : 8888;
-      if (port <= 0)
+      if (port <= 0 || port > 65535)
         port = 8888;
-      printf("Starting AKS Interactive Notebook on http://localhost:%d\n",
-             port);
-      printf("Press Ctrl+C to stop the notebook server.\n");
-      return 0;
+      return ExecuteNotebook(port);
     } else {
       fprintf(stderr, "Error: Unknown command '%s'\n", command);
       PrintUsage(argv[0]);

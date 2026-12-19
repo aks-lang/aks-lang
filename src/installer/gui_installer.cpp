@@ -623,6 +623,52 @@ static bool DeleteDirectoryRecursively(const char *dir) {
     return RemoveDirectoryA(dir) != 0;
 }
 
+static bool FindPackageTrailer(FILE *f, int64_t file_len, AksPkgTrailer *out) {
+    if (!f || !out || file_len < (int64_t)sizeof(AksPkgTrailer)) return false;
+
+    AksPkgTrailer cand;
+    // 1. Fast path: unsigned executable (trailer at exact EOF)
+    _fseeki64(f, file_len - (int64_t)sizeof(AksPkgTrailer), SEEK_SET);
+    if (fread(&cand, sizeof(cand), 1, f) == 1 &&
+        memcmp(cand.magic, AKS_MAGIC, 8) == 0 &&
+        cand.file_count > 0 && cand.file_count < 65536 &&
+        (int64_t)cand.toc_offset + (int64_t)cand.file_count * (int64_t)sizeof(AksPkgFileEntry) ==
+            file_len - (int64_t)sizeof(AksPkgTrailer)) {
+        *out = cand;
+        return true;
+    }
+
+    // 2. Signed executable path: Authenticode certificate table is appended after trailer
+    const int64_t max_scan = 256 * 1024;
+    int64_t scan_len = (file_len < max_scan) ? file_len : max_scan;
+    int64_t scan_start = file_len - scan_len;
+    uint8_t *tail = (uint8_t *)malloc((size_t)scan_len);
+    if (!tail) return false;
+
+    _fseeki64(f, scan_start, SEEK_SET);
+    if (fread(tail, 1, (size_t)scan_len, f) != (size_t)scan_len) {
+        free(tail);
+        return false;
+    }
+
+    bool found = false;
+    for (int64_t off = scan_len - (int64_t)sizeof(AksPkgTrailer); off >= 0; off--) {
+        if (memcmp(tail + off + 12, AKS_MAGIC, 8) == 0) {
+            memcpy(&cand, tail + off, sizeof(cand));
+            int64_t trailer_pos = scan_start + off;
+            if (cand.file_count > 0 && cand.file_count < 65536 &&
+                (int64_t)cand.toc_offset >= 0 &&
+                (int64_t)cand.toc_offset + (int64_t)cand.file_count * (int64_t)sizeof(AksPkgFileEntry) == trailer_pos) {
+                *out = cand;
+                found = true;
+                break;
+            }
+        }
+    }
+    free(tail);
+    return found;
+}
+
 static bool ExtractDistribution(const char *self_path, const char *dest_dir) {
     EnsureDirectory(dest_dir);
     char bin_dir[MAX_PATH];
@@ -634,55 +680,52 @@ static bool ExtractDistribution(const char *self_path, const char *dest_dir) {
     if (f) {
         _fseeki64(f, 0, SEEK_END);
         int64_t file_len = _ftelli64(f);
-        if (file_len >= (int64_t)sizeof(AksPkgTrailer)) {
-            _fseeki64(f, file_len - sizeof(AksPkgTrailer), SEEK_SET);
-            AksPkgTrailer trailer;
-            if (fread(&trailer, sizeof(trailer), 1, f) == 1 && memcmp(trailer.magic, AKS_MAGIC, 8) == 0) {
-                _fseeki64(f, (int64_t)trailer.toc_offset, SEEK_SET);
-                AksPkgFileEntry *entries = (AksPkgFileEntry *)malloc(trailer.file_count * sizeof(AksPkgFileEntry));
-                if (entries && fread(entries, sizeof(AksPkgFileEntry), trailer.file_count, f) == trailer.file_count) {
-                    char buf[65536];
-                    for (uint32_t i = 0; i < trailer.file_count; i++) {
-                        g_installProgressPct = (int)((i + 1) * 75 / trailer.file_count);
-                        snprintf(g_installCurrentFile, sizeof(g_installCurrentFile), "%s", entries[i].rel_path);
-                        snprintf(g_installStepText, sizeof(g_installStepText), "Extracting component %u of %u...", i + 1, trailer.file_count);
-                        if (g_hMainWnd) InvalidateRect(g_hMainWnd, NULL, FALSE);
+        AksPkgTrailer trailer;
+        if (FindPackageTrailer(f, file_len, &trailer)) {
+            _fseeki64(f, (int64_t)trailer.toc_offset, SEEK_SET);
+            AksPkgFileEntry *entries = (AksPkgFileEntry *)malloc(trailer.file_count * sizeof(AksPkgFileEntry));
+            if (entries && fread(entries, sizeof(AksPkgFileEntry), trailer.file_count, f) == trailer.file_count) {
+                char buf[65536];
+                for (uint32_t i = 0; i < trailer.file_count; i++) {
+                    g_installProgressPct = (int)((i + 1) * 75 / trailer.file_count);
+                    snprintf(g_installCurrentFile, sizeof(g_installCurrentFile), "%s", entries[i].rel_path);
+                    snprintf(g_installStepText, sizeof(g_installStepText), "Extracting component %u of %u...", i + 1, trailer.file_count);
+                    if (g_hMainWnd) InvalidateRect(g_hMainWnd, NULL, FALSE);
 
-                        char out_path[MAX_PATH];
-                        snprintf(out_path, sizeof(out_path), "%s\\%s", dest_dir, entries[i].rel_path);
+                    char out_path[MAX_PATH];
+                    snprintf(out_path, sizeof(out_path), "%s\\%s", dest_dir, entries[i].rel_path);
 
-                        for (char *p = out_path; *p; p++) {
-                            if (*p == '/') *p = '\\';
-                        }
-
-                        char parent[MAX_PATH];
-                        strncpy(parent, out_path, sizeof(parent) - 1);
-                        parent[sizeof(parent) - 1] = '\0';
-                        char *last_sep = strrchr(parent, '\\');
-                        if (last_sep) {
-                            *last_sep = '\0';
-                            EnsureDirectory(parent);
-                        }
-
-                        if (_fseeki64(f, (int64_t)entries[i].file_offset, SEEK_SET) == 0) {
-                            FILE *out_f = fopen(out_path, "wb");
-                            if (out_f) {
-                                uint64_t rem = entries[i].file_size;
-                                while (rem > 0) {
-                                    size_t chunk = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
-                                    size_t n = fread(buf, 1, chunk, f);
-                                    if (n == 0) break;
-                                    fwrite(buf, 1, n, out_f);
-                                    rem -= n;
-                                }
-                                fclose(out_f);
-                            }
-                        }
-                        Sleep(6);
+                    for (char *p = out_path; *p; p++) {
+                        if (*p == '/') *p = '\\';
                     }
-                    free(entries);
-                    extracted = true;
+
+                    char parent[MAX_PATH];
+                    strncpy(parent, out_path, sizeof(parent) - 1);
+                    parent[sizeof(parent) - 1] = '\0';
+                    char *last_sep = strrchr(parent, '\\');
+                    if (last_sep) {
+                        *last_sep = '\0';
+                        EnsureDirectory(parent);
+                    }
+
+                    if (_fseeki64(f, (int64_t)entries[i].file_offset, SEEK_SET) == 0) {
+                        FILE *out_f = fopen(out_path, "wb");
+                        if (out_f) {
+                            uint64_t rem = entries[i].file_size;
+                            while (rem > 0) {
+                                size_t chunk = (rem > sizeof(buf)) ? sizeof(buf) : (size_t)rem;
+                                size_t n = fread(buf, 1, chunk, f);
+                                if (n == 0) break;
+                                fwrite(buf, 1, n, out_f);
+                                rem -= n;
+                            }
+                            fclose(out_f);
+                        }
+                    }
+                    Sleep(6);
                 }
+                free(entries);
+                extracted = true;
             }
         }
         fclose(f);

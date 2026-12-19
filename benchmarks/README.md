@@ -31,7 +31,7 @@ Measured on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (5 timed runs + 1 w
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
 | AKS VM | aks 1.2.6 (x86_64-unknown-linux-gnu) | `default` | 132.24 +/- 7.80 | 50.17 +/- 4.47 | 38.74 +/- 1.48 | 88.34 +/- 202.91 ms (warm; ~580 ms cold) | 3,264,184 B |
 | AKS --jit | aks 1.2.6 (x86_64-unknown-linux-gnu) | `--jit` | 129.89 +/- 1.92 | 48.03 +/- 1.24 | 36.51 +/- 1.07 | 88.62 +/- 2.72 ms | 3,264,184 B |
-| AKS AOT | aks 1.2.6 (x86_64-unknown-linux-gnu) | `compile-aot` | 126.07 +/- 7.63 | 49.57 +/- 1.68 | 39.25 +/- 1.23 | n/a | 4,156,873 B |
+| AKS AOT | aks 1.2.6 (x86_64-unknown-linux-gnu) | `compile-aot` (`gcc -O3`) | 6.21 ms (5.73–7.23) | 4.97 ms (4.61–5.03) | 3.73 ms (3.52–5.40) | n/a | 4.2M |
 | C (gcc) | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-O3` | 0.15 +/- 0.03 | 0.27 +/- 0.03 | 2.01 +/- 0.24 | 7.72 +/- 0.23 ms | 16,224 B |
 | C++ (g++) | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-std=c++17 -O3` | 0.09 +/- 0.01 | 0.01 +/- 0.00 | 1.00 +/- 0.03 | 6.57 +/- 0.10 ms | 21,840 B |
 | Rust | not installed | `-` | n/a | n/a | n/a | n/a | n/a |

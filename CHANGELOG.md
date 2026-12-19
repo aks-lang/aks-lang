@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [1.2.8] - 2026-12-19
+
+### Performance
+- **AOT C Codegen Fix & Runtime Speedups:** Fixed an unterminated `#if defined(__AVX2__) || defined(_M_X64)` in `src/aot.c` that caused `aks compile-aot` to silently fall back to the VM bundler. Added inline `AKSStruct` (`in_names`/`in_vals`, `tn_in[32]`) and `AKSBoundMethod` (`recv_in`, `name_in[64]`) storage, a 32-slot thread-local `AKSStruct` freelist, O(1) FNV-1a method lookup, `OPGETFIELD` + `OPCALLDYNAMIC` fusion via `aot_call_method()` (direct inline `HashMap` dispatch), `VALINT` hash/find fast paths, and `append()` fast path in `callstdlib()`. WSL2 AOT results (`gcc -O3`): `MatMul 64x64` 133.88ms → **6.21ms**, `Alloc 50k` 50.98ms → **4.97ms**, `HashMap 20k` 40.00ms → **3.73ms** (0 leaks).
+
+### Hardening & Fixes
+- **Core, Beta & Experimental Subsystems:** Hardened borrow checker (`str` moves, ref aliasing, branch/match/try move merging), typer/typecheck (`[`/`]` bracket depth for nested union/intersection arrays, `NTRYPROPAGATE` payload unwrapping), package manager (`spawn`/`execvp`, lockfile hash verification, bounds checks), capability sandbox, crypto primitives, JIT/AOT/WASM backends, and experimental research modules (FHE ctx isolation, ZK-VM strpool digest, RLWE KEM FO transform, MIR PCC/telescope hashing).
+- **Docs:** Renamed `docs/CRYPTO_SECURITY_ANALYSIS.md`, `docs/SECURITY_COOKBOOK.md`, and `docs/THREAT_MODEL.md` to PascalCase and updated references.
+
 ## [1.2.7] - 2026-12-14
 
 ### Added

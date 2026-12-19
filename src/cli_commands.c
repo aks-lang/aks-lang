@@ -18,6 +18,9 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -2446,4 +2449,259 @@ void PrintUsage(const char *programname) {
   printf("  %s targets                                      List supported "
          "cross-compilation targets\n",
          programname);
+}
+
+static const char *kNotebookHtml =
+    "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>AKS Interactive Notebook</title>"
+    "<style>"
+    "*{box-sizing:border-box}"
+    "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a}"
+    "header{display:flex;align-items:center;justify-content:space-between;padding:14px 28px;background:#fff;border-bottom:1px solid #e2e8f0;position:sticky;top:0;z-index:10}"
+    ".brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:#0d3b66}"
+    ".badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:99px;background:#e0f2fe;color:#0369a1}"
+    ".actions{display:flex;gap:8px}"
+    "button{font:inherit;font-size:13px;font-weight:600;padding:7px 14px;border-radius:7px;border:1px solid #cbd5e1;background:#fff;color:#334155;cursor:pointer}"
+    "button:hover{background:#f1f5f9}"
+    "button.primary{background:#0284c7;border-color:#0284c7;color:#fff}"
+    "button.primary:hover{background:#0369a1}"
+    "button.run{background:#2e9b56;border-color:#2e9b56;color:#fff;padding:5px 12px;font-size:12px}"
+    "button.run:hover{background:#258046}"
+    "main{max-width:920px;margin:28px auto;padding:0 20px 60px;display:flex;flex-direction:column;gap:16px}"
+    ".cell{background:#fff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04)}"
+    ".cell-bar{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12px;color:#64748b}"
+    ".cell-left{display:flex;align-items:center;gap:10px}"
+    "textarea{width:100%;min-height:92px;border:0;outline:0;resize:vertical;padding:14px 16px;font-family:'Cascadia Code',Consolas,monospace;font-size:14px;line-height:1.5;color:#0f172a;background:#fff}"
+    "pre.out{margin:0;padding:12px 16px;background:#0f172a;color:#e2e8f0;font-family:'Cascadia Code',Consolas,monospace;font-size:13px;line-height:1.5;white-space:pre-wrap;border-top:1px solid #1e293b}"
+    "pre.out.err{color:#fca5a5}"
+    "pre.out:empty{display:none}"
+    "</style></head><body>"
+    "<header><div class='brand'>AKS Interactive Notebook <span class='badge'>Local</span></div>"
+    "<div class='actions'><button onclick='addCell(\"\")'>+ Add Cell</button>"
+    "<button class='primary' onclick='runAll()'>Run All</button>"
+    "<button onclick='clearOutputs()'>Clear Outputs</button></div></header>"
+    "<main id='nb'></main>"
+    "<script>"
+    "let cid=0;const nb=document.getElementById('nb');"
+    "function addCell(code){"
+    "cid++;const id=cid;const d=document.createElement('div');d.className='cell';d.dataset.id=id;"
+    "d.innerHTML=`<div class='cell-bar'><div class='cell-left'><span>In [${id}]</span><span class='st'></span></div>"
+    "<div class='actions'><button class='run' onclick='runCell(this)'>Run</button>"
+    "<button onclick='this.closest(\".cell\").remove()'>Delete</button></div></div>"
+    "<textarea spellcheck='false'></textarea><pre class='out'></pre>`;"
+    "const ta=d.querySelector('textarea');ta.value=code;"
+    "ta.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runCell(d.querySelector('.run'));}});"
+    "nb.appendChild(d);}"
+    "async function runCell(btn){"
+    "const cell=btn.closest('.cell');const code=cell.querySelector('textarea').value;"
+    "const out=cell.querySelector('.out');const st=cell.querySelector('.st');"
+    "st.textContent='Running...';btn.disabled=true;const t0=performance.now();"
+    "try{const r=await fetch('/api/eval',{method:'POST',headers:{'Content-Type':'text/plain'},body:code});"
+    "const txt=await r.text();const dt=Math.round(performance.now()-t0);"
+    "out.textContent=txt||'(no output)';out.className=r.ok?'out':'out err';"
+    "st.textContent=(r.ok?'OK':'Error')+' ('+dt+' ms)';}"
+    "catch(e){out.textContent=String(e);out.className='out err';st.textContent='Failed';}"
+    "finally{btn.disabled=false;}}"
+    "async function runAll(){for(const b of nb.querySelectorAll('.run')){await runCell(b);}}"
+    "function clearOutputs(){for(const o of nb.querySelectorAll('.out')){o.textContent='';o.className='out';}"
+    "for(const s of nb.querySelectorAll('.st')){s.textContent='';}}"
+    "addCell('fn main() {\\n    print(\"Hello from AKS Notebook!\");\\n}\\nmain();');"
+    "</script></body></html>";
+
+static void SendHttpResponse(
+#ifdef _WIN32
+    SOCKET cli,
+#else
+    int cli,
+#endif
+    int status, const char *status_text, const char *content_type,
+    const char *body, size_t body_len) {
+  char hdr[512];
+  int hlen = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: %s\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      status, status_text, content_type, body_len);
+  if (hlen > 0) send(cli, hdr, hlen, 0);
+  if (body && body_len > 0) send(cli, body, (int)body_len, 0);
+}
+
+static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
+  char self_exe[1024];
+  GetSelfExePath(self_exe, sizeof(self_exe));
+  char tmp_src[1024], tmp_out[1024];
+#ifdef _WIN32
+  DWORD pid = GetCurrentProcessId();
+  char tmp_dir[MAX_PATH];
+  DWORD td_len = GetTempPathA(sizeof(tmp_dir), tmp_dir);
+  if (td_len == 0 || td_len >= sizeof(tmp_dir)) strcpy(tmp_dir, ".\\");
+  snprintf(tmp_src, sizeof(tmp_src), "%saks_nb_%lu.aks", tmp_dir, (unsigned long)pid);
+  snprintf(tmp_out, sizeof(tmp_out), "%saks_nb_%lu.out", tmp_dir, (unsigned long)pid);
+#else
+  snprintf(tmp_src, sizeof(tmp_src), "/tmp/aks_nb_%d.aks", (int)getpid());
+  snprintf(tmp_out, sizeof(tmp_out), "/tmp/aks_nb_%d.out", (int)getpid());
+#endif
+  FILE *sf = fopen(tmp_src, "wb");
+  if (!sf) {
+    *out_rc = 1;
+    char *msg = (char *)malloc(64);
+    if (msg) strcpy(msg, "Error: failed to create temporary source file.");
+    return msg;
+  }
+  fwrite(code, 1, len, sf);
+  fclose(sf);
+
+  char cmd[4096];
+#ifdef _WIN32
+  snprintf(cmd, sizeof(cmd), "\"\"%s\" run \"%s\" > \"%s\" 2>&1\"", self_exe, tmp_src, tmp_out);
+#else
+  snprintf(cmd, sizeof(cmd), "'%s' run '%s' > '%s' 2>&1", self_exe, tmp_src, tmp_out);
+#endif
+  int rc = system(cmd);
+  *out_rc = rc;
+  remove(tmp_src);
+
+  char *res = ReadFileToStr(tmp_out);
+  remove(tmp_out);
+  if (!res) {
+    res = (char *)malloc(1);
+    if (res) res[0] = '\0';
+  }
+  return res;
+}
+
+int ExecuteNotebook(int port) {
+#ifdef _WIN32
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    fprintf(stderr, "Error: WSAStartup failed.\n");
+    return 1;
+  }
+  SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (srv == INVALID_SOCKET) {
+    fprintf(stderr, "Error: failed to create notebook socket.\n");
+    WSACleanup();
+    return 1;
+  }
+#else
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  if (srv < 0) {
+    fprintf(stderr, "Error: failed to create notebook socket.\n");
+    return 1;
+  }
+#endif
+  int opt = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons((unsigned short)port);
+
+  if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+      listen(srv, 16) != 0) {
+    fprintf(stderr, "Error: could not bind notebook server to http://127.0.0.1:%d\n", port);
+#ifdef _WIN32
+    closesocket(srv);
+    WSACleanup();
+#else
+    close(srv);
+#endif
+    return 1;
+  }
+
+  printf("Starting AKS Interactive Notebook on http://127.0.0.1:%d\n", port);
+  printf("Press Ctrl+C to stop the notebook server.\n");
+  fflush(stdout);
+
+  for (;;) {
+#ifdef _WIN32
+    SOCKET cli = accept(srv, NULL, NULL);
+    if (cli == INVALID_SOCKET) break;
+#else
+    int cli = accept(srv, NULL, NULL);
+    if (cli < 0) break;
+#endif
+    size_t cap = 65536, total = 0;
+    char *req = (char *)malloc(cap + 1);
+    if (!req) {
+#ifdef _WIN32
+      closesocket(cli);
+#else
+      close(cli);
+#endif
+      continue;
+    }
+
+    int content_len = -1;
+    char *hdr_end = NULL;
+    for (;;) {
+      if (total >= cap) {
+        size_t ncap = cap * 2;
+        if (ncap > 2 * 1024 * 1024) break;
+        char *nr = (char *)realloc(req, ncap + 1);
+        if (!nr) break;
+        req = nr;
+        cap = ncap;
+      }
+      int n = recv(cli, req + total, (int)(cap - total), 0);
+      if (n <= 0) break;
+      total += (size_t)n;
+      req[total] = '\0';
+      if (!hdr_end) {
+        hdr_end = strstr(req, "\r\n\r\n");
+        if (hdr_end) {
+          const char *cl = strstr(req, "Content-Length:");
+          if (!cl) cl = strstr(req, "content-length:");
+          if (cl && cl < hdr_end) content_len = atoi(cl + 15);
+          if (content_len < 0) content_len = 0;
+        }
+      }
+      if (hdr_end) {
+        size_t body_got = total - (size_t)((hdr_end + 4) - req);
+        if ((int)body_got >= content_len) break;
+      }
+    }
+
+    if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html ", 16) == 0) {
+      SendHttpResponse(cli, 200, "OK", "text/html; charset=utf-8",
+                       kNotebookHtml, strlen(kNotebookHtml));
+    } else if (strncmp(req, "GET /favicon.ico ", 17) == 0) {
+      SendHttpResponse(cli, 204, "No Content", "text/plain", "", 0);
+    } else if (strncmp(req, "POST /api/eval ", 15) == 0 && hdr_end) {
+      const char *body = hdr_end + 4;
+      size_t blen = total - (size_t)(body - req);
+      if (content_len >= 0 && (size_t)content_len < blen) blen = (size_t)content_len;
+      int rc = 0;
+      char *out = NotebookExecCode(body, blen, &rc);
+      if (out) {
+        SendHttpResponse(cli, rc == 0 ? 200 : 400, rc == 0 ? "OK" : "Bad Request",
+                         "text/plain; charset=utf-8", out, strlen(out));
+        free(out);
+      } else {
+        SendHttpResponse(cli, 500, "Internal Server Error", "text/plain", "Out of memory", 13);
+      }
+    } else {
+      const char *nf = "Not Found";
+      SendHttpResponse(cli, 404, "Not Found", "text/plain", nf, strlen(nf));
+    }
+
+    free(req);
+#ifdef _WIN32
+    closesocket(cli);
+#else
+    close(cli);
+#endif
+  }
+
+#ifdef _WIN32
+  closesocket(srv);
+  WSACleanup();
+#else
+  close(srv);
+#endif
+  return 0;
 }

@@ -59,4 +59,5 @@ int ExecuteKeygen(const char *out_prefix);
 int ExecuteRunBenchDir(const char *dirpath, const char *savepath, const char *comparepath);
 void RunBuildScriptIfExists();
 void PrintUsage(const char *programname);
+int ExecuteNotebook(int port);
 #endif
