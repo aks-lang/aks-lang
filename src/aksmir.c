@@ -2954,16 +2954,34 @@ void MIRRunStandardPasses(MIRModule *m) {
   MIRConstFoldAndDCE(m);
 }
 
+static int MIRVerifyVreg(int reg, int next_vreg, const char *role,
+                         const char *fn_name, FILE *err_out) {
+  if (reg < -1 || (reg >= 0 && reg >= next_vreg)) {
+    if (err_out)
+      fprintf(err_out, "MIRVerify: invalid %s vreg %%%d in '%s' (next_vreg=%d)\n",
+              role, reg, fn_name ? fn_name : "?", next_vreg);
+    return 0;
+  }
+  return 1;
+}
+
 int MIRVerify(const MIRModule *m, FILE *err_out) {
   if (!m)
     return 1;
   int ok = 1;
   for (int f = 0; f < m->func_count; f++) {
     const MIRFunc *fn = &m->funcs[f];
+    const char *fname = fn->name ? fn->name : "?";
     if (fn->block_count <= 0) {
       if (err_out)
-        fprintf(err_out, "MIRVerify: function '%s' has no blocks\n",
-                fn->name ? fn->name : "?");
+        fprintf(err_out, "MIRVerify: function '%s' has no blocks\n", fname);
+      ok = 0;
+      continue;
+    }
+    if (fn->next_vreg < 0) {
+      if (err_out)
+        fprintf(err_out, "MIRVerify: negative next_vreg %d in '%s'\n",
+                fn->next_vreg, fname);
       ok = 0;
       continue;
     }
@@ -2974,30 +2992,58 @@ int MIRVerify(const MIRModule *m, FILE *err_out) {
       const MIRBlock *bb = &fn->blocks[b];
       for (int i = 0; i < bb->inst_count; i++) {
         const MIRInst *in = &bb->insts[i];
+        if ((int)in->op < 0 || (int)in->op > (int)MIR_UNREACHABLE) {
+          if (err_out)
+            fprintf(err_out, "MIRVerify: invalid opcode %d in '%s'\n",
+                    (int)in->op, fname);
+          ok = 0;
+          continue;
+        }
         if (in->op == MIR_NOP)
           continue;
-        if (in->dst >= 0 && defined) {
-          if (in->dst >= fn->next_vreg) {
+        if (!MIRVerifyVreg(in->dst, fn->next_vreg, "dst", fname, err_out)) {
+          ok = 0;
+        } else if (in->dst >= 0 && defined) {
+          defined[in->dst]++;
+        }
+        if (!MIRVerifyVreg(in->lhs, fn->next_vreg, "lhs", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyVreg(in->rhs, fn->next_vreg, "rhs", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyVreg(in->val, fn->next_vreg, "val", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyVreg(in->cond, fn->next_vreg, "cond", fname, err_out))
+          ok = 0;
+        if (in->argc < 0) {
+          if (err_out)
+            fprintf(err_out, "MIRVerify: negative argc %d in '%s'\n",
+                    in->argc, fname);
+          ok = 0;
+        } else if (in->argc > 0) {
+          if (!in->args) {
             if (err_out)
-              fprintf(err_out, "MIRVerify: vreg %%%d out of range in '%s'\n",
-                      in->dst, fn->name ? fn->name : "?");
+              fprintf(err_out, "MIRVerify: null args with argc=%d in '%s'\n",
+                      in->argc, fname);
             ok = 0;
           } else {
-            defined[in->dst]++;
+            for (int a = 0; a < in->argc; a++) {
+              if (!MIRVerifyVreg(in->args[a], fn->next_vreg, "arg", fname, err_out))
+                ok = 0;
+            }
           }
         }
         if ((in->op == MIR_BR || in->op == MIR_CONDBR) &&
             (in->target_bb < 0 || in->target_bb >= fn->block_count)) {
           if (err_out)
             fprintf(err_out, "MIRVerify: invalid target_bb %d in '%s'\n",
-                    in->target_bb, fn->name ? fn->name : "?");
+                    in->target_bb, fname);
           ok = 0;
         }
         if (in->op == MIR_CONDBR &&
             (in->else_bb < 0 || in->else_bb >= fn->block_count)) {
           if (err_out)
             fprintf(err_out, "MIRVerify: invalid else_bb %d in '%s'\n",
-                    in->else_bb, fn->name ? fn->name : "?");
+                    in->else_bb, fname);
           ok = 0;
         }
       }

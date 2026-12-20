@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "value.h"
 #include <stdio.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -497,10 +499,13 @@ static void PathToUri(const char *path, char *out, size_t out_sz) {
         snprintf(abs_buf, sizeof(abs_buf), "%.2047s", path);
     }
 #else
-    char *rp = realpath(path, NULL);
-    if (rp) {
-        snprintf(abs_buf, sizeof(abs_buf), "%.2047s", rp);
-        free(rp);
+#ifdef PATH_MAX
+    char rp_buf[PATH_MAX > 4096 ? PATH_MAX : 4096];
+#else
+    char rp_buf[4096];
+#endif
+    if (realpath(path, rp_buf)) {
+        snprintf(abs_buf, sizeof(abs_buf), "%.2047s", rp_buf);
     } else {
         snprintf(abs_buf, sizeof(abs_buf), "%.2047s", path);
     }
@@ -2236,8 +2241,18 @@ static void HandleSignatureHelp(JsonValue *id, const char *uri, int line, int ch
 int main() {
     char header[256];
     while (LSPReadLine(header, sizeof(header)) > 0) {
-        if (strncmp(header, "Content-Length: ", 16) == 0) {
-            int length = atoi(header + 16);
+        if (strncmp(header, "Content-Length:", 15) == 0) {
+            const char *val_str = header + 15;
+            while (*val_str == ' ' || *val_str == '\t') val_str++;
+            errno = 0;
+            char *endp = NULL;
+            long long raw_len = strtoll(val_str, &endp, 10);
+            int valid_len = (errno == 0 && endp != val_str &&
+                             raw_len >= 0 && raw_len <= 64LL * 1024 * 1024);
+            if (valid_len) {
+                while (*endp == ' ' || *endp == '\t' || *endp == '\r' || *endp == '\n') endp++;
+                if (*endp != '\0') valid_len = 0;
+            }
 
             // Skip remaining header lines until blank line
             char empty_line[256];
@@ -2245,9 +2260,14 @@ int main() {
                 if (empty_line[0] == '\r' || empty_line[0] == '\n') break;
             }
 
-            // Read JSON body exactly
-            char *json_body = malloc(length + 1);
-            int bytes_read = LSPReadExact(json_body, length);
+            if (!valid_len) continue;
+            int length = (int)raw_len;
+
+            // Read JSON body safely
+            char *json_body = (char *)malloc((size_t)length + 1);
+            if (!json_body) continue;
+            int bytes_read = (length > 0) ? LSPReadExact(json_body, length) : 0;
+            if (bytes_read < 0) bytes_read = 0;
             json_body[bytes_read] = '\0';
 
             JsonValue *root = JSONParse(json_body);
