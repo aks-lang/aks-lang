@@ -509,6 +509,7 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
   if (HasPrefix(name, "Socket") || HasPrefix(name, "Tcp") ||
       HasPrefix(name, "Udp") || HasPrefix(name, "Tls") ||
       HasPrefix(name, "Http") || HasPrefix(name, "WinHttp") ||
+      strcmp(name, "SecretAuthFetch") == 0 ||
       HasPrefix(name, "Dns") || HasPrefix(name, "RawDns") ||
       HasPrefix(name, "Ntp") || HasPrefix(name, "Network") ||
       HasPrefix(name, "NamedPipe") || strcmp(name, "IcmpPingEchoC") == 0 ||
@@ -1270,8 +1271,8 @@ static void CapExtractTargetAndPort(const char *name, uint32_t req, int argc,
     return;
   }
   if (req & AKS_CAP_NET) {
-    if (strcmp(name, "HttpFetch") == 0 && argc >= 2 &&
-        ValKind(args[1]) == VALSTR && ValToStrPtr(args[1])) {
+    if ((strcmp(name, "HttpFetch") == 0 || strcmp(name, "SecretAuthFetch") == 0) &&
+        argc >= 2 && ValKind(args[1]) == VALSTR && ValToStrPtr(args[1])) {
       CapParseUrlHostPort(ValToStrPtr(args[1])->data, target, tcap, port_out);
     } else if ((strcmp(name, "WinHttpGetC") == 0 || strcmp(name, "WinHttpPostC") == 0) &&
                argc >= 1 && ValKind(args[0]) == VALSTR && ValToStrPtr(args[0])) {

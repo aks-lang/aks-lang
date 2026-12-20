@@ -37,6 +37,7 @@ uint32_t AksSecretBind(const uint8_t *plaintext, size_t len);
 int AksSecretVerifyEqual(uint32_t handle, const uint8_t *candidate, size_t cand_len);
 int AksSecretVerifyHandlesEqual(uint32_t h1, uint32_t h2);
 int AksSecretHashHex(uint32_t handle, char out_hex[65]);
+int AksSecretUnblindCopy(uint32_t handle, uint8_t **out_buf, size_t *out_len);
 int AksSecretDestroy(uint32_t handle);
 size_t AksSecretActiveSlotCount(void);
 

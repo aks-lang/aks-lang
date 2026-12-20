@@ -349,6 +349,31 @@ static int IsValidDeclassifyCall(const Node *e) {
     return 0;
 }
 
+static int StartsWithHttpsCI(const char *s) {
+    if (!s) return 0;
+    static const char p[] = "https://";
+    for (size_t i = 0; i < 8; i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != p[i]) return 0;
+    }
+    return 1;
+}
+
+static int IsValidAuthFetchCall(const Node *e, uint32_t tainted_mask) {
+    if (!e || e->type != NCALL || (e->call.argc != 5 && e->call.argc != 6)) return 0;
+    if ((tainted_mask & ~(1u << 2)) != 0) return 0;
+    const Node *url = e->call.args[1];
+    const Node *host = e->call.args[4];
+    if (!host || host->type != NSTR || !host->sval || !host->sval[0]) return 0;
+    for (const char *p = host->sval; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch <= 0x20 || ch == '@' || ch == '/' || ch == '?' || ch == '#' || ch == '\\') return 0;
+    }
+    if (url && url->type == NSTR && url->sval && !StartsWithHttpsCI(url->sval)) return 0;
+    return 1;
+}
+
 static int IsSanitizedExpr(const Node *e) {
     if (!e || e->type != NCALL || !e->call.callee || e->call.callee->type != NIDENT) return 0;
     if (IsSanitizerFn(e->call.callee->sval)) return 1;
@@ -458,6 +483,13 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         if (fname && strcmp(fname, "SecretDeclassify") == 0) {
             if (!IsValidDeclassifyCall(n)) {
                 RecordLeak(sc, n->line, "SecretDeclassify_invalid_reason", ac[0] ? ac : "reason");
+                return 1;
+            }
+            return 0;
+        }
+        if (fname && strcmp(fname, "SecretAuthFetch") == 0) {
+            if (!IsValidAuthFetchCall(n, tainted_mask)) {
+                RecordLeak(sc, n->line, "SecretAuthFetch_invalid_scope", ac[0] ? ac : "scope");
                 return 1;
             }
             return 0;
@@ -836,7 +868,7 @@ int AksAstUsesSecrets(const Node *ast) {
         return AksAstUsesSecrets(ast->fn.body);
     case NCALL: {
         const char *fn = CalleeName(ast->call.callee);
-        if (IsSecretSourceFn(NULL, fn) || (fn && strcmp(fn, "SecretDeclassify") == 0)) return 1;
+        if (IsSecretSourceFn(NULL, fn) || (fn && (strcmp(fn, "SecretDeclassify") == 0 || strcmp(fn, "SecretAuthFetch") == 0))) return 1;
         if (AksAstUsesSecrets(ast->call.callee)) return 1;
         for (int i = 0; i < ast->call.argc; i++)
             if (AksAstUsesSecrets(ast->call.args[i])) return 1;
@@ -1209,6 +1241,34 @@ int AksSecretHashHex(uint32_t handle, char out_hex[65]) {
     MutexUnlockNative(&g_vault_lock);
     HexEncodeC(digest, 32, out_hex);
     out_hex[64] = '\0';
+    return 1;
+}
+
+int AksSecretUnblindCopy(uint32_t handle, uint8_t **out_buf, size_t *out_len) {
+    if (!out_buf || !out_len) return 0;
+    *out_buf = NULL;
+    *out_len = 0;
+    VaultEnsureInit();
+    MutexLockNative(&g_vault_lock);
+    BlindedSecretSlot *sl = FindSlotLocked(handle);
+    if (!sl) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    uint8_t *plain = (uint8_t *)malloc(sl->len + 1);
+    if (!plain) {
+        MutexUnlockNative(&g_vault_lock);
+        return 0;
+    }
+    for (size_t i = 0; i < sl->len; i++) {
+        plain[i] = (uint8_t)(sl->masked[i] ^ sl->pad[i]);
+    }
+    plain[sl->len] = '\0';
+    size_t len = sl->len;
+    ReblindSlotLocked(sl);
+    MutexUnlockNative(&g_vault_lock);
+    *out_buf = plain;
+    *out_len = len;
     return 1;
 }
 

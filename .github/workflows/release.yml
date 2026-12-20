@@ -65,8 +65,10 @@ jobs:
       - name: Build runtime and GUI installer
         shell: cmd
         run: |
-          build.bat
-          make_installer.bat
+          call build.bat
+          if errorlevel 1 exit /b 1
+          call make_installer.bat
+          if errorlevel 1 exit /b 1
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
@@ -102,6 +104,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: "*-release-assets"
           path: dist
       - name: Upload missing assets to GitHub Release
         env:

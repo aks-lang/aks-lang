@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
 #include "effect_replay.h"
+#include "secret_taint.h"
+#include "crypto_internal.h"
+#include "cap_sandbox.h"
 
 int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                      AKSValue **stacktopptr) {
@@ -2087,6 +2090,306 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                          ValBool(status_code >= 200 && status_code < 300));
     if (resp_body)
       free(resp_body);
+    PUSH(res_obj);
+    *stacktopptr = stacktop;
+    return 1;
+  }
+
+  if (strcmp(name, "SecretAuthFetch") == 0) {
+    if (argc != 5 && argc != 6) {
+      fprintf(stderr, "Runtime error: SecretAuthFetch() expects 5 or 6 args (method, url, handle, header, allowed_host [, body])\n");
+      return -1;
+    }
+    AKSValue bodyval = (argc == 6) ? POP() : ValStr("");
+    AKSValue allowval = POP();
+    AKSValue hdrnameval = POP();
+    AKSValue hval = POP();
+    AKSValue urlval = POP();
+    AKSValue methodval = POP();
+
+    int status_code = 0;
+    char *resp_body = NULL;
+    int resp_len = 0;
+    char err_msg[192] = {0};
+    char host[256] = {0};
+    char path[1024] = {0};
+    int port = 443;
+
+    const char *method_s = (ValKind(methodval) == VALSTR && ValToStrPtr(methodval) && ValToStrPtr(methodval)->data) ? ValToStrPtr(methodval)->data : "";
+    const char *url_s = (ValKind(urlval) == VALSTR && ValToStrPtr(urlval) && ValToStrPtr(urlval)->data) ? ValToStrPtr(urlval)->data : "";
+    const char *hname_s = (ValKind(hdrnameval) == VALSTR && ValToStrPtr(hdrnameval) && ValToStrPtr(hdrnameval)->data) ? ValToStrPtr(hdrnameval)->data : "";
+    const char *allow_s = (ValKind(allowval) == VALSTR && ValToStrPtr(allowval) && ValToStrPtr(allowval)->data) ? ValToStrPtr(allowval)->data : "";
+
+    int ok = 1;
+    if (ValKind(hval) != VALINT) {
+      snprintf(err_msg, sizeof(err_msg), "SecretAuthFetch requires a SecretBind() handle, not a raw string");
+      ok = 0;
+    }
+    if (ok) {
+      size_t mlen = strlen(method_s);
+      if (mlen == 0 || mlen >= 32) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid HTTP method"); }
+      for (size_t i = 0; ok && i < mlen; i++) {
+        char c = method_s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid HTTP method"); }
+      }
+    }
+    if (ok) {
+      size_t hlen = strlen(hname_s);
+      if (hlen == 0 || hlen > 128) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid header name"); }
+      for (size_t i = 0; ok && i < hlen; i++) {
+        unsigned char c = (unsigned char)hname_s[i];
+        int tok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  strchr("!#$%&'*+-.^_`|~", (int)c) != NULL;
+        if (!tok) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid header name character"); }
+      }
+    }
+    if (ok) {
+      static const char pfx[] = "https://";
+      for (size_t i = 0; i < 8; i++) {
+        char c = url_s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != pfx[i]) { ok = 0; snprintf(err_msg, sizeof(err_msg), "SecretAuthFetch requires an https:// URL"); break; }
+      }
+    }
+    if (ok) {
+      const char *hp = url_s + 8;
+      const char *pend = hp;
+      while (*pend && *pend != '/' && *pend != '?' && *pend != '#') {
+        unsigned char c = (unsigned char)*pend;
+        if (c <= 0x20 || c == '@' || c == '\\') { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL authority"); break; }
+        pend++;
+      }
+      if (ok) {
+        const char *colon = NULL;
+        for (const char *q = hp; q < pend; q++) {
+          if (*q == ':') { colon = q; break; }
+        }
+        size_t host_len = colon ? (size_t)(colon - hp) : (size_t)(pend - hp);
+        if (host_len == 0 || host_len >= sizeof(host)) {
+          ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL host");
+        } else {
+          for (size_t i = 0; i < host_len; i++) {
+            char c = hp[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            host[i] = c;
+          }
+          host[host_len] = '\0';
+          if (colon) {
+            long pv = strtol(colon + 1, NULL, 10);
+            if (pv <= 0 || pv > 65535) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
+            else port = (int)pv;
+          }
+          if (*pend) snprintf(path, sizeof(path), "%s", pend);
+          else snprintf(path, sizeof(path), "/");
+        }
+      }
+    }
+    if (ok) {
+      size_t alen = strlen(allow_s);
+      if (alen == 0 || alen != strlen(host)) {
+        ok = 0; snprintf(err_msg, sizeof(err_msg), "URL host does not match allowed_host");
+      } else {
+        for (size_t i = 0; i < alen; i++) {
+          char a = allow_s[i];
+          if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+          if (a != host[i]) { ok = 0; snprintf(err_msg, sizeof(err_msg), "URL host does not match allowed_host"); break; }
+        }
+      }
+    }
+
+    uint8_t *sec_buf = NULL;
+    size_t sec_len = 0;
+    if (ok) {
+      if (!AksSecretUnblindCopy((uint32_t)ValToInt(hval), &sec_buf, &sec_len)) {
+        ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid or destroyed secret vault handle");
+      } else {
+        for (size_t i = 0; i < sec_len; i++) {
+          if (sec_buf[i] == '\r' || sec_buf[i] == '\n' || sec_buf[i] == '\0') {
+            ok = 0; snprintf(err_msg, sizeof(err_msg), "Secret value contains disallowed control byte"); break;
+          }
+        }
+      }
+    }
+
+    if (!ok) {
+      AksCapTraceEvent(task, "SecretAuthFetch", "deny", host[0] ? host : url_s, err_msg);
+      if (sec_buf) { AksCryptoSecureZero(sec_buf, sec_len + 1); free(sec_buf); }
+    } else {
+      AksCapTraceEvent(task, "SecretAuthFetch", "allow", host, "scoped_tls_header");
+      size_t hdr_cap = strlen(hname_s) + 2 + sec_len + 3;
+      char *hdr_line = (char *)malloc(hdr_cap);
+      if (!hdr_line) {
+        snprintf(err_msg, sizeof(err_msg), "Out of memory");
+      } else {
+        size_t hn_len = strlen(hname_s);
+        memcpy(hdr_line, hname_s, hn_len);
+        hdr_line[hn_len] = ':';
+        hdr_line[hn_len + 1] = ' ';
+        if (sec_len > 0) memcpy(hdr_line + hn_len + 2, sec_buf, sec_len);
+        hdr_line[hn_len + 2 + sec_len] = '\r';
+        hdr_line[hn_len + 3 + sec_len] = '\n';
+        hdr_line[hn_len + 4 + sec_len] = '\0';
+#ifdef _WIN32
+        WCHAR whost[256] = {0}, wpath[1024] = {0}, wmethod[32] = {0};
+        MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 256);
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
+        MultiByteToWideChar(CP_UTF8, 0, method_s, -1, wmethod, 32);
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, NULL, 0);
+        WCHAR *whdrs = (wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
+        if (whdrs) MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, whdrs, wlen);
+        HINTERNET hSession = WinHttpOpen(L"AKS-SecretFlow/1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (hSession) {
+          HINTERNET hConnect = WinHttpConnect(hSession, whost, (INTERNET_PORT)port, 0);
+          if (hConnect) {
+            HINTERNET hRequest = WinHttpOpenRequest(hConnect, wmethod, wpath, NULL, WINHTTP_NO_REFERER,
+                                                    WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+            if (hRequest) {
+              DWORD dis = WINHTTP_DISABLE_REDIRECTS;
+              WinHttpSetOption(hRequest, WINHTTP_OPTION_DISABLE_FEATURE, &dis, sizeof(dis));
+              LPVOID pdata = WINHTTP_NO_REQUEST_DATA;
+              DWORD dlen = 0;
+              if (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval) && ValToStrPtr(bodyval)->len > 0) {
+                pdata = (LPVOID)ValToStrPtr(bodyval)->data;
+                dlen = (DWORD)ValToStrPtr(bodyval)->len;
+              }
+              BOOL sent = WinHttpSendRequest(hRequest, whdrs ? whdrs : WINHTTP_NO_ADDITIONAL_HEADERS,
+                                             whdrs ? (DWORD)(wlen - 1) : 0, pdata, dlen, dlen, 0);
+              if (whdrs) { AksCryptoSecureZero(whdrs, (size_t)wlen * sizeof(WCHAR)); free(whdrs); whdrs = NULL; }
+              if (sent && WinHttpReceiveResponse(hRequest, NULL)) {
+                DWORD status = 0, ssz = sizeof(status);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX)) {
+                  status_code = (int)status;
+                }
+                resp_body = (char *)malloc(1);
+                if (resp_body) {
+                  resp_body[0] = '\0';
+                  DWORD dwSize = 0, dwDl = 0;
+                  do {
+                    if (!WinHttpQueryDataAvailable(hRequest, &dwSize) || dwSize == 0) break;
+                    char *buf = (char *)malloc(dwSize);
+                    if (!buf) break;
+                    if (WinHttpReadData(hRequest, buf, dwSize, &dwDl) && dwDl > 0) {
+                      char *nb = (char *)realloc(resp_body, (size_t)resp_len + dwDl + 1);
+                      if (nb) {
+                        resp_body = nb;
+                        memcpy(resp_body + resp_len, buf, dwDl);
+                        resp_len += (int)dwDl;
+                        resp_body[resp_len] = '\0';
+                      }
+                    }
+                    free(buf);
+                  } while (dwSize > 0);
+                }
+              } else {
+                snprintf(err_msg, sizeof(err_msg), "TLS request failed");
+              }
+              WinHttpCloseHandle(hRequest);
+            }
+            WinHttpCloseHandle(hConnect);
+          }
+          WinHttpCloseHandle(hSession);
+        }
+        if (whdrs) { AksCryptoSecureZero(whdrs, (size_t)wlen * sizeof(WCHAR)); free(whdrs); }
+#else
+        char port_s[16];
+        snprintf(port_s, sizeof(port_s), "%d", port);
+        struct addrinfo hints, *res_ai = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, port_s, &hints, &res_ai) != 0 || !res_ai) {
+          snprintf(err_msg, sizeof(err_msg), "DNS resolution failed");
+        } else {
+          int sock = socket(res_ai->ai_family, res_ai->ai_socktype, res_ai->ai_protocol);
+          if (sock >= 0) {
+            struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
+            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (connect(sock, res_ai->ai_addr, res_ai->ai_addrlen) == 0) {
+              int tls_id = CreateTLSContext((SOCKET)sock, 0);
+              if (tls_id >= 0 && PerformTLSHandshake(tls_id, host) == 0) {
+                const char *bd = (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval) && ValToStrPtr(bodyval)->data) ? ValToStrPtr(bodyval)->data : "";
+                int blen = (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval)) ? ValToStrPtr(bodyval)->len : 0;
+                size_t req_cap = strlen(method_s) + strlen(path) + strlen(host) + strlen(hdr_line) + (size_t)blen + 128;
+                char *req = (char *)malloc(req_cap);
+                if (req) {
+                  int rn = snprintf(req, req_cap, "%s %s HTTP/1.1\r\nHost: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                                    method_s, path, host, hdr_line, blen);
+                  if (rn > 0 && blen > 0) { memcpy(req + rn, bd, (size_t)blen); rn += blen; }
+                  int sent = (rn > 0) ? TLSSendData(tls_id, req, rn) : -1;
+                  AksCryptoSecureZero(req, req_cap);
+                  free(req);
+                  if (sent > 0) {
+                    size_t raw_cap = 4096, raw_len = 0;
+                    char *raw = (char *)malloc(raw_cap);
+                    if (raw) {
+                      for (;;) {
+                        if (raw_len + 2048 >= raw_cap) {
+                          if (raw_cap >= 16 * 1024 * 1024) break;
+                          raw_cap *= 2;
+                          char *nr = (char *)realloc(raw, raw_cap);
+                          if (!nr) break;
+                          raw = nr;
+                        }
+                        int got = TLSRecvData(tls_id, raw + raw_len, (int)(raw_cap - raw_len - 1));
+                        if (got <= 0) break;
+                        raw_len += (size_t)got;
+                      }
+                      raw[raw_len] = '\0';
+                      const char *sp = strchr(raw, ' ');
+                      if (sp) status_code = (int)strtol(sp + 1, NULL, 10);
+                      const char *sep = strstr(raw, "\r\n\r\n");
+                      if (sep) {
+                        sep += 4;
+                        resp_len = (int)(raw_len - (size_t)(sep - raw));
+                        resp_body = (char *)malloc((size_t)resp_len + 1);
+                        if (resp_body) { memcpy(resp_body, sep, (size_t)resp_len); resp_body[resp_len] = '\0'; }
+                      }
+                      free(raw);
+                    }
+                  } else {
+                    snprintf(err_msg, sizeof(err_msg), "TLS send failed");
+                  }
+                }
+                TLSCloseContext(tls_id);
+              } else {
+                if (tls_id >= 0) TLSCloseContext(tls_id);
+                snprintf(err_msg, sizeof(err_msg), "TLS handshake or certificate verification failed");
+              }
+            } else {
+              snprintf(err_msg, sizeof(err_msg), "TCP connect failed");
+            }
+            close(sock);
+          } else {
+            snprintf(err_msg, sizeof(err_msg), "Socket creation failed");
+          }
+          freeaddrinfo(res_ai);
+        }
+#endif
+        AksCryptoSecureZero(hdr_line, hdr_cap);
+        free(hdr_line);
+      }
+      if (sec_buf) { AksCryptoSecureZero(sec_buf, sec_len + 1); free(sec_buf); }
+    }
+
+    ValFree(&bodyval);
+    ValFree(&allowval);
+    ValFree(&hdrnameval);
+    ValFree(&hval);
+    ValFree(&urlval);
+    ValFree(&methodval);
+    AKSValue res_obj = ValStruct("HttpResponse");
+    StructSetFieldNative(ValToObj(res_obj), "status", ValInt(status_code));
+    AKSValue body_out = resp_body ? ValStrLen(resp_body, resp_len) : ValStr("");
+    StructSetFieldNative(ValToObj(res_obj), "body", body_out);
+    ValFree(&body_out);
+    AKSValue err_out = ValStr(err_msg);
+    StructSetFieldNative(ValToObj(res_obj), "error", err_out);
+    ValFree(&err_out);
+    StructSetFieldNative(ValToObj(res_obj), "ok", ValBool(status_code >= 200 && status_code < 300));
+    if (resp_body) free(resp_body);
     PUSH(res_obj);
     *stacktopptr = stacktop;
     return 1;

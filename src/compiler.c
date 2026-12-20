@@ -2976,6 +2976,7 @@ Compiler *CompNew(void) {
     CompNewFn(c, "SecretHash");
     CompNewFn(c, "SecretDestroy");
     CompNewFn(c, "SecretDeclassify");
+    CompNewFn(c, "SecretAuthFetch");
     CompNewFn(c, "SynthCegisFn");
     CompNewFn(c, "WcetVerifyFn");
     CompNewFn(c, "ZkProveExec");

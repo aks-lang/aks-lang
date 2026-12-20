@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "effect_replay.h"
 #include "vm_internal.h"
+#include "crypto_internal.h"
 
 int VMExecSelectOp(VM *vm, VMTask *task, uint8_t **ipptr,
                    AKSValue **stacktopptr, CallFrame **frameptr,
@@ -475,15 +476,38 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
   } else {
     const char *msg = "Uncaught exception";
     char temp_msg[512];
-    if (ValKind(exception_val) == VALSTR && ValToStrPtr(exception_val) &&
-        ValToStrPtr(exception_val)->is_secret) {
+    int exc_is_sec = 0;
+    {
+      AKSValue stack_chk[64];
+      int sp_chk = 0;
+      stack_chk[sp_chk++] = exception_val;
+      int steps = 0;
+      while (sp_chk > 0 && !exc_is_sec && steps++ < 512) {
+        AKSValue cur = stack_chk[--sp_chk];
+        ValType ck = ValKind(cur);
+        if (ck == VALSTR && ValToStrPtr(cur) && ValToStrPtr(cur)->is_secret) {
+          exc_is_sec = 1;
+        } else if ((ck == VALARR || ck == VALTUPLE) && ValToArr(cur)) {
+          AKSArray *a = ValToArr(cur);
+          for (int i = 0; i < a->count && sp_chk < 64; i++) stack_chk[sp_chk++] = a->items[i];
+        } else if (ck == VALSTRUCT && ValToObj(cur)) {
+          AKSStruct *st = ValToObj(cur);
+          for (int i = 0; i < st->fieldcount && sp_chk < 64; i++) stack_chk[sp_chk++] = st->fieldvals[i];
+        }
+      }
+    }
+    if (exc_is_sec) {
       msg = "[REDACTED:secret]";
     } else {
       AKSValue str_val = ValToStr(exception_val);
-      if (ValKind(str_val) == VALSTR) {
-        strncpy(temp_msg, ValToStrPtr(str_val)->data, sizeof(temp_msg) - 1);
-        temp_msg[sizeof(temp_msg) - 1] = '\0';
-        msg = temp_msg;
+      if (ValKind(str_val) == VALSTR && ValToStrPtr(str_val)) {
+        if (ValToStrPtr(str_val)->is_secret) {
+          msg = "[REDACTED:secret]";
+        } else {
+          strncpy(temp_msg, ValToStrPtr(str_val)->data, sizeof(temp_msg) - 1);
+          temp_msg[sizeof(temp_msg) - 1] = '\0';
+          msg = temp_msg;
+        }
       }
       ValFree(&str_val);
     }
