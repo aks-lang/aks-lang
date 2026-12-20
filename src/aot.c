@@ -103,10 +103,12 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "typedef struct AKSStruct AKSStruct;\n");
   fprintf(f, "typedef struct AKSBoundMethod AKSBoundMethod;\n");
   fprintf(f, "typedef struct AKSArena AKSArena;\n\n");
+  fprintf(f, "static void aot_secure_zero(void *p, size_t n);\n\n");
   fprintf(f, "struct AKSString {\n");
   fprintf(f, "    char *data;\n");
   fprintf(f, "    int len;\n");
   fprintf(f, "    int refcount;\n");
+  fprintf(f, "    int is_secret;\n");
   fprintf(f, "};\n\n");
   fprintf(f, "struct AKSBoundMethod {\n");
   fprintf(f, "    AKSValue *receiver, recv_in;\n");
@@ -355,6 +357,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    str->data = strdup(s ? s : \"\");\n");
   fprintf(f, "    str->len = (int)strlen(str->data);\n");
   fprintf(f, "    str->refcount = 1;\n");
+  fprintf(f, "    str->is_secret = 0;\n");
   fprintf(f, "    gActiveStrs++;\n");
   fprintf(f, "    return ((uint64_t)0xFFF4 << 48) | ((uintptr_t)str & "
              "0x0000FFFFFFFFFFFFULL);\n");
@@ -826,7 +829,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    if(!v) return;\n");
   fprintf(f, "    switch(valtype(*v)) {\n");
   fprintf(f, "        case VALSTR:\n");
-  fprintf(f, "            if(valtostrptr(*v) && InterlockedDecrement(&valtostrptr(*v)->refcount) <= 0) { if(valtostrptr(*v)->data) free(valtostrptr(*v)->data); free(valtostrptr(*v)); InterlockedDecrement(&gActiveStrs); }\n");
+  fprintf(f, "            { AKSString *sp = valtostrptr(*v); if(sp && InterlockedDecrement(&sp->refcount) <= 0) { if(sp->data) { if(sp->is_secret) aot_secure_zero(sp->data, (size_t)sp->len); free(sp->data); } free(sp); InterlockedDecrement(&gActiveStrs); } }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALARR:\n");
   fprintf(f, "            if(valtoarr(*v) && --valtoarr(*v)->refcount<=0) {\n");
@@ -1040,6 +1043,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    if (chkopoverload(a, b, \"opadd\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALSTR || valtype(b)==VALSTR) {\n");
   fprintf(f, "        AKSValue as=valtostr(a), bs=valtostr(b);\n");
+  fprintf(f, "        int is_sec=(valtostrptr(as)->is_secret || valtostrptr(bs)->is_secret);\n");
   fprintf(f, "        int len=valtostrptr(as)->len+valtostrptr(bs)->len;\n");
   fprintf(f, "        char *buf=malloc(len+1);\n");
   fprintf(f,
@@ -1048,7 +1052,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "memcpy(buf+valtostrptr(as)->len,valtostrptr(bs)->data,"
              "valtostrptr(bs)->len);\n");
   fprintf(f, "        buf[len]=0;\n");
-  fprintf(f, "        AKSValue r=valstr(buf); free(buf);\n");
+  fprintf(f, "        AKSValue r=valstr(buf); if(is_sec && valtostrptr(r)){ valtostrptr(r)->is_secret=1; aot_secure_zero(buf,(size_t)len); } free(buf);\n");
   fprintf(f, "        valfree(&as); valfree(&bs);\n");
   fprintf(f, "        return r;\n");
   fprintf(f, "    }\n");
@@ -1317,7 +1321,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "printf(\"%%s\",valtobool(v)?\"true\":\"false\"); break;\n");
   fprintf(f, "        case VALNULL:   printf(\"null\"); break;\n");
   fprintf(
-      f, "        case VALSTR: printf(\"%%s\",valtostrptr(v)->data); break;\n");
+      f, "        case VALSTR: printf(\"%%s\",valtostrptr(v)->is_secret?\"[REDACTED]\":valtostrptr(v)->data); break;\n");
   fprintf(f, "        case VALFN:     printf(\"<function>\"); break;\n");
   fprintf(f, "        case VALCHANNEL: printf(\"<channel>\"); break;\n");
   fprintf(f, "        case VALTASK:    printf(\"<task>\"); break;\n");

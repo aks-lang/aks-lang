@@ -463,13 +463,18 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
   } else {
     const char *msg = "Uncaught exception";
     char temp_msg[512];
-    AKSValue str_val = ValToStr(exception_val);
-    if (ValKind(str_val) == VALSTR) {
-      strncpy(temp_msg, ValToStrPtr(str_val)->data, sizeof(temp_msg) - 1);
-      temp_msg[sizeof(temp_msg) - 1] = '\0';
-      msg = temp_msg;
+    if (ValKind(exception_val) == VALSTR && ValToStrPtr(exception_val) &&
+        ValToStrPtr(exception_val)->is_secret) {
+      msg = "[REDACTED:secret]";
+    } else {
+      AKSValue str_val = ValToStr(exception_val);
+      if (ValKind(str_val) == VALSTR) {
+        strncpy(temp_msg, ValToStrPtr(str_val)->data, sizeof(temp_msg) - 1);
+        temp_msg[sizeof(temp_msg) - 1] = '\0';
+        msg = temp_msg;
+      }
+      ValFree(&str_val);
     }
-    ValFree(&str_val);
 
     if (gTestMode) {
       task->haserror = 1;

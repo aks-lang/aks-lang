@@ -232,6 +232,7 @@ static const StdlibRouteSlot g_stdlib_route_defs[] = {
     {0xF1D24340u, "HexEncode", ExecuteStdlibCryptoDb},
     {0x64F1F343u, "MemoryProtectSet", ExecuteStdlibOs},
     {0x39FDE34Cu, "CheckIntersect", ExecuteStdlibCore},
+    {0u, "SecretProtectVal", ExecuteStdlibCore},
     {0xF811634Du, "OsHeapWalkC", ExecuteStdlibOs},
     {0x8497434Du, "ThreadBarrierWait", ExecuteStdlibOs},
     {0x3D99A34Fu, "ProcessWorkingSet", ExecuteStdlibOs},

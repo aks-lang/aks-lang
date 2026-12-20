@@ -1104,6 +1104,12 @@ int AksCapTraceEnabled(void) {
   return g_cap_scope.trace_fp != NULL;
 }
 
+const char *AksCapGetTracePath(void) {
+  if (!g_cap_scope.trace_fp || !g_cap_scope.trace_path[0])
+    return NULL;
+  return g_cap_scope.trace_path;
+}
+
 static void CapJsonWriteEsc(FILE *f, const char *s) {
   fputc('"', f);
   if (s) {

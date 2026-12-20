@@ -583,4 +583,21 @@ extern VMProfilingStats gVMProfiling;
 int DetectHotFunction(VM *vm, FnProto *fn);
 int DetectHotLoop(VM *vm, FnProto *fn, int offset);
 
+static inline int VMTakeJitPendingError(VMTask *task, char *buf, size_t cap) {
+    if (!task || !task->haserror || task->state == 3 || !buf || cap == 0)
+        return 0;
+    const char *src = task->stdlib_error_message[0]
+                          ? task->stdlib_error_message
+                          : (task->last_cap_denied[0] ? task->last_cap_denied
+                                                      : "Security error");
+    size_t len = strlen(src);
+    if (len >= cap)
+        len = cap - 1;
+    memcpy(buf, src, len);
+    buf[len] = '\0';
+    task->haserror = 0;
+    task->stdlib_error_message[0] = '\0';
+    return 1;
+}
+
 #endif // Vmh

@@ -64,6 +64,7 @@ struct AKSString {
   char *data;
   int len;
   int refcount;
+  int is_secret;
 };
 
 struct AKSBoundMethod {
@@ -383,6 +384,8 @@ AKSValue ValBool(int b);
 AKSValue ValNull(void);
 AKSValue ValStr(const char *s);
 AKSValue ValStrLen(const char *s, int len);
+AKSValue ValSecretStrLen(const char *s, int len);
+AKSValue ValMarkSecret(AKSValue v);
 AKSValue ValArr(int cap);
 AKSValue ValStruct(const char *typename);
 AKSValue ValArrStack(VMTask *task, int cap);

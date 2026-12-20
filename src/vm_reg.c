@@ -1383,6 +1383,14 @@ enter_register_interpreter_loop:
           VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
+          {
+            char jerr[512];
+            if (VMTakeJitPendingError(task, jerr, sizeof(jerr))) {
+              ValFree(&ret);
+              RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+              continue;
+            }
+          }
           ValFree(&frameslots[dst]);
           frameslots[dst] = ret;
           REG_DISPATCH_OR_BREAK();
@@ -1623,6 +1631,14 @@ enter_register_interpreter_loop:
           VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
+          {
+            char jerr[512];
+            if (VMTakeJitPendingError(task, jerr, sizeof(jerr))) {
+              ValFree(&ret);
+              RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+              continue;
+            }
+          }
           ValFree(&frameslots[dst]);
           frameslots[dst] = ret;
           REG_DISPATCH_OR_BREAK();
@@ -2530,8 +2546,14 @@ enter_register_interpreter_loop:
       ip = frame->fn->chunk.code + curr_inst->bytecodeoffset;
       frame->ip = ip;
       task->stacktop = (int)(stacktop - task->stack);
-      RaiseValX(vm, err, &ip, &stacktop, &frame, &frameslots);
+      int _rrc = VMRegRaiseValueHelper(vm, task, err, &ip, &stacktop, &frame,
+                                       &frameslots, &regip, io_instructionsrun,
+                                       instructionsrun);
       ValFree(&err);
+      if (_rrc == 1)
+        goto enter_register_interpreter_loop;
+      if (_rrc == 3)
+        return 3;
       continue;
       REG_DISPATCH_OR_BREAK();
     }

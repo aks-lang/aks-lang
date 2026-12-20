@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "value.h"
+#include "crypto_internal.h"
 #include "vm.h"
 #include <math.h>
 #include <stdio.h>
@@ -323,6 +324,57 @@ static inline uint32_t HashStr(const char *s, int len) {
   return h;
 }
 
+static AKSValue ValStrAllocRaw(const char *s, int len, int is_secret) {
+  if (!s)
+    s = "";
+  if (len < 0)
+    len = 0;
+  AKSString *str = malloc(sizeof(AKSString));
+  if (!str)
+    return ValNull();
+  str->data = malloc((size_t)len + 1);
+  if (!str->data) {
+    free(str);
+    return ValNull();
+  }
+  if (len > 0)
+    memcpy(str->data, s, (size_t)len);
+  str->data[len] = '\0';
+  str->len = len;
+  str->refcount = 1;
+  str->is_secret = is_secret ? 1 : 0;
+  AtomicIncrement(&gActiveStrs);
+  return ((uint64_t)0xFFF4 << 48) | ((uintptr_t)str & 0x0000FFFFFFFFFFFFULL);
+}
+
+AKSValue ValSecretStrLen(const char *s, int len) {
+  return ValStrAllocRaw(s, len, 1);
+}
+
+AKSValue ValMarkSecret(AKSValue v) {
+  if (ValKind(v) == VALSTR) {
+    AKSString *sp = ValToStrPtr(v);
+    if (!sp)
+      return ValNull();
+    if (sp->is_secret)
+      return ValCopy(v);
+    return ValSecretStrLen(sp->data, sp->len);
+  }
+  if (ValKind(v) == VALARR || ValKind(v) == VALTUPLE) {
+    AKSArray *arr = ValToArr(v);
+    if (arr && !arr->invalidated) {
+      for (int i = 0; i < arr->count; i++) {
+        if (ValKind(arr->items[i]) == VALSTR) {
+          AKSValue wrapped = ValMarkSecret(arr->items[i]);
+          ValFree(&arr->items[i]);
+          arr->items[i] = wrapped;
+        }
+      }
+    }
+  }
+  return ValCopy(v);
+}
+
 AKSValue ValStrLen(const char *s, int len) {
   if (!s)
     s = "";
@@ -330,7 +382,8 @@ AKSValue ValStrLen(const char *s, int len) {
     uint32_t h = HashStr(s, len) & (INTERN_BUCKETS - 1);
     InternLock(h);
     for (StringInternEntry *e = g_intern_buckets[h]; e; e = e->next) {
-      if (e->str && e->str->len == len && memcmp(e->str->data, s, len) == 0) {
+      if (e->str && !e->str->is_secret && e->str->len == len &&
+          memcmp(e->str->data, s, len) == 0) {
         AtomicIncrement(&e->str->refcount);
         InternUnlock(h);
         return ((uint64_t)0xFFF4 << 48) |
@@ -340,20 +393,10 @@ AKSValue ValStrLen(const char *s, int len) {
     InternUnlock(h);
   }
 
-  AKSString *str = malloc(sizeof(AKSString));
+  AKSValue res = ValStrAllocRaw(s, len, 0);
+  AKSString *str = (ValKind(res) == VALSTR) ? ValToStrPtr(res) : NULL;
   if (!str)
-    return ValNull();
-  str->data = malloc(len + 1);
-  if (!str->data) {
-    free(str);
-    return ValNull();
-  }
-  if (len > 0)
-    memcpy(str->data, s, len);
-  str->data[len] = '\0';
-  str->len = len;
-  str->refcount = 1;
-  AtomicIncrement(&gActiveStrs);
+    return res;
 
   if (len <= 64) {
     uint32_t h = HashStr(s, len) & (INTERN_BUCKETS - 1);
@@ -367,7 +410,7 @@ AKSValue ValStrLen(const char *s, int len) {
     InternUnlock(h);
   }
 
-  return ((uint64_t)0xFFF4 << 48) | ((uintptr_t)str & 0x0000FFFFFFFFFFFFULL);
+  return res;
 }
 
 void ValDumpActiveStrings(void) {
@@ -377,7 +420,8 @@ void ValDumpActiveStrings(void) {
     for (StringInternEntry *e = g_intern_buckets[i]; e; e = e->next) {
       if (e->str && e->str->refcount > 0) {
         fprintf(stderr, "[DEBUG LEAK] Leaked string: '%s' (refcount=%d)\n",
-                e->str->data, e->str->refcount);
+                e->str->is_secret ? "[REDACTED]" : e->str->data,
+                e->str->refcount);
       }
     }
   }
@@ -1238,7 +1282,7 @@ void ValFreeFunc(AKSValue *v) {
     AKSString *str = ValToStrPtr(*v);
     if (str) {
       int should_free = 0;
-      if (str->len <= 64 && str->data) {
+      if (!str->is_secret && str->len <= 64 && str->data) {
         uint32_t h = HashStr(str->data, str->len) & (INTERN_BUCKETS - 1);
         InternLock(h);
         if (AtomicDecrement(&str->refcount) <= 0) {
@@ -1263,8 +1307,11 @@ void ValFreeFunc(AKSValue *v) {
       if (should_free) {
         if (gAksAsanActive)
           AksSanQuarantinePtr(str);
-        if (str->data)
+        if (str->data) {
+          if (str->is_secret && str->len > 0)
+            AksCryptoSecureZero(str->data, (size_t)str->len);
           free(str->data);
+        }
         free(str);
         AtomicDecrement(&gActiveStrs);
       }
@@ -1557,7 +1604,8 @@ static AKSValue ValDeepCloneCtx(AKSValue v, DeepCloneCtx *ctx, int depth) {
         case VALSTR: {
             AKSString *s = ValToStrPtr(v);
             if (!s || !s->data) return ValNull();
-            return ValStrLen(s->data, s->len);
+            return s->is_secret ? ValSecretStrLen(s->data, s->len)
+                                : ValStrLen(s->data, s->len);
         }
         case VALARR: {
             AKSArray *arr = ValToArr(v);
@@ -1660,6 +1708,7 @@ AKSValue ValAdd(AKSValue a, AKSValue b) {
   if (ta == VALSTR && tb == VALSTR) {
     AKSString *sa = ValToStrPtr(a);
     AKSString *sb = ValToStrPtr(b);
+    int is_sec = (sa->is_secret || sb->is_secret);
     int len = sa->len + sb->len;
     char stackbuf[512];
     char *buf = (len < 512) ? stackbuf : malloc(len + 1);
@@ -1668,7 +1717,9 @@ AKSValue ValAdd(AKSValue a, AKSValue b) {
     memcpy(buf, sa->data, sa->len);
     memcpy(buf + sa->len, sb->data, sb->len);
     buf[len] = 0;
-    AKSValue r = ValStrLen(buf, len);
+    AKSValue r = is_sec ? ValSecretStrLen(buf, len) : ValStrLen(buf, len);
+    if (is_sec)
+      AksCryptoSecureZero(buf, (size_t)len);
     if (buf != stackbuf)
       free(buf);
     return r;
@@ -1676,6 +1727,7 @@ AKSValue ValAdd(AKSValue a, AKSValue b) {
   if (ta == VALSTR || tb == VALSTR) {
     AKSValue as = (ta == VALSTR) ? ValCopy(a) : ValToStr(a);
     AKSValue bs = (tb == VALSTR) ? ValCopy(b) : ValToStr(b);
+    int is_sec = (ValToStrPtr(as)->is_secret || ValToStrPtr(bs)->is_secret);
     int len = ValToStrPtr(as)->len + ValToStrPtr(bs)->len;
     char stackbuf[512];
     char *buf = (len < 512) ? stackbuf : malloc(len + 1);
@@ -1688,7 +1740,9 @@ AKSValue ValAdd(AKSValue a, AKSValue b) {
     memcpy(buf + ValToStrPtr(as)->len, ValToStrPtr(bs)->data,
            ValToStrPtr(bs)->len);
     buf[len] = 0;
-    AKSValue r = ValStrLen(buf, len);
+    AKSValue r = is_sec ? ValSecretStrLen(buf, len) : ValStrLen(buf, len);
+    if (is_sec)
+      AksCryptoSecureZero(buf, (size_t)len);
     if (buf != stackbuf)
       free(buf);
     ValFree(&as);
@@ -2052,7 +2106,7 @@ void ValPrint(AKSValue v) {
     printf("null");
     break;
   case VALSTR:
-    printf("%s", ValToStrPtr(v)->data);
+    printf("%s", ValToStrPtr(v)->is_secret ? "[REDACTED]" : ValToStrPtr(v)->data);
     break;
   case VALFN:
     printf("<function>");

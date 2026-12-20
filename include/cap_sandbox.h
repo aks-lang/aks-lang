@@ -71,6 +71,7 @@ int AksCapAddNetScope(const char *spec);
 int AksCapSetTraceFile(const char *path);
 void AksCapCloseTraceFile(void);
 int AksCapTraceEnabled(void);
+const char *AksCapGetTracePath(void);
 int AksBytecodeSignFileWithRoe(const char *raw_aksb_path, const char *out_path,
                                const uint8_t sk[64], uint32_t cap_mask,
                                int enforce_cap, const char *roe_text);

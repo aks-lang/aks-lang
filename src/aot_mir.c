@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "compiler_internal.h"
+#include "cap_sandbox.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1609,6 +1610,37 @@ void AotEmitExtraRuntimeHelpers(FILE *f) {
       "    return r;\n"
       "}\n",
       f);
+  fputs(
+      "static void aot_secure_zero(void *p, size_t n) {\n"
+      "    volatile unsigned char *vp = (volatile unsigned char *)p;\n"
+      "    while (n--) *vp++ = 0;\n"
+      "}\n"
+      "static void aot_trace_cap(const char *fn, const char *cap, const char *dec, const char *target) {\n"
+      "    const char *envp = getenv(\"AKS_CAP_TRACE\");\n",
+      f);
+  {
+    const char *tp = AksCapGetTracePath();
+    if (tp && *tp) {
+      fputs("    const char *baked = \"", f);
+      for (const char *p = tp; *p; p++) {
+        if (*p == '\\' || *p == '"') fputc('\\', f);
+        fputc(*p, f);
+      }
+      fputs("\";\n", f);
+    } else {
+      fputs("    const char *baked = NULL;\n", f);
+    }
+  }
+  fputs(
+      "    const char *tp = (envp && *envp) ? envp : baked;\n"
+      "    if (!tp || !*tp) return;\n"
+      "    FILE *tf = fopen(tp, \"ab\");\n"
+      "    if (!tf) return;\n"
+      "    fprintf(tf, \"{\\\"engine\\\":\\\"aot\\\",\\\"fn\\\":\\\"%s\\\",\\\"cap\\\":\\\"%s\\\",\\\"decision\\\":\\\"%s\\\",\\\"target\\\":\\\"%s\\\"}\\n\",\n"
+      "            fn ? fn : \"\", cap ? cap : \"\", dec ? dec : \"\", target ? target : \"\");\n"
+      "    fclose(tf);\n"
+      "}\n",
+      f);
 }
 
 void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
@@ -2264,13 +2296,15 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        return -1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFILoad\") == 0) {\n");
-  fprintf(f, "        if (!(vm->permissions & 32)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        AKSValue cap = valnull();\n");
   fprintf(f, "        if (argc == 2) cap = POP();\n");
   fprintf(f, "        else if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
   fprintf(f, "        if (valtype(arg) != VALSTR) { valfree(&arg); "
              "valfree(&cap); return -1; }\n");
+  fprintf(f, "        const char *libpath = valtostrptr(arg) ? valtostrptr(arg)->data : \"\";\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { aot_trace_cap(\"FFILoad\", \"FFI\", \"deny\", libpath); fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); valfree(&arg); valfree(&cap); return -1; }\n");
+  fprintf(f, "        aot_trace_cap(\"FFILoad\", \"FFI\", \"allow\", libpath);\n");
   fprintf(f, "        valfree(&cap);\n");
   fprintf(f, "        int64_t libhandle = 0;\n");
   fprintf(f, "#ifdef _WIN32\n");
@@ -2285,10 +2319,12 @@ void AotEmitStdlibTailAndCall(FILE *f) {
              "stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFIFree\") == 0) {\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { aot_trace_cap(\"FFIFree\", \"FFI\", \"deny\", \"\"); fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
   fprintf(
       f, "        if (valtype(arg) != VALINT) { valfree(&arg); return -1; }\n");
+  fprintf(f, "        aot_trace_cap(\"FFIFree\", \"FFI\", \"allow\", \"\");\n");
   fprintf(f, "        int64_t libhandle = valtoint(arg);\n");
   fprintf(f, "        if (libhandle != 0) {\n");
   fprintf(f, "#ifdef _WIN32\n");
@@ -2301,7 +2337,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
              "return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFICall\") == 0) {\n");
-  fprintf(f, "        if (!(vm->permissions & 32)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { aot_trace_cap(\"FFICall\", \"FFI\", \"deny\", \"\"); fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        if (argc != 4) return -1;\n");
   fprintf(f, "        AKSValue argsarrval = POP(); AKSValue sigval = POP(); "
              "AKSValue symval = POP(); AKSValue handleval = POP();\n");
@@ -2312,6 +2348,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "            valfree(&argsarrval); valfree(&sigval); "
              "valfree(&symval); valfree(&handleval); return -1;\n");
   fprintf(f, "        }\n");
+  fprintf(f, "        aot_trace_cap(\"FFICall\", \"FFI\", \"allow\", valtostrptr(symval) ? valtostrptr(symval)->data : \"\");\n");
   fprintf(f, "        int64_t handle = valtoint(handleval);\n");
   fprintf(f,
           "        if (handle == 0) { valfree(&argsarrval); valfree(&sigval); "
@@ -2408,6 +2445,16 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   AotEmitStdlibBenchmarks(f);
+  fprintf(f, "    if (strcmp(name, \"SecretProtectVal\") == 0) {\n");
+  fprintf(f, "        if (argc != 1) return -1;\n");
+  fprintf(f, "        AKSValue arg = POP();\n");
+  fprintf(f, "        if (valtype(arg) == VALSTR && valtostrptr(arg)) {\n");
+  fprintf(f, "            AKSValue r = valstr(valtostrptr(arg)->data);\n");
+  fprintf(f, "            if (valtype(r) == VALSTR && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
+  fprintf(f, "            valfree(&arg); PUSH(r);\n");
+  fprintf(f, "        } else { PUSH(arg); }\n");
+  fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
   fprintf(f, "    return -1;\n");
   fprintf(f, "#undef PUSH\n");
   fprintf(f, "#undef POP\n");

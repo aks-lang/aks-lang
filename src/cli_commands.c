@@ -1354,15 +1354,17 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
                          const char *sign_key_arg, const char *cap_policy_csv) {
   char roe_buf[2048];
   int has_roe = AksCapBuildRoeString(roe_buf, sizeof(roe_buf));
-  if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg) && !has_roe && !gLockdownMode) {
-    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file> or --lockdown/--allow-* scope.\n");
+  if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg) && !has_roe &&
+      !gLockdownMode && !gSandboxEnabled) {
+    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file> or --lockdown/--sandbox/--allow-* scope.\n");
     return 1;
   }
   uint8_t sk[64];
   memset(sk, 0, sizeof(sk));
   int want_sign = (sign_key_arg && *sign_key_arg);
-  uint32_t cap_mask = gLockdownMode ? gCapAllowMask : AKS_CAP_ALL;
-  int enforce_cap = (gLockdownMode || has_roe) ? 1 : 0;
+  int sand_or_lock = (gLockdownMode || gSandboxEnabled);
+  uint32_t cap_mask = sand_or_lock ? gCapAllowMask : AKS_CAP_ALL;
+  int enforce_cap = (sand_or_lock || has_roe) ? 1 : 0;
   if (want_sign) {
     if (!AksLoadHexKeyOrArg(sign_key_arg, sk, 64)) {
       fprintf(stderr, "Error: Invalid --sign-key '%s' (expected 128-char hex or key file).\n",
@@ -1376,7 +1378,7 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
         AksCryptoSecureZero(sk, sizeof(sk));
         return 1;
       }
-      if (gLockdownMode) cap_mask &= gCapAllowMask;
+      if (sand_or_lock) cap_mask &= gCapAllowMask;
       enforce_cap = 1;
     }
   } else if (cap_policy_csv) {
@@ -1384,7 +1386,7 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
       fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
       return 1;
     }
-    if (gLockdownMode) cap_mask &= gCapAllowMask;
+    if (sand_or_lock) cap_mask &= gCapAllowMask;
     enforce_cap = 1;
   }
 

@@ -2089,6 +2089,7 @@ Compiler *CompNew(void) {
     CompNewFn(c, "globals");
     CompNewFn(c, "Evaluate");
     CompNewFn(c, "CheckIntersect");
+    CompNewFn(c, "SecretProtectVal");
     CompNewFn(c, "pop");
     CompNewFn(c, "remove");
     CompNewFn(c, "remove_at");

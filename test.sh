@@ -200,6 +200,70 @@ rm -f build/test_adv.akspcc
 ./build/aks test tests/TestSecBinTriage.aks
 ./build/aks --lockdown --allow-read=tests run tests/TestScopedSandbox.aks
 ./build/aks --lockdown --allow-read=. --allow-write=. run tests/TestPcapAudit.aks
+./build/aks run tests/TestCoreSecurity.aks
+./build/aks run --jit=x64 tests/TestCoreSecurity.aks
+
+# Verify VM/JIT/compile-exe/AOT security & capability parity
+SEC_TD=$(mktemp -d)
+cat > "$SEC_TD/leak.aks" << 'EOF'
+@secret let api_key = "sk-live-secret";
+println(api_key);
+EOF
+for sec_cmd in "run" "--jit=x64 run"; do
+  if ./build/aks $sec_cmd "$SEC_TD/leak.aks" >/dev/null 2>&1; then
+    echo "FAILED: @secret leak unexpectedly succeeded in mode: $sec_cmd"
+    rm -rf "$SEC_TD"; exit 1
+  fi
+done
+if ./build/aks compile "$SEC_TD/leak.aks" -o "$SEC_TD/leak.aksb" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: @secret leak compiled"; exit 1
+fi
+if ./build/aks compile-exe "$SEC_TD/leak.aks" "$SEC_TD/leak.exe" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: @secret leak compile-exe"; exit 1
+fi
+if ./build/aks compile-aot "$SEC_TD/leak.aks" -o "$SEC_TD/leak.aot" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: @secret leak compile-aot"; exit 1
+fi
+
+cat > "$SEC_TD/ffi.aks" << 'EOF'
+let lib = FFILoad("libc.so.6");
+println("loaded:" + str(lib != null));
+if (lib != null) {
+    FFIFree(lib);
+}
+EOF
+if ./build/aks --lockdown run "$SEC_TD/ffi.aks" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: FFILoad allowed under VM --lockdown"; exit 1
+fi
+if ./build/aks --lockdown --jit=x64 run "$SEC_TD/ffi.aks" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: FFILoad allowed under JIT --lockdown"; exit 1
+fi
+./build/aks --lockdown --allow-ffi run "$SEC_TD/ffi.aks" >/dev/null
+./build/aks --sandbox compile-exe "$SEC_TD/ffi.aks" "$SEC_TD/sandbox_exe" >/dev/null 2>&1
+if "$SEC_TD/sandbox_exe" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: FFILoad allowed under compile-exe --sandbox"; exit 1
+fi
+./build/aks --lockdown --trace-caps="$SEC_TD/aot_deny.jsonl" compile-aot -o "$SEC_TD/aot_deny" "$SEC_TD/ffi.aks" >/dev/null 2>&1
+if "$SEC_TD/aot_deny" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: AOT --lockdown allowed FFILoad"; exit 1
+fi
+if AKS_CAP_MASK=0x7F "$SEC_TD/aot_deny" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: AOT --lockdown escalated by AKS_CAP_MASK"; exit 1
+fi
+grep -q '"decision":"deny"' "$SEC_TD/aot_deny.jsonl"
+
+cat > "$SEC_TD/ffi_free_forged.aks" << 'EOF'
+FFIFree(0);
+EOF
+./build/aks --lockdown compile-aot -o "$SEC_TD/aot_free_deny" "$SEC_TD/ffi_free_forged.aks" >/dev/null 2>&1
+if "$SEC_TD/aot_free_deny" >/dev/null 2>&1; then
+  rm -rf "$SEC_TD"; echo "FAILED: AOT --lockdown allowed FFIFree"; exit 1
+fi
+
+./build/aks --lockdown --allow-ffi --trace-caps="$SEC_TD/aot_allow.jsonl" compile-aot -o "$SEC_TD/aot_allow" "$SEC_TD/ffi.aks" >/dev/null 2>&1
+"$SEC_TD/aot_allow" | grep -q 'loaded:true'
+grep -q '"decision":"allow"' "$SEC_TD/aot_allow.jsonl"
+rm -rf "$SEC_TD"
 ./build/aks run tests/TestFuzzParser.aks
 ./build/aks test tests/TestFuzzParser.aks
 ./build/aks run tests/TestSecReAndProto.aks

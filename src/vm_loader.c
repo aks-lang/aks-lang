@@ -367,7 +367,7 @@ int VMLoadBuffer(VM *vm, const uint8_t *buffer, size_t size) {
     gSandboxEnabled = 1;
     sig_cap_enf = 1;
   }
-  if ((is_signed || roe_buf[0]) && sig_cap_enf && vm) {
+  if (sig_cap_enf && vm) {
     uint32_t base = vm->default_cap_enforced ? vm->default_cap_mask : AKS_CAP_ALL;
     vm->default_cap_enforced = 1;
     vm->default_cap_mask = base & sig_cap_mask;

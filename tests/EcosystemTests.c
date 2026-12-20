@@ -242,49 +242,70 @@ static int EcoStartLoopback(EcoLoopSrv *srv, int max_conns) {
 int main(void) {
     printf("Running Ecosystem & Package Manager C Unit Tests\n\n");
 
-    // & 5.2 Package Manager & Registry Initialization
-    int res_init = PkgInit(".");
-    if (res_init == 0) {
-        printf("PASS: [aks-pkg init & manifest generation]\n");
-        g_pass_count++;
-    } else {
-        printf("FAIL: [aks-pkg init]\n");
-        g_fail_count++;
-    }
+    /* Run PkgInit / PkgAdd / Keygen / SBOM inside an isolated temp dir so the repo root stays clean */
+    {
+        char init_orig_cwd[1024] = "";
+        int init_ch_ok = 0;
+        PkgRemoveDirRecursive("eco_init_tmp");
+        PkgMkDirp("eco_init_tmp");
+#ifdef _WIN32
+        if (_getcwd(init_orig_cwd, sizeof(init_orig_cwd)) != NULL)
+            init_ch_ok = (_chdir("eco_init_tmp") == 0);
+#else
+        if (getcwd(init_orig_cwd, sizeof(init_orig_cwd)) != NULL)
+            init_ch_ok = (chdir("eco_init_tmp") == 0);
+#endif
 
-    int res_add = PkgAdd("aks-http@1.0.0-alpha");
-    if (res_add == 0) {
-        printf("PASS: [aks-pkg add with semantic versioning]\n");
-        g_pass_count++;
-    } else {
-        printf("FAIL: [aks-pkg add]\n");
-        g_fail_count++;
-    }
+        // & 5.2 Package Manager & Registry Initialization
+        int res_init = PkgInit(".");
+        if (res_init == 0) {
+            printf("PASS: [aks-pkg init & manifest generation]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [aks-pkg init]\n");
+            g_fail_count++;
+        }
 
-    // Security & Supply Chain (Keygen, Sign, Verify, SBOM)
-    int res_key = PkgKeygen("test_sec_key");
-    if (res_key == 0) {
-        printf("PASS: [Package Security: Ed25519 Keygen]\n");
-        g_pass_count++;
-    } else {
-        printf("FAIL: [Package Security: Keygen]\n");
-        g_fail_count++;
-    }
+        int res_add = PkgAdd("aks-http@1.0.0-alpha");
+        if (res_add == 0) {
+            printf("PASS: [aks-pkg add with semantic versioning]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [aks-pkg add]\n");
+            g_fail_count++;
+        }
 
-    int res_sbom = PkgExportSbom("test_sbom.json");
-    if (res_sbom == 0) {
-        printf("PASS: [Supply Chain: CycloneDX SBOM Export]\n");
-        g_pass_count++;
-    } else {
-        printf("FAIL: [Supply Chain: SBOM Export]\n");
-        g_fail_count++;
-    }
+        // Security & Supply Chain (Keygen, Sign, Verify, SBOM)
+        int res_key = PkgKeygen("test_sec_key");
+        if (res_key == 0) {
+            printf("PASS: [Package Security: Ed25519 Keygen]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Package Security: Keygen]\n");
+            g_fail_count++;
+        }
 
-    // Cleanup generated test files
-    remove("aks.json");
-    remove("test_sec_key.private.pem");
-    remove("test_sec_key.public.pem");
-    remove("test_sbom.json");
+        int res_sbom = PkgExportSbom("test_sbom.json");
+        if (res_sbom == 0) {
+            printf("PASS: [Supply Chain: CycloneDX SBOM Export]\n");
+            g_pass_count++;
+        } else {
+            printf("FAIL: [Supply Chain: SBOM Export]\n");
+            g_fail_count++;
+        }
+
+        if (init_ch_ok) {
+#ifdef _WIN32
+            if (_chdir(init_orig_cwd) == 0)
+                PkgRemoveDirRecursive("eco_init_tmp");
+#else
+            if (chdir(init_orig_cwd) == 0)
+                PkgRemoveDirRecursive("eco_init_tmp");
+#endif
+        } else {
+            PkgRemoveDirRecursive("eco_init_tmp");
+        }
+    }
 
     // SemVer constraint solver verification (^, ~, >=, <, ranges, 0.x semantics)
     int sv_ok =

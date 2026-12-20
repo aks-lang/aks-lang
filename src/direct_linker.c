@@ -236,20 +236,21 @@ int CreateDirectExecutableWithSecurity(const char *sourcepath, const char *outpu
     CompFree(aksCompiler);
 
     {
-        extern int gLockdownMode;
+        extern int gLockdownMode, gSandboxEnabled;
         extern uint32_t gCapAllowMask;
         char roe_buf[2048];
         int has_roe = AksCapBuildRoeString(roe_buf, sizeof(roe_buf));
         int want_sign = (sign_key_arg && *sign_key_arg);
-        uint32_t cap_mask = (gLockdownMode ? gCapAllowMask : AKS_CAP_ALL);
-        int enforce_cap = (gLockdownMode || has_roe || (cap_policy_csv && *cap_policy_csv)) ? 1 : 0;
+        int sand_or_lock = (gLockdownMode || gSandboxEnabled);
+        uint32_t cap_mask = (sand_or_lock ? gCapAllowMask : AKS_CAP_ALL);
+        int enforce_cap = (sand_or_lock || has_roe || (cap_policy_csv && *cap_policy_csv)) ? 1 : 0;
         if (cap_policy_csv && *cap_policy_csv) {
             if (!AksCapParseMaskList(cap_policy_csv, &cap_mask)) {
                 fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
                 remove(tempbcpath);
                 return 0;
             }
-            if (gLockdownMode) cap_mask &= gCapAllowMask;
+            if (sand_or_lock) cap_mask &= gCapAllowMask;
         }
         if (want_sign) {
             uint8_t sk[64];
@@ -266,7 +267,7 @@ int CreateDirectExecutableWithSecurity(const char *sourcepath, const char *outpu
                 remove(tempbcpath);
                 return 0;
             }
-        } else if (has_roe || gLockdownMode || enforce_cap) {
+        } else if (has_roe || enforce_cap) {
             if (!AksBytecodeWrapRoeFile(tempbcpath, tempbcpath, cap_mask, enforce_cap,
                                         has_roe ? roe_buf : NULL)) {
                 fprintf(stderr, "Compiler error: Failed to embed ROE policy.\n");

@@ -45,6 +45,14 @@ fn main() {
     expect_clean("fn pub_fn(x) { print(x); } pub_fn(\"hello\");", "public_arg_clean");
     expect_clean("let g = \"ok\"; fn safe_g() { print(g); } safe_g(); let secret_key = \"k\"; g = secret_key;", "global_tainted_after_call");
 
+    // Runtime @secret wrapping keeps equality and SecretBind/Verify working while wiping on free
+    @secret let rt_token = "tok_" + "live_987";
+    let h_rt = SecretBind(rt_token);
+    assert(SecretVerifyEqual(h_rt, rt_token), "runtime @secret verification failed");
+    assert(Length(rt_token) == 12, "runtime @secret length failed");
+    assert(SecretDestroy(h_rt), "runtime @secret destroy failed");
+    print("  PASS [secret/runtime_zeroize_lifecycle]: verified");
+
     print("ALL CORE SECURITY TESTS PASSED!");
 }
 

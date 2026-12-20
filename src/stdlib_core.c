@@ -151,6 +151,15 @@ int ExecuteStdlibCore(VM *vm, VMTask *task, const char *name, int argc,
       PUSH(ValInt(sz));
       *stacktopptr = stacktop;
       return 1;
+    } else if (strcmp(name, "SecretProtectVal") == 0) {
+      if (argc != 1)
+        return -1;
+      AKSValue arg = POP();
+      AKSValue wrapped = ValMarkSecret(arg);
+      ValFree(&arg);
+      PUSH(wrapped);
+      *stacktopptr = stacktop;
+      return 1;
     }
     break;
   }

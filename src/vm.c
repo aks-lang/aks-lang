@@ -249,6 +249,11 @@ enter_stack_interpreter:
       task->stacktop = (int)(stacktop - task->stack);
       VMExecuteJITCompiled(vm, task, frame->fn, currentoffset, &stacktop,
                            &frame, &frameslots, &ip);
+      {
+        char jerr[512];
+        if (VMTakeJitPendingError(task, jerr, sizeof(jerr)))
+          RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+      }
       continue;
     }
 
@@ -1192,6 +1197,11 @@ enter_stack_interpreter:
           task->stacktop = (int)(stacktop - task->stack);
           VMExecuteJITCompiled(vm, task, frame->fn, targetoffset, &stacktop,
                                &frame, &frameslots, &ip);
+          {
+            char jerr[512];
+            if (VMTakeJitPendingError(task, jerr, sizeof(jerr)))
+              RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+          }
           continue;
         }
         AksGcCollectIfReady();
@@ -1341,6 +1351,13 @@ enter_stack_interpreter:
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
+          {
+            char jerr[512];
+            if (VMTakeJitPendingError(task, jerr, sizeof(jerr))) {
+              RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+              continue;
+            }
+          }
           VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;
@@ -1613,6 +1630,13 @@ enter_stack_interpreter:
 
           VMExecuteJITCompiled(vm, task, callee, -1, &stacktop, &newframe,
                                &frameslots, &ip);
+          {
+            char jerr[512];
+            if (VMTakeJitPendingError(task, jerr, sizeof(jerr))) {
+              RaiseX(vm, jerr, &ip, &stacktop, &frame, &frameslots);
+              continue;
+            }
+          }
           VMFramePopCap(task); task->framecount--;
           frame = &task->frames[task->framecount - 1];
           frameslots = task->stack + frame->slotsbase;

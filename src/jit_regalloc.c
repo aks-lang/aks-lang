@@ -2185,6 +2185,9 @@ AKSValue JitMethodCallFn(VM *vm, int64_t fnid, int64_t argc, AKSValue *argv) {
     if (!vm || fnid < 0 || fnid >= vm->fncount || argc < 0 || argc > JIT_MAX_CALL_ARGS) {
         return ValNull();
     }
+    if (vm->maintask && vm->maintask->haserror) {
+        return ValNull();
+    }
     FnProto *callee = vm->fns[fnid];
     if (!callee) return ValNull();
 
@@ -2205,7 +2208,22 @@ AKSValue JitMethodCallFn(VM *vm, int64_t fnid, int64_t argc, AKSValue *argv) {
         AKSValue *sp = stk + (int)argc;
         if (!AksCapCheckCallAndAudit(&tmp, callee->name, (int)argc, stk)) {
             while (sp > stk) { --sp; ValFree(sp); }
-            if (vm->maintask) vm->maintask->haserror = 1;
+            if (vm->maintask) {
+                if (tmp.stdlib_error_message[0]) {
+                    snprintf(vm->maintask->stdlib_error_message,
+                             sizeof(vm->maintask->stdlib_error_message), "%s",
+                             tmp.stdlib_error_message);
+                }
+                if (tmp.last_cap_denied[0]) {
+                    snprintf(vm->maintask->last_cap_denied,
+                             sizeof(vm->maintask->last_cap_denied), "%s",
+                             tmp.last_cap_denied);
+                }
+                vm->maintask->cap_denied_count += tmp.cap_denied_count;
+                vm->maintask->haserror = 1;
+            } else if (tmp.stdlib_error_message[0]) {
+                fprintf(stderr, "%s\n", tmp.stdlib_error_message);
+            }
             return ValNull();
         }
         int rc = AksExecuteStdlibHashed(vm, &tmp, callee, callee->name, (int)argc, &sp);

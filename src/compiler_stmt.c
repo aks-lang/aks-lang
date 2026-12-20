@@ -344,7 +344,7 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
     if (n->type == NVARDECL && c->immutable_by_default) {
       isconst = 1;
     }
-    if (isconst && n->decl.name) {
+    if (isconst && !n->decl.is_secret && n->decl.name) {
       CompAddConstGlobal(c, n->decl.name, n->decl.init);
     }
     const char *expectedtype =
@@ -395,6 +395,14 @@ void CompEmitNodeInternal(Compiler *c, Node *n) {
         ChunkWrite(ch, OPCALL, n->line);
         ChunkWriteU16(ch, (uint16_t)fnid, n->line);
         ChunkWrite(ch, 2, n->line);
+      }
+    }
+    if (n->decl.is_secret) {
+      int sp_fnid = CompResolveGlobal(c, "SecretProtectVal", 0);
+      if (sp_fnid >= 0) {
+        ChunkWrite(ch, OPCALL, n->line);
+        ChunkWriteU16(ch, (uint16_t)sp_fnid, n->line);
+        ChunkWrite(ch, 1, n->line);
       }
     }
     if (n->decl.init && n->decl.init->type == NIDENT) {
