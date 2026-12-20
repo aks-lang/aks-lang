@@ -2264,7 +2264,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        return -1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFILoad\") == 0) {\n");
-  fprintf(f, "        if (!(vm->permissions & 16)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        AKSValue cap = valnull();\n");
   fprintf(f, "        if (argc == 2) cap = POP();\n");
   fprintf(f, "        else if (argc != 1) return -1;\n");
@@ -2301,7 +2301,7 @@ void AotEmitStdlibTailAndCall(FILE *f) {
              "return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"FFICall\") == 0) {\n");
-  fprintf(f, "        if (!(vm->permissions & 16)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); return -1; }\n");
   fprintf(f, "        if (argc != 4) return -1;\n");
   fprintf(f, "        AKSValue argsarrval = POP(); AKSValue sigval = POP(); "
              "AKSValue symval = POP(); AKSValue handleval = POP();\n");
@@ -2462,8 +2462,13 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    }\n");
   fprintf(f, "    VMTask task; task.stacktop = argc;\n");
   fprintf(f, "    for (int i = 0; i < argc; i++) task.stack[i] = valcopy(args[i]);\n");
-  fprintf(f, "    static int cap_inited = 0; static uint32_t cached_perms = 0xFFFFFFFFu;\n");
-  fprintf(f, "    if (!cap_inited) { const char *cm = getenv(\"AKS_CAP_MASK\"); if (cm && *cm) cached_perms = (uint32_t)strtoul(cm, NULL, 0); cap_inited = 1; }\n");
+  {
+    extern int gLockdownMode, gSandboxEnabled;
+    extern uint32_t gCapAllowMask;
+    uint32_t baked_perms = (gLockdownMode || gSandboxEnabled) ? (gCapAllowMask & 0x7Fu) : 0xFFFFFFFFu;
+    fprintf(f, "    static int cap_inited = 0; static uint32_t cached_perms = 0x%Xu;\n", baked_perms);
+    fprintf(f, "    if (!cap_inited) { if (getenv(\"AKSLOCKDOWN\")) cached_perms = 0; const char *cm = getenv(\"AKS_CAP_MASK\"); if (cm && *cm) cached_perms &= (uint32_t)strtoul(cm, NULL, 0); cap_inited = 1; }\n");
+  }
   fprintf(f, "    VM vm; memset(&vm, 0, sizeof(vm)); vm.permissions = cached_perms;\n");
   fprintf(f, "    AKSValue *stacktop = task.stack + task.stacktop;\n");
   fprintf(

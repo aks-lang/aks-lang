@@ -690,8 +690,7 @@ int CompCompile(Compiler *c, Node *program) {
       }
     }
   }
-  if (!c->is_prelude_compile && (c->type_checking_enabled || gStrictSecrets) &&
-      (gStrictSecrets || AksAstUsesSecrets(program))) {
+  if (!c->is_prelude_compile && (gStrictSecrets || AksAstUsesSecrets(program))) {
     AksSecretVerifyReport srep;
     if (!AksSecretVerifyAst(program, gStrictSecrets, &srep)) {
       c->last_secret_report = srep;

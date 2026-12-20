@@ -1957,7 +1957,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "        exit(code);\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"sqrt\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"sqrt\") == 0 || strcmp(name, \"SquareRoot\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); double vald = valtype(arg) == "
              "VALFLOAT ? valtofloat(arg) : (double)valtoint(arg);\n");
@@ -1965,7 +1965,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "= stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"abs\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"abs\") == 0 || strcmp(name, \"Absolute\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
   fprintf(f, "        if (valtype(arg) == VALINT) PUSH(valint(valtoint(arg) < "
@@ -1977,7 +1977,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "        valfree(&arg); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"str\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"str\") == 0 || strcmp(name, \"String\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); PUSH(valtostr(arg)); "
              "valfree(&arg); *stacktopptr = stacktop; return 1;\n");
@@ -2000,7 +2000,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"pow\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"pow\") == 0 || strcmp(name, \"Power\") == 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue y = POP(); AKSValue x = POP();\n");
   fprintf(f, "        double dx = valtype(x) == VALFLOAT ? valtofloat(x) : "
@@ -2043,7 +2043,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"ceil\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"ceil\") == 0 || strcmp(name, \"Ceiling\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); double vald = valtype(arg) == "
              "VALFLOAT ? valtofloat(arg) : (double)valtoint(arg);\n");
@@ -2059,7 +2059,7 @@ int CompAot(Compiler *c, const char *outputpath) {
              "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"min\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"min\") == 0 || strcmp(name, \"Minimum\") == 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue b = POP(); AKSValue a = POP();\n");
   fprintf(
@@ -2078,7 +2078,7 @@ int CompAot(Compiler *c, const char *outputpath) {
       "        valfree(&a); valfree(&b); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"max\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"max\") == 0 || strcmp(name, \"Maximum\") == 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue b = POP(); AKSValue a = POP();\n");
   fprintf(

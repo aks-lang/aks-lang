@@ -23,8 +23,10 @@ void AksSecretVerifySetFailAllocForTest(int enable) {
 
 typedef struct {
     char *name;
+    const Node *fn_node;
     uint32_t param_sinks;
     uint32_t param_rets;
+    int checked_epoch;
 } FnTaintSummary;
 
 typedef struct {
@@ -36,6 +38,7 @@ typedef struct {
     int sum_count;
     int sum_cap;
     int building_summaries;
+    int taint_epoch;
 } SecretFnSet;
 
 typedef struct TaintScope {
@@ -73,7 +76,10 @@ static int TaintSet(TaintScope *sc, const char *name, int is_tainted, char *firs
     if (first_name_out && is_tainted) snprintf(first_name_out, 64, "%.63s", name);
     for (int i = 0; i < sc->count; i++) {
         if (strcmp(sc->names[i], name) == 0) {
-            if (is_tainted && !sc->tainted[i] && sc->rep) sc->rep->secret_vars_tracked++;
+            if (is_tainted && !sc->tainted[i]) {
+                if (sc->rep) sc->rep->secret_vars_tracked++;
+                if (sc->secret_fns && !sc->secret_fns->building_summaries) sc->secret_fns->taint_epoch++;
+            }
             sc->tainted[i] = (uint8_t)(is_tainted ? 1 : 0);
             return 1;
         }
@@ -117,7 +123,10 @@ static int TaintSet(TaintScope *sc, const char *name, int is_tainted, char *firs
     sc->names[sc->count] = copy;
     sc->tainted[sc->count] = (uint8_t)(is_tainted ? 1 : 0);
     sc->count++;
-    if (is_tainted && sc->rep) sc->rep->secret_vars_tracked++;
+    if (is_tainted) {
+        if (sc->rep) sc->rep->secret_vars_tracked++;
+        if (sc->secret_fns && !sc->secret_fns->building_summaries) sc->secret_fns->taint_epoch++;
+    }
     return 1;
 }
 
@@ -257,8 +266,10 @@ static FnTaintSummary *SecretFnGetOrAddSummary(SecretFnSet *set, const char *nam
     memcpy(dup, name, nlen);
     FnTaintSummary *slot = &set->summaries[set->sum_count++];
     slot->name = dup;
+    slot->fn_node = NULL;
     slot->param_sinks = 0;
     slot->param_rets = 0;
+    slot->checked_epoch = -1;
     return slot;
 }
 
@@ -286,8 +297,12 @@ static int IsForbiddenLeakSinkFn(const char *fn) {
            strcmp(fn, "FileSystemWriteText") == 0 ||
            strcmp(fn, "FileSystemAppendText") == 0 ||
            strcmp(fn, "FileWrite") == 0 || strcmp(fn, "FileWriteLine") == 0 ||
+           strcmp(fn, "println") == 0 || strcmp(fn, "printf") == 0 ||
+           strcmp(fn, "eprint") == 0 || strcmp(fn, "eprintln") == 0 ||
+           strcmp(fn, "fprintf") == 0 || strcmp(fn, "DebugPrint") == 0 ||
            strcmp(fn, "NtfsAdsWriteC") == 0 || strcmp(fn, "LogInfo") == 0 ||
            strcmp(fn, "LogWarn") == 0 || strcmp(fn, "LogError") == 0 ||
+           strcmp(fn, "LogFatal") == 0 ||
            strcmp(fn, "send") == 0 || strcmp(fn, "Send") == 0 ||
            strcmp(fn, "ActorSend") == 0 || strcmp(fn, "ChannelSend") == 0 ||
            strcmp(fn, "ChannelTrySend") == 0 || strcmp(fn, "NamedPipeCall") == 0 ||
@@ -375,6 +390,11 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         FnTaintSummary *sum = sc->secret_fns ? SecretFnFindSummary(sc->secret_fns, fname) : NULL;
         if (sum && (tainted_mask & sum->param_sinks) != 0) {
             RecordLeak(sc, n->line, fname ? fname : "sink_call", ac);
+        }
+        if (sum && sum->fn_node && !sc->secret_fns->building_summaries &&
+            sum->checked_epoch < sc->secret_fns->taint_epoch) {
+            sum->checked_epoch = sc->secret_fns->taint_epoch;
+            CheckStmtTaint(sum->fn_node, sc);
         }
         if (any_arg_tainted && culprit && clen > 0) snprintf(culprit, clen, "%.63s", ac);
         if (sum && (sum->param_rets != 0 || sum->param_sinks != 0)) {
@@ -546,7 +566,11 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         if (CheckExprTaint(n->whilen.cond, sc, c, sizeof(c))) {
             RecordLeak(sc, n->line, "secret_branch", c);
         }
-        CheckStmtTaint(n->whilen.body, sc);
+        TaintScope b_sc;
+        TaintScopeClone(&b_sc, sc);
+        CheckStmtTaint(n->whilen.body, &b_sc);
+        TaintScopeMergeUnion(sc, &b_sc);
+        TaintScopeFree(&b_sc);
         break;
     }
     case NFOR: {
@@ -555,17 +579,25 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         if (CheckExprTaint(n->forn.cond, sc, c, sizeof(c))) {
             RecordLeak(sc, n->line, "secret_branch", c);
         }
-        CheckStmtTaint(n->forn.post, sc);
-        CheckStmtTaint(n->forn.body, sc);
+        TaintScope b_sc;
+        TaintScopeClone(&b_sc, sc);
+        CheckStmtTaint(n->forn.post, &b_sc);
+        CheckStmtTaint(n->forn.body, &b_sc);
+        TaintScopeMergeUnion(sc, &b_sc);
+        TaintScopeFree(&b_sc);
         break;
     }
     case NFORIN: {
         char c[64] = {0};
         int col_t = CheckExprTaint(n->forin.iter, sc, c, sizeof(c));
+        TaintScope b_sc;
+        TaintScopeClone(&b_sc, sc);
         if (n->forin.var) {
-            TaintSet(sc, n->forin.var, col_t, NULL, n->line);
+            TaintSet(&b_sc, n->forin.var, col_t, NULL, n->line);
         }
-        CheckStmtTaint(n->forin.body, sc);
+        CheckStmtTaint(n->forin.body, &b_sc);
+        TaintScopeMergeUnion(sc, &b_sc);
+        TaintScopeFree(&b_sc);
         break;
     }
     case NMATCH: {
@@ -574,7 +606,11 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
             RecordLeak(sc, n->line, "secret_branch", c);
         }
         for (int i = 0; i < n->match.count; i++) {
-            CheckStmtTaint(n->match.bodies[i], sc);
+            TaintScope a_sc;
+            TaintScopeClone(&a_sc, sc);
+            CheckStmtTaint(n->match.bodies[i], &a_sc);
+            TaintScopeMergeUnion(sc, &a_sc);
+            TaintScopeFree(&a_sc);
         }
         break;
     }
@@ -632,7 +668,47 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
     }
     case NDEFER:
     case NERRDEFER:
+    case NMODULE:
+    case NUNSAFE:
         CheckStmtTaint(n->single.expr, sc);
+        break;
+    case NNURSERY:
+        CheckStmtTaint(n->nursery.body, sc);
+        break;
+    case NREGION:
+        CheckStmtTaint(n->region.body, sc);
+        break;
+    case NATOMIC:
+        CheckStmtTaint(n->atomicn.body, sc);
+        break;
+    case NDESTRUCTARR: {
+        char c[64] = {0};
+        int t = CheckExprTaint(n->destructarr.value, sc, c, sizeof(c));
+        for (int i = 0; i < n->destructarr.count; i++) {
+            if (n->destructarr.names && n->destructarr.names[i]) {
+                TaintSet(sc, n->destructarr.names[i], t, NULL, n->line);
+            }
+        }
+        break;
+    }
+    case NDESTRUCTOBJ: {
+        char c[64] = {0};
+        int t = CheckExprTaint(n->destructobj.value, sc, c, sizeof(c));
+        for (int i = 0; i < n->destructobj.count; i++) {
+            const char *vname = (n->destructobj.aliases && n->destructobj.aliases[i] && n->destructobj.aliases[i][0])
+                                    ? n->destructobj.aliases[i]
+                                    : (n->destructobj.keys ? n->destructobj.keys[i] : NULL);
+            if (vname) TaintSet(sc, vname, t, NULL, n->line);
+        }
+        break;
+    }
+    case NMULTIRETURN:
+        for (int i = 0; i < n->multiret.count; i++) {
+            char c[64] = {0};
+            if (CheckExprTaint(n->multiret.exprs[i], sc, c, sizeof(c)) && !sc->is_secret_fn) {
+                RecordLeak(sc, n->line, "public_return", c);
+            }
+        }
         break;
     default:
         break;
@@ -678,8 +754,33 @@ int AksAstUsesSecrets(const Node *ast) {
                AksAstUsesSecrets(ast->forn.post) || AksAstUsesSecrets(ast->forn.body);
     case NRETURN: case NEXPRSTMT: case NPRINT: case NTHROW:
     case NYIELD: case NDEFER: case NERRDEFER:
+    case NMODULE: case NUNSAFE:
     case NAWAIT: case NSPAWN: case NSPREAD: case NTRYPROPAGATE:
         return AksAstUsesSecrets(ast->single.expr);
+    case NNURSERY:
+        return AksAstUsesSecrets(ast->nursery.body);
+    case NREGION:
+        return AksAstUsesSecrets(ast->region.body);
+    case NATOMIC:
+        return AksAstUsesSecrets(ast->atomicn.body);
+    case NDESTRUCTARR:
+        return AksAstUsesSecrets(ast->destructarr.value);
+    case NDESTRUCTOBJ:
+        return AksAstUsesSecrets(ast->destructobj.value);
+    case NMULTIRETURN:
+        for (int i = 0; i < ast->multiret.count; i++)
+            if (AksAstUsesSecrets(ast->multiret.exprs[i])) return 1;
+        return 0;
+    case NTUPLE:
+        for (int i = 0; i < ast->tuple.count; i++)
+            if (AksAstUsesSecrets(ast->tuple.elems[i])) return 1;
+        return 0;
+    case NREF: case NMUTREF:
+        return AksAstUsesSecrets(ast->refnode.expr);
+    case NRANGE:
+        return AksAstUsesSecrets(ast->range.start) || AksAstUsesSecrets(ast->range.end);
+    case NOPTCHAIN:
+        return AksAstUsesSecrets(ast->optchain.obj) || AksAstUsesSecrets(ast->optchain.idx);
     case NASSIGN:
         return AksAstUsesSecrets(ast->assign.target) || AksAstUsesSecrets(ast->assign.value);
     case NTRYCATCH:
@@ -747,12 +848,13 @@ int AksSecretVerifyAst(const Node *ast, int strict_names, AksSecretVerifyReport 
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < ast->block.count; i++) {
                 const Node *st = ast->block.stmts[i];
-                if (!st || st->type != NFNDECL || !st->fn.name || !st->fn.body || !st->fn.pnames)
+                if (!st || st->type != NFNDECL || !st->fn.name || !st->fn.body)
                     continue;
-                int pc = st->fn.pc < 32 ? st->fn.pc : 32;
-                if (pc <= 0) continue;
                 FnTaintSummary *sum = SecretFnGetOrAddSummary(&sfns, st->fn.name);
                 if (!sum) break;
+                sum->fn_node = st;
+                sum->checked_epoch = 0;
+                int pc = (st->fn.pnames && st->fn.pc > 0) ? (st->fn.pc < 32 ? st->fn.pc : 32) : 0;
                 for (int p = 0; p < pc; p++) {
                     if (!st->fn.pnames[p]) continue;
                     AksSecretVerifyReport trep;
@@ -779,6 +881,8 @@ int AksSecretVerifyAst(const Node *ast, int strict_names, AksSecretVerifyReport 
             }
         }
         sfns.building_summaries = 0;
+        sfns.taint_epoch = 0;
+        for (int i = 0; i < sfns.sum_count; i++) sfns.summaries[i].checked_epoch = 0;
     }
     TaintScope root;
     memset(&root, 0, sizeof(root));
