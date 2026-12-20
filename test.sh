@@ -273,12 +273,20 @@ let sub = Substring(k, 0, 5);
 let h_sub = SecretBind("vault");
 println("sub:" + str(SecretVerifyEqual(h_sub, sub)));
 println("hash:" + SecretHash(h));
+println("strhash:" + SecretHash(k));
+println("decl:" + SecretDeclassify(k, "auth_hdr"));
 println("destroy:" + str(SecretDestroy(h)) + ":" + str(SecretDestroy(h2)) + ":" + str(SecretDestroy(h_sub)));
 EOF
 ./build/aks run "$SEC_TD/sec_vault.aks" | grep -v '^Memory diagnostics:' > "$SEC_TD/vm_vault.out"
 ./build/aks compile-aot -o "$SEC_TD/aot_vault" "$SEC_TD/sec_vault.aks" >/dev/null 2>&1
 "$SEC_TD/aot_vault" | grep -v '^Memory diagnostics:' > "$SEC_TD/aot_vault.out"
 cmp -s "$SEC_TD/vm_vault.out" "$SEC_TD/aot_vault.out"
+AKS_CAP_TRACE="$SEC_TD/aot_decl.jsonl" "$SEC_TD/aot_vault" >/dev/null 2>&1
+grep -q '"fn":"SecretDeclassify"' "$SEC_TD/aot_decl.jsonl"
+grep -q '"target":"auth_hdr"' "$SEC_TD/aot_decl.jsonl"
+./build/aks --lockdown --trace-caps="$SEC_TD/vm_decl.jsonl" run "$SEC_TD/sec_vault.aks" >/dev/null 2>&1
+grep -q '"fn":"SecretDeclassify"' "$SEC_TD/vm_decl.jsonl"
+grep -q '"reason":"auth_hdr"' "$SEC_TD/vm_decl.jsonl"
 grep -q 'eq:true:true:false' "$SEC_TD/aot_vault.out"
 
 cat > "$SEC_TD/ffi_inj.aks" << 'EOF'

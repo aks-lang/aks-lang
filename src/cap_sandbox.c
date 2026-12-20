@@ -1160,6 +1160,11 @@ static void CapTraceEmit(VMTask *task, const char *fn_name, uint32_t req,
   fflush(f);
 }
 
+void AksCapTraceEvent(VMTask *task, const char *fn_name, const char *decision,
+                      const char *target, const char *reason) {
+  CapTraceEmit(task, fn_name, 0u, decision, target, reason);
+}
+
 static int CapEqCase(const char *a, const char *b);
 static int CapStrEqCase(const char *a, const char *b) {
   return CapEqCase(a, b);

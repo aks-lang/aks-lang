@@ -15,6 +15,7 @@
 #include "cegis_synth.h"
 #include "wcet_verify.h"
 #include "crypto_internal.h"
+#include "cap_sandbox.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -794,9 +795,36 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue h_v = (*stacktopptr)[-1];
         *stacktopptr -= 1;
         char hex[65] = {0};
-        AksSecretHashHex((uint32_t)ValToInt(h_v), hex);
+        if (ValKind(h_v) == VALSTR && ValToStrPtr(h_v)) {
+            AKSString *sp = ValToStrPtr(h_v);
+            uint8_t digest[32];
+            Blake2b((const uint8_t *)(sp->data ? sp->data : ""), (size_t)sp->len, digest, 32);
+            BytesToHexStr(digest, 32, hex);
+        } else {
+            AksSecretHashHex((uint32_t)ValToInt(h_v), hex);
+        }
         ValFree(&h_v);
         *(*stacktopptr)++ = ValStr(hex);
+        return 1;
+    }
+    if (strcmp(name, "SecretDeclassify") == 0 && argc >= 2) {
+        AKSValue r_v = (*stacktopptr)[-1];
+        AKSValue s_v = (*stacktopptr)[-2];
+        *stacktopptr -= 2;
+        const char *reason = (ValKind(r_v) == VALSTR && ValToStrPtr(r_v) && ValToStrPtr(r_v)->data)
+                                 ? ValToStrPtr(r_v)->data : "";
+        if (!reason[0]) {
+            ValFree(&r_v); ValFree(&s_v);
+            fprintf(stderr, "Runtime error: SecretDeclassify() requires a non-empty reason string\n");
+            return -1;
+        }
+        AksCapTraceEvent(task, "SecretDeclassify", "allow", "explicit_declassify", reason);
+        AKSValue out = (ValKind(s_v) == VALSTR && ValToStrPtr(s_v))
+                           ? ValStrLen(ValToStrPtr(s_v)->data ? ValToStrPtr(s_v)->data : "",
+                                       ValToStrPtr(s_v)->len)
+                           : ValCopy(s_v);
+        ValFree(&r_v); ValFree(&s_v);
+        *(*stacktopptr)++ = out;
         return 1;
     }
     if (strcmp(name, "SecretDestroy") == 0 && argc >= 1) {

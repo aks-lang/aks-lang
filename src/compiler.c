@@ -2975,6 +2975,7 @@ Compiler *CompNew(void) {
     CompNewFn(c, "SecretVerifyEqual");
     CompNewFn(c, "SecretHash");
     CompNewFn(c, "SecretDestroy");
+    CompNewFn(c, "SecretDeclassify");
     CompNewFn(c, "SynthCegisFn");
     CompNewFn(c, "WcetVerifyFn");
     CompNewFn(c, "ZkProveExec");

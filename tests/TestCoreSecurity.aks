@@ -38,6 +38,15 @@ fn main() {
     expect_blocked("let secret_key = \"k\"; print(Substring(secret_key, 0, 1));", "substr_taint");
     expect_blocked("let secret_key = \"k\"; print(JSONStringifyC({ \"k\": secret_key }));", "jsonc_taint");
     expect_blocked("let secret_key = \"k\"; print(JsonStringify({ \"k\": secret_key }));", "json_taint");
+    expect_blocked("let secret_key = \"k\"; let fns = [LogInfo]; fns[0](secret_key);", "indirect_call_sink");
+    expect_blocked("let secret_key = \"k\"; let log_fn = LogInfo; log_fn(secret_key);", "sink_alias");
+    expect_blocked("fn apply(cb, x) { cb(x); } let secret_key = \"k\"; apply(LogInfo, secret_key);", "callback_param_sink");
+    expect_blocked("let secret_key = \"k\"; FFILoad(secret_key);", "ffiload_sink");
+    expect_blocked("let secret_key = \"k\"; FFISym(0, secret_key);", "ffisym_sink");
+    expect_blocked("let secret_key = \"k\"; FFIFree(secret_key);", "ffifree_sink");
+    expect_blocked("fn rec(x, n) { if (n <= 0) { return x; } return rec(x, n - 1); } let secret_key = \"k\"; print(rec(secret_key, 2));", "recursive_return_taint");
+    expect_blocked("let secret_key = \"k\"; let p = SecretDeclassify(secret_key, \"\"); print(p);", "declassify_empty_reason");
+    expect_blocked("let secret_key = \"k\"; let r = \"dyn\"; let p = SecretDeclassify(secret_key, r); print(p);", "declassify_dynamic_reason");
 
     // Wrapper functions that pass their argument to a sink
     expect_blocked("fn leak(x) { print(x); } let secret_key = \"k\"; leak(secret_key);", "interproc_direct");
@@ -45,6 +54,8 @@ fn main() {
 
     // Properly sanitized and public values should pass without errors
     expect_clean("let secret_key = \"k\"; let h = SecretHash(secret_key); print(h);", "sanitized_hash");
+    expect_clean("let secret_key = \"k\"; let hdr = SecretDeclassify(secret_key, \"tls_auth_header\"); print(hdr);", "explicit_declassify_literal");
+    expect_clean("fn apply(cb, x) { cb(x); } apply(LogInfo, \"pub\");", "callback_public_clean");
     expect_clean("fn pub_fn(x) { print(x); } pub_fn(\"hello\");", "public_arg_clean");
     expect_clean("let g = \"ok\"; fn safe_g() { print(g); } safe_g(); let secret_key = \"k\"; g = secret_key;", "global_tainted_after_call");
 
@@ -59,6 +70,9 @@ fn main() {
     let h_hex = SecretHash(h_rt);
     assert(Length(h_hex) == 64, "SecretHash must produce 64-char BLAKE2b-256 hex");
     assert(h_hex == SecretHash(h_rt2), "matching secrets must share hash");
+    assert(h_hex == SecretHash(rt_token), "SecretHash(str) must match SecretHash(handle)");
+    let decl_tok = SecretDeclassify(rt_token, "tls_auth_header");
+    assert(decl_tok == "tok_live_987" && SecretVerifyEqual(h_rt, rt_token), "SecretDeclassify must preserve original secret");
     assert(SecretDestroy(h_rt), "runtime @secret destroy failed");
     assert(SecretDestroy(h_rt2), "second handle destroy failed");
     @secret let nested = [["inner_tok"]];

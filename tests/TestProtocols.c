@@ -110,7 +110,7 @@ static void feed_lsp_requests(ProtoWriteHandle hWr, const char *root_uri, const 
     send_lsp_msg(hWr, 13, "textDocument/signatureHelp", params_buf);
 
     send_lsp_msg(hWr, 0, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///secret_err.aks\",\"languageId\":\"aks\",\"version\":1,\"text\":\"@secret let api_key = \\\"sk\\\";\\nprint(api_key);\"}}");
-    send_lsp_msg(hWr, 14, "textDocument/codeAction", "{\"textDocument\":{\"uri\":\"file:///secret_err.aks\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":15}},\"context\":{\"diagnostics\":[{\"code\":\"SEC001\",\"message\":\"SecretTaintError[SEC001]: Blocked 1 secret leak(s)\"}]}}");
+    send_lsp_msg(hWr, 14, "textDocument/codeAction", "{\"textDocument\":{\"uri\":\"file:///secret_err.aks\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":15}},\"context\":{\"diagnostics\":[{\"code\":\"SEC001\",\"message\":\"SecretTaintError[SEC001]: Blocked 1 secret leak(s): first at line 2 via print (api_key)\"}]}}");
 
     send_lsp_msg(hWr, 9, "shutdown", "{}");
     send_lsp_msg(hWr, 0, "exit", NULL);
@@ -254,7 +254,7 @@ static int test_lsp(void) {
     const char *sec_action_resp = strstr(full_output, "\"id\":14");
     int got_cross_sig = (sig_resp != NULL && strstr(sig_resp, "fn cross_mul(a: int, b: int) -> int") != NULL);
     int got_sec_diag = (strstr(full_output, "\"code\":\"SEC001\"") != NULL);
-    int got_sec_action = (sec_action_resp != NULL && strstr(sec_action_resp, "SecretHash") != NULL);
+    int got_sec_action = (sec_action_resp != NULL && strstr(sec_action_resp, "\"edit\"") != NULL && strstr(sec_action_resp, "SecretHash(api_key)") != NULL);
 
     if (got_init_response && got_diag && got_related && got_code_action && got_symbols && got_formatting &&
         got_inlay && got_sig_help && got_ws_sym && got_cross_def && got_cross_hover && got_cross_sig &&

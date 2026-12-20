@@ -72,6 +72,8 @@ int AksCapSetTraceFile(const char *path);
 void AksCapCloseTraceFile(void);
 int AksCapTraceEnabled(void);
 const char *AksCapGetTracePath(void);
+void AksCapTraceEvent(VMTask *task, const char *fn_name, const char *decision,
+                      const char *target, const char *reason);
 int AksBytecodeSignFileWithRoe(const char *raw_aksb_path, const char *out_path,
                                const uint8_t sk[64], uint32_t cap_mask,
                                int enforce_cap, const char *roe_text);

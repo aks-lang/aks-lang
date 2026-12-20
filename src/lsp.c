@@ -1536,6 +1536,70 @@ static void HandleRename(JsonValue *id, const char *uri, int line, int character
     SendResponse(id, edits);
 }
 
+static void LspJsonEsc(const char *s, char *out, size_t cap) {
+    size_t w = 0;
+    if (!out || cap == 0) return;
+    if (!s) { out[0] = '\0'; return; }
+    for (const unsigned char *p = (const unsigned char *)s; *p && w + 7 < cap; p++) {
+        if (*p == '"' || *p == '\\') { out[w++] = '\\'; out[w++] = (char)*p; }
+        else if (*p == '\n') { out[w++] = '\\'; out[w++] = 'n'; }
+        else if (*p == '\r') { out[w++] = '\\'; out[w++] = 'r'; }
+        else if (*p == '\t') { out[w++] = '\\'; out[w++] = 't'; }
+        else if (*p < 0x20) { w += (size_t)snprintf(out + w, cap - w, "\\u%04x", (unsigned)*p); }
+        else { out[w++] = (char)*p; }
+    }
+    out[w] = '\0';
+}
+
+static int LspIsIdentCh(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static int LspBuildSecretHashEdit(const char *uri, int line, const char *msg,
+                                  int *col_out, int *len_out, char *var_out, size_t var_cap) {
+    if (!uri || !msg || line < 0 || !var_out || var_cap == 0) return 0;
+    const char *lp = strrchr(msg, '(');
+    const char *rp = lp ? strchr(lp + 1, ')') : NULL;
+    if (!lp || !rp || rp <= lp + 1) return 0;
+    size_t vlen = (size_t)(rp - (lp + 1));
+    if (vlen == 0 || vlen >= var_cap) return 0;
+    for (size_t i = 0; i < vlen; i++) {
+        char ch = lp[1 + i];
+        if (!LspIsIdentCh(ch)) return 0;
+    }
+    if (isdigit((unsigned char)lp[1])) return 0;
+    memcpy(var_out, lp + 1, vlen);
+    var_out[vlen] = '\0';
+
+    Document *doc = DocGet(uri);
+    if (!doc || !doc->text) return 0;
+    const char *p = doc->text;
+    int cur = 0;
+    while (*p && cur < line) {
+        if (*p == '\n') cur++;
+        p++;
+    }
+    if (cur != line) return 0;
+    const char *line_end = p;
+    while (*line_end && *line_end != '\n' && *line_end != '\r') line_end++;
+    size_t line_len = (size_t)(line_end - p);
+    const char *paren = memchr(p, '(', line_len);
+    int best_col = -1;
+    for (int pass = 0; pass < 2 && best_col < 0; pass++) {
+        size_t start = (pass == 0 && paren) ? (size_t)(paren - p + 1) : 0;
+        for (size_t i = start; i + vlen <= line_len; i++) {
+            if (memcmp(p + i, var_out, vlen) != 0) continue;
+            int left_ok = (i == 0) || !LspIsIdentCh(p[i - 1]);
+            int right_ok = (i + vlen == line_len) || !LspIsIdentCh(p[i + vlen]);
+            if (left_ok && right_ok) { best_col = (int)i; break; }
+        }
+    }
+    if (best_col < 0) return 0;
+    *col_out = best_col;
+    *len_out = (int)vlen;
+    return 1;
+}
+
 static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue *diags_arr) {
     char actions[4096] = "[";
     int action_count = 0;
@@ -1602,10 +1666,27 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
         // 5. Secret taint leak (SEC001)
         if ((code && strcmp(code, "SEC001") == 0) || (msg && strstr(msg, "SecretTaintError") != NULL)) {
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
-            LspSafeCat(actions, sizeof(actions),
-                       "{\"title\":\"Sanitize secret with SecretHash() or remove from sink\","
-                       "\"kind\":\"quickfix\","
-                       "\"isPreferred\":true}");
+            int sc_col = 0, sc_len = 0;
+            char sc_var[128] = {0};
+            if (LspBuildSecretHashEdit(uri, line, msg, &sc_col, &sc_len, sc_var, sizeof(sc_var))) {
+                char esc_uri[1024];
+                char act[2048];
+                LspJsonEsc(uri ? uri : "", esc_uri, sizeof(esc_uri));
+                snprintf(act, sizeof(act),
+                         "{\"title\":\"Wrap '%s' with SecretHash()\","
+                         "\"kind\":\"quickfix\","
+                         "\"isPreferred\":true,"
+                         "\"edit\":{\"changes\":{\"%s\":["
+                         "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\"SecretHash(%s)\"}"
+                         "]}}}",
+                         sc_var, esc_uri, line, sc_col, line, sc_col + sc_len, sc_var);
+                LspSafeCat(actions, sizeof(actions), act);
+            } else {
+                LspSafeCat(actions, sizeof(actions),
+                           "{\"title\":\"Sanitize secret with SecretHash() or wrap explicit boundary with SecretDeclassify(val, \\\"reason\\\")\","
+                           "\"kind\":\"quickfix\","
+                           "\"isPreferred\":true}");
+            }
         }
 
         // 6. Non-exhaustive match patterns (E0004)
