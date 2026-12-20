@@ -2,6 +2,12 @@
 
 All notable changes to the "aks-lang" extension will be documented in this file.
 
+## [1.3.0] - 2026-12-20
+
+### Added
+- `aksls` now emits real `WorkspaceEdit` quick-fix payloads for `SEC001` diagnostics, wrapping the flagged identifier in `SecretHash(<var>)`.
+- Aligned release with **AKS v1.3.0 (SecretFlow)**: audited `SecretDeclassify(val, "reason")`, `SecretHash(str)` parity, full string/JSON `is_secret` propagation & zeroization, indirect/callback/FFI taint closure, and the macOS ARM64 JIT fix.
+
 ## [1.2.9] - 2026-12-20
 
 ### Changed

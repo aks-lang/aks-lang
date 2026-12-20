@@ -9,6 +9,7 @@
 #include "compiler.h"
 #include "aksmir.h"
 #include "vm.h"
+#include "secret_taint.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +44,8 @@ static void FuzzSourceInput(const uint8_t *data, size_t size) {
         Compiler *c = CompNew();
         if (c) {
             if (CompCompile(c, prog)) {
+                AksSecretVerifyReport srep;
+                (void)AksSecretVerifyAst(prog, 1, &srep);
                 MIRModule *m = MIRLowerProgram(prog, NULL);
                 if (m) {
                     (void)MIRVerify(m, NULL);
@@ -105,6 +108,12 @@ static const char *kSeedSources[] = {
     "\"unterminated string\\n\x01\x02",
     "((((((((((((((((((((((((1))))))))))))))))))))))))\n",
     "fn rec() { return rec(); }\n",
+    "@secret let k = \"s\"; println(k);\n",
+    "@secret let k = \"s\"; let fns = [LogInfo]; fns[0](k);\n",
+    "fn apply(cb, x) { cb(x); } @secret let k = \"s\"; apply(LogInfo, k);\n",
+    "@secret let k = \"s\"; let d = SecretDeclassify(k, \"\");\n",
+    "@secret let k = \"s\"; let d = SecretDeclassify(k, \"ok\"); println(d);\n",
+    "fn r(x, n) { if (n <= 0) { return x; } return r(x, n - 1); } @secret let k = \"s\"; r(k, 1);\n",
     NULL
 };
 

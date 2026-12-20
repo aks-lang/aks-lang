@@ -2,7 +2,7 @@
   "name": "aks-lang",
   "displayName": "AKS Compiler & Security",
   "description": "Official AKS language support: syntax highlighting, native LSP intelligence, DAP debugger, secret-taint security checks, and sandbox execution.",
-  "version": "1.2.9",
+  "version": "1.3.0",
   "publisher": "aks-lang",
   "author": {
     "name": "Anoop Kumar Sharma"

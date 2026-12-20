@@ -2,15 +2,29 @@
 
 [![AKS Matrix CI/CD](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml)
 [![AKS CI](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml)
-[![Version](https://img.shields.io/badge/version-v1.2.9-informational.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.3.0-informational.svg)](VERSION)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20ARM64-blue.svg)](#quick-start)
 [![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**AKS** is a systems and application programming language engineered for **predictable performance**, **explicit ownership and deterministic resource lifecycles**, and a **unified developer toolchain** in a single native binary.
+**AKS** is a systems and application programming language built around **AKS SecretFlow**: data carries its security classification throughout its lifetime, and accidental disclosure is blocked at compile time and protected at runtime across the VM, JIT, AOT, and LSP.
 
-### Core Technical Pillars
-1. **Predictable Execution & Compilation:** Dual-tier bytecode VM (stack + register) with x86-64/ARM64 JIT and `aksmir` SSA compilation to C99, LLVM IR, freestanding NoStd C, WebAssembly/WASI, MLIR, and SPIR-V.
+### Core Focus: AKS SecretFlow
+- **Static information-flow enforcement (`SEC001`):** `@secret` declarations and `SecretBind` values are tracked across aliases, branches, loops, closures, containers, destructuring, indirect calls, sink aliases, callback parameters, recursive returns, and FFI/raw sinks (`FFILoad`, `FFISym`, `FFICall`, `FFIFree`, `RawSyscall`, `InlineAsm`).
+- **Explicit, audited declassification:** Unsanitized leaks fail compilation (`SEC001`), and `aksls` provides real `WorkspaceEdit` quick-fixes to wrap flagged identifiers in `SecretHash()`. When a secret legitimately crosses a boundary, `SecretDeclassify(val, "reason")` requires a non-empty string-literal reason and records a JSON-escaped audit event when `--trace-caps` / `AKS_CAP_TRACE` is enabled.
+- **Runtime classification & buffer wiping:** `AKSString.is_secret` propagates through string/JSON transforms (`+`, `Substring`, `split`, `replace`, `trim`, `trim_start`, `trim_end`, `lines`, `chars`, `repeat`, `Utf8CharAt`, `lower`, `upper`, `RegexSearch`, `RegexReplace`, `UnicodeNormalize`, `JSONStringifyC`, `JsonStringify`), redacts accidental prints/coredumps as `[REDACTED]`, backs `SecretBind`/`SecretVerifyEqual`/`SecretHash` (vault handle or direct string BLAKE2b-256) with a blinded XOR-pad vault, and wipes owned/grown temp buffers with `AksCryptoSecureZero()`.
+- **Honest boundaries:** Native C libraries behind FFI, hardware/timing side channels, OS swap/pagefiles, full compiler-generated stack/register copy wiping, and independent third-party cryptographic audits are **not** guaranteed. See [`docs/ThreatModel.md`](docs/ThreatModel.md).
+
+```aks
+@secret let api_key = "sk-example";
+// println(api_key); // blocked at compile time with SEC001
+let fingerprint = SecretHash(api_key);
+println(fingerprint); // allowed: 64-char BLAKE2b-256 hex
+let hdr = SecretDeclassify(api_key, "tls_auth_header"); // audited via --trace-caps
+```
+
+### Supporting Architecture
+1. **Execution & Compilation:** Dual-tier bytecode VM (stack + register) with x86-64/ARM64 JIT and `aksmir` SSA compilation to C99, LLVM IR, freestanding NoStd C, WebAssembly/WASI, MLIR, and SPIR-V.
 2. **Explicit Ownership & Hybrid Memory Management:** Compile-time affine borrow checking (`E0382`/`E0499`/`E0502`), explicit arena regions (`region (r)`), scoped `defer`/`errdefer`, thread-safe atomic RC with static RC elision, and cycle collection.
 3. **Unified Single-Binary Toolchain:** Compiler, formatter (`aks fmt`), linter (`aks lint`), package manager (`aks pkg`), LSP (`aksls`), DAP, C-header binder (`aks bind`), fuzzing, SBOM export, and multi-target builders without external runtime dependencies.
 

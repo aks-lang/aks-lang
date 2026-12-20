@@ -47,6 +47,12 @@ fn main() {
     expect_blocked("fn rec(x, n) { if (n <= 0) { return x; } return rec(x, n - 1); } let secret_key = \"k\"; print(rec(secret_key, 2));", "recursive_return_taint");
     expect_blocked("let secret_key = \"k\"; let p = SecretDeclassify(secret_key, \"\"); print(p);", "declassify_empty_reason");
     expect_blocked("let secret_key = \"k\"; let r = \"dyn\"; let p = SecretDeclassify(secret_key, r); print(p);", "declassify_dynamic_reason");
+    expect_blocked("let secret_key = \"k\"; let p = SecretDeclassify(secret_key, \"   \"); print(p);", "declassify_whitespace_reason");
+    expect_blocked("let secret_key = \"k\"; let a = [secret_key]; for (x in a) { print(x); }", "forin_secret_iter");
+    expect_blocked("let secret_key = \"k\"; try { throw secret_key; } catch (e) { print(e); }", "try_throw_secret");
+    expect_blocked("fn leak_task(x) { print(x); } let secret_key = \"k\"; let t = spawn leak_task(secret_key); await t;", "spawn_capture_secret");
+    expect_blocked("let secret_key = \"k\"; fn outer() { fn inner() { print(secret_key); } inner(); } outer();", "nested_closure_secret");
+    expect_blocked("struct Holder " + "{" + " v: string; " + "}" + " let secret_key = \"k\"; let h = Holder " + "{" + " v: secret_key " + "}" + "; print(h.v);", "struct_field_secret");
 
     // Wrapper functions that pass their argument to a sink
     expect_blocked("fn leak(x) { print(x); } let secret_key = \"k\"; leak(secret_key);", "interproc_direct");

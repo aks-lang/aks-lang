@@ -1,10 +1,10 @@
 PackageIdentifier: AksLang.AKS
-PackageVersion: 1.2.9
+PackageVersion: 1.3.0
 InstallerType: exe
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/aks-lang/aks-lang/releases/download/v1.2.9/aks-installer-v1.2.9.exe
-    InstallerSha256: 60C57F805BFD976B728DFC5C7DFA5C316C9C2E71C51CDAA38D6115206B050168
+    InstallerUrl: https://github.com/aks-lang/aks-lang/releases/download/v1.3.0/aks-installer-v1.3.0.exe
+    InstallerSha256: 8A8F80A77ED73C46CFC3EC24F9F024BC60DE2A227C4F967C67A1E9EAF500C138
     InstallerSwitches:
       Silent: --silent
       SilentWithProgress: --silent

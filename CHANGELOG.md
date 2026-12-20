@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-20
+
+### Added — AKS SecretFlow
+- **Explicit, Audited Declassification:** Added `SecretDeclassify(val, "reason")` across the compiler (`src/secret_taint.c`, `src/compiler.c`), VM (`src/stdlib_frontier_ext.c`), and AOT (`src/aot_mir.c`). Requires a non-empty, non-whitespace string-literal reason (compile-time `SEC001` rejection otherwise), emits JSON-escaped audit events via `AksCapTraceEvent()` / `aot_trace_cap()` (`--trace-caps` / `AKS_CAP_TRACE`), and returns a non-secret copy while preserving the original secret.
+- **Direct String `SecretHash(str)` Parity:** Fixed `SecretHash()` in both VM and AOT to hash direct `VALSTR` inputs with BLAKE2b-256 (matching `SecretHash(vault_handle)` bit-for-bit) instead of coercing strings to vault handle `0`.
+- **Real `SEC001` Quick-Fix Edits (`aksls`):** Implemented `LspJsonEsc()` and `LspBuildSecretHashEdit()` in `src/lsp.c` so `SEC001` code actions emit real `WorkspaceEdit` payloads wrapping the flagged identifier in `SecretHash(<var>)` (verified in `tests/TestProtocols.c`).
+- **Expanded Positioning & Threat Model:** Updated `README.md` and `docs/ThreatModel.md` around **AKS SecretFlow** with explicit non-guarantees (native C behind FFI, hardware/timing side channels, OS swap, compiler copy wiping, no external audit yet).
+
+### Security & Hardening
+- **Indirect, Alias, Callback & FFI Taint Closure:** Hardened `src/secret_taint.c` to fail closed on tainted indirect calls, track `sink_alias` assignments, flag tainted calls through opaque callback parameters (including during summary analysis), expand FFI/raw sinks (`FFILoad`, `FFISym`, `FFIFree`, `RawSyscall`, `Syscall`, `InlineAsm`, `print`), and run `AksSecretVerifyAst` inside `tests/FuzzTargets.c` (`154` compiler/MIR/SecretFlow inputs).
+- **Full String/JSON `is_secret` Propagation & Zeroization:** Split `src/stdlib_strings_json.c` (`3,453` -> `2,020` lines) into `src/stdlib_strings_ext.c` (`1,514` lines), propagated `AKSString.is_secret` and `AksCryptoSecureZero()` across `split`, `replace`, `trim`, `trim_start`, `trim_end`, `lines`, `chars`, `repeat`, `Utf8CharAt`, `lower`, `upper`, `RegexSearch`, `RegexReplace`, and `UnicodeNormalize`, and added `StrIfyGrow()` in `src/vm_formats.c` to wipe old buffers before freeing on secret `JsonStringify` growth.
+- **Adversarial Tests:** Expanded `tests/TestCoreSecurity.aks` (`39` static + runtime cases including `for-in`, `try`/`throw`, `spawn`, nested closures, structs, indirect/callback/FFI, and declassify reason checks) and VM/AOT parity + JSON-injection trace tests in `test.sh`.
+
+### Fixed
+- **macOS ARM64 JIT Hang:** Fixed inverted `CBZ`/`CBNZ` branch polarity in `CompileArm64Trace` `OPJUMPIFFALSE` (`src/jitarm64.c`) to match `jitx64` and VM `guardoutcome` semantics; verified green on `macos-latest` CI.
+- **CI & Release Automation:** Added job `timeout-minutes` and a 300s `run_benchmarks.sh` timeout in `.github/workflows/ci.yml`. Switched `build-macos` in `.github/workflows/release.yml` from `macos-14` to `macos-latest` and added `attach-release-assets` to upload Linux `.deb`, `aks-linux-x64`, and macOS ARM64 tarballs directly to GitHub Releases without overwriting existing signed Windows installers.
+
 ## [1.2.9] - 2026-12-20
 
 ### Security
