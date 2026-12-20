@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "crypto_internal.h"
 #include "vm_internal.h"
+#include "cap_sandbox.h"
 
 
 static void VMRegisterStruct(VM *vm, const char *name, int fc, char **fnames,
@@ -2958,6 +2959,12 @@ static int AksDispatchRegisteredNative(VM *vm, VMTask *task, const char *name,
 
 int AksExecuteStdlibFn(VM *vm, VMTask *task, const char *name, int argc,
                        AKSValue **stacktopptr) {
+  if (name && stacktopptr && *stacktopptr) {
+    const AKSValue *cap_args = (argc > 0) ? (*stacktopptr - argc) : NULL;
+    if (!AksCapCheckCallAndAudit(task, name, argc, cap_args)) {
+      return -1;
+    }
+  }
   int nat = AksDispatchRegisteredNative(vm, task, name, argc, stacktopptr);
   if (nat != 0)
     return nat;

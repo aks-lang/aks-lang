@@ -536,12 +536,36 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
       strcmp(name, "EnvCwd") == 0 || strcmp(name, "EnvSetCwd") == 0 ||
       strcmp(name, "CurrentWorkingDirectory") == 0 ||
       strcmp(name, "ClipboardGet") == 0 || strcmp(name, "ClipboardSet") == 0 ||
+      strcmp(name, "EtwEmitC") == 0 || strcmp(name, "PdhQueryC") == 0 ||
+      strcmp(name, "OsWindowEnumC") == 0 ||
       HasPrefix(name, "OsClipboard") || HasPrefix(name, "SystemIdentity") ||
       HasPrefix(name, "RegistryGet") || HasPrefix(name, "Environment")) {
     return AKS_CAP_ENV;
   }
 
   /* FFI / Raw Memory, Dynamic Loading, Host Introspection & IPC */
+  if (strcmp(name, "CImportParseHeaderC") == 0) {
+    return AKS_CAP_FFI | AKS_CAP_FS_READ;
+  }
+  if (strcmp(name, "ZipArchiveExtractC") == 0 ||
+      strcmp(name, "ZipArchiveCreateC") == 0 ||
+      strcmp(name, "AssertSnapshot") == 0) {
+    return AKS_CAP_FS_READ | AKS_CAP_FS_WRITE;
+  }
+  if (strcmp(name, "ZipArchiveListC") == 0 ||
+      strcmp(name, "TarExtractListC") == 0 ||
+      strcmp(name, "PccVerifyFile") == 0 ||
+      strcmp(name, "MirSafetyVerify") == 0) {
+    return AKS_CAP_FS_READ;
+  }
+  if (strcmp(name, "PccCertify") == 0 ||
+      strcmp(name, "GdiBitmapSaveC") == 0 ||
+      strcmp(name, "FileMemoryCommitFlush") == 0) {
+    return AKS_CAP_FS_WRITE;
+  }
+  if (strcmp(name, "GpuDispatch") == 0) {
+    return AKS_CAP_FS_WRITE | AKS_CAP_FFI;
+  }
   if (HasPrefix(name, "FFI") || HasPrefix(name, "NativeCall") ||
       HasPrefix(name, "NativeLibrary") || strcmp(name, "COMCall") == 0 ||
       HasPrefix(name, "CImport") || HasPrefix(name, "InPort") ||
@@ -549,7 +573,9 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
       HasPrefix(name, "Volatile") || HasPrefix(name, "Freestanding") ||
       HasPrefix(name, "MMap") || HasPrefix(name, "Shm") ||
       HasPrefix(name, "IpcQueue") || HasPrefix(name, "SharedRingBuffer") ||
-      HasPrefix(name, "SharedSpinlock") || strcmp(name, "MemoryProtectSet") == 0 ||
+      HasPrefix(name, "SharedSpinlock") || HasPrefix(name, "OsNamedEvent") ||
+      HasPrefix(name, "OsSharedMemoryMutex") ||
+      strcmp(name, "MemoryProtectSet") == 0 ||
       strcmp(name, "VirtualMemoryLockLock") == 0 ||
       strcmp(name, "OsVirtualProtectC") == 0 || strcmp(name, "OsVirtualQueryC") == 0 ||
       strcmp(name, "OsHeapWalkC") == 0 || strcmp(name, "OsModuleEnumC") == 0 ||
@@ -638,7 +664,7 @@ int AksCapCheckAndReport(void *task_ptr, const char *name) {
     return 1;
   if (!task->cap_enforced) {
     if (gSandboxEnabled &&
-        (req & (AKS_CAP_FFI | AKS_CAP_PROCESS))) {
+        (req & (AKS_CAP_FFI | AKS_CAP_PROCESS | AKS_CAP_ENV))) {
       snprintf(task->stdlib_error_message, sizeof(task->stdlib_error_message),
                "Security error: '%.128s' is disabled in sandbox mode", name);
       snprintf(task->last_cap_denied, sizeof(task->last_cap_denied),
@@ -1329,9 +1355,9 @@ int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
       int extra_dst_bad = 0;
       const char *dst2 = "";
       if ((strcmp(name, "FileSystemCopy") == 0 || strcmp(name, "FileSystemMove") == 0 ||
-           strcmp(name, "FileSystemRename") == 0 || strcmp(name, "OsSymlinkCreate") == 0 ||
-           strcmp(name, "SymLinkCreate") == 0 || strcmp(name, "OsHardLink") == 0 ||
-           strcmp(name, "HardLinkCreate") == 0) && argc >= 2 &&
+           strcmp(name, "FileSystemRename") == 0 || HasPrefix(name, "OsSymlinkCreate") ||
+           HasPrefix(name, "SymLinkCreate") || HasPrefix(name, "OsHardLink") ||
+           HasPrefix(name, "HardLinkCreate")) && argc >= 2 &&
           ValKind(((const AKSValue *)args_ptr)[1]) == VALSTR &&
           ValToStrPtr(((const AKSValue *)args_ptr)[1])) {
         dst2 = ValToStrPtr(((const AKSValue *)args_ptr)[1])->data;

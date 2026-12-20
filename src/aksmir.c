@@ -2965,16 +2965,39 @@ static int MIRVerifyVreg(int reg, int next_vreg, const char *role,
   return 1;
 }
 
+static int MIRIsTerminatorOp(MIROp op) {
+  return op == MIR_BR || op == MIR_CONDBR || op == MIR_RET ||
+         op == MIR_UNREACHABLE || op == MIR_THROW;
+}
+
+static int MIRVerifyDefUse(int reg, const int *defined, int next_vreg,
+                           const char *role, const char *fn_name,
+                           FILE *err_out) {
+  if (reg < 0) return 1;
+  if (reg >= next_vreg || !defined || defined[reg] == 0) {
+    if (err_out)
+      fprintf(err_out, "MIRVerify: undefined %s vreg %%%d in '%s'\n",
+              role, reg, fn_name ? fn_name : "?");
+    return 0;
+  }
+  return 1;
+}
+
 int MIRVerify(const MIRModule *m, FILE *err_out) {
   if (!m)
     return 1;
+  if (m->func_count < 0 || (m->func_count > 0 && !m->funcs)) {
+    if (err_out)
+      fprintf(err_out, "MIRVerify: invalid module function table\n");
+    return 0;
+  }
   int ok = 1;
   for (int f = 0; f < m->func_count; f++) {
     const MIRFunc *fn = &m->funcs[f];
     const char *fname = fn->name ? fn->name : "?";
-    if (fn->block_count <= 0) {
+    if (fn->block_count <= 0 || !fn->blocks) {
       if (err_out)
-        fprintf(err_out, "MIRVerify: function '%s' has no blocks\n", fname);
+        fprintf(err_out, "MIRVerify: function '%s' has no valid blocks\n", fname);
       ok = 0;
       continue;
     }
@@ -2985,11 +3008,54 @@ int MIRVerify(const MIRModule *m, FILE *err_out) {
       ok = 0;
       continue;
     }
-    int *defined = fn->next_vreg > 0
-                       ? (int *)calloc((size_t)fn->next_vreg, sizeof(int))
-                       : NULL;
+    int *defined = NULL;
+    if (fn->next_vreg > 0) {
+      defined = (int *)calloc((size_t)fn->next_vreg, sizeof(int));
+      if (!defined) {
+        if (err_out)
+          fprintf(err_out, "MIRVerify: OOM allocating def table in '%s'\n", fname);
+        return 0;
+      }
+    }
+
     for (int b = 0; b < fn->block_count; b++) {
       const MIRBlock *bb = &fn->blocks[b];
+      if (bb->inst_count < 0 || (bb->inst_count > 0 && !bb->insts)) {
+        if (err_out)
+          fprintf(err_out, "MIRVerify: invalid inst table in '%s' bb%d\n", fname, b);
+        ok = 0;
+        continue;
+      }
+      if (bb->pred_count < 0 || (bb->pred_count > 0 && !bb->preds)) {
+        if (err_out)
+          fprintf(err_out, "MIRVerify: invalid preds in '%s' bb%d\n", fname, b);
+        ok = 0;
+      } else {
+        for (int p = 0; p < bb->pred_count; p++) {
+          if (bb->preds[p] < 0 || bb->preds[p] >= fn->block_count) {
+            if (err_out)
+              fprintf(err_out, "MIRVerify: pred %d out of range in '%s' bb%d\n",
+                      bb->preds[p], fname, b);
+            ok = 0;
+          }
+        }
+      }
+      if (bb->succ_count < 0 || (bb->succ_count > 0 && !bb->succs)) {
+        if (err_out)
+          fprintf(err_out, "MIRVerify: invalid succs in '%s' bb%d\n", fname, b);
+        ok = 0;
+      } else {
+        for (int s = 0; s < bb->succ_count; s++) {
+          if (bb->succs[s] < 0 || bb->succs[s] >= fn->block_count) {
+            if (err_out)
+              fprintf(err_out, "MIRVerify: succ %d out of range in '%s' bb%d\n",
+                      bb->succs[s], fname, b);
+            ok = 0;
+          }
+        }
+      }
+
+      MIROp last_op = MIR_NOP;
       for (int i = 0; i < bb->inst_count; i++) {
         const MIRInst *in = &bb->insts[i];
         if ((int)in->op < 0 || (int)in->op > (int)MIR_UNREACHABLE) {
@@ -3001,6 +3067,7 @@ int MIRVerify(const MIRModule *m, FILE *err_out) {
         }
         if (in->op == MIR_NOP)
           continue;
+        last_op = in->op;
         if (!MIRVerifyVreg(in->dst, fn->next_vreg, "dst", fname, err_out)) {
           ok = 0;
         } else if (in->dst >= 0 && defined) {
@@ -3047,7 +3114,38 @@ int MIRVerify(const MIRModule *m, FILE *err_out) {
           ok = 0;
         }
       }
+      if (last_op != MIR_NOP && !MIRIsTerminatorOp(last_op)) {
+        if (err_out)
+          fprintf(err_out, "MIRVerify: block bb%d in '%s' missing terminator\n",
+                  b, fname);
+        ok = 0;
+      }
     }
+
+    for (int b = 0; b < fn->block_count; b++) {
+      const MIRBlock *bb = &fn->blocks[b];
+      if (!bb->insts || bb->inst_count <= 0) continue;
+      for (int i = 0; i < bb->inst_count; i++) {
+        const MIRInst *in = &bb->insts[i];
+        if ((int)in->op < 0 || (int)in->op > (int)MIR_UNREACHABLE || in->op == MIR_NOP)
+          continue;
+        if (!MIRVerifyDefUse(in->lhs, defined, fn->next_vreg, "lhs", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyDefUse(in->rhs, defined, fn->next_vreg, "rhs", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyDefUse(in->val, defined, fn->next_vreg, "val", fname, err_out))
+          ok = 0;
+        if (!MIRVerifyDefUse(in->cond, defined, fn->next_vreg, "cond", fname, err_out))
+          ok = 0;
+        if (in->argc > 0 && in->args) {
+          for (int a = 0; a < in->argc; a++) {
+            if (!MIRVerifyDefUse(in->args[a], defined, fn->next_vreg, "arg", fname, err_out))
+              ok = 0;
+          }
+        }
+      }
+    }
+
     free(defined);
   }
   return ok;
@@ -3205,10 +3303,12 @@ void MIRForEachPhiCopyOnEdge(const MIRFunc *mfn, int from_bb, int to_bb,
     return;
   const MIRBlock *tbb = &mfn->blocks[to_bb];
   int pred_idx = -1;
-  for (int p = 0; p < tbb->pred_count; p++) {
-    if (tbb->preds[p] == from_bb) {
-      pred_idx = p;
-      break;
+  if (tbb->preds) {
+    for (int p = 0; p < tbb->pred_count; p++) {
+      if (tbb->preds[p] == from_bb) {
+        pred_idx = p;
+        break;
+      }
     }
   }
   for (int i = 0; i < tbb->inst_count; i++) {
@@ -3217,7 +3317,7 @@ void MIRForEachPhiCopyOnEdge(const MIRFunc *mfn, int from_bb, int to_bb,
       continue;
     if (in->op != MIR_PHI)
       break;
-    if (in->dst >= 0 && in->argc > 0) {
+    if (in->dst >= 0 && in->argc > 0 && in->args) {
       int arg_v = (pred_idx >= 0 && pred_idx < in->argc) ? in->args[pred_idx]
                                                          : in->args[0];
       cb(ctx, in->ty.kind, in->dst, arg_v);
