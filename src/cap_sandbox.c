@@ -1261,6 +1261,47 @@ static int CapParseUrlHostPort(const char *url, char *host, size_t hcap, int *po
   return 1;
 }
 
+int AksCapParseUrlHostPort(const char *url, char *host, size_t hcap, int *port_out) {
+  return CapParseUrlHostPort(url, host, hcap, port_out);
+}
+
+int AksCapExportNetAllowList(char *out, size_t cap, int *out_restricted) {
+  if (out && cap > 0) out[0] = '\0';
+  if (out_restricted) *out_restricted = 0;
+  if (g_cap_scope.net_unrestricted || g_cap_scope.net_count <= 0) return 0;
+  if (out_restricted) *out_restricted = 1;
+  if (!out || cap < 2) return 0;
+  size_t pos = 0;
+  for (int i = 0; i < g_cap_scope.net_count; i++) {
+    const AksNetScopeRule *r = &g_cap_scope.net_rules[i];
+    if (i > 0 && pos + 1 < cap) out[pos++] = ';';
+    if (r->is_cidr) {
+      int bits = 0;
+      uint32_t m = r->ip4_mask;
+      while (m & 0x80000000u) { bits++; m <<= 1; }
+      int n = snprintf(out + pos, cap - pos, "%u.%u.%u.%u/%d",
+                       (r->ip4_net >> 24) & 0xFFu, (r->ip4_net >> 16) & 0xFFu,
+                       (r->ip4_net >> 8) & 0xFFu, r->ip4_net & 0xFFu, bits);
+      if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+    } else {
+      int n = snprintf(out + pos, cap - pos, "%s", r->host);
+      if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+    }
+    if (!r->any_port && r->port_count > 0) {
+      if (pos + 1 < cap) out[pos++] = ':';
+      for (int p = 0; p < r->port_count; p++) {
+        if (p > 0 && pos + 1 < cap) out[pos++] = ',';
+        int n = (r->port_min[p] == r->port_max[p])
+                    ? snprintf(out + pos, cap - pos, "%u", (unsigned)r->port_min[p])
+                    : snprintf(out + pos, cap - pos, "%u-%u", (unsigned)r->port_min[p], (unsigned)r->port_max[p]);
+        if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+      }
+    }
+  }
+  out[pos] = '\0';
+  return g_cap_scope.net_count;
+}
+
 static int CapMatchNetRule(const AksNetScopeRule *r, const char *host, int port) {
   int host_ok = 0;
   if (strcmp(r->host, "*") == 0) {

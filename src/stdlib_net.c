@@ -2298,7 +2298,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
         int wlen = MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, NULL, 0);
         WCHAR *whdrs = (wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
         if (whdrs) MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, whdrs, wlen);
-        HINTERNET hSession = WinHttpOpen(L"AKS-SecretFlow/1.3", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        HINTERNET hSession = WinHttpOpen(L"AKS-SecretFlow/1.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (hSession) {
           HINTERNET hConnect = WinHttpConnect(hSession, whost, (INTERNET_PORT)port, 0);
@@ -2367,21 +2367,31 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
           struct in6_addr tmp6;
           int is_ip_lit = (inet_pton(AF_INET, host, &tmp4) == 1) || (inet_pton(AF_INET6, host, &tmp6) == 1);
           int is_localhost = (strcmp(host, "localhost") == 0);
-          struct addrinfo *chosen = NULL;
+          int blocked_dns = 0;
           for (struct addrinfo *cur = res_ai; cur; cur = cur->ai_next) {
             if (!is_ip_lit && !is_localhost && NetIsBlockedSockAddr(cur->ai_addr)) {
-              chosen = NULL;
+              blocked_dns = 1;
               snprintf(err_msg, sizeof(err_msg), "DNS resolved to blocked private or loopback address");
               break;
             }
-            if (!chosen) chosen = cur;
           }
-          int sock = chosen ? socket(chosen->ai_family, chosen->ai_socktype, chosen->ai_protocol) : -1;
+          int sock = -1;
+          if (!blocked_dns) {
+            for (struct addrinfo *cur = res_ai; cur; cur = cur->ai_next) {
+              int cand = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+              if (cand < 0) continue;
+              struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
+              setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+              setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+              if (connect(cand, cur->ai_addr, cur->ai_addrlen) == 0) {
+                sock = cand;
+                break;
+              }
+              close(cand);
+            }
+          }
           if (sock >= 0) {
-            struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(sock, chosen->ai_addr, chosen->ai_addrlen) == 0) {
+            if (1) {
               int tls_id = CreateTLSContext((SOCKET)sock, 0);
               if (tls_id >= 0 && PerformTLSHandshake(tls_id, host) == 0) {
                 const char *bd = (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval) && ValToStrPtr(bodyval)->data) ? ValToStrPtr(bodyval)->data : "";
@@ -2437,7 +2447,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
             }
             close(sock);
           } else if (!err_msg[0]) {
-            snprintf(err_msg, sizeof(err_msg), "Socket creation failed");
+            snprintf(err_msg, sizeof(err_msg), "TCP connect failed");
           }
           freeaddrinfo(res_ai);
         }

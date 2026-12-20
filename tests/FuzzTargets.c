@@ -10,6 +10,7 @@
 #include "aksmir.h"
 #include "vm.h"
 #include "secret_taint.h"
+#include "cap_sandbox.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -176,10 +177,76 @@ int main(void) {
         bytecode_cases++;
     }
 
+    int url_cases = 0;
+    static const struct { const char *url; int expect_ok; const char *expect_host; int expect_port; } kUrlCases[] = {
+        { "https://api.example.com/v1/me", 1, "api.example.com", 443 },
+        { "HTTPS://API.EXAMPLE.COM:8443/x", 1, "api.example.com", 8443 },
+        { "http://localhost:8080/", 1, "localhost", 8080 },
+        { "https://[::1]:9443/check", 1, "::1", 9443 },
+        { "https://user:pass@api.example.com/me", 0, "", 0 },
+        { "https://api.example.com@evil.test/x", 0, "", 0 },
+        { "https://api.example.com:443abc/me", 0, "", 0 },
+        { "https://api.example.com:0/me", 0, "", 0 },
+        { "https://api.example.com:70000/me", 0, "", 0 },
+        { "https://api.example.com./me", 0, "", 0 },
+        { "https://api.example.com%2eevil.test/me", 0, "", 0 },
+        { "https://evil\\@api.example.com/me", 0, "", 0 },
+        { "https://api.example.com\r\n/me", 0, "", 0 },
+        { "https://[::1]:443:80/x", 0, "", 0 },
+        { "https://[::1", 0, "", 0 },
+        { "", 0, "", 0 },
+        { NULL, 0, NULL, 0 }
+    };
+    for (int i = 0; kUrlCases[i].url != NULL; i++) {
+        char host[256]; int port = -1;
+        int ok = AksCapParseUrlHostPort(kUrlCases[i].url, host, sizeof(host), &port);
+        if (ok != kUrlCases[i].expect_ok || port != kUrlCases[i].expect_port) {
+            fprintf(stderr, "FAIL: URL parse case %d (%s): got ok=%d host='%s' port=%d\n",
+                    i, kUrlCases[i].url, ok, host, port);
+            return 1;
+        }
+        if (!ok && (host[0] != '\0' || port != 0)) {
+            fprintf(stderr, "FAIL: URL parse failure did not clear outputs for case %d\n", i);
+            return 1;
+        }
+        if (ok && kUrlCases[i].expect_host) {
+            const char *a = host, *b = kUrlCases[i].expect_host;
+            while (*a && *b) {
+                char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+                char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+                if (ca != cb) break;
+                a++; b++;
+            }
+            if (*a || *b) {
+                fprintf(stderr, "FAIL: URL parse host mismatch case %d: got '%s', expected '%s'\n",
+                        i, host, kUrlCases[i].expect_host);
+                return 1;
+            }
+        }
+        url_cases++;
+    }
+    for (int i = 0; i < 64; i++) {
+        char ubuf[128];
+        size_t n = (size_t)(FuzzXorShift64(&rng) % 80) + 1;
+        memcpy(ubuf, "https://", n < 8 ? n : 8);
+        for (size_t j = (n < 8 ? n : 8); j < n; j++) {
+            ubuf[j] = (char)(FuzzXorShift64(&rng) & 0x7Fu);
+        }
+        ubuf[n] = '\0';
+        char host[256]; int port = -1;
+        int ok = AksCapParseUrlHostPort(ubuf, host, sizeof(host), &port);
+        if (!ok && (host[0] != '\0' || port != 0)) {
+            fprintf(stderr, "FAIL: fuzz URL failure did not clear output\n");
+            return 1;
+        }
+        url_cases++;
+    }
     printf("PASS: [Compiler + Parser + MIR Fuzz Corpus: %d inputs cleanly processed]\n",
            source_cases);
     printf("PASS: [Bytecode Deserializer (.aksb) Fuzz Corpus: %d malformed payloads rejected safely]\n",
            bytecode_cases);
+    printf("PASS: [URL Authority Fuzz & Invariant Corpus: %d cases verified]\n",
+           url_cases);
     return 0;
 }
 #endif

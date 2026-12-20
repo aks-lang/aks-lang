@@ -187,6 +187,8 @@ jobs:
           ./build/aks test tests/TestGenerics.aks
           ./build/aks test tests/TestDynTraits.aks
           ./build/aks run tests/testCrypto.aks
+          ./build/aks run tests/TestCoreSecurity.aks
+          ./build/aks --lockdown --allow-net=api.example.com:443 run examples/SecretFlowDemo.aks
           ./build/tests/TestProtocols
 
   performance-proof-matrix:

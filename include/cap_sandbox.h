@@ -68,6 +68,8 @@ int AksCapCheckCallAndAudit(void *task_ptr, const char *name,
 void AksCapResetRules(void);
 int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix);
 int AksCapAddNetScope(const char *spec);
+int AksCapParseUrlHostPort(const char *url, char *host, size_t hcap, int *port_out);
+int AksCapExportNetAllowList(char *out, size_t cap, int *out_restricted);
 int AksCapSetTraceFile(const char *path);
 void AksCapCloseTraceFile(void);
 int AksCapTraceEnabled(void);
