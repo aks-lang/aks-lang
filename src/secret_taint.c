@@ -22,10 +22,20 @@ void AksSecretVerifySetFailAllocForTest(int enable) {
 }
 
 typedef struct {
+    char *name;
+    uint32_t param_sinks;
+    uint32_t param_rets;
+} FnTaintSummary;
+
+typedef struct {
     char **names;
     int count;
     int capacity;
     int alloc_failed;
+    FnTaintSummary *summaries;
+    int sum_count;
+    int sum_cap;
+    int building_summaries;
 } SecretFnSet;
 
 typedef struct TaintScope {
@@ -208,9 +218,48 @@ static void SecretFnFree(SecretFnSet *set) {
     if (!set) return;
     for (int i = 0; i < set->count; i++) free(set->names[i]);
     free(set->names);
+    if (set->summaries) {
+        for (int i = 0; i < set->sum_count; i++) free(set->summaries[i].name);
+        free(set->summaries);
+    }
     set->names = NULL;
     set->count = 0;
     set->capacity = 0;
+    set->summaries = NULL;
+    set->sum_count = 0;
+    set->sum_cap = 0;
+}
+
+static FnTaintSummary *SecretFnFindSummary(SecretFnSet *set, const char *name) {
+    if (!set || !name) return NULL;
+    for (int i = 0; i < set->sum_count; i++) {
+        if (set->summaries[i].name && strcmp(set->summaries[i].name, name) == 0)
+            return &set->summaries[i];
+    }
+    return NULL;
+}
+
+static FnTaintSummary *SecretFnGetOrAddSummary(SecretFnSet *set, const char *name) {
+    if (!set || !name || set->alloc_failed) return NULL;
+    FnTaintSummary *ex = SecretFnFindSummary(set, name);
+    if (ex) return ex;
+    if (set->sum_count >= set->sum_cap) {
+        int nc = set->sum_cap == 0 ? 16 : set->sum_cap * 2;
+        FnTaintSummary *ns = g_force_taint_alloc_fail ? NULL
+            : (FnTaintSummary *)realloc(set->summaries, (size_t)nc * sizeof(FnTaintSummary));
+        if (!ns) { set->alloc_failed = 1; return NULL; }
+        set->summaries = ns;
+        set->sum_cap = nc;
+    }
+    size_t nlen = strlen(name) + 1;
+    char *dup = g_force_taint_alloc_fail ? NULL : (char *)malloc(nlen);
+    if (!dup) { set->alloc_failed = 1; return NULL; }
+    memcpy(dup, name, nlen);
+    FnTaintSummary *slot = &set->summaries[set->sum_count++];
+    slot->name = dup;
+    slot->param_sinks = 0;
+    slot->param_rets = 0;
+    return slot;
 }
 
 static int IsSecretSourceFn(const TaintScope *sc, const char *fn) {
@@ -307,11 +356,13 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
             return 1;
         }
         int any_arg_tainted = 0;
+        uint32_t tainted_mask = 0;
         char ac[64] = {0};
         for (int i = 0; i < n->call.argc; i++) {
             char tmp[64] = {0};
             if (CheckExprTaint(n->call.args[i], sc, tmp, sizeof(tmp))) {
                 any_arg_tainted = 1;
+                if (i < 32) tainted_mask |= (1u << i);
                 if (!ac[0]) snprintf(ac, sizeof(ac), "%.63s", tmp);
             }
         }
@@ -321,7 +372,14 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         if (any_arg_tainted && IsForbiddenLeakSinkFn(fname)) {
             RecordLeak(sc, n->line, fname ? fname : "sink_call", ac);
         }
+        FnTaintSummary *sum = sc->secret_fns ? SecretFnFindSummary(sc->secret_fns, fname) : NULL;
+        if (sum && (tainted_mask & sum->param_sinks) != 0) {
+            RecordLeak(sc, n->line, fname ? fname : "sink_call", ac);
+        }
         if (any_arg_tainted && culprit && clen > 0) snprintf(culprit, clen, "%.63s", ac);
+        if (sum && (sum->param_rets != 0 || sum->param_sinks != 0)) {
+            return (tainted_mask & sum->param_rets) != 0;
+        }
         return any_arg_tainted;
     }
     case NINDEX:
@@ -685,6 +743,42 @@ int AksSecretVerifyAst(const Node *ast, int strict_names, AksSecretVerifyReport 
                 SecretFnAdd(&sfns, st->fn.name);
             }
         }
+        sfns.building_summaries = 1;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int i = 0; i < ast->block.count; i++) {
+                const Node *st = ast->block.stmts[i];
+                if (!st || st->type != NFNDECL || !st->fn.name || !st->fn.body || !st->fn.pnames)
+                    continue;
+                int pc = st->fn.pc < 32 ? st->fn.pc : 32;
+                if (pc <= 0) continue;
+                FnTaintSummary *sum = SecretFnGetOrAddSummary(&sfns, st->fn.name);
+                if (!sum) break;
+                for (int p = 0; p < pc; p++) {
+                    if (!st->fn.pnames[p]) continue;
+                    AksSecretVerifyReport trep;
+                    memset(&trep, 0, sizeof(trep));
+                    TaintScope tsc;
+                    memset(&tsc, 0, sizeof(tsc));
+                    tsc.rep = &trep;
+                    tsc.secret_fns = &sfns;
+                    tsc.is_secret_fn = 0;
+                    tsc.strict_names = 0;
+                    TaintSet(&tsc, st->fn.pnames[p], 1, NULL, st->line);
+                    CheckStmtTaint(st->fn.body, &tsc);
+                    if (trep.leak_count > 0) {
+                        if (strcmp(trep.first_sink, "public_return") == 0) {
+                            sum->param_rets |= (1u << p);
+                            if (trep.leak_count > 1) sum->param_sinks |= (1u << p);
+                        } else {
+                            sum->param_sinks |= (1u << p);
+                        }
+                    }
+                    sfns.alloc_failed |= tsc.alloc_failed;
+                    TaintScopeFree(&tsc);
+                }
+            }
+        }
+        sfns.building_summaries = 0;
     }
     TaintScope root;
     memset(&root, 0, sizeof(root));
