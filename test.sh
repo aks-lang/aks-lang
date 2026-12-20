@@ -269,8 +269,11 @@ cat > "$SEC_TD/sec_vault.aks" << 'EOF'
 let h = SecretBind(k);
 let h2 = SecretBind("vault_tok_42");
 println("eq:" + str(SecretVerifyEqual(h, k)) + ":" + str(SecretVerifyEqual(h, h2)) + ":" + str(SecretVerifyEqual(h, "nope")));
+let sub = Substring(k, 0, 5);
+let h_sub = SecretBind("vault");
+println("sub:" + str(SecretVerifyEqual(h_sub, sub)));
 println("hash:" + SecretHash(h));
-println("destroy:" + str(SecretDestroy(h)) + ":" + str(SecretDestroy(h2)));
+println("destroy:" + str(SecretDestroy(h)) + ":" + str(SecretDestroy(h2)) + ":" + str(SecretDestroy(h_sub)));
 EOF
 ./build/aks run "$SEC_TD/sec_vault.aks" | grep -v '^Memory diagnostics:' > "$SEC_TD/vm_vault.out"
 ./build/aks compile-aot -o "$SEC_TD/aot_vault" "$SEC_TD/sec_vault.aks" >/dev/null 2>&1

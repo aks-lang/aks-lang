@@ -2469,10 +2469,16 @@ void AotEmitStdlibTailAndCall(FILE *f) {
              "if (start > count) start = count;\n");
   fprintf(f, "        if (length < 0) length = 0; if (start + length > count) "
              "length = count - start;\n");
+  fprintf(f, "        int is_sec = valtostrptr(strval)->is_secret;\n");
   fprintf(f, "        char *sub = malloc(length + 1);\n");
-  fprintf(f, "        memcpy(sub, valtostrptr(strval)->data + start, length); "
+  fprintf(f, "        if (length > 0 && valtostrptr(strval)->data) "
+             "memcpy(sub, valtostrptr(strval)->data + start, length); "
              "sub[length] = '\\0';\n");
-  fprintf(f, "        PUSH(valstr(sub)); free(sub);\n");
+  fprintf(f, "        AKSValue r = valstr(sub);\n");
+  fprintf(f, "        if (is_sec && valtostrptr(r)) { "
+             "valtostrptr(r)->is_secret = 1; "
+             "if (length > 0) aot_secure_zero(sub, (size_t)length); }\n");
+  fprintf(f, "        PUSH(r); free(sub);\n");
   fprintf(f, "        valfree(&lenval); valfree(&startval); valfree(&strval); "
              "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");

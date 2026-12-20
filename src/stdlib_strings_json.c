@@ -1,15 +1,18 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_stdlib.h"
+#include "crypto_internal.h"
 
 typedef struct {
   char *buf;
   int len;
   int cap;
+  int has_secret;
 } AksJsonBuf;
 
 static void AksJsonBufInit(AksJsonBuf *b) {
   b->cap = 256;
   b->len = 0;
+  b->has_secret = 0;
   b->buf = (char *)malloc(b->cap);
   if (b->buf)
     b->buf[0] = '\0';
@@ -18,6 +21,17 @@ static void AksJsonBufInit(AksJsonBuf *b) {
 static void AksJsonBufEnsure(AksJsonBuf *b, int additional) {
   if (b->len + additional + 1 >= b->cap) {
     int new_cap = (b->cap * 2) + additional + 64;
+    if (b->has_secret && b->buf) {
+      char *nb = (char *)malloc(new_cap);
+      if (nb) {
+        memcpy(nb, b->buf, (size_t)b->len + 1);
+        AksCryptoSecureZero(b->buf, (size_t)b->len);
+        free(b->buf);
+        b->buf = nb;
+        b->cap = new_cap;
+      }
+      return;
+    }
     char *nb = (char *)realloc(b->buf, new_cap);
     if (nb) {
       b->buf = nb;
@@ -82,6 +96,34 @@ static void AksJsonEscapeString(AksJsonBuf *b, const char *s, int len) {
   AksJsonBufAppendChar(b, '"');
 }
 
+static int AksValHasSecret(AKSValue v, int depth) {
+  if (depth > 128)
+    return 0;
+  ValType vt = ValKind(v);
+  if (vt == VALSTR) {
+    AKSString *s = ValToStrPtr(v);
+    return (s && s->is_secret) ? 1 : 0;
+  }
+  if (vt == VALARR || vt == VALTUPLE) {
+    AKSArray *a = ValToArr(v);
+    if (!a)
+      return 0;
+    for (int i = 0; i < a->count; i++) {
+      if (AksValHasSecret(a->items[i], depth + 1))
+        return 1;
+    }
+  } else if (vt == VALSTRUCT) {
+    AKSStruct *st = ValToObj(v);
+    if (!st)
+      return 0;
+    for (int i = 0; i < st->fieldcount; i++) {
+      if (AksValHasSecret(st->fieldvals[i], depth + 1))
+        return 1;
+    }
+  }
+  return 0;
+}
+
 static void AksJsonIndent(AksJsonBuf *b, int indent) {
   for (int i = 0; i < indent * 2; i++) {
     AksJsonBufAppendChar(b, ' ');
@@ -125,6 +167,8 @@ static void AksJsonStringifyValue(AksJsonBuf *b, AKSValue v, int pretty,
   }
   case VALSTR: {
     AKSString *s = ValToStrPtr(v);
+    if (s && s->is_secret)
+      b->has_secret = 1;
     if (!s || !s->data)
       AksJsonBufAppendStr(b, "\"\"");
     else
@@ -236,8 +280,14 @@ int ExecuteStdlibStringsJson(VM *vm, VMTask *task, const char *name, int argc, A
     AksJsonBuf jb;
     AksJsonBufInit(&jb);
     AksJsonStringifyValue(&jb, SV, pretty, 0);
-    AKSValue res = ValStrLen(jb.buf, jb.len);
-    free(jb.buf);
+    AKSValue res = jb.buf ? (jb.has_secret ? ValSecretStrLen(jb.buf, jb.len)
+                                           : ValStrLen(jb.buf, jb.len))
+                          : ValStr("");
+    if (jb.buf) {
+      if (jb.has_secret && jb.len > 0)
+        AksCryptoSecureZero(jb.buf, (size_t)jb.len);
+      free(jb.buf);
+    }
     ValFree(&SV);
     PUSH(res);
     *stacktopptr = stacktop;
@@ -1961,10 +2011,16 @@ int ExecuteStdlibStringsJson(VM *vm, VMTask *task, const char *name, int argc, A
     if (start + length > count)
       length = count - start;
 
+    AKSString *src_s = ValToStrPtr(strval);
+    int is_sec = (src_s && src_s->is_secret);
     char *sub = malloc(length + 1);
-    memcpy(sub, ValToStrPtr(strval)->data + start, length);
+    if (length > 0 && src_s && src_s->data)
+      memcpy(sub, src_s->data + start, length);
     sub[length] = '\0';
-    PUSH(ValStrLen(sub, (int)length));
+    PUSH(is_sec ? ValSecretStrLen(sub, (int)length)
+                : ValStrLen(sub, (int)length));
+    if (is_sec && length > 0)
+      AksCryptoSecureZero(sub, (size_t)length);
     free(sub);
     ValFree(&lenval);
     ValFree(&startval);
@@ -2787,12 +2843,15 @@ int ExecuteStdlibStringsJson(VM *vm, VMTask *task, const char *name, int argc, A
       return -1;
     }
     AKSValue arg = POP();
+    int is_sec = AksValHasSecret(arg, 0);
     size_t cap = 256;
     size_t len = 0;
     char *buf = malloc(cap);
     StrIfyVal(arg, &buf, &len, &cap);
     buf[len] = '\0';
-    PUSH(ValStr(buf));
+    PUSH(is_sec ? ValSecretStrLen(buf, (int)len) : ValStrLen(buf, (int)len));
+    if (is_sec && len > 0)
+      AksCryptoSecureZero(buf, len);
     free(buf);
     ValFree(&arg);
     *stacktopptr = stacktop;

@@ -2,6 +2,17 @@
 
 All notable changes to the "aks-lang" extension will be documented in this file.
 
+## [1.2.9] - 2026-12-20
+
+### Changed
+- Aligned release with AKS **v1.2.9** (enforced `@secret` taint across all execution modes, runtime `is_secret` propagation & zeroization including `Substring`/`JSONStringifyC`/`JsonStringify`/AOT `substr`, AOT `Secret*` vault parity, sandbox/FFI parity, and JSON escaping in audit/crash logs).
+
+### Added
+- `aksls` now surfaces `SEC001` secret-taint diagnostics with `SecretHash()` quick-fix code actions.
+
+### Fixed
+- Fixed LSP `realpath()` allocator mismatch and negative/invalid `Content-Length` crash in `aksls`.
+
 ## [1.2.8] - 2026-12-19
 
 ### Changed

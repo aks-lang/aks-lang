@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and vers
 
 ## [Unreleased]
 
+## [1.2.9] - 2026-12-20
+
+### Security
+- **Secret Taint & Runtime Zeroization:** Enforced `AksSecretVerifyAst` across `run`, `--jit=x64`, `compile`, `compile-exe`, and `compile-aot` whenever `@secret` or `SecretBind` is present. Added inter-procedural parameter taint summaries, `taint_epoch` re-verification, `while`/`for`/`for-in`/`match` scope union-merging, and expanded sink coverage (`println`, `throw`, `HttpFetch`, `SetEnv`, member callees, map literals, destructuring, index assignment). Added `AKSString.is_secret` runtime redaction (`[REDACTED]`), depth-bounded recursive `ValMarkSecretRec()`, secret-safe tuple `ValToStr()`, and `AksCryptoSecureZero()` wiping on free.
+- **Derived String & JSON Secret Propagation:** Propagated `is_secret` and zeroized temporary buffers in `Substring()`, `JSONStringifyC()` (including grown buffers in `AksJsonBufEnsure()`), `JsonStringify()`, and AOT `substr` (`src/stdlib_strings_json.c`, `src/aot_mir.c`).
+- **AOT & Sandbox Parity:** Fixed AOT `FFILoad`/`FFICall`/`FFIFree` capability mask enforcement (`AKS_CAP_FFI`), baked compile-time `--lockdown`/`--sandbox` masks into AOT `callstdlib()`, added `--sandbox` parity in `compile-exe`, fixed unsigned `AKSROE01` enforcement in `VMLoadBuffer()`, propagated `JitMethodCallFn()` errors via `VMTakeJitPendingError()`, fixed `FFILoad` stack-top double-free on denied returns, and added self-contained AOT CSPRNG + RFC 7693 BLAKE2b-256 + blinded XOR-pad `Secret*` vault parity (`SecretBind`, `SecretVerifyEqual`, `SecretHash`, `SecretDestroy`).
+- **Audit/Crash JSON Escaping:** Added `aot_json_esc_raw()` in `aot_trace_cap()` and `VmWriteJsonEscaped()` in `akscoredump.json` to prevent JSON log/dump injection.
+
+### Fixed
+- **LSP & MIR Hardening:** Fixed `PathToUri()` `realpath()` allocator mismatch (`free` vs custom debug allocator), validated LSP `Content-Length` against negative/oversized values, surfaced `SEC001` secret-taint diagnostics with `SecretHash()` quick-fix actions in `aksls`, hardened `MIRVerify` register bounds / pass-2 def-use / CFG bounds, and fixed `do_regopthrow` `ValFree(&err)` leak.
+- **Tests:** Added `tests/TestCoreSecurity.aks`, VM/JIT/AOT/compile-exe parity checks in `test.sh`, `SEC001` LSP protocol test in `tests/TestProtocols.c`, and isolated `PkgInit` in `tests/EcosystemTests.c`.
+
 ## [1.2.8] - 2026-12-19
 
 ### Performance
