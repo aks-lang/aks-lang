@@ -14,6 +14,7 @@ jobs:
   build-linux:
     name: Build Linux x64 + Debian Package
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
@@ -36,7 +37,8 @@ jobs:
 
   build-macos:
     name: Build macOS ARM64 Tarball
-    runs-on: macos-14
+    runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Build macOS ARM64 binaries
@@ -54,6 +56,7 @@ jobs:
   build-windows:
     name: Build Windows x64 GUI Installer
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
@@ -72,6 +75,7 @@ jobs:
   publish-docker:
     name: Publish Docker Image (GHCR)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
@@ -87,3 +91,32 @@ jobs:
           tags: |
             ghcr.io/aks-lang/aks:${{ github.ref_name }}
             ghcr.io/aks-lang/aks:latest
+
+  attach-release-assets:
+    name: Attach Assets to GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-linux.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
+    timeout-minutes: 10
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Upload missing assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "AKS $TAG" --generate-notes
+          existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          for f in dist/linux-release-assets/* dist/macos-release-assets/* dist/windows-release-assets/*; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            if printf '%s\n' "$existing" | grep -Fxq "$base"; then
+              echo "Skipping $base (already uploaded)"
+            else
+              echo "Uploading $base..."
+              gh release upload "$TAG" "$f"
+            fi
+          done

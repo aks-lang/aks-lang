@@ -59,6 +59,7 @@ src/vm_sanitizer.c
 src/stdlib_core.c
 src/stdlib_collections.c
 src/stdlib_strings_json.c
+src/stdlib_strings_ext.c
 src/stdlib_math_simd.c
 src/stdlib_linalg_ode.c
 src/stdlib_crypto_db.c

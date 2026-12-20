@@ -2,6 +2,7 @@ class Aks < Formula
   desc "Systems and application programming language with a unified native toolchain"
   homepage "https://github.com/aks-lang/aks-lang"
   url "https://github.com/aks-lang/aks-lang/archive/refs/tags/v1.2.9.tar.gz"
+  sha256 "9252e605305200df1afcee40d8afd4cee88c0a92c253d96359a79c1e8710987f"
   license "MIT"
   head "https://github.com/aks-lang/aks-lang.git", branch: "main"
 

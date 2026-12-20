@@ -6,6 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/aks-lang/aks-lang/releases/download/v1.2.9/aks-installer-v1.2.9.exe",
+      "hash": "60c57f805bfd976b728dfc5c7dfa5c316c9c2e71c51cdaa38d6115206b050168",
       "installer": {
         "args": ["--silent"]
       }

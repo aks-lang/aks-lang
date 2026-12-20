@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "vm_internal.h"
+#include "crypto_internal.h"
 
 static void SkipJSONWhitespace(const char **ptr) {
   while (**ptr &&
@@ -280,206 +281,183 @@ AKSValue ParseJSONVal(const char **ptr, int *Error) {
   return ValNull();
 }
 
-static void StrIfyString(const char *data, int slen, char **buf, size_t *len,
-                         size_t *cap) {
-  if (*len + 2 >= *cap) {
-    *cap = *cap * 2 + 16;
-    *buf = realloc(*buf, *cap);
+static int AksFmtValHasSecret(AKSValue v, int depth) {
+  if (depth > 128)
+    return 0;
+  ValType vt = ValKind(v);
+  if (vt == VALSTR) {
+    AKSString *s = ValToStrPtr(v);
+    return (s && s->is_secret) ? 1 : 0;
   }
+  if (vt == VALARR || vt == VALTUPLE) {
+    AKSArray *a = ValToArr(v);
+    if (!a)
+      return 0;
+    for (int i = 0; i < a->count; i++) {
+      if (AksFmtValHasSecret(a->items[i], depth + 1))
+        return 1;
+    }
+  } else if (vt == VALSTRUCT) {
+    AKSStruct *st = ValToObj(v);
+    if (!st)
+      return 0;
+    for (int i = 0; i < st->fieldcount; i++) {
+      if (AksFmtValHasSecret(st->fieldvals[i], depth + 1))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static void StrIfyGrow(char **buf, size_t len, size_t *cap, size_t need, int is_sec) {
+  if (len + need < *cap)
+    return;
+  size_t new_cap = *cap * 2 + need + 16;
+  if (is_sec && *buf) {
+    char *nb = (char *)malloc(new_cap);
+    if (nb) {
+      if (len > 0)
+        memcpy(nb, *buf, len);
+      AksCryptoSecureZero(*buf, len);
+      free(*buf);
+      *buf = nb;
+      *cap = new_cap;
+    }
+    return;
+  }
+  char *nb = (char *)realloc(*buf, new_cap);
+  if (nb) {
+    *buf = nb;
+    *cap = new_cap;
+  }
+}
+
+static void StrIfyStringEx(const char *data, int slen, char **buf, size_t *len,
+                           size_t *cap, int is_sec) {
+  StrIfyGrow(buf, *len, cap, 2, is_sec);
   (*buf)[(*len)++] = '"';
   for (int i = 0; i < slen; i++) {
     char c = data[i];
     if (c == '"' || c == '\\') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = c;
     } else if (c == '\n') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = 'n';
     } else if (c == '\t') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = 't';
     } else if (c == '\r') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = 'r';
     } else if (c == '\b') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = 'b';
     } else if (c == '\f') {
-      if (*len + 2 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 2, is_sec);
       (*buf)[(*len)++] = '\\';
       (*buf)[(*len)++] = 'f';
     } else if ((unsigned char)c < 32) {
-      if (*len + 6 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 7, is_sec);
       snprintf(*buf + *len, 7, "\\u%04x", (unsigned char)c);
       *len += 6;
     } else {
-      if (*len + 1 >= *cap) {
-        *cap = *cap * 2 + 16;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 1, is_sec);
       (*buf)[(*len)++] = c;
     }
   }
-  if (*len + 1 >= *cap) {
-    *cap = *cap * 2 + 16;
-    *buf = realloc(*buf, *cap);
-  }
+  StrIfyGrow(buf, *len, cap, 1, is_sec);
   (*buf)[(*len)++] = '"';
 }
 
-void StrIfyVal(AKSValue v, char **buf, size_t *len, size_t *cap) {
+static void StrIfyValEx(AKSValue v, char **buf, size_t *len, size_t *cap, int is_sec) {
   char temp[64];
   if (ValKind(v) == VALNULL) {
     const char *s = "null";
-    size_t slen = strlen(s);
-    if (*len + slen >= *cap) {
-      *cap = *cap * 2 + slen;
-      *buf = realloc(*buf, *cap);
-    }
+    size_t slen = 4;
+    StrIfyGrow(buf, *len, cap, slen, is_sec);
     memcpy(*buf + *len, s, slen);
     *len += slen;
   } else if (ValKind(v) == VALBOOL) {
     const char *s = ValToBool(v) ? "true" : "false";
     size_t slen = strlen(s);
-    if (*len + slen >= *cap) {
-      *cap = *cap * 2 + slen;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, slen, is_sec);
     memcpy(*buf + *len, s, slen);
     *len += slen;
   } else if (ValKind(v) == VALINT) {
     snprintf(temp, sizeof(temp), "%lld", (long long)ValToInt(v));
     size_t slen = strlen(temp);
-    if (*len + slen >= *cap) {
-      *cap = *cap * 2 + slen;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, slen, is_sec);
     memcpy(*buf + *len, temp, slen);
     *len += slen;
   } else if (ValKind(v) == VALFLOAT) {
     snprintf(temp, sizeof(temp), "%g", ValToFloat(v));
     size_t slen = strlen(temp);
-    if (*len + slen >= *cap) {
-      *cap = *cap * 2 + slen;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, slen, is_sec);
     memcpy(*buf + *len, temp, slen);
     *len += slen;
   } else if (ValKind(v) == VALSTR) {
-    StrIfyString(ValToStrPtr(v)->data, ValToStrPtr(v)->len, buf, len, cap);
+    StrIfyStringEx(ValToStrPtr(v)->data, ValToStrPtr(v)->len, buf, len, cap, is_sec);
   } else if (ValKind(v) == VALARR) {
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = '[';
     for (int i = 0; i < ValToArr(v)->count; i++) {
       if (i > 0) {
-        if (*len + 1 >= *cap) {
-          *cap *= 2;
-          *buf = realloc(*buf, *cap);
-        }
+        StrIfyGrow(buf, *len, cap, 1, is_sec);
         (*buf)[(*len)++] = ',';
       }
-      StrIfyVal(ValToArr(v)->items[i], buf, len, cap);
+      StrIfyValEx(ValToArr(v)->items[i], buf, len, cap, is_sec);
     }
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = ']';
   } else if (ValKind(v) == VALTUPLE) {
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = '(';
     for (int i = 0; i < ValToArr(v)->count; i++) {
       if (i > 0) {
-        if (*len + 1 >= *cap) {
-          *cap *= 2;
-          *buf = realloc(*buf, *cap);
-        }
+        StrIfyGrow(buf, *len, cap, 1, is_sec);
         (*buf)[(*len)++] = ',';
       }
-      StrIfyVal(ValToArr(v)->items[i], buf, len, cap);
+      StrIfyValEx(ValToArr(v)->items[i], buf, len, cap, is_sec);
     }
     if (ValToArr(v)->count == 1) {
-      if (*len + 1 >= *cap) {
-        *cap *= 2;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyGrow(buf, *len, cap, 1, is_sec);
       (*buf)[(*len)++] = ',';
     }
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = ')';
   } else if (ValKind(v) == VALSTRUCT) {
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = '{';
     for (int i = 0; i < ValToObj(v)->fieldcount; i++) {
       if (i > 0) {
-        if (*len + 1 >= *cap) {
-          *cap *= 2;
-          *buf = realloc(*buf, *cap);
-        }
+        StrIfyGrow(buf, *len, cap, 1, is_sec);
         (*buf)[(*len)++] = ',';
       }
       const char *fn = ValToObj(v)->fieldnames[i];
-      StrIfyString(fn, (int)strlen(fn), buf, len, cap);
-      if (*len + 1 >= *cap) {
-        *cap *= 2;
-        *buf = realloc(*buf, *cap);
-      }
+      StrIfyStringEx(fn, (int)strlen(fn), buf, len, cap, is_sec);
+      StrIfyGrow(buf, *len, cap, 1, is_sec);
       (*buf)[(*len)++] = ':';
-      StrIfyVal(ValToObj(v)->fieldvals[i], buf, len, cap);
+      StrIfyValEx(ValToObj(v)->fieldvals[i], buf, len, cap, is_sec);
     }
-    if (*len + 1 >= *cap) {
-      *cap *= 2;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, 1, is_sec);
     (*buf)[(*len)++] = '}';
   } else {
     const char *s = "\"[object]\"";
     size_t slen = strlen(s);
-    if (*len + slen >= *cap) {
-      *cap = *cap * 2 + slen;
-      *buf = realloc(*buf, *cap);
-    }
+    StrIfyGrow(buf, *len, cap, slen, is_sec);
     memcpy(*buf + *len, s, slen);
     *len += slen;
   }
+}
+
+void StrIfyVal(AKSValue v, char **buf, size_t *len, size_t *cap) {
+  StrIfyValEx(v, buf, len, cap, AksFmtValHasSecret(v, 0));
 }
 
 

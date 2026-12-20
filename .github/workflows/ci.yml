@@ -14,6 +14,7 @@ jobs:
   build-and-test-windows:
     name: Windows x64 (MSVC Native)
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -61,6 +62,7 @@ jobs:
   build-and-test-linux:
     name: Linux Ubuntu x64 (GCC)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -97,6 +99,7 @@ jobs:
   cmake-parity-and-test-linux:
     name: Linux Ubuntu x64 (CMake + Manifest Parity + CTest)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -136,6 +139,7 @@ jobs:
   sanitizers-and-fuzz-linux:
     name: Linux Ubuntu x64 (ASan + UBSan + Fuzz)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -168,6 +172,7 @@ jobs:
   build-and-test-macos:
     name: macOS ARM64 (Apple Clang)
     runs-on: macos-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -201,6 +206,7 @@ jobs:
             os: macos-latest
             runner: macos
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -234,7 +240,12 @@ jobs:
 
       - name: Execute reproducible benchmark suite (POSIX)
         if: matrix.runner != 'windows'
-        run: bash run_benchmarks.sh
+        run: |
+          if command -v timeout >/dev/null 2>&1; then
+            timeout 300 bash run_benchmarks.sh
+          else
+            bash run_benchmarks.sh
+          fi
 
       - name: Execute industry standard benchmark suite (Windows)
         if: matrix.runner == 'windows'

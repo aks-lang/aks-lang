@@ -719,8 +719,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 for (int k = 0; k < stepcount; k++) {
                     if (trace[k].ipoffset == targetoffset) { internal_step = k; break; }
                 }
-                // Skip bailout if trace prediction matches runtime truthiness (W0 != 0)
-                uint32_t br_op = (step->guardoutcome == 1) ? 0x35000000u : 0x34000000u;
+                // Skip bailout if runtime truthiness matches the recorded branch outcome (1=falsy/CBZ, 0=truthy/CBNZ)
+                uint32_t br_op = (step->guardoutcome == 1) ? 0x34000000u : 0x35000000u;
                 int cbnz_pos = buf.size;
                 JITArm64Emit32(&buf, br_op);
 

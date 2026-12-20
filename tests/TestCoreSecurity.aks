@@ -80,6 +80,16 @@ fn main() {
     @secret let long_sec = long_buf;
     let j_long = JSONStringifyC({ "big": long_sec });
     assert(Length(j_long) == 410, "grown secret JSON buffer length mismatch");
+    let j_long_std = JsonStringify({ "big": long_sec });
+    assert(Length(j_long_std) == 410, "grown secret JsonStringify buffer length mismatch");
+    @secret let spaced = "  AbC:xYz\nLine2  ";
+    let parts = split(spaced, ":");
+    assert(Length(parts) == 2 && Length(trim(parts[0])) == 3, "secret split/trim failed");
+    assert(Length(lower(trim(parts[0]))) == 3 && Length(upper(trim(parts[0]))) == 3, "secret lower/upper failed");
+    assert(Length(replace(trim(parts[0]), "b", "B")) == 3, "secret replace failed");
+    assert(Length(trim_start(spaced)) == 15 && Length(trim_end(spaced)) == 15, "secret trim_start/end failed");
+    assert(Length(lines(trim(spaced))) == 2 && Length(chars(trim(parts[0]))) == 3, "secret lines/chars failed");
+    assert(Length(repeat(trim(parts[0]), 2)) == 6 && Length(Utf8CharAt(trim(parts[0]), 1)) == 1, "secret repeat/Utf8CharAt failed");
     assert(SecretDestroy(h_sub) && SecretDestroy(h_json), "derived handle destroy failed");
     print("  PASS [secret/runtime_zeroize_lifecycle]: verified");
 

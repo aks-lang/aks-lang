@@ -422,6 +422,8 @@ int ExecuteStdlibLinalgOde(VM *vm, VMTask *task, const char *name, int argc,
                            AKSValue **stacktopptr);
 int ExecuteStdlibCryptoDb(VM *vm, VMTask *task, const char *name, int argc,
                           AKSValue **stacktopptr);
+int ExecuteStdlibStringsExt(VM *vm, VMTask *task, const char *name, int argc,
+                            AKSValue **stacktopptr);
 int ExecuteStdlibDb(VM *vm, VMTask *task, const char *name, int argc,
                     AKSValue **stacktopptr);
 int ExecuteStdlibAutodiff(VM *vm, VMTask *task, const char *name, int argc,
