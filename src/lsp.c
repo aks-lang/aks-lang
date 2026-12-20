@@ -1167,7 +1167,11 @@ static void CheckDiagnostics(const char *uri, const char *text) {
                         LspCollectedDiag *item = &diag_ctx.items[diag_ctx.count++];
                         memset(item, 0, sizeof(LspCollectedDiag));
                         item->level = DIAG_ERROR;
-                        snprintf(item->code, sizeof(item->code), "E0002");
+                        if (strstr(parsed_msg, "SEC001") != NULL) {
+                            snprintf(item->code, sizeof(item->code), "SEC001");
+                        } else {
+                            snprintf(item->code, sizeof(item->code), "E0002");
+                        }
                         snprintf(item->message, sizeof(item->message), "%s", parsed_msg);
                         item->line = parsed_line > 0 ? parsed_line : 1;
                         item->col = 1;
@@ -1595,7 +1599,16 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
                        "\"isPreferred\":true}");
         }
 
-        // 5. Non-exhaustive match patterns (E0004)
+        // 5. Secret taint leak (SEC001)
+        if ((code && strcmp(code, "SEC001") == 0) || (msg && strstr(msg, "SecretTaintError") != NULL)) {
+            if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
+            LspSafeCat(actions, sizeof(actions),
+                       "{\"title\":\"Sanitize secret with SecretHash() or remove from sink\","
+                       "\"kind\":\"quickfix\","
+                       "\"isPreferred\":true}");
+        }
+
+        // 6. Non-exhaustive match patterns (E0004)
         if ((code && strcmp(code, "E0004") == 0) || (msg && strstr(msg, "non-exhaustive") != NULL)) {
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
             LspSafeCat(actions, sizeof(actions),

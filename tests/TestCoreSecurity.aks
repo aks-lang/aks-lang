@@ -50,7 +50,21 @@ fn main() {
     let h_rt = SecretBind(rt_token);
     assert(SecretVerifyEqual(h_rt, rt_token), "runtime @secret verification failed");
     assert(Length(rt_token) == 12, "runtime @secret length failed");
+    let h_rt2 = SecretBind("tok_live_987");
+    assert(SecretVerifyEqual(h_rt, h_rt2), "handle equality failed");
+    assert(!SecretVerifyEqual(h_rt, "wrong_tok"), "wrong token should fail");
+    let h_hex = SecretHash(h_rt);
+    assert(Length(h_hex) == 64, "SecretHash must produce 64-char BLAKE2b-256 hex");
+    assert(h_hex == SecretHash(h_rt2), "matching secrets must share hash");
     assert(SecretDestroy(h_rt), "runtime @secret destroy failed");
+    assert(SecretDestroy(h_rt2), "second handle destroy failed");
+    @secret let nested = [["inner_tok"]];
+    assert(Length(nested[0][0]) == 9, "nested @secret array intact");
+    let src_arr = ["pub_v"];
+    @secret let sec_arr = src_arr;
+    assert(Length(sec_arr[0]) == 5, "moved @secret array intact");
+    @secret let sec_tup = (rt_token, "ok");
+    assert(Length(sec_tup[0]) == 12, "tuple @secret element intact");
     print("  PASS [secret/runtime_zeroize_lifecycle]: verified");
 
     print("ALL CORE SECURITY TESTS PASSED!");

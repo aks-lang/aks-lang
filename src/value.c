@@ -351,8 +351,11 @@ AKSValue ValSecretStrLen(const char *s, int len) {
   return ValStrAllocRaw(s, len, 1);
 }
 
-AKSValue ValMarkSecret(AKSValue v) {
-  if (ValKind(v) == VALSTR) {
+static AKSValue ValMarkSecretRec(AKSValue v, int depth) {
+  if (depth > 16)
+    return ValCopy(v);
+  ValType k = ValKind(v);
+  if (k == VALSTR) {
     AKSString *sp = ValToStrPtr(v);
     if (!sp)
       return ValNull();
@@ -360,19 +363,69 @@ AKSValue ValMarkSecret(AKSValue v) {
       return ValCopy(v);
     return ValSecretStrLen(sp->data, sp->len);
   }
-  if (ValKind(v) == VALARR || ValKind(v) == VALTUPLE) {
+  if (k == VALARR || k == VALTUPLE) {
     AKSArray *arr = ValToArr(v);
-    if (arr && !arr->invalidated) {
-      for (int i = 0; i < arr->count; i++) {
-        if (ValKind(arr->items[i]) == VALSTR) {
-          AKSValue wrapped = ValMarkSecret(arr->items[i]);
-          ValFree(&arr->items[i]);
-          arr->items[i] = wrapped;
-        }
+    if (!arr || arr->invalidated)
+      return ValCopy(v);
+    if (arr->refcount > 1) {
+      AKSValue out = (k == VALTUPLE) ? ValTuple(arr->count) : ValArr(arr->count);
+      AKSArray *oa = ValToArr(out);
+      if (!oa)
+        return ValCopy(v);
+      oa->count = arr->count;
+      for (int i = 0; i < arr->count; i++)
+        oa->items[i] = ValMarkSecretRec(arr->items[i], depth + 1);
+      return out;
+    }
+    for (int i = 0; i < arr->count; i++) {
+      ValType ek = ValKind(arr->items[i]);
+      if (ek == VALSTR || ek == VALARR || ek == VALTUPLE || ek == VALSTRUCT) {
+        AKSValue wrapped = ValMarkSecretRec(arr->items[i], depth + 1);
+        ValFree(&arr->items[i]);
+        arr->items[i] = wrapped;
       }
     }
+    return ValCopy(v);
+  }
+  if (k == VALSTRUCT) {
+    AKSStruct *st = ValToObj(v);
+    if (!st || st->invalidated)
+      return ValCopy(v);
+    if (st->refcount > 1 && !st->native_data) {
+      AKSValue out = ValStruct(st->typename ? st->typename : "");
+      AKSStruct *os = ValToObj(out);
+      if (!os)
+        return ValCopy(v);
+      os->fieldcount = st->fieldcount;
+      os->fieldnames = st->fieldcount > 0 ? malloc((size_t)st->fieldcount * sizeof(char *)) : NULL;
+      os->fieldvals = st->fieldcount > 0 ? malloc((size_t)st->fieldcount * sizeof(AKSValue)) : NULL;
+      if (st->fieldcount > 0 && (!os->fieldnames || !os->fieldvals)) {
+        free(os->fieldnames); free(os->fieldvals);
+        os->fieldnames = NULL; os->fieldvals = NULL; os->fieldcount = 0;
+        ValFree(&out);
+        return ValCopy(v);
+      }
+      for (int i = 0; i < st->fieldcount; i++) {
+        os->fieldnames[i] = st->fieldnames[i] ? strdup(st->fieldnames[i]) : NULL;
+        os->fieldvals[i] = ValMarkSecretRec(st->fieldvals[i], depth + 1);
+      }
+      return out;
+    }
+    for (int i = 0; i < st->fieldcount; i++) {
+      ValType fk = ValKind(st->fieldvals[i]);
+      if (fk == VALSTR || fk == VALARR || fk == VALTUPLE || fk == VALSTRUCT) {
+        AKSValue wrapped = ValMarkSecretRec(st->fieldvals[i], depth + 1);
+        ValFree(&st->fieldvals[i]);
+        st->fieldvals[i] = wrapped;
+      }
+    }
+    return ValCopy(v);
   }
   return ValCopy(v);
+}
+
+AKSValue ValMarkSecret(AKSValue v) {
+  return ValMarkSecretRec(v, 0);
 }
 
 AKSValue ValStrLen(const char *s, int len) {
@@ -2034,13 +2087,14 @@ AKSValue ValToStr(AKSValue a) {
     if (!buf)
       return ValStr("()");
     size_t buflen = 0;
+    int is_sec = 0;
     buf[buflen++] = '(';
     for (int i = 0; i < ValToArr(a)->count; i++) {
       if (i > 0) {
         while (buflen + 3 > bufsz) {
           size_t next_sz = bufsz * 2;
           char *nb = realloc(buf, next_sz);
-          if (!nb) { free(buf); return ValStr("()"); }
+          if (!nb) { if (is_sec) AksCryptoSecureZero(buf, buflen); free(buf); return ValStr("()"); }
           buf = nb;
           bufsz = next_sz;
         }
@@ -2049,11 +2103,12 @@ AKSValue ValToStr(AKSValue a) {
       }
       AKSValue str_elem = ValToStr(ValToArr(a)->items[i]);
       AKSString *sp = ValToStrPtr(str_elem);
+      if (sp && sp->is_secret) is_sec = 1;
       size_t elen = (size_t)(sp ? sp->len : 0);
       while (buflen + elen + 4 > bufsz) {
         size_t next_sz = bufsz * 2;
         char *nb = realloc(buf, next_sz);
-        if (!nb) { ValFree(&str_elem); free(buf); return ValStr("()"); }
+        if (!nb) { ValFree(&str_elem); if (is_sec) AksCryptoSecureZero(buf, buflen); free(buf); return ValStr("()"); }
         buf = nb;
         bufsz = next_sz;
       }
@@ -2067,7 +2122,7 @@ AKSValue ValToStr(AKSValue a) {
       while (buflen + 2 > bufsz) {
         size_t next_sz = bufsz * 2;
         char *nb = realloc(buf, next_sz);
-        if (!nb) { free(buf); return ValStr("()"); }
+        if (!nb) { if (is_sec) AksCryptoSecureZero(buf, buflen); free(buf); return ValStr("()"); }
         buf = nb;
         bufsz = next_sz;
       }
@@ -2076,13 +2131,14 @@ AKSValue ValToStr(AKSValue a) {
     while (buflen + 2 > bufsz) {
       size_t next_sz = bufsz * 2;
       char *nb = realloc(buf, next_sz);
-      if (!nb) { free(buf); return ValStr("()"); }
+      if (!nb) { if (is_sec) AksCryptoSecureZero(buf, buflen); free(buf); return ValStr("()"); }
       buf = nb;
       bufsz = next_sz;
     }
     buf[buflen++] = ')';
     buf[buflen] = '\0';
-    AKSValue res = ValStrLen(buf, (int)buflen);
+    AKSValue res = is_sec ? ValSecretStrLen(buf, (int)buflen) : ValStrLen(buf, (int)buflen);
+    if (is_sec) AksCryptoSecureZero(buf, buflen);
     free(buf);
     return res;
   }

@@ -109,6 +109,9 @@ static void feed_lsp_requests(ProtoWriteHandle hWr, const char *root_uri, const 
              ws_main_uri);
     send_lsp_msg(hWr, 13, "textDocument/signatureHelp", params_buf);
 
+    send_lsp_msg(hWr, 0, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"file:///secret_err.aks\",\"languageId\":\"aks\",\"version\":1,\"text\":\"@secret let api_key = \\\"sk\\\";\\nprint(api_key);\"}}");
+    send_lsp_msg(hWr, 14, "textDocument/codeAction", "{\"textDocument\":{\"uri\":\"file:///secret_err.aks\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":15}},\"context\":{\"diagnostics\":[{\"code\":\"SEC001\",\"message\":\"SecretTaintError[SEC001]: Blocked 1 secret leak(s)\"}]}}");
+
     send_lsp_msg(hWr, 9, "shutdown", "{}");
     send_lsp_msg(hWr, 0, "exit", NULL);
 }
@@ -248,10 +251,14 @@ static int test_lsp(void) {
     int got_ws_sym = (ws_sym_resp != NULL && strstr(ws_sym_resp, "\"name\":\"cross_mul\"") != NULL && strstr(ws_sym_resp, "ws_math.aks") != NULL);
     int got_cross_def = (def_resp != NULL && strstr(def_resp, "ws_math.aks") != NULL && strstr(def_resp, "\"line\":0") != NULL);
     int got_cross_hover = (hover_resp != NULL && strstr(hover_resp, "fn cross_mul(a: int, b: int) -> int") != NULL);
+    const char *sec_action_resp = strstr(full_output, "\"id\":14");
     int got_cross_sig = (sig_resp != NULL && strstr(sig_resp, "fn cross_mul(a: int, b: int) -> int") != NULL);
+    int got_sec_diag = (strstr(full_output, "\"code\":\"SEC001\"") != NULL);
+    int got_sec_action = (sec_action_resp != NULL && strstr(sec_action_resp, "SecretHash") != NULL);
 
     if (got_init_response && got_diag && got_related && got_code_action && got_symbols && got_formatting &&
-        got_inlay && got_sig_help && got_ws_sym && got_cross_def && got_cross_hover && got_cross_sig) {
+        got_inlay && got_sig_help && got_ws_sym && got_cross_def && got_cross_hover && got_cross_sig &&
+        got_sec_diag && got_sec_action) {
         printf("  LSP initialize capabilities & workspace indexing: PASS\n");
         printf("  LSP multi-span borrow diagnostics (E0382): PASS\n");
         printf("  LSP DiagnosticRelatedInformation move spans: PASS\n");
@@ -263,14 +270,15 @@ static int test_lsp(void) {
         printf("  LSP Cross-File Workspace Symbols (workspace/symbol): PASS\n");
         printf("  LSP Cross-File Go-To-Definition & Hover: PASS\n");
         printf("  LSP Cross-File Signature Help: PASS\n");
+        printf("  LSP Secret Taint Diagnostics & Quick-Fix (SEC001): PASS\n");
         printf("All LSP TESTS PASSED SUCCESSFULLY!\n");
         return 0;
     } else {
         printf("FAIL: LSP response missing expected fields:\n");
         printf("  init=%d, diag=%d, related=%d, codeAction=%d, symbols=%d, fmt=%d, inlay=%d, sigHelp=%d\n",
                got_init_response, got_diag, got_related, got_code_action, got_symbols, got_formatting, got_inlay, got_sig_help);
-        printf("  wsSym=%d, crossDef=%d, crossHover=%d, crossSig=%d\n",
-               got_ws_sym, got_cross_def, got_cross_hover, got_cross_sig);
+        printf("  wsSym=%d, crossDef=%d, crossHover=%d, crossSig=%d, secDiag=%d, secAction=%d\n",
+               got_ws_sym, got_cross_def, got_cross_hover, got_cross_sig, got_sec_diag, got_sec_action);
         return 1;
     }
 }

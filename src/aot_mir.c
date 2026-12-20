@@ -1615,6 +1615,17 @@ void AotEmitExtraRuntimeHelpers(FILE *f) {
       "    volatile unsigned char *vp = (volatile unsigned char *)p;\n"
       "    while (n--) *vp++ = 0;\n"
       "}\n"
+            "static void aot_json_esc_raw(FILE *tf, const char *s) {\n"
+      "    if (!s) return;\n"
+      "    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {\n"
+      "        if (*p == '\"' || *p == '\\\\') { fputc('\\\\', tf); fputc(*p, tf); }\n"
+      "        else if (*p == '\\n') fputs(\"\\\\n\", tf);\n"
+      "        else if (*p == '\\r') fputs(\"\\\\r\", tf);\n"
+      "        else if (*p == '\\t') fputs(\"\\\\t\", tf);\n"
+      "        else if (*p < 0x20) fprintf(tf, \"\\\\u%04x\", (unsigned)*p);\n"
+      "        else fputc(*p, tf);\n"
+      "    }\n"
+      "}\n"
       "static void aot_trace_cap(const char *fn, const char *cap, const char *dec, const char *target) {\n"
       "    const char *envp = getenv(\"AKS_CAP_TRACE\");\n",
       f);
@@ -1636,11 +1647,194 @@ void AotEmitExtraRuntimeHelpers(FILE *f) {
       "    if (!tp || !*tp) return;\n"
       "    FILE *tf = fopen(tp, \"ab\");\n"
       "    if (!tf) return;\n"
-      "    fprintf(tf, \"{\\\"engine\\\":\\\"aot\\\",\\\"fn\\\":\\\"%s\\\",\\\"cap\\\":\\\"%s\\\",\\\"decision\\\":\\\"%s\\\",\\\"target\\\":\\\"%s\\\"}\\n\",\n"
-      "            fn ? fn : \"\", cap ? cap : \"\", dec ? dec : \"\", target ? target : \"\");\n"
+      "    fputs(\"{\\\"engine\\\":\\\"aot\\\",\\\"fn\\\":\\\"\", tf);\n"
+      "    aot_json_esc_raw(tf, fn);\n"
+      "    fputs(\"\\\",\\\"cap\\\":\\\"\", tf);\n"
+      "    aot_json_esc_raw(tf, cap);\n"
+      "    fputs(\"\\\",\\\"decision\\\":\\\"\", tf);\n"
+      "    aot_json_esc_raw(tf, dec);\n"
+      "    fputs(\"\\\",\\\"target\\\":\\\"\", tf);\n"
+      "    aot_json_esc_raw(tf, target);\n"
+      "    fputs(\"\\\"}\\n\", tf);\n"
       "    fclose(tf);\n"
-      "}\n",
-      f);
+      "}\n"
+      , f);
+  fputs(
+      "static int aot_random_bytes(uint8_t *out, size_t n) {\n"
+      "    if (!out || n == 0) return 1;\n"
+      "#ifdef _WIN32\n"
+      "    typedef BOOLEAN (WINAPI *RtlGenRandomFn)(PVOID, ULONG);\n"
+      "    static RtlGenRandomFn pfn = NULL;\n"
+      "    if (!pfn) {\n"
+      "        HMODULE h = GetModuleHandleA(\"advapi32.dll\");\n"
+      "        if (!h) h = LoadLibraryA(\"advapi32.dll\");\n"
+      "        if (h) pfn = (RtlGenRandomFn)(void *)GetProcAddress(h, \"SystemFunction036\");\n"
+      "    }\n"
+      "    if (!pfn) return 0;\n"
+      "    return pfn(out, (ULONG)n) ? 1 : 0;\n"
+      "#else\n"
+      "    FILE *rf = fopen(\"/dev/urandom\", \"rb\");\n"
+      "    if (!rf) return 0;\n"
+      "    size_t rd = fread(out, 1, n, rf);\n"
+      "    fclose(rf);\n"
+      "    return rd == n;\n"
+      "#endif\n"
+      "}\n"
+      "static inline uint64_t aot_rotr64(uint64_t x, unsigned n) { return (x >> n) | (x << (64u - n)); }\n"
+      "static inline uint64_t aot_ld64le(const uint8_t *p) {\n"
+      "    return ((uint64_t)p[0]) | ((uint64_t)p[1]<<8) | ((uint64_t)p[2]<<16) | ((uint64_t)p[3]<<24) |\n"
+      "           ((uint64_t)p[4]<<32) | ((uint64_t)p[5]<<40) | ((uint64_t)p[6]<<48) | ((uint64_t)p[7]<<56);\n"
+      "}\n"
+      "static inline void aot_st64le(uint8_t *p, uint64_t v) {\n"
+      "    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (i * 8));\n"
+      "}\n"
+      "static void aot_b2b_compress(uint64_t h[8], const uint8_t blk[128], uint64_t t0, uint64_t t1, int last) {\n"
+      "    static const uint64_t iv[8] = {\n"
+      "        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,\n"
+      "        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL\n"
+      "    };\n"
+      "    static const uint8_t sig[12][16] = {\n"
+      "        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3},\n"
+      "        {11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4},{7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8},\n"
+      "        {9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13},{2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9},\n"
+      "        {12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11},{13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10},\n"
+      "        {6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5},{10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0},\n"
+      "        {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15},{14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3}\n"
+      "    };\n"
+      "    uint64_t v[16], m[16];\n"
+      "    for (int i = 0; i < 8; i++) { v[i] = h[i]; v[i+8] = iv[i]; }\n"
+      "    v[12] ^= t0; v[13] ^= t1; if (last) v[14] ^= ~0ULL;\n"
+      "    for (int i = 0; i < 16; i++) m[i] = aot_ld64le(blk + i * 8);\n"
+      "#define B2G(a,b,c,d,x,y) do { a=a+b+(x); d=aot_rotr64(d^a,32); c=c+d; b=aot_rotr64(b^c,24); a=a+b+(y); d=aot_rotr64(d^a,16); c=c+d; b=aot_rotr64(b^c,63); } while(0)\n"
+      "    for (int r = 0; r < 12; r++) {\n"
+      "        const uint8_t *s = sig[r];\n"
+      "        B2G(v[0],v[4],v[8], v[12],m[s[0]], m[s[1]]);  B2G(v[1],v[5],v[9], v[13],m[s[2]], m[s[3]]);\n"
+      "        B2G(v[2],v[6],v[10],v[14],m[s[4]], m[s[5]]);  B2G(v[3],v[7],v[11],v[15],m[s[6]], m[s[7]]);\n"
+      "        B2G(v[0],v[5],v[10],v[15],m[s[8]], m[s[9]]);  B2G(v[1],v[6],v[11],v[12],m[s[10]],m[s[11]]);\n"
+      "        B2G(v[2],v[7],v[8], v[13],m[s[12]],m[s[13]]); B2G(v[3],v[4],v[9], v[14],m[s[14]],m[s[15]]);\n"
+      "    }\n"
+      "#undef B2G\n"
+      "    for (int i = 0; i < 8; i++) h[i] ^= v[i] ^ v[i+8];\n"
+      "}\n"
+      "static void aot_blake2b_256(const uint8_t *in, size_t inlen, uint8_t out[32]) {\n"
+      "    uint64_t h[8] = {\n"
+      "        0x6a09e667f3bcc908ULL ^ 0x01010020ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,\n"
+      "        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL\n"
+      "    };\n"
+      "    uint8_t buf[128]; size_t bl = 0; uint64_t t0 = 0, t1 = 0;\n"
+      "    for (size_t i = 0; i < inlen; i++) {\n"
+      "        if (bl == 128) { t0 += 128; if (t0 < 128) t1++; aot_b2b_compress(h, buf, t0, t1, 0); bl = 0; }\n"
+      "        buf[bl++] = in[i];\n"
+      "    }\n"
+      "    t0 += bl; if (t0 < bl) t1++;\n"
+      "    while (bl < 128) buf[bl++] = 0;\n"
+      "    aot_b2b_compress(h, buf, t0, t1, 1);\n"
+      "    for (int i = 0; i < 4; i++) aot_st64le(out + i * 8, h[i]);\n"
+      "    aot_secure_zero(buf, sizeof(buf));\n"
+      "}\n"
+      "typedef struct { uint32_t handle; uint8_t *masked; uint8_t *pad; size_t len; int active; } AOTSecretSlot;\n"
+      "static AOTSecretSlot *g_aot_sec = NULL; static int g_aot_sec_cap = 0; static uint32_t g_aot_sec_next = 1;\n"
+      "static CRITICAL_SECTION g_aot_sec_lock; static int g_aot_sec_init = 0;\n"
+      "static void aot_sec_init(void) { if (!g_aot_sec_init) { InitializeCriticalSection(&g_aot_sec_lock); g_aot_sec_init = 1; } }\n"
+      "static AOTSecretSlot *aot_sec_find(uint32_t h) {\n"
+      "    for (int i = 0; i < g_aot_sec_cap; i++) if (g_aot_sec[i].active && g_aot_sec[i].handle == h) return &g_aot_sec[i];\n"
+      "    return NULL;\n"
+      "}\n"
+      "static void aot_sec_reblind(AOTSecretSlot *sl) {\n"
+      "    if (!sl || !sl->active || sl->len == 0) return;\n"
+      "    uint8_t *d = (uint8_t *)malloc(sl->len); if (!d) return;\n"
+      "    if (aot_random_bytes(d, sl->len)) { for (size_t i = 0; i < sl->len; i++) { sl->masked[i] ^= d[i]; sl->pad[i] ^= d[i]; } }\n"
+      "    aot_secure_zero(d, sl->len); free(d);\n"
+      "}\n"
+      "static uint32_t aot_secret_bind(const uint8_t *pt, size_t len) {\n"
+      "    if (!pt) return 0; aot_sec_init(); EnterCriticalSection(&g_aot_sec_lock);\n"
+      "    int idx = -1; for (int i = 0; i < g_aot_sec_cap; i++) if (!g_aot_sec[i].active) { idx = i; break; }\n"
+      "    if (idx < 0) {\n"
+      "        int nc = g_aot_sec_cap == 0 ? 16 : g_aot_sec_cap * 2;\n"
+      "        AOTSecretSlot *g = (AOTSecretSlot *)realloc(g_aot_sec, (size_t)nc * sizeof(AOTSecretSlot));\n"
+      "        if (!g) { LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "        memset(g + g_aot_sec_cap, 0, (size_t)(nc - g_aot_sec_cap) * sizeof(AOTSecretSlot));\n"
+      "        idx = g_aot_sec_cap; g_aot_sec = g; g_aot_sec_cap = nc;\n"
+      "    }\n"
+      "    size_t al = len > 0 ? len : 1;\n"
+      "    uint8_t *m = (uint8_t *)malloc(al), *pd = (uint8_t *)malloc(al);\n"
+      "    if (!m || !pd || !aot_random_bytes(pd, al)) { free(m); free(pd); LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    for (size_t i = 0; i < len; i++) m[i] = (uint8_t)(pt[i] ^ pd[i]);\n"
+      "    if (len == 0) m[0] = pd[0];\n"
+      "    uint32_t h = g_aot_sec_next++; if (g_aot_sec_next == 0) g_aot_sec_next = 1;\n"
+      "    g_aot_sec[idx].handle = h; g_aot_sec[idx].masked = m; g_aot_sec[idx].pad = pd; g_aot_sec[idx].len = len; g_aot_sec[idx].active = 1;\n"
+      "    LeaveCriticalSection(&g_aot_sec_lock); return h;\n"
+      "}\n"
+      "static int aot_secret_verify_eq(uint32_t h, const uint8_t *cand, size_t cl) {\n"
+      "    if (!cand) return 0; aot_sec_init(); EnterCriticalSection(&g_aot_sec_lock);\n"
+      "    AOTSecretSlot *sl = aot_sec_find(h); if (!sl) { LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    volatile uint8_t diff = (uint8_t)(sl->len != cl ? 1 : 0);\n"
+      "    size_t n = sl->len < cl ? sl->len : cl;\n"
+      "    for (size_t i = 0; i < n; i++) diff |= (uint8_t)((sl->masked[i] ^ sl->pad[i]) ^ cand[i]);\n"
+      "    aot_sec_reblind(sl); LeaveCriticalSection(&g_aot_sec_lock); return diff == 0;\n"
+      "}\n"
+      "static int aot_secret_verify_handles(uint32_t h1, uint32_t h2) {\n"
+      "    aot_sec_init(); EnterCriticalSection(&g_aot_sec_lock);\n"
+      "    AOTSecretSlot *s1 = aot_sec_find(h1), *s2 = aot_sec_find(h2);\n"
+      "    if (!s1 || !s2) { LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    volatile uint8_t diff = (uint8_t)(s1->len != s2->len ? 1 : 0);\n"
+      "    size_t n = s1->len < s2->len ? s1->len : s2->len;\n"
+      "    for (size_t i = 0; i < n; i++) diff |= (uint8_t)((s1->masked[i] ^ s1->pad[i]) ^ (s2->masked[i] ^ s2->pad[i]));\n"
+      "    aot_sec_reblind(s1); if (s2 != s1) aot_sec_reblind(s2);\n"
+      "    LeaveCriticalSection(&g_aot_sec_lock); return diff == 0;\n"
+      "}\n"
+      "static int aot_secret_hash_hex(uint32_t h, char out[65]) {\n"
+      "    static const char hx[] = \"0123456789abcdef\";\n"
+      "    aot_sec_init(); EnterCriticalSection(&g_aot_sec_lock);\n"
+      "    AOTSecretSlot *sl = aot_sec_find(h); if (!sl) { out[0] = '\\0'; LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    size_t al = sl->len > 0 ? sl->len : 1; uint8_t *tmp = (uint8_t *)malloc(al);\n"
+      "    if (!tmp) { out[0] = '\\0'; LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    for (size_t i = 0; i < sl->len; i++) tmp[i] = (uint8_t)(sl->masked[i] ^ sl->pad[i]);\n"
+      "    uint8_t dg[32]; aot_blake2b_256(tmp, sl->len, dg);\n"
+      "    aot_secure_zero(tmp, al); free(tmp); aot_sec_reblind(sl); LeaveCriticalSection(&g_aot_sec_lock);\n"
+      "    for (int i = 0; i < 32; i++) { out[i*2] = hx[(dg[i]>>4)&0xF]; out[i*2+1] = hx[dg[i]&0xF]; }\n"
+      "    out[64] = '\\0'; return 1;\n"
+      "}\n"
+      "static int aot_secret_destroy(uint32_t h) {\n"
+      "    aot_sec_init(); EnterCriticalSection(&g_aot_sec_lock);\n"
+      "    AOTSecretSlot *sl = aot_sec_find(h); if (!sl) { LeaveCriticalSection(&g_aot_sec_lock); return 0; }\n"
+      "    size_t al = sl->len > 0 ? sl->len : 1;\n"
+      "    if (sl->masked) { aot_secure_zero(sl->masked, al); free(sl->masked); }\n"
+      "    if (sl->pad) { aot_secure_zero(sl->pad, al); free(sl->pad); }\n"
+      "    memset(sl, 0, sizeof(*sl));\n"
+      "    int rem = 0; for (int i = 0; i < g_aot_sec_cap; i++) if (g_aot_sec[i].active) { rem = 1; break; }\n"
+      "    if (!rem && g_aot_sec) { free(g_aot_sec); g_aot_sec = NULL; g_aot_sec_cap = 0; }\n"
+      "    LeaveCriticalSection(&g_aot_sec_lock); return 1;\n"
+      "}\n"
+      "static AKSValue aot_mark_secret(AKSValue v, int depth) {\n"
+      "    if (depth > 16) return valcopy(v);\n"
+      "    ValType k = valtype(v);\n"
+      "    if (k == VALSTR && valtostrptr(v)) {\n"
+      "        if (valtostrptr(v)->is_secret) return valcopy(v);\n"
+      "        AKSValue r = valstr(valtostrptr(v)->data);\n"
+      "        if (valtype(r) == VALSTR && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n"
+      "        return r;\n"
+      "    }\n"
+      "    if (k == VALARR && valtoarr(v) && !valtoarr(v)->invalidated) {\n"
+      "        AKSArray *a = valtoarr(v);\n"
+      "        for (int i = 0; i < a->count; i++) {\n"
+      "            ValType ek = valtype(a->items[i]);\n"
+      "            if (ek == VALSTR || ek == VALARR || ek == VALSTRUCT) {\n"
+      "                AKSValue w = aot_mark_secret(a->items[i], depth + 1); valfree(&a->items[i]); a->items[i] = w;\n"
+      "            }\n"
+      "        }\n"
+      "    } else if (k == VALSTRUCT && valtoobj(v) && !valtoobj(v)->invalidated) {\n"
+      "        AKSStruct *o = valtoobj(v);\n"
+      "        for (int i = 0; i < o->fieldcount; i++) {\n"
+      "            ValType fk = valtype(o->fieldvals[i]);\n"
+      "            if (fk == VALSTR || fk == VALARR || fk == VALSTRUCT) {\n"
+      "                AKSValue w = aot_mark_secret(o->fieldvals[i], depth + 1); valfree(&o->fieldvals[i]); o->fieldvals[i] = w;\n"
+      "            }\n"
+      "        }\n"
+      "    }\n"
+      "    return valcopy(v);\n"
+      "}\n"
+      , f);
 }
 
 void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
@@ -2301,9 +2495,9 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        else if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
   fprintf(f, "        if (valtype(arg) != VALSTR) { valfree(&arg); "
-             "valfree(&cap); return -1; }\n");
+             "valfree(&cap); *stacktopptr = stacktop; return -1; }\n");
   fprintf(f, "        const char *libpath = valtostrptr(arg) ? valtostrptr(arg)->data : \"\";\n");
-  fprintf(f, "        if (!(vm->permissions & 32)) { aot_trace_cap(\"FFILoad\", \"FFI\", \"deny\", libpath); fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); valfree(&arg); valfree(&cap); return -1; }\n");
+  fprintf(f, "        if (!(vm->permissions & 32)) { aot_trace_cap(\"FFILoad\", \"FFI\", \"deny\", libpath); fprintf(stderr, \"SecurityError: FFI permission denied\\n\"); valfree(&arg); valfree(&cap); *stacktopptr = stacktop; return -1; }\n");
   fprintf(f, "        aot_trace_cap(\"FFILoad\", \"FFI\", \"allow\", libpath);\n");
   fprintf(f, "        valfree(&cap);\n");
   fprintf(f, "        int64_t libhandle = 0;\n");
@@ -2448,12 +2642,30 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    if (strcmp(name, \"SecretProtectVal\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
-  fprintf(f, "        if (valtype(arg) == VALSTR && valtostrptr(arg)) {\n");
-  fprintf(f, "            AKSValue r = valstr(valtostrptr(arg)->data);\n");
-  fprintf(f, "            if (valtype(r) == VALSTR && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
-  fprintf(f, "            valfree(&arg); PUSH(r);\n");
-  fprintf(f, "        } else { PUSH(arg); }\n");
+  fprintf(f, "        AKSValue w = aot_mark_secret(arg, 0); valfree(&arg); PUSH(w);\n");
   fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"SecretBind\") == 0 && argc >= 1) {\n");
+  fprintf(f, "        AKSValue sv = POP();\n");
+  fprintf(f, "        const char *p = (valtype(sv) == VALSTR && valtostrptr(sv) && valtostrptr(sv)->data) ? valtostrptr(sv)->data : \"\";\n");
+  fprintf(f, "        uint32_t h = aot_secret_bind((const uint8_t *)p, strlen(p));\n");
+  fprintf(f, "        valfree(&sv); PUSH(valint((int64_t)h)); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"SecretVerifyEqual\") == 0 && argc >= 2) {\n");
+  fprintf(f, "        AKSValue cv = POP(); AKSValue hv = POP();\n");
+  fprintf(f, "        uint32_t h1 = (uint32_t)valtoint(hv); int eq = 0;\n");
+  fprintf(f, "        if (valtype(cv) == VALINT) eq = aot_secret_verify_handles(h1, (uint32_t)valtoint(cv));\n");
+  fprintf(f, "        else { const char *c = (valtype(cv) == VALSTR && valtostrptr(cv) && valtostrptr(cv)->data) ? valtostrptr(cv)->data : \"\"; eq = aot_secret_verify_eq(h1, (const uint8_t *)c, strlen(c)); }\n");
+  fprintf(f, "        valfree(&hv); valfree(&cv); PUSH(valbool(eq)); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"SecretHash\") == 0 && argc >= 1) {\n");
+  fprintf(f, "        AKSValue hv = POP(); char hex[65]; hex[0] = '\\0';\n");
+  fprintf(f, "        aot_secret_hash_hex((uint32_t)valtoint(hv), hex);\n");
+  fprintf(f, "        valfree(&hv); PUSH(valstr(hex)); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"SecretDestroy\") == 0 && argc >= 1) {\n");
+  fprintf(f, "        AKSValue hv = POP(); int ok = aot_secret_destroy((uint32_t)valtoint(hv));\n");
+  fprintf(f, "        valfree(&hv); PUSH(valbool(ok)); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    return -1;\n");
   fprintf(f, "#undef PUSH\n");

@@ -428,6 +428,18 @@ static void VMUnwindDefersForFrame(VM *vm, VMTask *task, int target_frame,
     free(handlers);
 }
 
+static void VmWriteJsonEscaped(FILE *f, const char *s) {
+  if (!f || !s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p == '"' || *p == '\\') { fputc('\\', f); fputc(*p, f); }
+    else if (*p == '\n') fputs("\\n", f);
+    else if (*p == '\r') fputs("\\r", f);
+    else if (*p == '\t') fputs("\\t", f);
+    else if (*p < 0x20) fprintf(f, "\\u%04x", (unsigned)*p);
+    else fputc(*p, f);
+  }
+}
+
 void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
                            uint8_t **ipptr, AKSValue **stacktopptr,
                            CallFrame **frameptr, AKSValue **frameslotsptr) {
@@ -483,12 +495,12 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
       return;
     }
     task->haserror = 1;
-    // Generate core dump
+    // Generate core dump with JSON escaping
     FILE *dump = fopen("akscoredump.json", "w");
     if (dump) {
-      fprintf(dump,
-              "{\n  \"error\": \"%s\",\n  \"task\": \"%p\",\n  \"frames\": [\n",
-              msg, (void *)task);
+      fputs("{\n  \"error\": \"", dump);
+      VmWriteJsonEscaped(dump, msg);
+      fprintf(dump, "\",\n  \"task\": \"%p\",\n  \"frames\": [\n", (void *)task);
       for (int i = 0; i < task->framecount; i++) {
         CallFrame *f = &task->frames[i];
         int offset = (ipptr && *ipptr && i == task->framecount - 1)
@@ -498,8 +510,10 @@ void VMRaiseExceptionValue(VM *vm, VMTask *task, AKSValue exception_val,
             (f->fn->chunk.lines && offset >= 0 && offset < f->fn->chunk.count)
                 ? f->fn->chunk.lines[offset]
                 : 0;
-        fprintf(dump, "    { \"function\": \"%s\", \"line\": %d }%s\n",
-                f->fn->name, line, (i == task->framecount - 1) ? "" : ",");
+        fputs("    { \"function\": \"", dump);
+        VmWriteJsonEscaped(dump, f->fn->name);
+        fprintf(dump, "\", \"line\": %d }%s\n",
+                line, (i == task->framecount - 1) ? "" : ",");
       }
       fprintf(dump, "  ]\n}\n");
       fclose(dump);

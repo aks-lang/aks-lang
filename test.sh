@@ -263,6 +263,44 @@ fi
 ./build/aks --lockdown --allow-ffi --trace-caps="$SEC_TD/aot_allow.jsonl" compile-aot -o "$SEC_TD/aot_allow" "$SEC_TD/ffi.aks" >/dev/null 2>&1
 "$SEC_TD/aot_allow" | grep -q 'loaded:true'
 grep -q '"decision":"allow"' "$SEC_TD/aot_allow.jsonl"
+
+cat > "$SEC_TD/sec_vault.aks" << 'EOF'
+@secret let k = "vault_tok_42";
+let h = SecretBind(k);
+let h2 = SecretBind("vault_tok_42");
+println("eq:" + str(SecretVerifyEqual(h, k)) + ":" + str(SecretVerifyEqual(h, h2)) + ":" + str(SecretVerifyEqual(h, "nope")));
+println("hash:" + SecretHash(h));
+println("destroy:" + str(SecretDestroy(h)) + ":" + str(SecretDestroy(h2)));
+EOF
+./build/aks run "$SEC_TD/sec_vault.aks" | grep -v '^Memory diagnostics:' > "$SEC_TD/vm_vault.out"
+./build/aks compile-aot -o "$SEC_TD/aot_vault" "$SEC_TD/sec_vault.aks" >/dev/null 2>&1
+"$SEC_TD/aot_vault" | grep -v '^Memory diagnostics:' > "$SEC_TD/aot_vault.out"
+cmp -s "$SEC_TD/vm_vault.out" "$SEC_TD/aot_vault.out"
+grep -q 'eq:true:true:false' "$SEC_TD/aot_vault.out"
+
+cat > "$SEC_TD/ffi_inj.aks" << 'EOF'
+FFILoad("bad\"\n{\"forged\":true}");
+EOF
+./build/aks --lockdown --trace-caps="$SEC_TD/aot_inj.jsonl" compile-aot -o "$SEC_TD/aot_inj" "$SEC_TD/ffi_inj.aks" >/dev/null 2>&1
+if "$SEC_TD/aot_inj" >/dev/null 2>&1; then rm -rf "$SEC_TD"; echo "FAILED: ffi_inj allowed"; exit 1; fi
+python3 - "$SEC_TD/aot_inj.jsonl" << 'PY'
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) >= 1, "expected trace line"
+for l in lines:
+    obj = json.loads(l)
+    assert "forged" not in obj and obj.get("decision") == "deny", obj
+PY
+
+cat > "$SEC_TD/dump_inj.aks" << 'EOF'
+throw "err\"\n{\"forged\":true}";
+EOF
+if (cd "$SEC_TD" && "$OLDPWD/build/aks" run "$SEC_TD/dump_inj.aks" >/dev/null 2>&1); then rm -rf "$SEC_TD"; echo "FAILED: dump_inj exited 0"; exit 1; fi
+python3 - "$SEC_TD/akscoredump.json" << 'PY'
+import json, sys
+obj = json.load(open(sys.argv[1]))
+assert "forged" not in obj and "error" in obj, obj
+PY
 rm -rf "$SEC_TD"
 ./build/aks run tests/TestFuzzParser.aks
 ./build/aks test tests/TestFuzzParser.aks
