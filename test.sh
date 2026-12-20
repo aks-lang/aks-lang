@@ -312,6 +312,111 @@ import json, sys
 obj = json.load(open(sys.argv[1]))
 assert "forged" not in obj and "error" in obj, obj
 PY
+
+./build/aks --lockdown --allow-net=api.example.com:443 run examples/SecretFlowDemo.aks | grep '8. Vault slot destroyed' >/dev/null
+./build/aks run examples/SecretFlowDemo.aks | grep '8. Vault slot destroyed' >/dev/null
+
+cat > "$SEC_TD/af_deny.aks" << 'EOF'
+@secret let tok = "tok_deny_1";
+let h = SecretBind(tok);
+let r = SecretAuthFetch("GET", "https://api.example.com/me", h, "X-AKS-Token", "api.example.com");
+assert(!r.ok && Length(r.error) > 0, "expected NET denial");
+println("deny:" + r.error);
+SecretDestroy(h);
+EOF
+./build/aks --lockdown --trace-caps="$SEC_TD/aot_af_deny.jsonl" compile-aot -o "$SEC_TD/aot_af_deny" "$SEC_TD/af_deny.aks" >/dev/null 2>&1
+AKS_CAP_TRACE="$SEC_TD/aot_af_deny.jsonl" "$SEC_TD/aot_af_deny" | grep 'NET permission denied' >/dev/null
+grep -q '"fn":"SecretAuthFetch"' "$SEC_TD/aot_af_deny.jsonl"
+grep -q '"decision":"deny"' "$SEC_TD/aot_af_deny.jsonl"
+
+cat > "$SEC_TD/af_checks.aks" << 'EOF'
+@secret let tok = "tok_check_2";
+let h = SecretBind(tok);
+let rt_http = "http://api.example.com/me";
+let r1 = SecretAuthFetch("GET", rt_http, h, "X-AKS-Token", "api.example.com");
+assert(!r1.ok, "http must fail");
+let r2 = SecretAuthFetch("GET", "https://api.example.com@evil.test/steal", h, "X-AKS-Token", "api.example.com");
+assert(!r2.ok, "userinfo must fail");
+let r3 = SecretAuthFetch("GET", "https://api.example.com/me", h, "X-A\r\nX-B", "api.example.com");
+assert(!r3.ok, "crlf header must fail");
+let raw_tok = "not_a_handle";
+let r4 = SecretAuthFetch("GET", "https://api.example.com/me", raw_tok, "X-AKS-Token", "api.example.com");
+assert(!r4.ok, "raw string handle must fail");
+let r5 = SecretAuthFetch("GET", "https://other.example.com/me", h, "X-AKS-Token", "api.example.com");
+assert(!r5.ok, "host mismatch must fail");
+let r6 = SecretAuthFetch("GET", "https://api.example.com:443abc/me", h, "X-AKS-Token", "api.example.com");
+assert(!r6.ok, "junk port must fail");
+let r7 = SecretAuthFetch("GET", "https://user:pass@api.example.com/me", h, "X-AKS-Token", "api.example.com");
+assert(!r7.ok, "user:pass must fail");
+let r8 = SecretAuthFetch("GET", "https://api.example.com./me", h, "X-AKS-Token", "api.example.com");
+assert(!r8.ok, "trailing dot must fail");
+let r9 = SecretAuthFetch("GET", "https://api.example.com%2eevil.test/me", h, "X-AKS-Token", "api.example.com");
+assert(!r9.ok, "percent-encoded host must fail");
+assert(SecretDestroy(h), "destroy ok");
+let r10 = SecretAuthFetch("GET", "https://api.example.com/me", h, "X-AKS-Token", "api.example.com");
+assert(!r10.ok, "destroyed handle must fail");
+println("af_checks:ok");
+EOF
+./build/aks --lockdown --allow-net=api.example.com:443 compile-aot -o "$SEC_TD/aot_af_checks" "$SEC_TD/af_checks.aks" >/dev/null 2>&1
+"$SEC_TD/aot_af_checks" | grep 'af_checks:ok' >/dev/null
+
+if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SEC_TD/k.pem" -out "$SEC_TD/c.pem" -days 1 \
+    -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+  python3 - "$SEC_TD/c.pem" "$SEC_TD/k.pem" "$SEC_TD/port.txt" << 'PY' &
+import http.server, socketserver, ssl, sys
+cert, key, pfile = sys.argv[1], sys.argv[2], sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        tok = self.headers.get("X-AKS-Token", "")
+        ok = (tok == "loop_tok_99")
+        body = b"tls_ok" if ok else b"bad_tok"
+        self.send_response(200 if ok else 403)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+srv = S(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open(pfile, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+  SRV_PID=$!
+  PORT=""
+  for _ in $(seq 1 50); do
+    if [ -s "$SEC_TD/port.txt" ]; then PORT=$(cat "$SEC_TD/port.txt"); break; fi
+    sleep 0.1
+  done
+  if [ -z "$PORT" ]; then
+    kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true
+    rm -rf "$SEC_TD"; echo "FAILED: TLS loopback server did not start"; exit 1
+  fi
+  cat > "$SEC_TD/tls_loop.aks" << EOF
+@secret let tok = "loop_tok_99";
+let h = SecretBind(tok);
+let r = SecretAuthFetch("GET", "https://localhost:$PORT/check", h, "X-AKS-Token", "localhost");
+println(str(r.status) + ":" + str(r.ok) + ":" + r.body);
+SecretDestroy(h);
+EOF
+  VM_UNTRUSTED=$(./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_loop.aks" | grep -v '^Memory diagnostics:' || true)
+  VM_TRUSTED=$(SSL_CERT_FILE="$SEC_TD/c.pem" ./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_loop.aks" | grep -v '^Memory diagnostics:' || true)
+  ./build/aks --lockdown --allow-net="localhost:$PORT" compile-aot -o "$SEC_TD/aot_tls" "$SEC_TD/tls_loop.aks" >/dev/null 2>&1
+  AOT_UNTRUSTED=$("$SEC_TD/aot_tls" | grep -v '^Memory diagnostics:' || true)
+  AOT_TRUSTED=$(SSL_CERT_FILE="$SEC_TD/c.pem" "$SEC_TD/aot_tls" | grep -v '^Memory diagnostics:' || true)
+  kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true
+  if [ "$VM_UNTRUSTED" != "0:false:" ]; then rm -rf "$SEC_TD"; echo "FAILED: VM accepted untrusted cert: $VM_UNTRUSTED"; exit 1; fi
+  if [ "$VM_TRUSTED" != "200:true:tls_ok" ]; then rm -rf "$SEC_TD"; echo "FAILED: VM TLS loopback got: $VM_TRUSTED"; exit 1; fi
+  if [ "$AOT_UNTRUSTED" != "0:false:" ]; then rm -rf "$SEC_TD"; echo "FAILED: AOT accepted untrusted cert: $AOT_UNTRUSTED"; exit 1; fi
+  if [ "$AOT_TRUSTED" != "200:true:tls_ok" ]; then rm -rf "$SEC_TD"; echo "FAILED: AOT TLS loopback got: $AOT_TRUSTED"; exit 1; fi
+fi
+
 rm -rf "$SEC_TD"
 ./build/aks run tests/TestFuzzParser.aks
 ./build/aks test tests/TestFuzzParser.aks

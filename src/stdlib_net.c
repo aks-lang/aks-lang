@@ -4,6 +4,64 @@
 #include "secret_taint.h"
 #include "crypto_internal.h"
 #include "cap_sandbox.h"
+#ifndef _WIN32
+#include <arpa/inet.h>
+#endif
+
+static int NetIsSafeHostname(const char *s, size_t len) {
+  if (!s || len == 0 || len > 253) return 0;
+  if (s[0] == '.' || s[len - 1] == '.' || s[0] == '-' || s[len - 1] == '-') return 0;
+  int prev_dot = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)s[i];
+    int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+    if (!ok) return 0;
+    if (c == '.' && prev_dot) return 0;
+    prev_dot = (c == '.');
+  }
+  return 1;
+}
+
+#ifndef _WIN32
+static int NetIsBlockedIPv4(uint32_t ip_hbo) {
+  uint8_t a = (uint8_t)(ip_hbo >> 24);
+  uint8_t b = (uint8_t)(ip_hbo >> 16);
+  if (a == 0 || a == 10 || a == 127) return 1;
+  if (a == 100 && b >= 64 && b <= 127) return 1;
+  if (a == 169 && b == 254) return 1;
+  if (a == 172 && b >= 16 && b <= 31) return 1;
+  if (a == 192 && b == 168) return 1;
+  if (a >= 224) return 1;
+  return 0;
+}
+
+static int NetIsBlockedSockAddr(const struct sockaddr *sa) {
+  if (!sa) return 1;
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *in = (const struct sockaddr_in *)sa;
+    return NetIsBlockedIPv4(ntohl(in->sin_addr.s_addr));
+  }
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+    const uint8_t *b = in6->sin6_addr.s6_addr;
+    int all_zero = 1;
+    for (int i = 0; i < 15; i++) if (b[i] != 0) all_zero = 0;
+    if (all_zero && (b[15] == 0 || b[15] == 1)) return 1;
+    if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return 1;
+    if ((b[0] & 0xfe) == 0xfc) return 1;
+    if (b[0] == 0xff) return 1;
+    int mapped = 1;
+    for (int i = 0; i < 10; i++) if (b[i] != 0) mapped = 0;
+    if (mapped && b[10] == 0xff && b[11] == 0xff) {
+      uint32_t ip4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                     ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+      return NetIsBlockedIPv4(ip4);
+    }
+    return 0;
+  }
+  return 1;
+}
+#endif
 
 int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                      AKSValue **stacktopptr) {
@@ -2174,9 +2232,12 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
             host[i] = c;
           }
           host[host_len] = '\0';
-          if (colon) {
-            long pv = strtol(colon + 1, NULL, 10);
-            if (pv <= 0 || pv > 65535) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
+          if (!NetIsSafeHostname(host, host_len)) {
+            ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL hostname");
+          } else if (colon) {
+            char *ep = NULL;
+            long pv = strtol(colon + 1, &ep, 10);
+            if (ep <= colon + 1 || ep != pend || pv <= 0 || pv > 65535) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
             else port = (int)pv;
           }
           if (*pend) snprintf(path, sizeof(path), "%s", pend);
@@ -2302,12 +2363,25 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
         if (getaddrinfo(host, port_s, &hints, &res_ai) != 0 || !res_ai) {
           snprintf(err_msg, sizeof(err_msg), "DNS resolution failed");
         } else {
-          int sock = socket(res_ai->ai_family, res_ai->ai_socktype, res_ai->ai_protocol);
+          struct in_addr tmp4;
+          struct in6_addr tmp6;
+          int is_ip_lit = (inet_pton(AF_INET, host, &tmp4) == 1) || (inet_pton(AF_INET6, host, &tmp6) == 1);
+          int is_localhost = (strcmp(host, "localhost") == 0);
+          struct addrinfo *chosen = NULL;
+          for (struct addrinfo *cur = res_ai; cur; cur = cur->ai_next) {
+            if (!is_ip_lit && !is_localhost && NetIsBlockedSockAddr(cur->ai_addr)) {
+              chosen = NULL;
+              snprintf(err_msg, sizeof(err_msg), "DNS resolved to blocked private or loopback address");
+              break;
+            }
+            if (!chosen) chosen = cur;
+          }
+          int sock = chosen ? socket(chosen->ai_family, chosen->ai_socktype, chosen->ai_protocol) : -1;
           if (sock >= 0) {
             struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
             setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(sock, res_ai->ai_addr, res_ai->ai_addrlen) == 0) {
+            if (connect(sock, chosen->ai_addr, chosen->ai_addrlen) == 0) {
               int tls_id = CreateTLSContext((SOCKET)sock, 0);
               if (tls_id >= 0 && PerformTLSHandshake(tls_id, host) == 0) {
                 const char *bd = (ValKind(bodyval) == VALSTR && ValToStrPtr(bodyval) && ValToStrPtr(bodyval)->data) ? ValToStrPtr(bodyval)->data : "";
@@ -2362,7 +2436,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
               snprintf(err_msg, sizeof(err_msg), "TCP connect failed");
             }
             close(sock);
-          } else {
+          } else if (!err_msg[0]) {
             snprintf(err_msg, sizeof(err_msg), "Socket creation failed");
           }
           freeaddrinfo(res_ai);

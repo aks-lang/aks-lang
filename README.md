@@ -12,15 +12,17 @@
 ### Core Focus: AKS SecretFlow
 - **Static information-flow enforcement (`SEC001`):** `@secret` declarations and `SecretBind` values are tracked across aliases, branches, loops, closures, containers, destructuring, indirect calls, sink aliases, callback parameters, recursive returns, and FFI/raw sinks (`FFILoad`, `FFISym`, `FFICall`, `FFIFree`, `RawSyscall`, `InlineAsm`).
 - **Explicit, audited declassification:** Unsanitized leaks fail compilation (`SEC001`), and `aksls` provides real `WorkspaceEdit` quick-fixes to wrap flagged identifiers in `SecretHash()`. When a secret legitimately crosses a boundary, `SecretDeclassify(val, "reason")` requires a non-empty string-literal reason and records a JSON-escaped audit event when `--trace-caps` / `AKS_CAP_TRACE` is enabled.
-- **Runtime classification & buffer wiping:** `AKSString.is_secret` propagates through string/JSON transforms (`+`, `Substring`, `split`, `replace`, `trim`, `trim_start`, `trim_end`, `lines`, `chars`, `repeat`, `Utf8CharAt`, `lower`, `upper`, `RegexSearch`, `RegexReplace`, `UnicodeNormalize`, `JSONStringifyC`, `JsonStringify`), redacts accidental prints/coredumps as `[REDACTED]`, backs `SecretBind`/`SecretVerifyEqual`/`SecretHash` (vault handle or direct string BLAKE2b-256) with a blinded XOR-pad vault, and wipes owned/grown temp buffers with `AksCryptoSecureZero()`.
-- **Honest boundaries:** Native C libraries behind FFI, hardware/timing side channels, OS swap/pagefiles, full compiler-generated stack/register copy wiping, and independent third-party cryptographic audits are **not** guaranteed. See [`docs/ThreatModel.md`](docs/ThreatModel.md).
+- **Runtime classification & buffer wiping:** `AKSString.is_secret` propagates through string/JSON transforms (`+`, `Substring`, `split`, `replace`, `trim`, `trim_start`, `trim_end`, `lines`, `chars`, `repeat`, `Utf8CharAt`, `lower`, `upper`, `RegexSearch`, `RegexReplace`, `UnicodeNormalize`, `JSONStringifyC`, `JsonStringify`), redacts accidental prints/coredumps as `[REDACTED]`, backs `SecretBind`/`SecretVerifyEqual`/`SecretHash` (BLAKE2b-256 fingerprint — **not** for password hashing; use Argon2id/scrypt/PBKDF2) with a blinded XOR-pad vault, and wipes owned/grown temp buffers with `AksCryptoSecureZero()`.
+- **Host-scoped TLS auth:** `SecretAuthFetch(method, url, vault_handle, header_name, allowed_host [, body])` sends a `SecretBind()` handle over verified TLS (`https://`, strict hostname/port parsing rejecting `@` userinfo and trailing dots, exact host match, disabled redirects, POSIX private/loopback/link-local DNS resolution blocking for non-literal/non-`localhost` hosts, `--allow-net` enforced in VM / `AKS_CAP_NET` in AOT) and zeroes header buffers right after send across both VM and AOT.
+- **Honest boundaries:** `SecretHash()` is not a password KDF; `SecretDestroy()` zeroes only the vault slot (not original literal/stack/register copies); Windows WinHTTP does not expose resolved IPs pre-send and uses `WINHTTP_ACCESS_TYPE_DEFAULT_PROXY`; AOT does not yet bake per-host `--allow-net` rules separately from `AKS_CAP_NET`. Native C libraries behind FFI, hardware/timing side channels, OS swap/pagefiles, and independent third-party cryptographic audits are **not** guaranteed. See [`docs/SecretFlow.md`](docs/SecretFlow.md), [`examples/SecretFlowDemo.aks`](examples/SecretFlowDemo.aks), and [`docs/ThreatModel.md`](docs/ThreatModel.md).
 
 ```aks
 @secret let api_key = "sk-example";
 // println(api_key); // blocked at compile time with SEC001
 let fingerprint = SecretHash(api_key);
-println(fingerprint); // allowed: 64-char BLAKE2b-256 hex
-let hdr = SecretDeclassify(api_key, "tls_auth_header"); // audited via --trace-caps
+println(fingerprint); // allowed: 64-char BLAKE2b-256 fingerprint (not password hashing)
+let scoped = SecretDeclassify(api_key, "header_len_check"); // audited via --trace-caps
+println(Length("Bearer " + scoped)); // narrowly scoped use without printing plaintext
 ```
 
 ### Supporting Architecture

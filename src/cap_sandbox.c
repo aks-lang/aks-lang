@@ -1194,43 +1194,68 @@ static int CapMatchFsScopeList(char *const *rules, int rcount, const char *targe
   return 0;
 }
 
+static int CapPrefixCase(const char *s, const char *pfx) {
+  for (size_t i = 0; pfx[i]; i++) {
+    char a = s[i], b = pfx[i];
+    if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+    if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+    if (a != b) return 0;
+  }
+  return 1;
+}
+
 static int CapParseUrlHostPort(const char *url, char *host, size_t hcap, int *port_out) {
-  if (!url || !*url) return 0;
+  if (host && hcap > 0) host[0] = '\0';
+  if (port_out) *port_out = 0;
+  if (!url || !*url || !host || hcap == 0) return 0;
   int def_port = 80;
   const char *p = url;
-  if (strncmp(p, "https://", 8) == 0) {
+  if (CapPrefixCase(p, "https://")) {
     def_port = 443;
     p += 8;
-  } else if (strncmp(p, "http://", 7) == 0) {
+  } else if (CapPrefixCase(p, "http://")) {
     def_port = 80;
     p += 7;
-  } else if (strncmp(p, "wss://", 6) == 0) {
+  } else if (CapPrefixCase(p, "wss://")) {
     def_port = 443;
     p += 6;
-  } else if (strncmp(p, "ws://", 5) == 0) {
+  } else if (CapPrefixCase(p, "ws://")) {
     def_port = 80;
     p += 5;
   }
   const char *end = p;
-  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-  const char *at = memchr(p, '@', (size_t)(end - p));
-  if (at) p = at + 1;
+  while (*end && *end != '/' && *end != '?' && *end != '#') {
+    unsigned char c = (unsigned char)*end;
+    if (c <= 0x20 || c == '@' || c == '\\' || c == '%') return 0;
+    end++;
+  }
   int port = def_port;
   if (*p == '[') {
     const char *rb = memchr(p + 1, ']', (size_t)(end - (p + 1)));
     if (!rb) return 0;
     size_t hl = (size_t)(rb - (p + 1));
     if (hl == 0 || hl >= hcap) return 0;
+    if (rb + 1 < end) {
+      if (rb[1] != ':') return 0;
+      char *ep = NULL;
+      long pv = strtol(rb + 2, &ep, 10);
+      if (ep <= rb + 2 || ep != end || pv <= 0 || pv > 65535) return 0;
+      port = (int)pv;
+    }
     memcpy(host, p + 1, hl);
     host[hl] = '\0';
-    if (rb + 1 < end && rb[1] == ':') port = atoi(rb + 2);
   } else {
     const char *col = memchr(p, ':', (size_t)(end - p));
     size_t hl = col ? (size_t)(col - p) : (size_t)(end - p);
-    if (hl == 0 || hl >= hcap) return 0;
+    if (hl == 0 || hl >= hcap || p[hl - 1] == '.') return 0;
+    if (col) {
+      char *ep = NULL;
+      long pv = strtol(col + 1, &ep, 10);
+      if (ep <= col + 1 || ep != end || pv <= 0 || pv > 65535) return 0;
+      port = (int)pv;
+    }
     memcpy(host, p, hl);
     host[hl] = '\0';
-    if (col) port = atoi(col + 1);
   }
   if (port_out) *port_out = port;
   return 1;
