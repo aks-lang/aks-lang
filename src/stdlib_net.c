@@ -4,9 +4,35 @@
 #include "secret_taint.h"
 #include "crypto_internal.h"
 #include "cap_sandbox.h"
-#ifndef _WIN32
+#include <errno.h>
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #endif
+
+static int NetParseDigitsRange(const char *s, const char *end, long lo, long hi, long *out) {
+  if (!s || s >= end) return 0;
+  long v = 0;
+  for (const char *p = s; p < end; p++) {
+    if (*p < '0' || *p > '9') return 0;
+    v = v * 10 + (*p - '0');
+    if (v > hi) return 0;
+  }
+  if (v < lo || v > hi) return 0;
+  if (out) *out = v;
+  return 1;
+}
+
+static int NetIsForbiddenHeader(const char *h) {
+#ifdef _WIN32
+  return _stricmp(h, "Host") == 0 || _stricmp(h, "Content-Length") == 0 ||
+         _stricmp(h, "Transfer-Encoding") == 0 || _stricmp(h, "Connection") == 0;
+#else
+  return strcasecmp(h, "Host") == 0 || strcasecmp(h, "Content-Length") == 0 ||
+         strcasecmp(h, "Transfer-Encoding") == 0 || strcasecmp(h, "Connection") == 0;
+#endif
+}
 
 static int NetIsSafeHostname(const char *s, size_t len) {
   if (!s || len == 0 || len > 253) return 0;
@@ -22,7 +48,6 @@ static int NetIsSafeHostname(const char *s, size_t len) {
   return 1;
 }
 
-#ifndef _WIN32
 static int NetIsBlockedIPv4(uint32_t ip_hbo) {
   uint8_t a = (uint8_t)(ip_hbo >> 24);
   uint8_t b = (uint8_t)(ip_hbo >> 16);
@@ -31,6 +56,7 @@ static int NetIsBlockedIPv4(uint32_t ip_hbo) {
   if (a == 169 && b == 254) return 1;
   if (a == 172 && b >= 16 && b <= 31) return 1;
   if (a == 192 && b == 168) return 1;
+  if (a == 198 && (b == 18 || b == 19)) return 1;
   if (a >= 224) return 1;
   return 0;
 }
@@ -44,24 +70,103 @@ static int NetIsBlockedSockAddr(const struct sockaddr *sa) {
   if (sa->sa_family == AF_INET6) {
     const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
     const uint8_t *b = in6->sin6_addr.s6_addr;
-    int all_zero = 1;
-    for (int i = 0; i < 15; i++) if (b[i] != 0) all_zero = 0;
-    if (all_zero && (b[15] == 0 || b[15] == 1)) return 1;
+    int z12 = 1;
+    for (int i = 0; i < 12; i++) if (b[i] != 0) z12 = 0;
+    if (z12) return 1; /* ::, ::1, and deprecated IPv4-compatible ::a.b.c.d */
     if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return 1;
     if ((b[0] & 0xfe) == 0xfc) return 1;
     if (b[0] == 0xff) return 1;
-    int mapped = 1;
-    for (int i = 0; i < 10; i++) if (b[i] != 0) mapped = 0;
-    if (mapped && b[10] == 0xff && b[11] == 0xff) {
+    if (b[0] == 0x20 && b[1] == 0x02) return 1; /* 6to4 */
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) return 1; /* Teredo */
+    if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) return 1; /* NAT64 */
+    int z10 = 1;
+    for (int i = 0; i < 10; i++) if (b[i] != 0) z10 = 0;
+    if (z10 && b[10] == 0xff && b[11] == 0xff) {
       uint32_t ip4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
                      ((uint32_t)b[14] << 8) | (uint32_t)b[15];
       return NetIsBlockedIPv4(ip4);
     }
+    int z8 = 1;
+    for (int i = 0; i < 8; i++) if (b[i] != 0) z8 = 0;
+    if (z8 && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0) return 1; /* ::ffff:0:0:0/96 */
     return 0;
   }
   return 1;
 }
-#endif
+
+static int NetDecodeChunked(const char *src, size_t slen, char **out, size_t *out_len) {
+  size_t cap = slen + 1, pos = 0, opos = 0;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return 0;
+  while (pos < slen) {
+    const char *le = (const char *)memchr(src + pos, '\n', slen - pos);
+    if (!le) { free(buf); return 0; }
+    size_t lsz = (size_t)(le - (src + pos));
+    const char *line = src + pos;
+    pos = (size_t)(le - src) + 1;
+    size_t chunk_sz = 0, digits = 0;
+    for (size_t i = 0; i < lsz; i++) {
+      char c = line[i];
+      if (c == ';' || c == '\r' || c == ' ') break;
+      unsigned v = (c >= '0' && c <= '9') ? (unsigned)(c - '0') :
+                   (c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10) :
+                   (c >= 'A' && c <= 'F') ? (unsigned)(c - 'A' + 10) : 99u;
+      if (v > 15 || chunk_sz > (16u * 1024u * 1024u)) { free(buf); return 0; }
+      chunk_sz = (chunk_sz << 4) | v;
+      digits++;
+    }
+    if (digits == 0) { free(buf); return 0; }
+    if (chunk_sz == 0) break;
+    if (chunk_sz > slen - pos || opos + chunk_sz >= cap) { free(buf); return 0; }
+    memcpy(buf + opos, src + pos, chunk_sz);
+    opos += chunk_sz;
+    pos += chunk_sz;
+    if (pos < slen && src[pos] == '\r') pos++;
+    if (pos < slen && src[pos] == '\n') pos++;
+  }
+  buf[opos] = '\0';
+  *out = buf; *out_len = opos;
+  return 1;
+}
+
+static const char *NetFindHeaderValueCI(const char *hdrs, size_t hlen, const char *key) {
+  size_t klen = strlen(key);
+  for (size_t i = 0; i + klen < hlen; i++) {
+    if (i > 0 && hdrs[i - 1] != '\n') continue;
+    int km = 1;
+    for (size_t j = 0; j < klen; j++) {
+      char a = hdrs[i + j], b = key[j];
+      if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+      if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+      if (a != b) { km = 0; break; }
+    }
+    if (!km || hdrs[i + klen] != ':') continue;
+    const char *vp = hdrs + i + klen + 1;
+    while ((size_t)(vp - hdrs) < hlen && (*vp == ' ' || *vp == '\t')) vp++;
+    return vp;
+  }
+  return NULL;
+}
+
+static int NetHeaderContainsCI(const char *hdrs, size_t hlen, const char *key, const char *val_sub) {
+  const char *vp = NetFindHeaderValueCI(hdrs, hlen, key);
+  if (!vp) return 0;
+  if (!val_sub) return 1;
+  size_t vlen = strlen(val_sub);
+  const char *ve = (const char *)memchr(vp, '\n', hlen - (size_t)(vp - hdrs));
+  if (!ve) ve = hdrs + hlen;
+  for (const char *q = vp; (size_t)(ve - q) >= vlen; q++) {
+    int vm = 1;
+    for (size_t j = 0; j < vlen; j++) {
+      char a = q[j], b = val_sub[j];
+      if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+      if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+      if (a != b) { vm = 0; break; }
+    }
+    if (vm) return 1;
+  }
+  return 0;
+}
 
 int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                      AKSValue **stacktopptr) {
@@ -2200,6 +2305,9 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                   strchr("!#$%&'*+-.^_`|~", (int)c) != NULL;
         if (!tok) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid header name character"); }
       }
+      if (ok && NetIsForbiddenHeader(hname_s)) {
+        ok = 0; snprintf(err_msg, sizeof(err_msg), "Forbidden framing header override");
+      }
     }
     if (ok) {
       static const char pfx[] = "https://";
@@ -2214,34 +2322,58 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
       const char *pend = hp;
       while (*pend && *pend != '/' && *pend != '?' && *pend != '#') {
         unsigned char c = (unsigned char)*pend;
-        if (c <= 0x20 || c == '@' || c == '\\') { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL authority"); break; }
+        if (c <= 0x20 || c == '@' || c == '\\' || c == '%') { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL authority"); break; }
         pend++;
       }
       if (ok) {
-        const char *colon = NULL;
-        for (const char *q = hp; q < pend; q++) {
-          if (*q == ':') { colon = q; break; }
-        }
-        size_t host_len = colon ? (size_t)(colon - hp) : (size_t)(pend - hp);
-        if (host_len == 0 || host_len >= sizeof(host)) {
-          ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL host");
+        if (*hp == '[') {
+          const char *rb = (const char *)memchr(hp + 1, ']', (size_t)(pend - (hp + 1)));
+          size_t hl = rb ? (size_t)(rb - (hp + 1)) : 0;
+          struct in6_addr v6t;
+          if (!rb || hl == 0 || hl >= sizeof(host)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid IPv6 host"); }
+          else {
+            for (size_t i = 0; i < hl; i++) { char c = hp[1 + i]; host[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+            host[hl] = '\0';
+            if (inet_pton(AF_INET6, host, &v6t) != 1) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid IPv6 literal"); }
+            else if (rb + 1 < pend) {
+              long pv = 0;
+              if (rb[1] != ':' || !NetParseDigitsRange(rb + 2, pend, 1, 65535, &pv)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
+              else port = (int)pv;
+            }
+          }
         } else {
-          for (size_t i = 0; i < host_len; i++) {
-            char c = hp[i];
-            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            host[i] = c;
+          const char *colon = NULL;
+          for (const char *q = hp; q < pend; q++) if (*q == ':') { colon = q; break; }
+          size_t host_len = colon ? (size_t)(colon - hp) : (size_t)(pend - hp);
+          if (host_len == 0 || host_len >= sizeof(host)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL host"); }
+          else {
+            for (size_t i = 0; i < host_len; i++) { char c = hp[i]; host[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+            host[host_len] = '\0';
+            if (!NetIsSafeHostname(host, host_len)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL hostname"); }
+            else if (colon) {
+              long pv = 0;
+              if (!NetParseDigitsRange(colon + 1, pend, 1, 65535, &pv)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
+              else port = (int)pv;
+            }
           }
-          host[host_len] = '\0';
-          if (!NetIsSafeHostname(host, host_len)) {
-            ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL hostname");
-          } else if (colon) {
-            char *ep = NULL;
-            long pv = strtol(colon + 1, &ep, 10);
-            if (ep <= colon + 1 || ep != pend || pv <= 0 || pv > 65535) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid URL port"); }
-            else port = (int)pv;
+        }
+        if (ok) {
+          const char *frag = strchr(pend, '#');
+          size_t plen = frag ? (size_t)(frag - pend) : strlen(pend);
+          for (size_t i = 0; i < plen; i++) {
+            unsigned char c = (unsigned char)pend[i];
+            if (c <= 0x20 || c == 0x7f || c >= 0x80) { ok = 0; snprintf(err_msg, sizeof(err_msg), "Invalid character in URL path"); break; }
           }
-          if (*pend) snprintf(path, sizeof(path), "%s", pend);
-          else snprintf(path, sizeof(path), "/");
+          if (ok) {
+            if (plen == 0) { snprintf(path, sizeof(path), "/"); }
+            else if (pend[0] == '?') {
+              if (plen + 1 >= sizeof(path)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "URL path too long"); }
+              else { path[0] = '/'; memcpy(path + 1, pend, plen); path[plen + 1] = '\0'; }
+            } else {
+              if (plen >= sizeof(path)) { ok = 0; snprintf(err_msg, sizeof(err_msg), "URL path too long"); }
+              else { memcpy(path, pend, plen); path[plen] = '\0'; }
+            }
+          }
         }
       }
     }
@@ -2273,7 +2405,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     }
 
     if (!ok) {
-      AksCapTraceEvent(task, "SecretAuthFetch", "deny", host[0] ? host : url_s, err_msg);
+      AksCapTraceEvent(task, "SecretAuthFetch", "deny", host[0] ? host : "invalid_url", err_msg);
       if (sec_buf) { AksCryptoSecureZero(sec_buf, sec_len + 1); free(sec_buf); }
     } else {
       AksCapTraceEvent(task, "SecretAuthFetch", "allow", host, "scoped_tls_header");
@@ -2291,14 +2423,29 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
         hdr_line[hn_len + 3 + sec_len] = '\n';
         hdr_line[hn_len + 4 + sec_len] = '\0';
 #ifdef _WIN32
+        int is_loop_ok = (strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0 || strcmp(host, "::1") == 0);
+        if (!is_loop_ok) {
+          char port_s[16]; snprintf(port_s, sizeof(port_s), "%d", port);
+          struct addrinfo whints, *wai = NULL;
+          memset(&whints, 0, sizeof(whints)); whints.ai_family = AF_UNSPEC; whints.ai_socktype = SOCK_STREAM;
+          if (getaddrinfo(host, port_s, &whints, &wai) == 0 && wai) {
+            for (struct addrinfo *cur = wai; cur; cur = cur->ai_next) {
+              if (NetIsBlockedSockAddr(cur->ai_addr)) {
+                snprintf(err_msg, sizeof(err_msg), "DNS resolved to blocked private or loopback address");
+                break;
+              }
+            }
+            freeaddrinfo(wai);
+          }
+        }
         WCHAR whost[256] = {0}, wpath[1024] = {0}, wmethod[32] = {0};
         MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, 256);
         MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 1024);
         MultiByteToWideChar(CP_UTF8, 0, method_s, -1, wmethod, 32);
         int wlen = MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, NULL, 0);
-        WCHAR *whdrs = (wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
+        WCHAR *whdrs = (!err_msg[0] && wlen > 0) ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : NULL;
         if (whdrs) MultiByteToWideChar(CP_UTF8, 0, hdr_line, -1, whdrs, wlen);
-        HINTERNET hSession = WinHttpOpen(L"AKS-SecretFlow/1.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
+        HINTERNET hSession = err_msg[0] ? NULL : WinHttpOpen(L"AKS-SecretFlow/1.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (hSession) {
           HINTERNET hConnect = WinHttpConnect(hSession, whost, (INTERNET_PORT)port, 0);
@@ -2326,22 +2473,28 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                 resp_body = (char *)malloc(1);
                 if (resp_body) {
                   resp_body[0] = '\0';
+                  size_t rlen_sz = 0;
+                  const size_t max_resp = 16u * 1024u * 1024u;
                   DWORD dwSize = 0, dwDl = 0;
                   do {
                     if (!WinHttpQueryDataAvailable(hRequest, &dwSize) || dwSize == 0) break;
-                    char *buf = (char *)malloc(dwSize);
+                    if (rlen_sz >= max_resp) { snprintf(err_msg, sizeof(err_msg), "Response exceeds 16 MiB limit"); break; }
+                    size_t to_read = (size_t)dwSize;
+                    if (to_read > max_resp - rlen_sz) to_read = max_resp - rlen_sz;
+                    char *buf = (char *)malloc(to_read);
                     if (!buf) break;
-                    if (WinHttpReadData(hRequest, buf, dwSize, &dwDl) && dwDl > 0) {
-                      char *nb = (char *)realloc(resp_body, (size_t)resp_len + dwDl + 1);
-                      if (nb) {
-                        resp_body = nb;
-                        memcpy(resp_body + resp_len, buf, dwDl);
-                        resp_len += (int)dwDl;
-                        resp_body[resp_len] = '\0';
-                      }
+                    if (WinHttpReadData(hRequest, buf, (DWORD)to_read, &dwDl) && dwDl > 0) {
+                      if ((size_t)dwDl > max_resp - rlen_sz) { free(buf); snprintf(err_msg, sizeof(err_msg), "Response exceeds 16 MiB limit"); break; }
+                      char *nb = (char *)realloc(resp_body, rlen_sz + (size_t)dwDl + 1);
+                      if (!nb) { free(buf); break; }
+                      resp_body = nb;
+                      memcpy(resp_body + rlen_sz, buf, dwDl);
+                      rlen_sz += (size_t)dwDl;
+                      resp_body[rlen_sz] = '\0';
                     }
                     free(buf);
                   } while (dwSize > 0);
+                  resp_len = (int)rlen_sz;
                 }
               } else {
                 snprintf(err_msg, sizeof(err_msg), "TLS request failed");
@@ -2363,13 +2516,10 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
         if (getaddrinfo(host, port_s, &hints, &res_ai) != 0 || !res_ai) {
           snprintf(err_msg, sizeof(err_msg), "DNS resolution failed");
         } else {
-          struct in_addr tmp4;
-          struct in6_addr tmp6;
-          int is_ip_lit = (inet_pton(AF_INET, host, &tmp4) == 1) || (inet_pton(AF_INET6, host, &tmp6) == 1);
-          int is_localhost = (strcmp(host, "localhost") == 0);
+          int is_loop_ok = (strcmp(host, "localhost") == 0 || strcmp(host, "127.0.0.1") == 0 || strcmp(host, "::1") == 0);
           int blocked_dns = 0;
           for (struct addrinfo *cur = res_ai; cur; cur = cur->ai_next) {
-            if (!is_ip_lit && !is_localhost && NetIsBlockedSockAddr(cur->ai_addr)) {
+            if (!is_loop_ok && NetIsBlockedSockAddr(cur->ai_addr)) {
               blocked_dns = 1;
               snprintf(err_msg, sizeof(err_msg), "DNS resolved to blocked private or loopback address");
               break;
@@ -2399,8 +2549,8 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                 size_t req_cap = strlen(method_s) + strlen(path) + strlen(host) + strlen(hdr_line) + (size_t)blen + 128;
                 char *req = (char *)malloc(req_cap);
                 if (req) {
-                  int rn = snprintf(req, req_cap, "%s %s HTTP/1.1\r\nHost: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
-                                    method_s, path, host, hdr_line, blen);
+                  int rn = snprintf(req, req_cap, "%s %s HTTP/1.1\r\nHost: %s%s%s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                                    method_s, path, strchr(host, ':') ? "[" : "", host, strchr(host, ':') ? "]" : "", hdr_line, blen);
                   if (rn > 0 && blen > 0) { memcpy(req + rn, bd, (size_t)blen); rn += blen; }
                   int sent = (rn > 0) ? TLSSendData(tls_id, req, rn) : -1;
                   AksCryptoSecureZero(req, req_cap);
@@ -2422,14 +2572,30 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                         raw_len += (size_t)got;
                       }
                       raw[raw_len] = '\0';
-                      const char *sp = strchr(raw, ' ');
-                      if (sp) status_code = (int)strtol(sp + 1, NULL, 10);
                       const char *sep = strstr(raw, "\r\n\r\n");
+                      size_t hdr_len = sep ? (size_t)(sep - raw) : raw_len;
+                      if (strncmp(raw, "HTTP/1.", 7) == 0 && hdr_len > 12) {
+                        const char *sp = strchr(raw, ' ');
+                        if (sp && (size_t)(sp - raw) < hdr_len) status_code = (int)strtol(sp + 1, NULL, 10);
+                      }
                       if (sep) {
-                        sep += 4;
-                        resp_len = (int)(raw_len - (size_t)(sep - raw));
-                        resp_body = (char *)malloc((size_t)resp_len + 1);
-                        if (resp_body) { memcpy(resp_body, sep, (size_t)resp_len); resp_body[resp_len] = '\0'; }
+                        const char *bp = sep + 4;
+                        size_t bl = raw_len - (size_t)(bp - raw);
+                        if (NetHeaderContainsCI(raw, hdr_len, "Transfer-Encoding", "chunked")) {
+                          char *dec = NULL; size_t dlen = 0;
+                          if (NetDecodeChunked(bp, bl, &dec, &dlen)) { resp_body = dec; resp_len = (int)dlen; }
+                          else { snprintf(err_msg, sizeof(err_msg), "Malformed chunked response"); }
+                        } else {
+                          const char *clv = NetFindHeaderValueCI(raw, hdr_len, "Content-Length");
+                          if (clv) {
+                            char *ep = NULL;
+                            unsigned long long cl = strtoull(clv, &ep, 10);
+                            if (ep > clv && cl < (unsigned long long)bl) bl = (size_t)cl;
+                          }
+                          resp_len = (int)bl;
+                          resp_body = (char *)malloc(bl + 1);
+                          if (resp_body) { memcpy(resp_body, bp, bl); resp_body[bl] = '\0'; }
+                        }
                       }
                       free(raw);
                     }

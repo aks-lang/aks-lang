@@ -617,7 +617,7 @@ uint32_t AksCapRequiredForStdlib(const char *name) {
         HasSubstr(name, "Delete") || HasSubstr(name, "Remove") ||
         HasSubstr(name, "Append") || HasSubstr(name, "Copy") ||
         HasSubstr(name, "Move") || HasSubstr(name, "Rename") ||
-        HasSubstr(name, "Mkdir") || HasSubstr(name, "Touch")) {
+        HasSubstr(name, "Mkdir") || HasSubstr(name, "MakeDir") || HasSubstr(name, "Touch")) {
       return AKS_CAP_FS_WRITE;
     }
     return AKS_CAP_FS_READ;
@@ -980,11 +980,26 @@ int AksCapAddFsScope(uint32_t cap_bit, const char *path_prefix) {
   return 0;
 }
 
+static int CapParseDigitsRange(const char *s, const char *end, long lo, long hi, long *out) {
+  if (!s || s >= end) return 0;
+  long v = 0;
+  for (const char *p = s; p < end; p++) {
+    if (*p < '0' || *p > '9') return 0;
+    v = v * 10 + (*p - '0');
+    if (v > hi) return 0;
+  }
+  if (v < lo || v > hi) return 0;
+  if (out) *out = v;
+  return 1;
+}
+
 static int CapParsePorts(const char *pstr, AksNetScopeRule *r) {
-  if (!pstr || !*pstr || strcmp(pstr, "*") == 0) {
+  if (!pstr || !*pstr) return 0;
+  if (strcmp(pstr, "*") == 0) {
     r->any_port = 1;
     return 1;
   }
+  if (strlen(pstr) >= 256) return 0;
   char buf[256];
   snprintf(buf, sizeof(buf), "%s", pstr);
   char *tok = buf;
@@ -995,14 +1010,14 @@ static int CapParsePorts(const char *pstr, AksNetScopeRule *r) {
     char *dash = strchr(tok, '-');
     if (dash) {
       *dash++ = '\0';
-      long a = strtol(tok, NULL, 10);
-      long b = strtol(dash, NULL, 10);
-      if (a <= 0 || a > 65535 || b < a || b > 65535) return 0;
+      long a = 0, b = 0;
+      if (!CapParseDigitsRange(tok, tok + strlen(tok), 1, 65535, &a) ||
+          !CapParseDigitsRange(dash, dash + strlen(dash), a, 65535, &b)) return 0;
       r->port_min[r->port_count] = (uint16_t)a;
       r->port_max[r->port_count] = (uint16_t)b;
     } else {
-      long a = strtol(tok, NULL, 10);
-      if (a <= 0 || a > 65535) return 0;
+      long a = 0;
+      if (!CapParseDigitsRange(tok, tok + strlen(tok), 1, 65535, &a)) return 0;
       r->port_min[r->port_count] = (uint16_t)a;
       r->port_max[r->port_count] = (uint16_t)a;
     }
@@ -1018,12 +1033,15 @@ int AksCapAddNetScope(const char *spec) {
     g_cap_scope.net_unrestricted = 1;
     return 1;
   }
-  CapAppendRoeLine("net", spec);
-  char buf[384];
-  snprintf(buf, sizeof(buf), "%s", spec);
+  size_t slen = strlen(spec);
+  char *buf = (char *)malloc(slen + 1);
+  if (!buf) return 0;
+  memcpy(buf, spec, slen + 1);
+  AksNetScopeRule *pending = NULL;
+  int pcount = 0, pcap = 0;
+  int ok = 1;
   char *tok = buf;
-  while (tok && *tok) {
-    /* Allow semicolon or space-separated entries; commas inside ports (:80,443) stay intact */
+  while (ok && tok && *tok) {
     char *semi = strchr(tok, ';');
     if (semi) *semi++ = '\0';
     while (*tok == ' ' || *tok == '\t') tok++;
@@ -1037,52 +1055,67 @@ int AksCapAddNetScope(const char *spec) {
     const char *portpart = NULL;
     if (tok[0] == '[') {
       char *rb = strchr(tok + 1, ']');
-      if (!rb) return 0;
+      if (!rb) { ok = 0; break; }
       size_t hl = (size_t)(rb - (tok + 1));
-      if (hl == 0 || hl >= sizeof(hostpart)) return 0;
+      if (hl == 0 || hl >= sizeof(hostpart)) { ok = 0; break; }
       memcpy(hostpart, tok + 1, hl);
       hostpart[hl] = '\0';
       if (rb[1] == ':') portpart = rb + 2;
-      else if (rb[1] != '\0') return 0;
+      else if (rb[1] != '\0') { ok = 0; break; }
     } else {
       char *colon = strchr(tok, ':');
       if (colon) {
         *colon++ = '\0';
         portpart = colon;
       }
+      if (strlen(tok) == 0 || strlen(tok) >= sizeof(hostpart)) { ok = 0; break; }
       snprintf(hostpart, sizeof(hostpart), "%s", tok);
     }
     if (portpart) {
       r.any_port = 0;
-      if (!CapParsePorts(portpart, &r)) return 0;
+      if (!CapParsePorts(portpart, &r)) { ok = 0; break; }
     }
     char *slash = strchr(hostpart, '/');
     if (slash) {
       *slash++ = '\0';
-      long prefix = strtol(slash, NULL, 10);
+      long prefix = -1;
       uint32_t ip4 = 0;
-      if (prefix < 0 || prefix > 32 || !CapParseIPv4(hostpart, &ip4)) return 0;
+      if (!CapParseDigitsRange(slash, slash + strlen(slash), 0, 32, &prefix) ||
+          !CapParseIPv4(hostpart, &ip4)) { ok = 0; break; }
       r.is_cidr = 1;
       r.ip4_mask = (prefix == 0) ? 0u : (0xFFFFFFFFu << (32 - prefix));
       r.ip4_net = ip4 & r.ip4_mask;
       snprintf(r.host, sizeof(r.host), "%s", hostpart);
     } else if (strncmp(hostpart, "*.", 2) == 0 && hostpart[2] != '\0') {
       r.is_wildcard = 1;
-      snprintf(r.host, sizeof(r.host), "%.380s", hostpart + 1); /* keeps leading ".domain" */
+      snprintf(r.host, sizeof(r.host), "%.380s", hostpart + 1);
     } else {
       snprintf(r.host, sizeof(r.host), "%s", hostpart);
     }
+    if (pcount >= pcap) {
+      int nc = pcap == 0 ? 8 : pcap * 2;
+      AksNetScopeRule *np = (AksNetScopeRule *)realloc(pending, (size_t)nc * sizeof(AksNetScopeRule));
+      if (!np) { ok = 0; break; }
+      pending = np; pcap = nc;
+    }
+    pending[pcount++] = r;
+    tok = semi;
+  }
+  free(buf);
+  if (!ok) { free(pending); return 0; }
+  for (int i = 0; i < pcount; i++) {
     if (g_cap_scope.net_count >= g_cap_scope.net_cap) {
       int ncap = g_cap_scope.net_cap == 0 ? 8 : g_cap_scope.net_cap * 2;
       AksNetScopeRule *nr = (AksNetScopeRule *)realloc(
           g_cap_scope.net_rules, (size_t)ncap * sizeof(AksNetScopeRule));
-      if (!nr) return 0;
+      if (!nr) { free(pending); return 0; }
       g_cap_scope.net_rules = nr;
       g_cap_scope.net_cap = ncap;
     }
-    g_cap_scope.net_rules[g_cap_scope.net_count++] = r;
-    tok = semi;
+    g_cap_scope.net_rules[g_cap_scope.net_count++] = pending[i];
   }
+  free(pending);
+  CapAppendRoeLine("net", spec);
   return 1;
 }
 
@@ -1236,10 +1269,8 @@ static int CapParseUrlHostPort(const char *url, char *host, size_t hcap, int *po
     size_t hl = (size_t)(rb - (p + 1));
     if (hl == 0 || hl >= hcap) return 0;
     if (rb + 1 < end) {
-      if (rb[1] != ':') return 0;
-      char *ep = NULL;
-      long pv = strtol(rb + 2, &ep, 10);
-      if (ep <= rb + 2 || ep != end || pv <= 0 || pv > 65535) return 0;
+      long pv = 0;
+      if (rb[1] != ':' || !CapParseDigitsRange(rb + 2, end, 1, 65535, &pv)) return 0;
       port = (int)pv;
     }
     memcpy(host, p + 1, hl);
@@ -1249,9 +1280,8 @@ static int CapParseUrlHostPort(const char *url, char *host, size_t hcap, int *po
     size_t hl = col ? (size_t)(col - p) : (size_t)(end - p);
     if (hl == 0 || hl >= hcap || p[hl - 1] == '.') return 0;
     if (col) {
-      char *ep = NULL;
-      long pv = strtol(col + 1, &ep, 10);
-      if (ep <= col + 1 || ep != end || pv <= 0 || pv > 65535) return 0;
+      long pv = 0;
+      if (!CapParseDigitsRange(col + 1, end, 1, 65535, &pv)) return 0;
       port = (int)pv;
     }
     memcpy(host, p, hl);
@@ -1270,31 +1300,42 @@ int AksCapExportNetAllowList(char *out, size_t cap, int *out_restricted) {
   if (out_restricted) *out_restricted = 0;
   if (g_cap_scope.net_unrestricted || g_cap_scope.net_count <= 0) return 0;
   if (out_restricted) *out_restricted = 1;
-  if (!out || cap < 2) return 0;
+  if (!out || cap < 2) return -1;
   size_t pos = 0;
   for (int i = 0; i < g_cap_scope.net_count; i++) {
     const AksNetScopeRule *r = &g_cap_scope.net_rules[i];
-    if (i > 0 && pos + 1 < cap) out[pos++] = ';';
+    if (i > 0) {
+      if (pos + 1 >= cap) { out[0] = '\0'; return -1; }
+      out[pos++] = ';';
+    }
+    int n = 0;
     if (r->is_cidr) {
       int bits = 0;
       uint32_t m = r->ip4_mask;
       while (m & 0x80000000u) { bits++; m <<= 1; }
-      int n = snprintf(out + pos, cap - pos, "%u.%u.%u.%u/%d",
-                       (r->ip4_net >> 24) & 0xFFu, (r->ip4_net >> 16) & 0xFFu,
-                       (r->ip4_net >> 8) & 0xFFu, r->ip4_net & 0xFFu, bits);
-      if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+      n = snprintf(out + pos, cap - pos, "%u.%u.%u.%u/%d",
+                   (r->ip4_net >> 24) & 0xFFu, (r->ip4_net >> 16) & 0xFFu,
+                   (r->ip4_net >> 8) & 0xFFu, r->ip4_net & 0xFFu, bits);
+    } else if (strchr(r->host, ':') != NULL) {
+      n = snprintf(out + pos, cap - pos, "[%s]", r->host);
     } else {
-      int n = snprintf(out + pos, cap - pos, "%s", r->host);
-      if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+      n = snprintf(out + pos, cap - pos, "%s", r->host);
     }
+    if (n <= 0 || (size_t)n >= cap - pos) { out[0] = '\0'; return -1; }
+    pos += (size_t)n;
     if (!r->any_port && r->port_count > 0) {
-      if (pos + 1 < cap) out[pos++] = ':';
+      if (pos + 1 >= cap) { out[0] = '\0'; return -1; }
+      out[pos++] = ':';
       for (int p = 0; p < r->port_count; p++) {
-        if (p > 0 && pos + 1 < cap) out[pos++] = ',';
-        int n = (r->port_min[p] == r->port_max[p])
-                    ? snprintf(out + pos, cap - pos, "%u", (unsigned)r->port_min[p])
-                    : snprintf(out + pos, cap - pos, "%u-%u", (unsigned)r->port_min[p], (unsigned)r->port_max[p]);
-        if (n > 0 && (size_t)n < cap - pos) pos += (size_t)n; else break;
+        if (p > 0) {
+          if (pos + 1 >= cap) { out[0] = '\0'; return -1; }
+          out[pos++] = ',';
+        }
+        int pn = (r->port_min[p] == r->port_max[p])
+                     ? snprintf(out + pos, cap - pos, "%u", (unsigned)r->port_min[p])
+                     : snprintf(out + pos, cap - pos, "%u-%u", (unsigned)r->port_min[p], (unsigned)r->port_max[p]);
+        if (pn <= 0 || (size_t)pn >= cap - pos) { out[0] = '\0'; return -1; }
+        pos += (size_t)pn;
       }
     }
   }

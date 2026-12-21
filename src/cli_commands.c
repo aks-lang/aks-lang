@@ -1853,7 +1853,8 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   gCheckFormat = "text";
   gCheckOutPath = NULL;
   AksCapResetRules();
-  if (getenv("AKS_TRACE_CAPS")) AksCapSetTraceFile(getenv("AKS_TRACE_CAPS"));
+  if (getenv("AKS_CAP_TRACE")) AksCapSetTraceFile(getenv("AKS_CAP_TRACE"));
+  else if (getenv("AKS_TRACE_CAPS")) AksCapSetTraceFile(getenv("AKS_TRACE_CAPS"));
   if (getenv("AKSNOBOUNDSCHECK"))
     gNoBoundsCheck = 1;
   if (getenv("AKSSTRICTOVF"))

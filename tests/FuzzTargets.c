@@ -186,6 +186,7 @@ int main(void) {
         { "https://user:pass@api.example.com/me", 0, "", 0 },
         { "https://api.example.com@evil.test/x", 0, "", 0 },
         { "https://api.example.com:443abc/me", 0, "", 0 },
+        { "https://api.example.com:+443/me", 0, "", 0 },
         { "https://api.example.com:0/me", 0, "", 0 },
         { "https://api.example.com:70000/me", 0, "", 0 },
         { "https://api.example.com./me", 0, "", 0 },
@@ -241,6 +242,29 @@ int main(void) {
         }
         url_cases++;
     }
+    if (AksCapRequiredForStdlib("FileSystemMakeDir") != AKS_CAP_FS_WRITE) {
+        fprintf(stderr, "FAIL: FileSystemMakeDir must require AKS_CAP_FS_WRITE\n");
+        return 1;
+    }
+    AksCapResetRules();
+    if (AksCapAddNetScope("api.example.com:443xyz") != 0 ||
+        AksCapAddNetScope("1.2.3.0/24foo") != 0 ||
+        AksCapAddNetScope("[::1]:443") != 1) {
+        fprintf(stderr, "FAIL: AksCapAddNetScope validation mismatch\n");
+        return 1;
+    }
+    {
+        char exp[64], tiny[4]; int restr = 0;
+        if (AksCapExportNetAllowList(exp, sizeof(exp), &restr) != 1 || !restr || strcmp(exp, "[::1]:443") != 0) {
+            fprintf(stderr, "FAIL: AksCapExportNetAllowList IPv6 export got '%s' (restr=%d)\n", exp, restr);
+            return 1;
+        }
+        if (AksCapExportNetAllowList(tiny, sizeof(tiny), &restr) != -1 || tiny[0] != '\0') {
+            fprintf(stderr, "FAIL: AksCapExportNetAllowList must fail closed on truncation\n");
+            return 1;
+        }
+    }
+    AksCapResetRules();
     printf("PASS: [Compiler + Parser + MIR Fuzz Corpus: %d inputs cleanly processed]\n",
            source_cases);
     printf("PASS: [Bytecode Deserializer (.aksb) Fuzz Corpus: %d malformed payloads rejected safely]\n",

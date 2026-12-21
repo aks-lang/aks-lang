@@ -360,12 +360,31 @@ let r11 = SecretAuthFetch("GET", "https://other.example.com/me", h2, "X-AKS-Toke
 assert(!r11.ok && r11.error != "", "out-of-scope host must fail");
 let r12 = SecretAuthFetch("GET", "https://api.example.com:8443/me", h2, "X-AKS-Token", "api.example.com");
 assert(!r12.ok && r12.error != "", "out-of-scope port must fail");
+let r13 = SecretAuthFetch("GET", "https://api.example.com/ok\r\nX-Evil: 1", h2, "X-AKS-Token", "api.example.com");
+assert(!r13.ok && r13.error != "", "path CRLF must fail");
+let r14 = SecretAuthFetch("GET", "https://api.example.com/ok bad", h2, "X-AKS-Token", "api.example.com");
+assert(!r14.ok && r14.error != "", "path space must fail");
+let r15 = SecretAuthFetch("GET", "https://api.example.com/me", h2, "Host", "api.example.com");
+assert(!r15.ok && r15.error != "", "Host header override must fail");
+let r16 = SecretAuthFetch("GET", "https://api.example.com:+443/me", h2, "X-AKS-Token", "api.example.com");
+assert(!r16.ok && r16.error != "", "+443 port must fail");
 SecretDestroy(h2);
 println("af_checks:ok");
 EOF
 ./build/aks --lockdown --allow-net=api.example.com:443 compile-aot -o "$SEC_TD/aot_af_checks" "$SEC_TD/af_checks.aks" >/dev/null 2>&1
-AKS_CAP_TRACE="$SEC_TD/aot_af_scope.jsonl" "$SEC_TD/aot_af_checks" | grep 'af_checks:ok' >/dev/null
+AKS_TRACE_CAPS="$SEC_TD/aot_af_scope.jsonl" "$SEC_TD/aot_af_checks" | grep 'af_checks:ok' >/dev/null
 grep -q '"decision":"deny"' "$SEC_TD/aot_af_scope.jsonl"
+
+cat > "$SEC_TD/af_cidr.aks" << 'EOF'
+@secret let tok = "tok_cidr";
+let h = SecretBind(tok);
+let r = SecretAuthFetch("GET", "https://1.2.3.4.attacker.example/me", h, "X-AKS-Token", "1.2.3.4.attacker.example");
+assert(!r.ok && r.error != "", "CIDR prefix spoofing must fail");
+SecretDestroy(h);
+println("af_cidr:ok");
+EOF
+./build/aks --lockdown --allow-net=1.2.3.0/24 compile-aot -o "$SEC_TD/aot_af_cidr" "$SEC_TD/af_cidr.aks" >/dev/null 2>&1
+"$SEC_TD/aot_af_cidr" | grep 'af_cidr:ok' >/dev/null
 
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$SEC_TD/k.pem" -out "$SEC_TD/c.pem" -days 1 \
@@ -381,6 +400,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.send_header("Connection", "close")
             self.end_headers()
+            return
+        if self.path == "/chunked":
+            payload = b"6\r\ntls_ch\r\n3\r\nunk\r\n0\r\n\r\n"
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
             return
         if self.path == "/steal":
             with open(sfile, "a") as sf:
@@ -435,21 +462,33 @@ let r = SecretAuthFetch("GET", "https://localhost:$PORT/redir", h, "X-AKS-Token"
 println(str(r.status) + ":" + str(r.ok) + ":" + r.error);
 SecretDestroy(h);
 EOF
+  cat > "$SEC_TD/tls_chunk.aks" << EOF
+@secret let tok = "loop_tok_99";
+let h = SecretBind(tok);
+let r = SecretAuthFetch("GET", "https://localhost:$PORT/chunked", h, "X-AKS-Token", "localhost");
+println(str(r.status) + ":" + str(r.ok) + ":" + r.body + ":" + r.error);
+SecretDestroy(h);
+EOF
   VM_UNTRUSTED=$(./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_loop.aks" | grep -v '^Memory diagnostics:' || true)
   VM_TRUSTED=$(SSL_CERT_FILE="$SEC_TD/c.pem" ./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_loop.aks" | grep -v '^Memory diagnostics:' || true)
   VM_REDIR=$(SSL_CERT_FILE="$SEC_TD/c.pem" ./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_redir.aks" | grep -v '^Memory diagnostics:' || true)
+  VM_CHUNK=$(SSL_CERT_FILE="$SEC_TD/c.pem" ./build/aks --lockdown --allow-net="localhost:$PORT" run "$SEC_TD/tls_chunk.aks" | grep -v '^Memory diagnostics:' || true)
   ./build/aks --lockdown --allow-net="localhost:$PORT" compile-aot -o "$SEC_TD/aot_tls" "$SEC_TD/tls_loop.aks" >/dev/null 2>&1
   ./build/aks --lockdown --allow-net="localhost:$PORT" compile-aot -o "$SEC_TD/aot_redir" "$SEC_TD/tls_redir.aks" >/dev/null 2>&1
+  ./build/aks --lockdown --allow-net="localhost:$PORT" compile-aot -o "$SEC_TD/aot_chunk" "$SEC_TD/tls_chunk.aks" >/dev/null 2>&1
   AOT_UNTRUSTED=$("$SEC_TD/aot_tls" | grep -v '^Memory diagnostics:' || true)
   AOT_TRUSTED=$(SSL_CERT_FILE="$SEC_TD/c.pem" "$SEC_TD/aot_tls" | grep -v '^Memory diagnostics:' || true)
   AOT_REDIR=$(SSL_CERT_FILE="$SEC_TD/c.pem" "$SEC_TD/aot_redir" | grep -v '^Memory diagnostics:' || true)
+  AOT_CHUNK=$(SSL_CERT_FILE="$SEC_TD/c.pem" "$SEC_TD/aot_chunk" | grep -v '^Memory diagnostics:' || true)
   kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true
   case "$VM_UNTRUSTED" in 0:false:*) ;; *) rm -rf "$SEC_TD"; echo "FAILED: VM accepted untrusted cert: $VM_UNTRUSTED"; exit 1 ;; esac
   if [ "$VM_TRUSTED" != "200:true:tls_ok:" ]; then rm -rf "$SEC_TD"; echo "FAILED: VM TLS loopback got: $VM_TRUSTED"; exit 1; fi
   if [ "$VM_REDIR" != "302:false:" ]; then rm -rf "$SEC_TD"; echo "FAILED: VM redirect got: $VM_REDIR"; exit 1; fi
+  if [ "$VM_CHUNK" != "200:true:tls_chunk:" ]; then rm -rf "$SEC_TD"; echo "FAILED: VM chunked got: $VM_CHUNK"; exit 1; fi
   case "$AOT_UNTRUSTED" in 0:false:*) ;; *) rm -rf "$SEC_TD"; echo "FAILED: AOT accepted untrusted cert: $AOT_UNTRUSTED"; exit 1 ;; esac
   if [ "$AOT_TRUSTED" != "200:true:tls_ok:" ]; then rm -rf "$SEC_TD"; echo "FAILED: AOT TLS loopback got: $AOT_TRUSTED"; exit 1; fi
   if [ "$AOT_REDIR" != "302:false:" ]; then rm -rf "$SEC_TD"; echo "FAILED: AOT redirect got: $AOT_REDIR"; exit 1; fi
+  if [ "$AOT_CHUNK" != "200:true:tls_chunk:" ]; then rm -rf "$SEC_TD"; echo "FAILED: AOT chunked got: $AOT_CHUNK"; exit 1; fi
   if [ -e "$SEC_TD/steal.hits" ]; then rm -rf "$SEC_TD"; echo "FAILED: redirect target /steal was contacted"; exit 1; fi
 fi
 
