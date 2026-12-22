@@ -1,12 +1,12 @@
 {
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Systems and application programming language engineered for predictable performance, explicit ownership, and a unified developer toolchain in a single native binary.",
   "homepage": "https://github.com/aks-lang/aks-lang",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/aks-lang/aks-lang/releases/download/v1.3.0/aks-installer-v1.3.0.exe",
-      "hash": "8a8f80a77ed73c46cfc3ec24f9f024bc60de2a227c4f967c67a1e9eaf500c138",
+      "url": "https://github.com/aks-lang/aks-lang/releases/download/v1.3.1/aks-installer-v1.3.1.exe",
+      "hash": "de1583fe41ad93136301f7f5d1c5055c9825ec67a1f8c26d59f435dd267e7594",
       "installer": {
         "args": ["--silent"]
       }
