@@ -2,12 +2,12 @@
 
 [![AKS Matrix CI/CD](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/ci.yml)
 [![AKS CI](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml/badge.svg)](https://github.com/aks-lang/aks-lang/actions/workflows/aks-ci.yml)
-[![Version](https://img.shields.io/badge/version-v1.3.0-informational.svg)](VERSION)
+[![Version](https://img.shields.io/badge/version-v1.3.1-informational.svg)](VERSION)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%7C%20macOS%20ARM64-blue.svg)](#quick-start)
 [![Engine](https://img.shields.io/badge/engine-VM%20%2B%20SSA%20JIT%20%2B%20aksmir%20AOT-purple.svg)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**AKS** is a systems and application programming language built around **AKS SecretFlow**: data carries its security classification throughout its lifetime, and accidental disclosure is blocked at compile time and protected at runtime across the VM, JIT, AOT, and LSP.
+**Your secrets should stay secret.** A systems and application programming language with compiler-enforced information-flow security (**AKS SecretFlow**) and runtime secret protection across the VM, JIT, AOT, and LSP.
 
 ### Core Focus: AKS SecretFlow
 - **Static information-flow enforcement (`SEC001`):** `@secret` declarations and `SecretBind` values are tracked across aliases, branches, loops, closures, containers, destructuring, indirect calls, sink aliases, callback parameters, recursive returns, and FFI/raw sinks (`FFILoad`, `FFISym`, `FFICall`, `FFIFree`, `RawSyscall`, `InlineAsm`).

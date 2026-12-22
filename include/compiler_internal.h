@@ -217,6 +217,7 @@ void AotEmitStdlibHelpers(FILE *f);
 void AotEmitStdlibArenaAndTasks(FILE *f);
 void AotEmitStdlibTailAndCall(FILE *f);
 void AotEmitStdlibBenchmarks(FILE *f);
+void AotEmitSecretRuntime(FILE *f);
 void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels);
 const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name);
 int AotFindFnIndex(Compiler *c, const char *name);

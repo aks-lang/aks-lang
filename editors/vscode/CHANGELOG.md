@@ -2,6 +2,12 @@
 
 All notable changes to the "aks-lang" extension will be documented in this file.
 
+## [1.3.1] - 2026-12-22
+
+### Added
+- Added syntax highlighting (`support.function.security.aks`) for SecretFlow builtins (`SecretBind`, `SecretVerifyEqual`, `SecretHash`, `SecretDeclassify`, `SecretAuthFetch`, `SecretDestroy`, `SecretVerifyProgram`).
+- Aligned extension version and `package-lock.json` with **AKS v1.3.1** (VM/AOT `SecretAuthFetch` parity, baked per-host `--allow-net` rules in AOT, static taint bypass fixes, HTTP/URL/DNS hardening, and live chunked/redirect TLS verification).
+
 ## [1.3.0] - 2026-12-20
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "tree-sitter-aks",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Tree-sitter grammar for the AKS programming language",
   "main": "bindings/node",
   "types": "bindings/node",
