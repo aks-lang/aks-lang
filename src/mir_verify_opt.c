@@ -9,17 +9,27 @@
 
 typedef struct {
     int reachable;
-    int has_range;
+    int has_lo;
+    int has_hi;
     int64_t min_v;
     int64_t max_v;
     int non_zero;
     int non_null;
 } MIRFact;
 
+static int FactBounded(MIRFact f) {
+    return f.has_lo && f.has_hi;
+}
+
+static int FactIsConst(MIRFact f) {
+    return f.has_lo && f.has_hi && f.min_v == f.max_v;
+}
+
 static MIRFact FactUnknown(void) {
     MIRFact f;
     f.reachable = 1;
-    f.has_range = 1;
+    f.has_lo = 0;
+    f.has_hi = 0;
     f.min_v = IV_INF_MIN;
     f.max_v = IV_INF_MAX;
     f.non_zero = 0;
@@ -31,11 +41,13 @@ static MIRFact FactConst(int64_t v) {
     MIRFact f;
     f.reachable = 1;
     if (v <= IV_INF_MIN || v >= IV_INF_MAX) {
-        f.has_range = 0;
+        f.has_lo = 0;
+        f.has_hi = 0;
         f.min_v = IV_INF_MIN;
         f.max_v = IV_INF_MAX;
     } else {
-        f.has_range = 1;
+        f.has_lo = 1;
+        f.has_hi = 1;
         f.min_v = v;
         f.max_v = v;
     }
@@ -75,10 +87,11 @@ static MIRFact FactJoin(MIRFact a, MIRFact b) {
     if (!b.reachable) return a;
     MIRFact r;
     r.reachable = 1;
-    r.has_range = (a.has_range && b.has_range);
-    r.min_v = (a.min_v < b.min_v) ? a.min_v : b.min_v;
-    r.max_v = (a.max_v > b.max_v) ? a.max_v : b.max_v;
-    if (r.min_v > 0 || r.max_v < 0) r.non_zero = 1;
+    r.has_lo = (a.has_lo && b.has_lo);
+    r.has_hi = (a.has_hi && b.has_hi);
+    r.min_v = r.has_lo ? ((a.min_v < b.min_v) ? a.min_v : b.min_v) : IV_INF_MIN;
+    r.max_v = r.has_hi ? ((a.max_v > b.max_v) ? a.max_v : b.max_v) : IV_INF_MAX;
+    if ((r.has_lo && r.min_v > 0) || (r.has_hi && r.max_v < 0)) r.non_zero = 1;
     else r.non_zero = (a.non_zero && b.non_zero);
     r.non_null = (a.non_null && b.non_null);
     return r;
@@ -86,7 +99,8 @@ static MIRFact FactJoin(MIRFact a, MIRFact b) {
 
 static int FactEqual(MIRFact a, MIRFact b) {
     return a.reachable == b.reachable &&
-           a.has_range == b.has_range &&
+           a.has_lo == b.has_lo &&
+           a.has_hi == b.has_hi &&
            a.min_v == b.min_v &&
            a.max_v == b.max_v &&
            a.non_zero == b.non_zero &&
@@ -104,13 +118,14 @@ static int64_t SafeMulClamped(int64_t x, int64_t y) {
 
 static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
     MIRFact r = FactUnknown();
-    if (!a.has_range || !b.has_range) return r;
+    if (!FactBounded(a) || !FactBounded(b)) return r;
     switch (op) {
     case MIR_ADD: {
         int64_t mn = 0, mx = 0;
         if (IvSafeAddInRange(a.min_v, b.min_v, &mn) &&
             IvSafeAddInRange(a.max_v, b.max_v, &mx)) {
-            r.has_range = 1;
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = mn;
             r.max_v = mx;
             if (r.min_v > 0 || r.max_v < 0) r.non_zero = 1;
@@ -121,7 +136,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         int64_t mn = 0, mx = 0;
         if (IvSafeSubInRange(a.min_v, b.max_v, &mn) &&
             IvSafeSubInRange(a.max_v, b.min_v, &mx)) {
-            r.has_range = 1;
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = mn;
             r.max_v = mx;
             if (r.min_v > 0 || r.max_v < 0) r.non_zero = 1;
@@ -140,9 +156,12 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         if (p3 > mx) mx = p3;
         if (p4 < mn) mn = p4;
         if (p4 > mx) mx = p4;
+        r.has_lo = 1;
+        r.has_hi = 1;
         r.min_v = ClampIv(mn);
         r.max_v = ClampIv(mx);
-        r.non_zero = (a.non_zero && b.non_zero) || (r.min_v > 0 || r.max_v < 0);
+        /* Only guarantee non_zero when interval strictly excludes 0 (64-bit mul can wrap to 0). */
+        r.non_zero = (r.min_v > 0 || r.max_v < 0);
         return r;
     }
     case MIR_DIV:
@@ -150,6 +169,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
             a.min_v > IV_INF_MIN && a.max_v < IV_INF_MAX) {
             int64_t q1 = a.min_v / b.min_v;
             int64_t q2 = a.max_v / b.min_v;
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = (q1 < q2) ? q1 : q2;
             r.max_v = (q1 > q2) ? q1 : q2;
             if (r.min_v > 0 || r.max_v < 0) r.non_zero = 1;
@@ -158,6 +179,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         return r;
     case MIR_MOD:
         if (b.min_v > 0 && b.min_v == b.max_v) {
+            r.has_lo = 1;
+            r.has_hi = 1;
             if (a.min_v >= 0) {
                 r.min_v = 0;
                 r.max_v = b.max_v - 1;
@@ -170,6 +193,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         return r;
     case MIR_AND:
         if (a.min_v >= 0 && b.min_v >= 0) {
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = 0;
             r.max_v = (a.max_v < b.max_v) ? a.max_v : b.max_v;
             return r;
@@ -179,6 +204,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         if (b.min_v == b.max_v && b.min_v >= 0 && b.min_v < 30 &&
             a.min_v > -(1LL << 26) && a.max_v < (1LL << 26)) {
             int64_t scale = 1LL << b.min_v;
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = ClampIv(a.min_v * scale);
             r.max_v = ClampIv(a.max_v * scale);
             r.non_zero = a.non_zero;
@@ -187,6 +214,8 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
         return r;
     case MIR_SHR:
         if (b.min_v == b.max_v && b.min_v >= 0 && b.min_v < 60 && a.min_v >= 0) {
+            r.has_lo = 1;
+            r.has_hi = 1;
             r.min_v = a.min_v >> b.min_v;
             r.max_v = a.max_v >> b.min_v;
             if (r.min_v > 0) r.non_zero = 1;
@@ -200,39 +229,40 @@ static MIRFact EvalArithFact(MIROp op, MIRFact a, MIRFact b) {
 
 /* Returns -1 if unknown, 0 if proven false, 1 if proven true */
 static int EvalCmpFact(MIROp op, MIRFact a, MIRFact b) {
-    if (!a.has_range || !b.has_range) return -1;
     switch (op) {
     case MIR_LT:
-        if (a.max_v < b.min_v) return 1;
-        if (a.min_v >= b.max_v) return 0;
+        if (a.has_hi && b.has_lo && a.max_v < b.min_v) return 1;
+        if (a.has_lo && b.has_hi && a.min_v >= b.max_v) return 0;
         return -1;
     case MIR_LTE:
-        if (a.max_v <= b.min_v) return 1;
-        if (a.min_v > b.max_v) return 0;
+        if (a.has_hi && b.has_lo && a.max_v <= b.min_v) return 1;
+        if (a.has_lo && b.has_hi && a.min_v > b.max_v) return 0;
         return -1;
     case MIR_GT:
-        if (a.min_v > b.max_v) return 1;
-        if (a.max_v <= b.min_v) return 0;
+        if (a.has_lo && b.has_hi && a.min_v > b.max_v) return 1;
+        if (a.has_hi && b.has_lo && a.max_v <= b.min_v) return 0;
         return -1;
     case MIR_GTE:
-        if (a.min_v >= b.max_v) return 1;
-        if (a.max_v < b.min_v) return 0;
+        if (a.has_lo && b.has_hi && a.min_v >= b.max_v) return 1;
+        if (a.has_hi && b.has_lo && a.max_v < b.min_v) return 0;
         return -1;
     case MIR_EQ:
-        if (a.min_v == a.max_v && b.min_v == b.max_v) {
+        if (FactIsConst(a) && FactIsConst(b)) {
             return (a.min_v == b.min_v) ? 1 : 0;
         }
-        if (a.max_v < b.min_v || b.max_v < a.min_v) return 0;
-        if (b.min_v == 0 && b.max_v == 0 && (a.non_zero || a.non_null)) return 0;
-        if (a.min_v == 0 && a.max_v == 0 && (b.non_zero || b.non_null)) return 0;
+        if ((a.has_hi && b.has_lo && a.max_v < b.min_v) ||
+            (b.has_hi && a.has_lo && b.max_v < a.min_v)) return 0;
+        if (FactIsConst(b) && b.min_v == 0 && (a.non_zero || a.non_null)) return 0;
+        if (FactIsConst(a) && a.min_v == 0 && (b.non_zero || b.non_null)) return 0;
         return -1;
     case MIR_NEQ:
-        if (a.min_v == a.max_v && b.min_v == b.max_v) {
+        if (FactIsConst(a) && FactIsConst(b)) {
             return (a.min_v != b.min_v) ? 1 : 0;
         }
-        if (a.max_v < b.min_v || b.max_v < a.min_v) return 1;
-        if (b.min_v == 0 && b.max_v == 0 && (a.non_zero || a.non_null)) return 1;
-        if (a.min_v == 0 && a.max_v == 0 && (b.non_zero || b.non_null)) return 1;
+        if ((a.has_hi && b.has_lo && a.max_v < b.min_v) ||
+            (b.has_hi && a.has_lo && b.max_v < a.min_v)) return 1;
+        if (FactIsConst(b) && b.min_v == 0 && (a.non_zero || a.non_null)) return 1;
+        if (FactIsConst(a) && a.min_v == 0 && (b.non_zero || b.non_null)) return 1;
         return -1;
     default:
         return -1;
@@ -274,7 +304,7 @@ static void SymDecomposeAffine(const MIRInst *const *defs, const int *vreg_slot,
             continue;
         }
         if (d->op == MIR_ADD && d->lhs >= 0 && d->lhs < nv && d->rhs >= 0 && d->rhs < nv) {
-            if (facts && facts[d->rhs].has_range && facts[d->rhs].min_v == facts[d->rhs].max_v) {
+            if (facts && FactIsConst(facts[d->rhs])) {
                 acc_off += facts[d->rhs].min_v;
                 cur = d->lhs;
                 continue;
@@ -284,7 +314,7 @@ static void SymDecomposeAffine(const MIRInst *const *defs, const int *vreg_slot,
                 cur = d->lhs;
                 continue;
             }
-            if (facts && facts[d->lhs].has_range && facts[d->lhs].min_v == facts[d->lhs].max_v) {
+            if (facts && FactIsConst(facts[d->lhs])) {
                 acc_off += facts[d->lhs].min_v;
                 cur = d->rhs;
                 continue;
@@ -296,7 +326,7 @@ static void SymDecomposeAffine(const MIRInst *const *defs, const int *vreg_slot,
             }
         }
         if (d->op == MIR_SUB && d->lhs >= 0 && d->lhs < nv && d->rhs >= 0 && d->rhs < nv) {
-            if (facts && facts[d->rhs].has_range && facts[d->rhs].min_v == facts[d->rhs].max_v) {
+            if (facts && FactIsConst(facts[d->rhs])) {
                 acc_off -= facts[d->rhs].min_v;
                 cur = d->lhs;
                 continue;
@@ -537,6 +567,8 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
         }
     }
 
+    if (def_inst->ty.kind == MIR_TY_F64 || def_inst->ty.kind == MIR_TY_I32)
+        return;
     int l = def_inst->lhs;
     int r = def_inst->rhs;
     MIRFact lf = facts[l];
@@ -544,41 +576,65 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
 
     switch (op) {
     case MIR_LT:
-        if (rf.max_v > IV_INF_MIN && rf.max_v <= IV_INF_MAX && rf.max_v - 1 < lf.max_v)
+        if (rf.has_hi && rf.max_v > IV_INF_MIN && rf.max_v <= IV_INF_MAX &&
+            (!lf.has_hi || rf.max_v - 1 < lf.max_v)) {
             lf.max_v = rf.max_v - 1;
-        if (lf.min_v >= IV_INF_MIN && lf.min_v < IV_INF_MAX && lf.min_v + 1 > rf.min_v)
+            lf.has_hi = 1;
+        }
+        if (lf.has_lo && lf.min_v >= IV_INF_MIN && lf.min_v < IV_INF_MAX &&
+            (!rf.has_lo || lf.min_v + 1 > rf.min_v)) {
             rf.min_v = lf.min_v + 1;
+            rf.has_lo = 1;
+        }
         break;
     case MIR_LTE:
-        if (rf.max_v < lf.max_v) lf.max_v = rf.max_v;
-        if (lf.min_v > rf.min_v) rf.min_v = lf.min_v;
+        if (rf.has_hi && (!lf.has_hi || rf.max_v < lf.max_v)) {
+            lf.max_v = rf.max_v;
+            lf.has_hi = 1;
+        }
+        if (lf.has_lo && (!rf.has_lo || lf.min_v > rf.min_v)) {
+            rf.min_v = lf.min_v;
+            rf.has_lo = 1;
+        }
         break;
     case MIR_GT:
-        if (rf.min_v >= IV_INF_MIN && rf.min_v < IV_INF_MAX && rf.min_v + 1 > lf.min_v)
+        if (rf.has_lo && rf.min_v >= IV_INF_MIN && rf.min_v < IV_INF_MAX &&
+            (!lf.has_lo || rf.min_v + 1 > lf.min_v)) {
             lf.min_v = rf.min_v + 1;
-        if (lf.max_v > IV_INF_MIN && lf.max_v <= IV_INF_MAX && lf.max_v - 1 < rf.max_v)
+            lf.has_lo = 1;
+        }
+        if (lf.has_hi && lf.max_v > IV_INF_MIN && lf.max_v <= IV_INF_MAX &&
+            (!rf.has_hi || lf.max_v - 1 < rf.max_v)) {
             rf.max_v = lf.max_v - 1;
+            rf.has_hi = 1;
+        }
         break;
     case MIR_GTE:
-        if (rf.min_v > lf.min_v) lf.min_v = rf.min_v;
-        if (lf.max_v < rf.max_v) rf.max_v = lf.max_v;
+        if (rf.has_lo && (!lf.has_lo || rf.min_v > lf.min_v)) {
+            lf.min_v = rf.min_v;
+            lf.has_lo = 1;
+        }
+        if (lf.has_hi && (!rf.has_hi || lf.max_v < rf.max_v)) {
+            rf.max_v = lf.max_v;
+            rf.has_hi = 1;
+        }
         break;
     case MIR_EQ:
-        if (rf.min_v > lf.min_v) lf.min_v = rf.min_v;
-        if (rf.max_v < lf.max_v) lf.max_v = rf.max_v;
-        if (lf.min_v > rf.min_v) rf.min_v = lf.min_v;
-        if (lf.max_v < rf.max_v) rf.max_v = lf.max_v;
-        lf.non_zero = (lf.non_zero || rf.non_zero || lf.min_v > 0 || lf.max_v < 0);
-        rf.non_zero = (rf.non_zero || lf.non_zero || rf.min_v > 0 || rf.max_v < 0);
+        if (rf.has_lo && (!lf.has_lo || rf.min_v > lf.min_v)) { lf.min_v = rf.min_v; lf.has_lo = 1; }
+        if (rf.has_hi && (!lf.has_hi || rf.max_v < lf.max_v)) { lf.max_v = rf.max_v; lf.has_hi = 1; }
+        if (lf.has_lo && (!rf.has_lo || lf.min_v > rf.min_v)) { rf.min_v = lf.min_v; rf.has_lo = 1; }
+        if (lf.has_hi && (!rf.has_hi || lf.max_v < rf.max_v)) { rf.max_v = lf.max_v; rf.has_hi = 1; }
+        lf.non_zero = (lf.non_zero || rf.non_zero || (lf.has_lo && lf.min_v > 0) || (lf.has_hi && lf.max_v < 0));
+        rf.non_zero = (rf.non_zero || lf.non_zero || (rf.has_lo && rf.min_v > 0) || (rf.has_hi && rf.max_v < 0));
         lf.non_null = (lf.non_null || rf.non_null);
         rf.non_null = (rf.non_null || lf.non_null);
         break;
     case MIR_NEQ:
-        if (rf.min_v == 0 && rf.max_v == 0) {
+        if (FactIsConst(rf) && rf.min_v == 0) {
             lf.non_zero = 1;
             lf.non_null = 1;
         }
-        if (lf.min_v == 0 && lf.max_v == 0) {
+        if (FactIsConst(lf) && lf.min_v == 0) {
             rf.non_zero = 1;
             rf.non_null = 1;
         }
@@ -586,8 +642,8 @@ static void RefineFactsByCond(const MIRInst *def_inst, int nv, const MIRInst *co
     default:
         break;
     }
-    if (lf.min_v > 0 || lf.max_v < 0) lf.non_zero = 1;
-    if (rf.min_v > 0 || rf.max_v < 0) rf.non_zero = 1;
+    if ((lf.has_lo && lf.min_v > 0) || (lf.has_hi && lf.max_v < 0)) lf.non_zero = 1;
+    if ((rf.has_lo && rf.min_v > 0) || (rf.has_hi && rf.max_v < 0)) rf.non_zero = 1;
     facts[l] = lf;
     facts[r] = rf;
     /* Caller passes active vreg_slot (or NULL when invalidated); refine slots if matching */
@@ -705,6 +761,21 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
     int changed = 1;
     for (int iter = 0; iter < 64 && changed; iter++) {
         changed = 0;
+        /* Widen unstable loop ranges to unknown so loop-heavy functions converge cleanly. */
+        if (iter == 12) {
+            for (int i = 0; i < nb * nv; i++) {
+                if (!FactIsConst(in_facts[i])) {
+                    in_facts[i].has_lo = 0;
+                    in_facts[i].has_hi = 0;
+                }
+            }
+            for (int i = 0; i < nb * nslots; i++) {
+                if (!FactIsConst(in_slots[i])) {
+                    in_slots[i].has_lo = 0;
+                    in_slots[i].has_hi = 0;
+                }
+            }
+        }
         for (int b = 0; b < nb; b++) {
             if (!bb_reach[b]) continue;
             MIRBlock *bb = &fn->blocks[b];
@@ -771,9 +842,10 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                     if (in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv) {
                         MIRFact a = work[in->lhs];
                         MIRFact r = FactUnknown();
-                        if (a.has_range &&
+                        if (FactBounded(a) &&
                             a.min_v > IV_INF_MIN && a.max_v < IV_INF_MAX) {
-                            r.has_range = 1;
+                            r.has_lo = 1;
+                            r.has_hi = 1;
                             r.min_v = -a.max_v;
                             r.max_v = -a.min_v;
                             r.non_zero = a.non_zero;
@@ -784,10 +856,12 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                 case MIR_NOT:
                     if (in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv) {
                         MIRFact a = work[in->lhs];
-                        if (a.has_range && a.min_v == a.max_v) {
+                        if (FactIsConst(a)) {
                             work[in->dst] = FactConst(a.min_v == 0 ? 1 : 0);
                         } else {
                             work[in->dst] = FactUnknown();
+                            work[in->dst].has_lo = 1;
+                            work[in->dst].has_hi = 1;
                             work[in->dst].min_v = 0;
                             work[in->dst].max_v = 1;
                         }
@@ -894,9 +968,9 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                     }
                 } else if (term->op == MIR_CONDBR && term->cond >= 0 && term->cond < nv) {
                     MIRFact cf = work[term->cond];
-                    int go_true = !(cf.has_range && cf.min_v == 0 && cf.max_v == 0);
-                    int go_false = !(cf.has_range && cf.non_zero && cf.min_v > 0);
-                    if (cf.has_range && cf.min_v == cf.max_v) {
+                    int go_true = !(FactIsConst(cf) && cf.min_v == 0);
+                    int go_false = !(cf.has_lo && cf.non_zero && cf.min_v > 0);
+                    if (FactIsConst(cf)) {
                         go_true = (cf.min_v != 0);
                         go_false = (cf.min_v == 0);
                     }
@@ -1038,7 +1112,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             case MIR_AND: case MIR_SHL: case MIR_SHR:
                 if (in->dst >= 0 && in->dst < nv && in->lhs >= 0 && in->lhs < nv && in->rhs >= 0 && in->rhs < nv) {
                     work[in->dst] = EvalArithFact(in->op, work[in->lhs], work[in->rhs]);
-                    if (work[in->dst].has_range && work[in->dst].min_v == work[in->dst].max_v &&
+                    if (FactIsConst(work[in->dst]) &&
                         in->ty.kind == MIR_TY_I64) {
                         in->op = MIR_CONST_INT;
                         in->ival = work[in->dst].min_v;
@@ -1061,6 +1135,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
                         local_changes++;
                     } else {
                         work[in->dst] = FactUnknown();
+                        work[in->dst].has_lo = 1; work[in->dst].has_hi = 1;
                         work[in->dst].min_v = 0; work[in->dst].max_v = 1;
                     }
                 }
@@ -1068,7 +1143,7 @@ static int OptimizeFuncProofs(MIRFunc *fn, MIRProofStats *stats) {
             case MIR_CONDBR:
                 if (in->cond >= 0 && in->cond < nv) {
                     MIRFact cf = work[in->cond];
-                    if (cf.has_range && (cf.min_v == cf.max_v || cf.min_v > 0)) {
+                    if (FactIsConst(cf) || (cf.has_lo && cf.min_v > 0)) {
                         int take_then = (cf.min_v != 0);
                         int keep = take_then ? in->target_bb : in->else_bb;
                         int drop = take_then ? in->else_bb : in->target_bb;

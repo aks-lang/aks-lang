@@ -2,6 +2,7 @@
 #include "jitarm64.h"
 #include "jit_regalloc.h"
 #include "opcode.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +132,13 @@ static AKSValue JITArm64HelperMod(AKSValue a, AKSValue b) {
         if (div == 0) return ValNull();
         if (lhs == AKS_INT48_MIN && div == -1) return ValInt(0);
         return ValInt(lhs % div);
+    }
+    if ((ValKind(a) == VALFLOAT || ValKind(a) == VALINT) &&
+        (ValKind(b) == VALFLOAT || ValKind(b) == VALINT)) {
+        double da = (ValKind(a) == VALFLOAT) ? ValToFloat(a) : (double)ValToInt(a);
+        double db = (ValKind(b) == VALFLOAT) ? ValToFloat(b) : (double)ValToInt(b);
+        if (db == 0.0) return ValNull();
+        return ValFloat(fmod(da, db));
     }
     return ValNull();
 }
@@ -428,6 +436,7 @@ static int IsArm64SupportedOp(uint8_t op) {
         case OPNEQ:
         case OPDUP:
         case OPPOP:
+        case OP_STATIC_RELEASE:
         case OPJUMP:
         case OPJUMPIFFALSE:
             return 1;
@@ -451,9 +460,22 @@ static inline void EmitStoreAbsoluteVtop(JITArm64Buffer *buf, int vtop) {
 }
 
 void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, int stepcount, int startdepth) {
-    if (!trace || stepcount <= 0) return NULL;
+    if (!trace || stepcount <= 0 || stepcount > 1024 || startdepth < 0) return NULL;
+    int sim_depth = startdepth;
     for (int i = 0; i < stepcount; i++) {
         if (!IsArm64SupportedOp(trace[i].op)) return NULL;
+        if ((trace[i].op == OPLOAD || trace[i].op == OPSTORE) && trace[i].slot >= 4096)
+            return NULL;
+        if (sim_depth >= 4090) return NULL;
+        switch (trace[i].op) {
+            case OPPUSHINT: case OPPUSHFLOAT: case OPPUSHBOOL: case OPPUSHNULL:
+            case OPLOAD: case OPDUP: sim_depth++; break;
+            case OPSTORE: case OPPOP: case OP_STATIC_RELEASE:
+            case OPADD: case OPSUB: case OPMUL: case OPDIV: case OPMOD:
+            case OPLT: case OPGT: case OPLTE: case OPGTE: case OPEQ: case OPNEQ:
+            case OPJUMPIFFALSE: if (sim_depth > 0) sim_depth--; break;
+            default: break;
+        }
     }
 
     JITArm64Buffer buf;
@@ -487,12 +509,14 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
     int vtop = startdepth;
     int loop_body_start = buf.size;
 
-    int patches[256];
+    int patches[1024];
     int patchcount = 0;
     int *step_buf_offsets = (int *)malloc((size_t)stepcount * sizeof(int));
+    if (!step_buf_offsets) { JITArm64BufferFree(&buf); return NULL; }
     for (int k = 0; k < stepcount; k++) step_buf_offsets[k] = -1;
-    Arm64InternalFixup fixups[256];
+    Arm64InternalFixup fixups[1024];
     int fixup_count = 0;
+    int trace_overflow = 0;
 
     for (int i = 0; i < stepcount; i++) {
         step_buf_offsets[i] = buf.size;
@@ -676,7 +700,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 vtop++;
                 break;
             }
-            case OPPOP: {
+            case OPPOP:
+            case OP_STATIC_RELEASE: {
                 vtop--;
                 EmitLdr64(&buf, 0, 21, vtop * 8);
                 EmitArm64ReleaseX0(&buf);
@@ -695,7 +720,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                     }
                     if (internal_step >= 0 && step_buf_offsets[internal_step] >= 0) {
                         EmitB(&buf, (step_buf_offsets[internal_step] - buf.size) / 4);
-                    } else if (internal_step >= 0 && fixup_count < 256) {
+                    } else if (internal_step >= 0) {
+                        if (fixup_count >= 1024) { trace_overflow = 1; break; }
                         fixups[fixup_count].patch_offset = buf.size;
                         fixups[fixup_count].target_step = internal_step;
                         fixup_count++;
@@ -703,7 +729,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                     } else {
                         EmitStoreAbsoluteVtop(&buf, vtop);
                         EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                        if (patchcount < 256) patches[patchcount++] = buf.size;
+                        if (patchcount >= 1024) { trace_overflow = 1; break; }
+                        patches[patchcount++] = buf.size;
                         EmitB(&buf, 0);
                     }
                 }
@@ -727,7 +754,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 // Guard miss path:
                 if (internal_step >= 0 && step_buf_offsets[internal_step] >= 0) {
                     EmitB(&buf, (step_buf_offsets[internal_step] - buf.size) / 4);
-                } else if (internal_step >= 0 && fixup_count < 256) {
+                } else if (internal_step >= 0) {
+                    if (fixup_count >= 1024) { trace_overflow = 1; break; }
                     fixups[fixup_count].patch_offset = buf.size;
                     fixups[fixup_count].target_step = internal_step;
                     fixup_count++;
@@ -735,7 +763,8 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
                 } else {
                     EmitStoreAbsoluteVtop(&buf, vtop);
                     EmitMovImm64(&buf, 0, (uint64_t)targetoffset);
-                    if (patchcount < 256) patches[patchcount++] = buf.size;
+                    if (patchcount >= 1024) { trace_overflow = 1; break; }
+                    patches[patchcount++] = buf.size;
                     EmitB(&buf, 0);
                 }
 
@@ -774,6 +803,10 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
     JITArm64Emit32(&buf, 0xD65F03C0);
 
     free(step_buf_offsets);
+    if (trace_overflow) {
+        JITArm64BufferFree(&buf);
+        return NULL;
+    }
 
     // Patch forward branches to epilogue
     for (int p = 0; p < patchcount; p++) {
@@ -788,7 +821,14 @@ void *CompileArm64Trace(VM *vm, FnProto *fn, int startoffset, TraceStep *trace, 
     uint8_t *exec = (uint8_t *)AllocExecMem(buf.size);
     if (exec) {
         memcpy(exec, buf.code, buf.size);
-        MarkExecMem(exec, buf.size);
+        if (!MarkExecMem(exec, buf.size)) {
+#ifdef _WIN32
+            VirtualFree(exec, 0, MEM_RELEASE);
+#else
+            munmap(exec, buf.size);
+#endif
+            exec = NULL;
+        }
     }
     JITArm64BufferFree(&buf);
     return exec;
@@ -884,6 +924,7 @@ static void Arm64StoreVReg(JITArm64Buffer *b, const Arm64MethodLayout *lay, cons
 static int Arm64LocId(const JitMethodSSA *ssa, int vreg) {
     if (vreg < 0 || vreg >= ssa->nvregs) return -1;
     if (ssa->intervals[vreg].phys_reg >= 0) return ssa->intervals[vreg].phys_reg;
+    if (ssa->intervals[vreg].spill_slot < 0) return -2;
     return 100 + ssa->intervals[vreg].spill_slot;
 }
 
@@ -1136,7 +1177,8 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
         epilogue_jmps[epi_cnt++] = (off); \
     } while (0)
 
-    for (int r = 0; r < ssa->n_rpo; r++) {
+    int branch_overflow = 0;
+    for (int r = 0; r < ssa->n_rpo && !branch_overflow; r++) {
         int b = ssa->rpo_order[r];
         int next_rpo = (r + 1 < ssa->n_rpo) ? ssa->rpo_order[r + 1] : -1;
         blk_offsets[b] = buf.size;
@@ -1194,6 +1236,15 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
                                        (inst->kind == JIR_MUL) ? 0x1E610800 : 0x1E611800;
                         JITArm64Emit32(&buf, fop);
                         JITArm64Emit32(&buf, 0x9E660000); /* FMOV X0, D0 */
+                        /* Canonicalize any NaN so negative QNaN cannot collide with tagged pointers. */
+                        EmitMovImm64(&buf, 9, 0x7FF0000000000000ULL);
+                        JITArm64Emit32(&buf, 0x8A09000A); /* AND X10, X0, X9 */
+                        JITArm64Emit32(&buf, 0xEB09015F); /* CMP X10, X9 */
+                        int bne_nan = buf.size;
+                        JITArm64Emit32(&buf, 0x54000001); /* B.NE +skip */
+                        EmitMovImm64(&buf, 0, 0x7FF8000000000000ULL);
+                        int nan_dw = (buf.size - bne_nan) / 4;
+                        *(uint32_t *)(buf.code + bne_nan) = 0x54000001 | ((uint32_t)(nan_dw & 0x7FFFF) << 5);
                     } else {
                         void *h = (inst->kind == JIR_ADD) ? (void *)JITArm64HelperAdd :
                                   (inst->kind == JIR_SUB) ? (void *)JITArm64HelperSub :
@@ -1400,6 +1451,10 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
                     /* Patch inverted condition to jump to fallthrough here */
                     int fall_off = buf.size;
                     int dw = (fall_off - bcc_pos) / 4;
+                    if (dw <= -262144 || dw >= 262144) {
+                        branch_overflow = 1;
+                        break;
+                    }
                     *(uint32_t *)(buf.code + bcc_pos) |= ((uint32_t)(dw & 0x7FFFF) << 5);
 
                     Arm64EmitEdgeMoves(&buf, &lay, ssa, b, inst->target_blk);
@@ -1456,11 +1511,22 @@ void *CompileArm64Method(VM *vm, FnProto *fn) {
     free(patches);
     free(epilogue_jmps);
     JitMethodSSAFree(ssa);
+    if (branch_overflow) {
+        JITArm64BufferFree(&buf);
+        return NULL;
+    }
 
     uint8_t *exec = (uint8_t *)AllocExecMem(buf.size);
     if (exec) {
         memcpy(exec, buf.code, buf.size);
-        MarkExecMem(exec, buf.size);
+        if (!MarkExecMem(exec, buf.size)) {
+#ifdef _WIN32
+            VirtualFree(exec, 0, MEM_RELEASE);
+#else
+            munmap(exec, buf.size);
+#endif
+            exec = NULL;
+        }
     }
     JITArm64BufferFree(&buf);
     return exec;

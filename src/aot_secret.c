@@ -3,7 +3,7 @@
 #include "cap_sandbox.h"
 #include <stdio.h>
 
-void AotEmitSecretRuntime(FILE *f) {
+void AotEmitSecretRuntimeEx(FILE *f, int split_mode) {
   fputs(
       "static void aot_secure_zero(void *p, size_t n) {\n"
       "    volatile unsigned char *vp = (volatile unsigned char *)p;\n"
@@ -24,7 +24,9 @@ void AotEmitSecretRuntime(FILE *f) {
       "    const char *envp = getenv(\"AKS_CAP_TRACE\");\n"
       "    if (!envp || !*envp) envp = getenv(\"AKS_TRACE_CAPS\");\n",
       f);
-  {
+  if (split_mode) {
+    fputs("    const char *baked = g_aks_baked_trace_path;\n", f);
+  } else {
     const char *tp = AksCapGetTracePath();
     if (tp && *tp) {
       fputs("    const char *baked = \"", f);
@@ -794,4 +796,8 @@ void AotEmitSecretRuntime(FILE *f) {
       "    return valcopy(v);\n"
       "}\n"
       , f);
+}
+
+void AotEmitSecretRuntime(FILE *f) {
+  AotEmitSecretRuntimeEx(f, 0);
 }

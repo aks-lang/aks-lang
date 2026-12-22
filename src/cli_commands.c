@@ -15,12 +15,12 @@
 #pragma comment(lib, "dbghelp.lib")
 /* clang-format on */
 #else
-#include <dirent.h>
-#include <pthread.h>
-#include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -29,13 +29,11 @@
 
 #include "ast.h"
 #include "bench.h"
-#include "cap_sandbox.h"
-#include "sec_workbench.h"
-#include "sec_proto.h"
-#include "crypto_internal.h"
 #include "bind.h"
+#include "cap_sandbox.h"
 #include "compiler.h"
 #include "cross.h"
+#include "crypto_internal.h"
 #include "direct_linker.h"
 #include "learning.h"
 #include "lexer.h"
@@ -44,6 +42,8 @@
 #include "opcode.h"
 #include "parser.h"
 #include "pkg.h"
+#include "sec_proto.h"
+#include "sec_workbench.h"
 #include "spirvcodegen.h"
 #include "staticcodegen.h"
 #include "typer.h"
@@ -146,7 +146,6 @@ int ExecuteRunTestsDir(const char *dirpath, int coverage) {
   return suite_failures == 0 ? 0 : 1;
 }
 
-
 const char *gCheckFormat = "text";
 const char *gCheckOutPath = NULL;
 
@@ -172,7 +171,8 @@ static void CliWriteSarifEscaped(FILE *f, const char *s) {
 }
 
 static void CliEmitCheckSarif(const char *sourcepath, int compiled_ok,
-                               const AksSecretVerifyReport *srep, int has_secret_leak) {
+                              const AksSecretVerifyReport *srep,
+                              int has_secret_leak) {
   FILE *f = stdout;
   int close_f = 0;
   if (gCheckOutPath && *gCheckOutPath) {
@@ -182,35 +182,54 @@ static void CliEmitCheckSarif(const char *sourcepath, int compiled_ok,
       close_f = 1;
     }
   }
-  fputs("{\n  \"$schema\": \"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json\",\n"
+  fputs("{\n  \"$schema\": "
+        "\"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/"
+        "Schemata/sarif-schema-2.1.0.json\",\n"
         "  \"version\": \"2.1.0\",\n  \"runs\": [{\n"
         "    \"tool\": { \"driver\": {\n"
         "      \"name\": \"aks\",\n"
         "      \"informationUri\": \"https://github.com/aks-lang/aks-lang\",\n"
         "      \"rules\": [\n"
-        "        { \"id\": \"AKS-SEC001\", \"name\": \"SecretTaintLeak\", \"shortDescription\": { \"text\": \"Sensitive @secret value reaches disallowed sink or branch\" } },\n"
-        "        { \"id\": \"AKS-COMP001\", \"name\": \"StaticCheckError\", \"shortDescription\": { \"text\": \"Static type, borrow, or safety verification error\" } }\n"
-        "      ]\n    } },\n    \"results\": [", f);
+        "        { \"id\": \"AKS-SEC001\", \"name\": \"SecretTaintLeak\", "
+        "\"shortDescription\": { \"text\": \"Sensitive @secret value reaches "
+        "disallowed sink or branch\" } },\n"
+        "        { \"id\": \"AKS-COMP001\", \"name\": \"StaticCheckError\", "
+        "\"shortDescription\": { \"text\": \"Static type, borrow, or safety "
+        "verification error\" } }\n"
+        "      ]\n    } },\n    \"results\": [",
+        f);
   int emitted = 0;
   if (has_secret_leak && srep) {
     int line = srep->first_leak_line > 0 ? srep->first_leak_line : 1;
-    fputs("\n      { \"ruleId\": \"AKS-SEC001\", \"level\": \"error\", \"message\": { \"text\": ", f);
-    CliWriteSarifEscaped(f, srep->summary[0] ? srep->summary : "Secret taint violation");
-    fputs(" }, \"locations\": [{ \"physicalLocation\": { \"artifactLocation\": { \"uri\": ", f);
+    fputs("\n      { \"ruleId\": \"AKS-SEC001\", \"level\": \"error\", "
+          "\"message\": { \"text\": ",
+          f);
+    CliWriteSarifEscaped(f, srep->summary[0] ? srep->summary
+                                             : "Secret taint violation");
+    fputs(" }, \"locations\": [{ \"physicalLocation\": { \"artifactLocation\": "
+          "{ \"uri\": ",
+          f);
     CliWriteSarifEscaped(f, sourcepath ? sourcepath : "");
     fprintf(f, " }, \"region\": { \"startLine\": %d } } }] }", line);
     emitted++;
   }
   if (!compiled_ok && !has_secret_leak) {
-    if (emitted > 0) fputc(',', f);
-    fputs("\n      { \"ruleId\": \"AKS-COMP001\", \"level\": \"error\", \"message\": { \"text\": \"Static compilation or safety check failed\" }, \"locations\": [{ \"physicalLocation\": { \"artifactLocation\": { \"uri\": ", f);
+    if (emitted > 0)
+      fputc(',', f);
+    fputs("\n      { \"ruleId\": \"AKS-COMP001\", \"level\": \"error\", "
+          "\"message\": { \"text\": \"Static compilation or safety check "
+          "failed\" }, \"locations\": [{ \"physicalLocation\": { "
+          "\"artifactLocation\": { \"uri\": ",
+          f);
     CliWriteSarifEscaped(f, sourcepath ? sourcepath : "");
     fputs(" }, \"region\": { \"startLine\": 1 } } }] }", f);
     emitted++;
   }
   fputs(emitted > 0 ? "\n    ]\n  }]\n}\n" : "]\n  }]\n}\n", f);
-  if (close_f) fclose(f);
-  else fflush(f);
+  if (close_f)
+    fclose(f);
+  else
+    fflush(f);
 }
 
 int ExecuteRunCheck(const char *sourcepath) {
@@ -258,6 +277,10 @@ int ExecuteRunCheck(const char *sourcepath) {
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -424,6 +447,10 @@ int ExecuteRunBench(const char *sourcepath, const char *savepath,
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -733,7 +760,6 @@ int ExecuteRunBenchDir(const char *dirpath, const char *savepath,
   return suite_failures == 0 ? 0 : 1;
 }
 
-
 typedef struct {
   uint8_t *data;
   size_t len;
@@ -741,33 +767,41 @@ typedef struct {
 
 static int FuzzCorpusAdd(FuzzSeed **arr, int *count, int *cap,
                          const uint8_t *data, size_t len) {
-  if (*count >= 512) return 0;
+  if (*count >= 512)
+    return 0;
   if (*count >= *cap) {
     int ncap = *cap == 0 ? 32 : (*cap) * 2;
     FuzzSeed *na = (FuzzSeed *)realloc(*arr, (size_t)ncap * sizeof(FuzzSeed));
-    if (!na) return 0;
+    if (!na)
+      return 0;
     *arr = na;
     *cap = ncap;
   }
   uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1u);
-  if (!copy) return 0;
-  if (len > 0 && data) memcpy(copy, data, len);
+  if (!copy)
+    return 0;
+  if (len > 0 && data)
+    memcpy(copy, data, len);
   (*arr)[*count].data = copy;
   (*arr)[*count].len = len;
   (*count)++;
   return 1;
 }
 
-static void FuzzLoadCorpusDir(const char *dir, FuzzSeed **arr, int *count, int *cap) {
-  if (!dir || !*dir) return;
+static void FuzzLoadCorpusDir(const char *dir, FuzzSeed **arr, int *count,
+                              int *cap) {
+  if (!dir || !*dir)
+    return;
 #ifdef _WIN32
   char pat[1024];
   snprintf(pat, sizeof(pat), "%s\\*", dir);
   WIN32_FIND_DATAA ffd;
   HANDLE h = FindFirstFileA(pat, &ffd);
-  if (h == INVALID_HANDLE_VALUE) return;
+  if (h == INVALID_HANDLE_VALUE)
+    return;
   do {
-    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+      continue;
     char full[1024];
     snprintf(full, sizeof(full), "%s\\%s", dir, ffd.cFileName);
     FILE *f = fopen(full, "rb");
@@ -788,14 +822,17 @@ static void FuzzLoadCorpusDir(const char *dir, FuzzSeed **arr, int *count, int *
   FindClose(h);
 #else
   DIR *d = opendir(dir);
-  if (!d) return;
+  if (!d)
+    return;
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
-    if (ent->d_name[0] == '.') continue;
+    if (ent->d_name[0] == '.')
+      continue;
     char full[1024];
     snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
     struct stat st;
-    if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 4096) {
+    if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        st.st_size <= 4096) {
       FILE *f = fopen(full, "rb");
       if (f) {
         uint8_t *b = (uint8_t *)malloc((size_t)st.st_size);
@@ -811,14 +848,18 @@ static void FuzzLoadCorpusDir(const char *dir, FuzzSeed **arr, int *count, int *
 #endif
 }
 
-static void FuzzLoadDict(const char *path, FuzzSeed **dict, int *dcount, int *dcap) {
-  if (!path || !*path) return;
+static void FuzzLoadDict(const char *path, FuzzSeed **dict, int *dcount,
+                         int *dcap) {
+  if (!path || !*path)
+    return;
   FILE *f = fopen(path, "rb");
-  if (!f) return;
+  if (!f)
+    return;
   char line[512];
   while (fgets(line, sizeof(line), f)) {
     size_t n = strlen(line);
-    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+      line[--n] = '\0';
     if (n > 0 && *dcount < 256) {
       FuzzCorpusAdd(dict, dcount, dcap, (const uint8_t *)line, n);
     }
@@ -827,11 +868,12 @@ static void FuzzLoadDict(const char *path, FuzzSeed **dict, int *dcount, int *dc
 }
 
 static size_t FuzzMutateInput(const FuzzSeed *corpus, int ccount,
-                              const FuzzSeed *dict, int dcount,
-                              uint8_t *out, size_t max_len) {
+                              const FuzzSeed *dict, int dcount, uint8_t *out,
+                              size_t max_len) {
   const FuzzSeed *base = (ccount > 0) ? &corpus[rand() % ccount] : NULL;
   size_t len = (base && base->len <= max_len) ? base->len : 0;
-  if (len > 0 && base->data) memcpy(out, base->data, len);
+  if (len > 0 && base->data)
+    memcpy(out, base->data, len);
   int rounds = 1 + (rand() % 4);
   for (int r = 0; r < rounds; r++) {
     int op = rand() % 6;
@@ -842,12 +884,14 @@ static size_t FuzzMutateInput(const FuzzSeed *corpus, int ccount,
       out[(size_t)rand() % len] = (uint8_t)(rand() % 256);
     } else if (op == 2 && len < max_len) {
       size_t p = (len == 0) ? 0 : ((size_t)rand() % (len + 1));
-      if (p < len) memmove(out + p + 1, out + p, len - p);
+      if (p < len)
+        memmove(out + p + 1, out + p, len - p);
       out[p] = (uint8_t)(rand() % 256);
       len++;
     } else if (op == 3 && len > 1) {
       size_t p = (size_t)rand() % len;
-      if (p + 1 < len) memmove(out + p, out + p + 1, len - p - 1);
+      if (p + 1 < len)
+        memmove(out + p, out + p + 1, len - p - 1);
       len--;
     } else if (op == 4 && dcount > 0) {
       const FuzzSeed *tok = &dict[rand() % dcount];
@@ -855,13 +899,15 @@ static size_t FuzzMutateInput(const FuzzSeed *corpus, int ccount,
         size_t p = (len == 0) ? 0 : ((size_t)rand() % len);
         size_t n = (p + tok->len <= max_len) ? tok->len : (max_len - p);
         memcpy(out + p, tok->data, n);
-        if (p + n > len) len = p + n;
+        if (p + n > len)
+          len = p + n;
       }
     } else if (op == 5 && ccount > 1 && len > 0) {
       const FuzzSeed *other = &corpus[rand() % ccount];
       if (other->len > 0) {
         size_t cut = (size_t)rand() % len;
-        size_t take = other->len < (max_len - cut) ? other->len : (max_len - cut);
+        size_t take =
+            other->len < (max_len - cut) ? other->len : (max_len - cut);
         memcpy(out + cut, other->data, take);
         len = cut + take;
       }
@@ -870,8 +916,8 @@ static size_t FuzzMutateInput(const FuzzSeed *corpus, int ccount,
   return len;
 }
 
-static int FuzzRunSingleInput(VM *aksVM, FnProto *fuzz_fn,
-                              const uint8_t *buf, size_t len, char *err_out, size_t err_cap) {
+static int FuzzRunSingleInput(VM *aksVM, FnProto *fuzz_fn, const uint8_t *buf,
+                              size_t len, char *err_out, size_t err_cap) {
   VMTask *task = TaskNew(aksVM, fuzz_fn, 0);
   AKSValue arr = ValArr((int)(len > 0 ? len : 1u));
   ValToArr(arr)->count = (int)len;
@@ -899,7 +945,8 @@ static int FuzzRunSingleInput(VM *aksVM, FnProto *fuzz_fn,
 }
 
 int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
-                       const char *dict_path, const char *mode, int timeout_ms, int max_runs) {
+                       const char *dict_path, const char *mode, int timeout_ms,
+                       int max_runs) {
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
     fprintf(stderr, "Error: Could not read source file '%s'\n", sourcepath);
@@ -944,6 +991,10 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -1003,22 +1054,28 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
   gTestMode = 1;
   srand((unsigned int)time(NULL));
 
-  FuzzSeed *corpus = NULL; int ccount = 0, ccap = 0;
-  FuzzSeed *dict = NULL; int dcount = 0, dcap = 0;
+  FuzzSeed *corpus = NULL;
+  int ccount = 0, ccap = 0;
+  FuzzSeed *dict = NULL;
+  int dcount = 0, dcap = 0;
   FuzzLoadCorpusDir(corpus_dir, &corpus, &ccount, &ccap);
   if (ccount == 0) {
-    static const char *kDefSeeds[] = {"", "A", "GET / HTTP/1.1\r\n\r\n", "\177ELF", "MZ", "\x00\x00\x00\x00"};
+    static const char *kDefSeeds[] = {"",        "A",  "GET / HTTP/1.1\r\n\r\n",
+                                      "\177ELF", "MZ", "\x00\x00\x00\x00"};
     static const size_t kDefLens[] = {0, 1, 18, 4, 2, 4};
     for (int si = 0; si < 6; si++) {
-      FuzzCorpusAdd(&corpus, &ccount, &ccap, (const uint8_t *)kDefSeeds[si], kDefLens[si]);
+      FuzzCorpusAdd(&corpus, &ccount, &ccap, (const uint8_t *)kDefSeeds[si],
+                    kDefLens[si]);
     }
   }
   FuzzLoadDict(dict_path, &dict, &dcount, &dcap);
   {
-    AksFuzzSeed *auto_dict = NULL; int acnt = 0, acap = 0;
+    AksFuzzSeed *auto_dict = NULL;
+    int acnt = 0, acap = 0;
     AksFuzzExtractConstants(aksVM, prelude_fn_count, &auto_dict, &acnt, &acap);
     for (int ai = 0; ai < acnt; ai++) {
-      FuzzCorpusAdd(&dict, &dcount, &dcap, auto_dict[ai].data, auto_dict[ai].len);
+      FuzzCorpusAdd(&dict, &dcount, &dcap, auto_dict[ai].data,
+                    auto_dict[ai].len);
       free(auto_dict[ai].data);
     }
     free(auto_dict);
@@ -1029,7 +1086,8 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
   int run_limit = max_runs > 0 ? max_runs : 10000;
   const char *fmode = (mode && *mode) ? mode : "raw";
 
-  printf("\nStarting coverage-guided fuzz loop (mode=%s, timeout=%ds, max_runs=%d, seeds=%d, dict=%d):\n",
+  printf("\nStarting coverage-guided fuzz loop (mode=%s, timeout=%ds, "
+         "max_runs=%d, seeds=%d, dict=%d):\n",
          fmode, tout_s, run_limit, ccount, dcount);
   time_t start_t = time(NULL);
   int runs = 0;
@@ -1040,21 +1098,27 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
 
   while ((int)(time(NULL) - start_t) < tout_s && runs < run_limit) {
     runs++;
-    size_t clen = (strcmp(fmode, "raw") == 0)
-        ? FuzzMutateInput(corpus, ccount, dict, dcount, cand, sizeof(cand))
-        : AksFuzzMutateWithMode(fmode, (const AksFuzzSeed *)corpus, ccount,
-                                 (const AksFuzzSeed *)dict, dcount, cand, sizeof(cand));
-    if (FuzzRunSingleInput(aksVM, fuzz_fn, cand, clen, errmsg, sizeof(errmsg))) {
+    size_t clen =
+        (strcmp(fmode, "raw") == 0)
+            ? FuzzMutateInput(corpus, ccount, dict, dcount, cand, sizeof(cand))
+            : AksFuzzMutateWithMode(fmode, (const AksFuzzSeed *)corpus, ccount,
+                                    (const AksFuzzSeed *)dict, dcount, cand,
+                                    sizeof(cand));
+    if (FuzzRunSingleInput(aksVM, fuzz_fn, cand, clen, errmsg,
+                           sizeof(errmsg))) {
       size_t mlen = clen;
-      if (mlen > 0) memcpy(minbuf, cand, mlen);
+      if (mlen > 0)
+        memcpy(minbuf, cand, mlen);
       for (int pass = 0; pass < 32 && mlen > 1; pass++) {
         size_t half = mlen / 2u;
         char tmp_err[64];
-        if (FuzzRunSingleInput(aksVM, fuzz_fn, minbuf, half, tmp_err, sizeof(tmp_err))) {
+        if (FuzzRunSingleInput(aksVM, fuzz_fn, minbuf, half, tmp_err,
+                               sizeof(tmp_err))) {
           mlen = half;
         } else {
           size_t drop = (mlen > 2) ? 1u : 0u;
-          if (drop && FuzzRunSingleInput(aksVM, fuzz_fn, minbuf + 1, mlen - 1, tmp_err, sizeof(tmp_err))) {
+          if (drop && FuzzRunSingleInput(aksVM, fuzz_fn, minbuf + 1, mlen - 1,
+                                         tmp_err, sizeof(tmp_err))) {
             memmove(minbuf, minbuf + 1, mlen - 1);
             mlen--;
           } else {
@@ -1062,13 +1126,17 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
           }
         }
       }
-      printf("\033[31mCRASH DETECTED on run %d (edges=%u, min_len=%zu): %s\033[0m\n",
+      printf("\033[31mCRASH DETECTED on run %d (edges=%u, min_len=%zu): "
+             "%s\033[0m\n",
              runs, total_edges, mlen, errmsg);
       FILE *f = fopen("fuzz_crash_input.txt", "w");
       if (f) {
-        fprintf(f, "Runs: %d\nEdges: %u\nError: %s\nMinimizedLen: %zu\nCrashing payload: ",
+        fprintf(f,
+                "Runs: %d\nEdges: %u\nError: %s\nMinimizedLen: %zu\nCrashing "
+                "payload: ",
                 runs, total_edges, errmsg, mlen);
-        for (size_t k = 0; k < mlen; k++) fprintf(f, "%02X ", (int)minbuf[k]);
+        for (size_t k = 0; k < mlen; k++)
+          fprintf(f, "%02X ", (int)minbuf[k]);
         fprintf(f, "\n");
         fclose(f);
         printf("Saved minimized crash payload to 'fuzz_crash_input.txt'\n");
@@ -1082,13 +1150,16 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
   }
 
   if (!crashed) {
-    printf("Fuzzing completed: %d runs, %u edges covered, %d corpus inputs, 0 crashes.\n",
+    printf("Fuzzing completed: %d runs, %u edges covered, %d corpus inputs, 0 "
+           "crashes.\n",
            runs, total_edges, ccount);
   }
 
-  for (int i = 0; i < ccount; i++) free(corpus[i].data);
+  for (int i = 0; i < ccount; i++)
+    free(corpus[i].data);
   free(corpus);
-  for (int i = 0; i < dcount; i++) free(dict[i].data);
+  for (int i = 0; i < dcount; i++)
+    free(dict[i].data);
   free(dict);
   gTestMode = 0;
   VMFree(aksVM);
@@ -1098,7 +1169,8 @@ int ExecuteRunFuzzMode(const char *sourcepath, const char *corpus_dir,
 
 int ExecuteRunFuzzOpts(const char *sourcepath, const char *corpus_dir,
                        const char *dict_path, int timeout_ms, int max_runs) {
-  return ExecuteRunFuzzMode(sourcepath, corpus_dir, dict_path, "raw", timeout_ms, max_runs);
+  return ExecuteRunFuzzMode(sourcepath, corpus_dir, dict_path, "raw",
+                            timeout_ms, max_runs);
 }
 
 int ExecuteRunFuzz(const char *sourcepath) {
@@ -1142,6 +1214,10 @@ int ExecuteEval(const char *code) {
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -1197,7 +1273,8 @@ int ExecuteEval(const char *code) {
 }
 
 int ExecuteRun(const char *sourcepath) {
-  if (!gPgoProfile && !gLockdownMode && !gStrictSecrets && !gCustomPermissions) {
+  if (!gPgoProfile && !gLockdownMode && !gStrictSecrets &&
+      !gCustomPermissions) {
     char *cached = PkgGetBytecodeCache(sourcepath);
     if (cached) {
       int res = ExecuteRunBinary(cached);
@@ -1248,6 +1325,10 @@ int ExecuteRun(const char *sourcepath) {
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -1329,11 +1410,12 @@ int ExecuteKeygen(const char *out_prefix) {
     FILE *fs = fopen(sec_path, "wb");
     int ok = 0;
     if (fp && fs) {
-      ok = (fprintf(fp, "%s\n", pk_hex) > 0 &&
-            fprintf(fs, "%s\n", sk_hex) > 0);
+      ok = (fprintf(fp, "%s\n", pk_hex) > 0 && fprintf(fs, "%s\n", sk_hex) > 0);
     }
-    if (fp && fclose(fp) != 0) ok = 0;
-    if (fs && fclose(fs) != 0) ok = 0;
+    if (fp && fclose(fp) != 0)
+      ok = 0;
+    if (fs && fclose(fs) != 0)
+      ok = 0;
     AksCryptoSecureZero(sk_hex, sizeof(sk_hex));
     if (!ok) {
       fprintf(stderr, "Error: Could not write key files '%s' / '%s'.\n",
@@ -1356,7 +1438,8 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
   int has_roe = AksCapBuildRoeString(roe_buf, sizeof(roe_buf));
   if (cap_policy_csv && (!sign_key_arg || !*sign_key_arg) && !has_roe &&
       !gLockdownMode && !gSandboxEnabled) {
-    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file> or --lockdown/--sandbox/--allow-* scope.\n");
+    fprintf(stderr, "Error: --cap-policy requires --sign-key <hex|file> or "
+                    "--lockdown/--sandbox/--allow-* scope.\n");
     return 1;
   }
   uint8_t sk[64];
@@ -1367,7 +1450,9 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
   int enforce_cap = (sand_or_lock || has_roe) ? 1 : 0;
   if (want_sign) {
     if (!AksLoadHexKeyOrArg(sign_key_arg, sk, 64)) {
-      fprintf(stderr, "Error: Invalid --sign-key '%s' (expected 128-char hex or key file).\n",
+      fprintf(stderr,
+              "Error: Invalid --sign-key '%s' (expected 128-char hex or key "
+              "file).\n",
               sign_key_arg);
       AksCryptoSecureZero(sk, sizeof(sk));
       return 1;
@@ -1378,7 +1463,8 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
         AksCryptoSecureZero(sk, sizeof(sk));
         return 1;
       }
-      if (sand_or_lock) cap_mask &= gCapAllowMask;
+      if (sand_or_lock)
+        cap_mask &= gCapAllowMask;
       enforce_cap = 1;
     }
   } else if (cap_policy_csv) {
@@ -1386,7 +1472,8 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
       fprintf(stderr, "Error: Invalid --cap-policy '%s'.\n", cap_policy_csv);
       return 1;
     }
-    if (sand_or_lock) cap_mask &= gCapAllowMask;
+    if (sand_or_lock)
+      cap_mask &= gCapAllowMask;
     enforce_cap = 1;
   }
 
@@ -1446,6 +1533,10 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -1483,15 +1574,17 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
   CompFree(aksCompiler);
 
   if (want_sign) {
-    int sok = AksBytecodeSignFileWithRoe(outputpath, outputpath, sk, cap_mask, enforce_cap,
-                                         has_roe ? roe_buf : NULL);
+    int sok = AksBytecodeSignFileWithRoe(outputpath, outputpath, sk, cap_mask,
+                                         enforce_cap, has_roe ? roe_buf : NULL);
     AksCryptoSecureZero(sk, sizeof(sk));
     if (!sok) {
       remove(outputpath);
-      fprintf(stderr, "Compiler error: Failed to sign bytecode '%s'.\n", outputpath);
+      fprintf(stderr, "Compiler error: Failed to sign bytecode '%s'.\n",
+              outputpath);
       return 1;
     }
-    printf("Signed Ed25519 bytecode saved to '%s' (cap_policy=%s, mask=0x%02x, roe=%s)\n",
+    printf("Signed Ed25519 bytecode saved to '%s' (cap_policy=%s, mask=0x%02x, "
+           "roe=%s)\n",
            outputpath, enforce_cap ? "enforced" : "unrestricted", cap_mask,
            has_roe ? "embedded" : "none");
     return 0;
@@ -1500,10 +1593,12 @@ int ExecuteCompileSigned(const char *sourcepath, const char *outputpath,
     if (!AksBytecodeWrapRoeFile(outputpath, outputpath, cap_mask, enforce_cap,
                                 has_roe ? roe_buf : NULL)) {
       remove(outputpath);
-      fprintf(stderr, "Compiler error: Failed to embed ROE policy into '%s'.\n", outputpath);
+      fprintf(stderr, "Compiler error: Failed to embed ROE policy into '%s'.\n",
+              outputpath);
       return 1;
     }
-    printf("ROE-confined bytecode saved to '%s' (mask=0x%02x)\n", outputpath, cap_mask);
+    printf("ROE-confined bytecode saved to '%s' (mask=0x%02x)\n", outputpath,
+           cap_mask);
     return 0;
   }
 
@@ -1560,6 +1655,12 @@ static const char *FindVcvarsall(void) {
   return NULL;
 }
 
+extern int AotCacheCompileBinary(Compiler *c, const char *sourcepath,
+                                 const char *outputpath, const char *optflag,
+                                 const char *dbgflag, const char *sanflag,
+                                 const char *ltoflags, const char *targetflags,
+                                 const char *vcvars);
+
 int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
   char *rawsource = ReadFileToStr(sourcepath);
   if (!rawsource) {
@@ -1603,6 +1704,10 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
           OPHALT) {
     aksCompiler->fns[0]->chunk.count--;
   }
+  aksCompiler->prelude_fncount = aksCompiler->fncount;
+  aksCompiler->prelude_fn0_end = aksCompiler->fns[0]->chunk.count;
+  aksCompiler->prelude_strcount = aksCompiler->strcount;
+  aksCompiler->prelude_fn0_localcount = aksCompiler->fns[0]->localcount;
 
   gImmutableByDefault = savedImmutable;
   gTypeCheckingEnabled = savedType;
@@ -1637,31 +1742,16 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
     compiletobinary = 1;
   }
 
-  char tempcpath[256];
-  const char *targetcpath = outputpath;
+  char ltoflags[64] = "";
+  char targetflags[128] = "";
+  char optflag[64] = "-O3 -DNDEBUG";
+  char dbgflag[64] = "";
+  char sanflag[64] = "";
   if (compiletobinary) {
-    snprintf(tempcpath, sizeof(tempcpath), "%s.c", outputpath);
-    targetcpath = tempcpath;
-  }
-
-  if (!CompAot(aksCompiler, targetcpath)) {
-    fprintf(stderr, "Compiler error: Failed to write AOT C output file '%s'\n",
-            targetcpath);
-    CompFree(aksCompiler);
-    return 1;
-  }
-
-  CompFree(aksCompiler);
-
-  if (compiletobinary) {
-    char buildcmd[1024];
-    char ltoflags[64] = "";
-    char targetflags[128] = "";
     if (gLto) {
       strcpy(ltoflags, "-flto");
     }
     if (gCrossTarget) {
-      // Resolve friendly preset aliases to full LLVM target triples
       static const struct {
         const char *alias;
         const char *triple;
@@ -1696,9 +1786,6 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
       snprintf(targetflags, sizeof(targetflags), "-target %s", resolved);
     }
 
-    char optflag[64] = "-O3 -DNDEBUG";
-    char dbgflag[64] = "";
-    char sanflag[64] = "";
     extern const char *gBuildProfile;
     if (strcmp(gBuildProfile, "debug") == 0) {
       strcpy(optflag, "-O0");
@@ -1712,6 +1799,35 @@ int ExecuteCompileAot(const char *sourcepath, const char *outputpath) {
     } else if (gSanitizeThread) {
       strcpy(sanflag, "-fsanitize=thread -fno-omit-frame-pointer -g");
     }
+
+    if (AotCacheCompileBinary(aksCompiler, sourcepath, outputpath, optflag,
+                              dbgflag, sanflag, ltoflags, targetflags,
+                              FindVcvarsall())) {
+      CompFree(aksCompiler);
+      printf("AOT Compilation successful. Standalone binary saved to '%s'\n",
+             outputpath);
+      return 0;
+    }
+  }
+
+  char tempcpath[256];
+  const char *targetcpath = outputpath;
+  if (compiletobinary) {
+    snprintf(tempcpath, sizeof(tempcpath), "%s.c", outputpath);
+    targetcpath = tempcpath;
+  }
+
+  if (!CompAot(aksCompiler, targetcpath)) {
+    fprintf(stderr, "Compiler error: Failed to write AOT C output file '%s'\n",
+            targetcpath);
+    CompFree(aksCompiler);
+    return 1;
+  }
+
+  CompFree(aksCompiler);
+
+  if (compiletobinary) {
+    char buildcmd[1024];
 
 #ifdef _WIN32
     snprintf(buildcmd, sizeof(buildcmd),
@@ -1853,8 +1969,10 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
   gCheckFormat = "text";
   gCheckOutPath = NULL;
   AksCapResetRules();
-  if (getenv("AKS_CAP_TRACE")) AksCapSetTraceFile(getenv("AKS_CAP_TRACE"));
-  else if (getenv("AKS_TRACE_CAPS")) AksCapSetTraceFile(getenv("AKS_TRACE_CAPS"));
+  if (getenv("AKS_CAP_TRACE"))
+    AksCapSetTraceFile(getenv("AKS_CAP_TRACE"));
+  else if (getenv("AKS_TRACE_CAPS"))
+    AksCapSetTraceFile(getenv("AKS_TRACE_CAPS"));
   if (getenv("AKSNOBOUNDSCHECK"))
     gNoBoundsCheck = 1;
   if (getenv("AKSSTRICTOVF"))
@@ -1943,7 +2061,8 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
       gCheckFormat = argv[++i];
     } else if (strncmp(argv[i], "--trace-caps=", 13) == 0) {
       if (!AksCapSetTraceFile(argv[i] + 13)) {
-        fprintf(stderr, "Error: Could not open trace file '%s'\n", argv[i] + 13);
+        fprintf(stderr, "Error: Could not open trace file '%s'\n",
+                argv[i] + 13);
         exit(1);
       }
     } else if (strcmp(argv[i], "--trace-caps") == 0 && i + 1 < argc) {
@@ -1955,7 +2074,9 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
       gRequireSignedBytecode = 1;
     } else if (strcmp(argv[i], "--verify-key") == 0 && i + 1 < argc) {
       if (!AksLoadHexKeyOrArg(argv[i + 1], gVerifyPubkey, 32)) {
-        fprintf(stderr, "Error: Invalid --verify-key '%s' (expected 64-char hex or key file)\n",
+        fprintf(stderr,
+                "Error: Invalid --verify-key '%s' (expected 64-char hex or key "
+                "file)\n",
                 argv[i + 1]);
         exit(1);
       }
@@ -1965,7 +2086,9 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
     } else if (strncmp(argv[i], "--verify-key=", 13) == 0) {
       const char *karg = argv[i] + 13;
       if (!AksLoadHexKeyOrArg(karg, gVerifyPubkey, 32)) {
-        fprintf(stderr, "Error: Invalid --verify-key '%s' (expected 64-char hex or key file)\n",
+        fprintf(stderr,
+                "Error: Invalid --verify-key '%s' (expected 64-char hex or key "
+                "file)\n",
                 karg);
         exit(1);
       }
@@ -1974,22 +2097,25 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
     } else if (strcmp(argv[i], "--capability-mode") == 0) {
       gCapMode = 1;
     } else if (strncmp(argv[i], "--allow-", 8) == 0) {
-      static const struct { const char *flag; uint32_t perm; uint32_t cap; } kAllowMap[] = {
-        {"--allow-read", PERMREAD, AKS_CAP_FS_READ},
-        {"--allow-write", PERMWRITE, AKS_CAP_FS_WRITE},
-        {"--allow-exec", PERMEXEC, AKS_CAP_PROCESS},
-        {"--allow-env", PERMENV, AKS_CAP_ENV},
-        {"--allow-ffi", PERMFFI, AKS_CAP_FFI},
-        {"--allow-net", PERMNET, AKS_CAP_NET},
-        {"--allow-network", PERMNET, AKS_CAP_NET},
-        {"--allow-policy", PERMPOLICY, AKS_CAP_POLICY},
-        {NULL, 0, 0}
-      };
+      static const struct {
+        const char *flag;
+        uint32_t perm;
+        uint32_t cap;
+      } kAllowMap[] = {{"--allow-read", PERMREAD, AKS_CAP_FS_READ},
+                       {"--allow-write", PERMWRITE, AKS_CAP_FS_WRITE},
+                       {"--allow-exec", PERMEXEC, AKS_CAP_PROCESS},
+                       {"--allow-env", PERMENV, AKS_CAP_ENV},
+                       {"--allow-ffi", PERMFFI, AKS_CAP_FFI},
+                       {"--allow-net", PERMNET, AKS_CAP_NET},
+                       {"--allow-network", PERMNET, AKS_CAP_NET},
+                       {"--allow-policy", PERMPOLICY, AKS_CAP_POLICY},
+                       {NULL, 0, 0}};
       int matched_allow = 0;
       for (int k = 0; kAllowMap[k].flag; k++) {
         size_t flen = strlen(kAllowMap[k].flag);
         int exact = (strcmp(argv[i], kAllowMap[k].flag) == 0);
-        int scoped = (strncmp(argv[i], kAllowMap[k].flag, flen) == 0 && argv[i][flen] == '=');
+        int scoped = (strncmp(argv[i], kAllowMap[k].flag, flen) == 0 &&
+                      argv[i][flen] == '=');
         if (exact || scoped) {
           if (!gCustomPermissions) {
             gPermissions = 0;
@@ -2000,12 +2126,15 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
           gCapAllowMask |= kAllowMap[k].cap;
           gLockdownMode = 1;
           if (kAllowMap[k].cap == AKS_CAP_FS_READ) {
-            AksCapAddFsScope(AKS_CAP_FS_READ, scoped ? (argv[i] + flen + 1) : NULL);
+            AksCapAddFsScope(AKS_CAP_FS_READ,
+                             scoped ? (argv[i] + flen + 1) : NULL);
           } else if (kAllowMap[k].cap == AKS_CAP_FS_WRITE) {
-            AksCapAddFsScope(AKS_CAP_FS_WRITE, scoped ? (argv[i] + flen + 1) : NULL);
+            AksCapAddFsScope(AKS_CAP_FS_WRITE,
+                             scoped ? (argv[i] + flen + 1) : NULL);
           } else if (kAllowMap[k].cap == AKS_CAP_NET) {
             if (!AksCapAddNetScope(scoped ? (argv[i] + flen + 1) : NULL)) {
-              fprintf(stderr, "Error: Invalid --allow-net scope '%s'\n", argv[i]);
+              fprintf(stderr, "Error: Invalid --allow-net scope '%s'\n",
+                      argv[i]);
               exit(1);
             }
           }
@@ -2029,6 +2158,12 @@ void ParseSafetyFlags(int *argcptr, char ***argvptr) {
       gJitCacheEnabled = 1;
     } else if (strcmp(argv[i], "--lto") == 0) {
       gLto = 1;
+    } else if (strcmp(argv[i], "--no-mir-opt") == 0) {
+      extern int gDisableMirOpt;
+      gDisableMirOpt = 1;
+    } else if (strcmp(argv[i], "--mir-stats") == 0) {
+      extern int gMirStats;
+      gMirStats = 1;
     } else if (strcmp(argv[i], "--strict-types") == 0) {
       gStrictTypes = 1;
       gTypeCheckingEnabled = 1;
@@ -2444,11 +2579,18 @@ void PrintUsage(const char *programname) {
   printf("  %s cc [args...]                                 Embedded C/C++ "
          "cross-compiler driver\n",
          programname);
-  printf("  %s keygen [--out <prefix>]                      Generate Ed25519 signing keypair\n",
+  printf("  %s keygen [--out <prefix>]                      Generate Ed25519 "
+         "signing keypair\n",
          programname);
-  printf("  Security flags: --lockdown --allow-read[=dir] --allow-write[=dir] --allow-net[=cidr:ports] --allow-{exec,env,ffi,policy} --strict-secrets --trace-caps=<file.jsonl>\n");
-  printf("  Audit & Fuzz:   check ... [--format=sarif [-o out.sarif]] | fuzz <file.aks> [--corpus <dir>] [--dict <file>] [--timeout-ms <ms>] [--max-runs <n>]\n");
-  printf("  Signing flags:  compile ... [--sign-key <hex|file>] [--cap-policy <caps>] | run-bin ... [--verify-key <hex|file>] [--require-signed]\n");
+  printf("  Security flags: --lockdown --allow-read[=dir] --allow-write[=dir] "
+         "--allow-net[=cidr:ports] --allow-{exec,env,ffi,policy} "
+         "--strict-secrets --trace-caps=<file.jsonl>\n");
+  printf("  Audit & Fuzz:   check ... [--format=sarif [-o out.sarif]] | fuzz "
+         "<file.aks> [--corpus <dir>] [--dict <file>] [--timeout-ms <ms>] "
+         "[--max-runs <n>]\n");
+  printf(
+      "  Signing flags:  compile ... [--sign-key <hex|file>] [--cap-policy "
+      "<caps>] | run-bin ... [--verify-key <hex|file>] [--require-signed]\n");
   printf("  %s targets                                      List supported "
          "cross-compilation targets\n",
          programname);
@@ -2460,27 +2602,47 @@ static const char *kNotebookHtml =
     "<title>AKS Interactive Notebook</title>"
     "<style>"
     "*{box-sizing:border-box}"
-    "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a}"
-    "header{display:flex;align-items:center;justify-content:space-between;padding:14px 28px;background:#fff;border-bottom:1px solid #e2e8f0;position:sticky;top:0;z-index:10}"
-    ".brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;color:#0d3b66}"
-    ".badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:99px;background:#e0f2fe;color:#0369a1}"
+    "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe "
+    "UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a}"
+    "header{display:flex;align-items:center;justify-content:space-between;"
+    "padding:14px 28px;background:#fff;border-bottom:1px solid "
+    "#e2e8f0;position:sticky;top:0;z-index:10}"
+    ".brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:"
+    "17px;color:#0d3b66}"
+    ".badge{font-size:11px;font-weight:600;padding:3px "
+    "9px;border-radius:99px;background:#e0f2fe;color:#0369a1}"
     ".actions{display:flex;gap:8px}"
-    "button{font:inherit;font-size:13px;font-weight:600;padding:7px 14px;border-radius:7px;border:1px solid #cbd5e1;background:#fff;color:#334155;cursor:pointer}"
+    "button{font:inherit;font-size:13px;font-weight:600;padding:7px "
+    "14px;border-radius:7px;border:1px solid "
+    "#cbd5e1;background:#fff;color:#334155;cursor:pointer}"
     "button:hover{background:#f1f5f9}"
     "button.primary{background:#0284c7;border-color:#0284c7;color:#fff}"
     "button.primary:hover{background:#0369a1}"
-    "button.run{background:#2e9b56;border-color:#2e9b56;color:#fff;padding:5px 12px;font-size:12px}"
+    "button.run{background:#2e9b56;border-color:#2e9b56;color:#fff;padding:5px "
+    "12px;font-size:12px}"
     "button.run:hover{background:#258046}"
-    "main{max-width:920px;margin:28px auto;padding:0 20px 60px;display:flex;flex-direction:column;gap:16px}"
-    ".cell{background:#fff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04)}"
-    ".cell-bar{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12px;color:#64748b}"
+    "main{max-width:920px;margin:28px auto;padding:0 20px "
+    "60px;display:flex;flex-direction:column;gap:16px}"
+    ".cell{background:#fff;border:1px solid "
+    "#e2e8f0;border-radius:10px;overflow:hidden;box-shadow:0 1px 2px "
+    "rgba(15,23,42,.04)}"
+    ".cell-bar{display:flex;align-items:center;justify-content:space-between;"
+    "padding:8px 12px;background:#f8fafc;border-bottom:1px solid "
+    "#e2e8f0;font-size:12px;color:#64748b}"
     ".cell-left{display:flex;align-items:center;gap:10px}"
-    "textarea{width:100%;min-height:92px;border:0;outline:0;resize:vertical;padding:14px 16px;font-family:'Cascadia Code',Consolas,monospace;font-size:14px;line-height:1.5;color:#0f172a;background:#fff}"
-    "pre.out{margin:0;padding:12px 16px;background:#0f172a;color:#e2e8f0;font-family:'Cascadia Code',Consolas,monospace;font-size:13px;line-height:1.5;white-space:pre-wrap;border-top:1px solid #1e293b}"
+    "textarea{width:100%;min-height:92px;border:0;outline:0;resize:vertical;"
+    "padding:14px 16px;font-family:'Cascadia "
+    "Code',Consolas,monospace;font-size:14px;line-height:1.5;color:#0f172a;"
+    "background:#fff}"
+    "pre.out{margin:0;padding:12px "
+    "16px;background:#0f172a;color:#e2e8f0;font-family:'Cascadia "
+    "Code',Consolas,monospace;font-size:13px;line-height:1.5;white-space:pre-"
+    "wrap;border-top:1px solid #1e293b}"
     "pre.out.err{color:#fca5a5}"
     "pre.out:empty{display:none}"
     "</style></head><body>"
-    "<header><div class='brand'>AKS Interactive Notebook <span class='badge'>Local</span></div>"
+    "<header><div class='brand'>AKS Interactive Notebook <span "
+    "class='badge'>Local</span></div>"
     "<div class='actions'><button onclick='addCell(\"\")'>+ Add Cell</button>"
     "<button class='primary' onclick='runAll()'>Run All</button>"
     "<button onclick='clearOutputs()'>Clear Outputs</button></div></header>"
@@ -2488,28 +2650,40 @@ static const char *kNotebookHtml =
     "<script>"
     "let cid=0;const nb=document.getElementById('nb');"
     "function addCell(code){"
-    "cid++;const id=cid;const d=document.createElement('div');d.className='cell';d.dataset.id=id;"
-    "d.innerHTML=`<div class='cell-bar'><div class='cell-left'><span>In [${id}]</span><span class='st'></span></div>"
-    "<div class='actions'><button class='run' onclick='runCell(this)'>Run</button>"
-    "<button onclick='this.closest(\".cell\").remove()'>Delete</button></div></div>"
+    "cid++;const id=cid;const "
+    "d=document.createElement('div');d.className='cell';d.dataset.id=id;"
+    "d.innerHTML=`<div class='cell-bar'><div class='cell-left'><span>In "
+    "[${id}]</span><span class='st'></span></div>"
+    "<div class='actions'><button class='run' "
+    "onclick='runCell(this)'>Run</button>"
+    "<button "
+    "onclick='this.closest(\".cell\").remove()'>Delete</button></div></div>"
     "<textarea spellcheck='false'></textarea><pre class='out'></pre>`;"
     "const ta=d.querySelector('textarea');ta.value=code;"
-    "ta.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();runCell(d.querySelector('.run'));}});"
+    "ta.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key==='"
+    "Enter'){e.preventDefault();runCell(d.querySelector('.run'));}});"
     "nb.appendChild(d);}"
     "async function runCell(btn){"
-    "const cell=btn.closest('.cell');const code=cell.querySelector('textarea').value;"
+    "const cell=btn.closest('.cell');const "
+    "code=cell.querySelector('textarea').value;"
     "const out=cell.querySelector('.out');const st=cell.querySelector('.st');"
     "st.textContent='Running...';btn.disabled=true;const t0=performance.now();"
-    "try{const r=await fetch('/api/eval',{method:'POST',headers:{'Content-Type':'text/plain'},body:code});"
+    "try{const r=await "
+    "fetch('/api/eval',{method:'POST',headers:{'Content-Type':'text/"
+    "plain'},body:code});"
     "const txt=await r.text();const dt=Math.round(performance.now()-t0);"
     "out.textContent=txt||'(no output)';out.className=r.ok?'out':'out err';"
     "st.textContent=(r.ok?'OK':'Error')+' ('+dt+' ms)';}"
-    "catch(e){out.textContent=String(e);out.className='out err';st.textContent='Failed';}"
+    "catch(e){out.textContent=String(e);out.className='out "
+    "err';st.textContent='Failed';}"
     "finally{btn.disabled=false;}}"
-    "async function runAll(){for(const b of nb.querySelectorAll('.run')){await runCell(b);}}"
-    "function clearOutputs(){for(const o of nb.querySelectorAll('.out')){o.textContent='';o.className='out';}"
+    "async function runAll(){for(const b of nb.querySelectorAll('.run')){await "
+    "runCell(b);}}"
+    "function clearOutputs(){for(const o of "
+    "nb.querySelectorAll('.out')){o.textContent='';o.className='out';}"
     "for(const s of nb.querySelectorAll('.st')){s.textContent='';}}"
-    "addCell('fn main() {\\n    print(\"Hello from AKS Notebook!\");\\n}\\nmain();');"
+    "addCell('fn main() {\\n    print(\"Hello from AKS "
+    "Notebook!\");\\n}\\nmain();');"
     "</script></body></html>";
 
 static void SendHttpResponse(
@@ -2527,8 +2701,10 @@ static void SendHttpResponse(
                       "Content-Length: %zu\r\n"
                       "Connection: close\r\n\r\n",
                       status, status_text, content_type, body_len);
-  if (hlen > 0) send(cli, hdr, hlen, 0);
-  if (body && body_len > 0) send(cli, body, (int)body_len, 0);
+  if (hlen > 0)
+    send(cli, hdr, hlen, 0);
+  if (body && body_len > 0)
+    send(cli, body, (int)body_len, 0);
 }
 
 static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
@@ -2539,9 +2715,12 @@ static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
   DWORD pid = GetCurrentProcessId();
   char tmp_dir[MAX_PATH];
   DWORD td_len = GetTempPathA(sizeof(tmp_dir), tmp_dir);
-  if (td_len == 0 || td_len >= sizeof(tmp_dir)) strcpy(tmp_dir, ".\\");
-  snprintf(tmp_src, sizeof(tmp_src), "%saks_nb_%lu.aks", tmp_dir, (unsigned long)pid);
-  snprintf(tmp_out, sizeof(tmp_out), "%saks_nb_%lu.out", tmp_dir, (unsigned long)pid);
+  if (td_len == 0 || td_len >= sizeof(tmp_dir))
+    strcpy(tmp_dir, ".\\");
+  snprintf(tmp_src, sizeof(tmp_src), "%saks_nb_%lu.aks", tmp_dir,
+           (unsigned long)pid);
+  snprintf(tmp_out, sizeof(tmp_out), "%saks_nb_%lu.out", tmp_dir,
+           (unsigned long)pid);
 #else
   snprintf(tmp_src, sizeof(tmp_src), "/tmp/aks_nb_%d.aks", (int)getpid());
   snprintf(tmp_out, sizeof(tmp_out), "/tmp/aks_nb_%d.out", (int)getpid());
@@ -2550,7 +2729,8 @@ static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
   if (!sf) {
     *out_rc = 1;
     char *msg = (char *)malloc(64);
-    if (msg) strcpy(msg, "Error: failed to create temporary source file.");
+    if (msg)
+      strcpy(msg, "Error: failed to create temporary source file.");
     return msg;
   }
   fwrite(code, 1, len, sf);
@@ -2558,9 +2738,11 @@ static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
 
   char cmd[4096];
 #ifdef _WIN32
-  snprintf(cmd, sizeof(cmd), "\"\"%s\" run \"%s\" > \"%s\" 2>&1\"", self_exe, tmp_src, tmp_out);
+  snprintf(cmd, sizeof(cmd), "\"\"%s\" run \"%s\" > \"%s\" 2>&1\"", self_exe,
+           tmp_src, tmp_out);
 #else
-  snprintf(cmd, sizeof(cmd), "'%s' run '%s' > '%s' 2>&1", self_exe, tmp_src, tmp_out);
+  snprintf(cmd, sizeof(cmd), "'%s' run '%s' > '%s' 2>&1", self_exe, tmp_src,
+           tmp_out);
 #endif
   int rc = system(cmd);
   *out_rc = rc;
@@ -2570,7 +2752,8 @@ static char *NotebookExecCode(const char *code, size_t len, int *out_rc) {
   remove(tmp_out);
   if (!res) {
     res = (char *)malloc(1);
-    if (res) res[0] = '\0';
+    if (res)
+      res[0] = '\0';
   }
   return res;
 }
@@ -2606,7 +2789,9 @@ int ExecuteNotebook(int port) {
 
   if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
       listen(srv, 16) != 0) {
-    fprintf(stderr, "Error: could not bind notebook server to http://127.0.0.1:%d\n", port);
+    fprintf(stderr,
+            "Error: could not bind notebook server to http://127.0.0.1:%d\n",
+            port);
 #ifdef _WIN32
     closesocket(srv);
     WSACleanup();
@@ -2623,10 +2808,12 @@ int ExecuteNotebook(int port) {
   for (;;) {
 #ifdef _WIN32
     SOCKET cli = accept(srv, NULL, NULL);
-    if (cli == INVALID_SOCKET) break;
+    if (cli == INVALID_SOCKET)
+      break;
 #else
     int cli = accept(srv, NULL, NULL);
-    if (cli < 0) break;
+    if (cli < 0)
+      break;
 #endif
     size_t cap = 65536, total = 0;
     char *req = (char *)malloc(cap + 1);
@@ -2644,32 +2831,40 @@ int ExecuteNotebook(int port) {
     for (;;) {
       if (total >= cap) {
         size_t ncap = cap * 2;
-        if (ncap > 2 * 1024 * 1024) break;
+        if (ncap > 2 * 1024 * 1024)
+          break;
         char *nr = (char *)realloc(req, ncap + 1);
-        if (!nr) break;
+        if (!nr)
+          break;
         req = nr;
         cap = ncap;
       }
       int n = recv(cli, req + total, (int)(cap - total), 0);
-      if (n <= 0) break;
+      if (n <= 0)
+        break;
       total += (size_t)n;
       req[total] = '\0';
       if (!hdr_end) {
         hdr_end = strstr(req, "\r\n\r\n");
         if (hdr_end) {
           const char *cl = strstr(req, "Content-Length:");
-          if (!cl) cl = strstr(req, "content-length:");
-          if (cl && cl < hdr_end) content_len = atoi(cl + 15);
-          if (content_len < 0) content_len = 0;
+          if (!cl)
+            cl = strstr(req, "content-length:");
+          if (cl && cl < hdr_end)
+            content_len = atoi(cl + 15);
+          if (content_len < 0)
+            content_len = 0;
         }
       }
       if (hdr_end) {
         size_t body_got = total - (size_t)((hdr_end + 4) - req);
-        if ((int)body_got >= content_len) break;
+        if ((int)body_got >= content_len)
+          break;
       }
     }
 
-    if (strncmp(req, "GET / ", 6) == 0 || strncmp(req, "GET /index.html ", 16) == 0) {
+    if (strncmp(req, "GET / ", 6) == 0 ||
+        strncmp(req, "GET /index.html ", 16) == 0) {
       SendHttpResponse(cli, 200, "OK", "text/html; charset=utf-8",
                        kNotebookHtml, strlen(kNotebookHtml));
     } else if (strncmp(req, "GET /favicon.ico ", 17) == 0) {
@@ -2677,15 +2872,18 @@ int ExecuteNotebook(int port) {
     } else if (strncmp(req, "POST /api/eval ", 15) == 0 && hdr_end) {
       const char *body = hdr_end + 4;
       size_t blen = total - (size_t)(body - req);
-      if (content_len >= 0 && (size_t)content_len < blen) blen = (size_t)content_len;
+      if (content_len >= 0 && (size_t)content_len < blen)
+        blen = (size_t)content_len;
       int rc = 0;
       char *out = NotebookExecCode(body, blen, &rc);
       if (out) {
-        SendHttpResponse(cli, rc == 0 ? 200 : 400, rc == 0 ? "OK" : "Bad Request",
+        SendHttpResponse(cli, rc == 0 ? 200 : 400,
+                         rc == 0 ? "OK" : "Bad Request",
                          "text/plain; charset=utf-8", out, strlen(out));
         free(out);
       } else {
-        SendHttpResponse(cli, 500, "Internal Server Error", "text/plain", "Out of memory", 13);
+        SendHttpResponse(cli, 500, "Internal Server Error", "text/plain",
+                         "Out of memory", 13);
       }
     } else {
       const char *nf = "Not Found";

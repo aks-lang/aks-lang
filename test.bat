@@ -146,7 +146,8 @@ build\aks.exe run tests\TestSecReAndProto.aks || exit /b 1
 build\aks.exe test tests\TestSecReAndProto.aks || exit /b 1
 build\aks.exe run tests\TestAdvancedSystemsSuite.aks || exit /b 1
 build\aks.exe run tests\TestRuntimeSystemsSuite.aks || exit /b 1
-build\aks.exe run tests\TestNextGenBreakthroughs.aks || exit /b 1
+build\aks.exe run tests\TestVerificationSuite.aks || exit /b 1
+build\aks.exe run tests\TestTimeTravel.aks || exit /b 1
 build\aks.exe telescope tests\TestMirPasses.aks || exit /b 1
 build\aks.exe pcc-emit tests\TestMirPasses.aks -o build\test_cli.akspcc || exit /b 1
 build\aks.exe pcc-verify tests\TestMirPasses.aks build\test_cli.akspcc || exit /b 1

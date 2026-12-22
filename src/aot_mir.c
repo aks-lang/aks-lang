@@ -1558,7 +1558,7 @@ void AotEmitStdlibHelpers(FILE *f) {
   fputs(aot_native_hashmap_helpers, f);
 }
 
-void AotEmitExtraRuntimeHelpers(FILE *f) {
+void AotEmitCastHelpers(FILE *f) {
   fputs(
       "static inline AKSValue aot_cast_int(AKSValue a) {\n"
       "    ValType t = valtype(a); AKSValue r;\n"
@@ -1610,12 +1610,20 @@ void AotEmitExtraRuntimeHelpers(FILE *f) {
       "    return r;\n"
       "}\n",
       f);
-  AotEmitSecretRuntime(f);
 }
 
-void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
+void AotEmitExtraRuntimeHelpersEx(FILE *f, int split_mode) {
+  AotEmitCastHelpers(f);
+  AotEmitSecretRuntimeEx(f, split_mode);
+}
+
+void AotEmitExtraRuntimeHelpers(FILE *f) {
+  AotEmitExtraRuntimeHelpersEx(f, 0);
+}
+
+void AotEmitDeferDispatcherRange(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *cleanup_label) {
   int has_def = 0;
-  for (int ip = 0; ip < fn->chunk.count;) {
+  for (int ip = start_ip; ip < end_ip;) {
     uint8_t op = fn->chunk.code[ip];
     if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) { has_def = 1; break; }
     ip += AotGetInstrLen(op, &fn->chunk.code[ip]);
@@ -1628,7 +1636,7 @@ void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
   fprintf(f, "        if (!def_rethrow || !def_err[di]) continue;\n");
   fprintf(f, "        int tgt = def_lbls[di]; def_lbls[di] = -1;\n");
   fprintf(f, "        switch (tgt) {\n");
-  for (int ip = 0; ip < fn->chunk.count;) {
+  for (int ip = start_ip; ip < end_ip;) {
     uint8_t op = fn->chunk.code[ip];
     int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
     if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
@@ -1643,7 +1651,7 @@ void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
   fprintf(f, "        if (def_lbls[di] < 0 || def_err[di]) continue;\n");
   fprintf(f, "        int tgt = def_lbls[di]; def_lbls[di] = -1;\n");
   fprintf(f, "        switch (tgt) {\n");
-  for (int ip = 0; ip < fn->chunk.count;) {
+  for (int ip = start_ip; ip < end_ip;) {
     uint8_t op = fn->chunk.code[ip];
     int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
     if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
@@ -1659,7 +1667,13 @@ void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
   fprintf(f, "        if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
   fprintf(f, "        fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
   fprintf(f, "    }\n");
-  fprintf(f, "    goto cleanupfn%d;\n", fn->id);
+  fprintf(f, "    goto %s;\n", cleanup_label);
+}
+
+void AotEmitDeferDispatcher(FILE *f, FnProto *fn) {
+  char lbl[64];
+  snprintf(lbl, sizeof(lbl), "cleanupfn%d", fn->id);
+  AotEmitDeferDispatcherRange(f, fn, 0, fn->chunk.count, lbl);
 }
 
 void AotEmitStdlibBenchmarks(FILE *f) {
@@ -1855,8 +1869,10 @@ void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath) {
   if (c->strcount == 0)
     fprintf(f, "    \"\"\n");
   fprintf(f, "};\n\n");
+  AotEmitEntryPoint(f, c, outputpath);
+}
 
-  // Output main entry point
+void AotEmitEntryPoint(FILE *f, Compiler *c, const char *outputpath) {
   int fuzz_target_fn_id = -1;
   for (int i = 0; i < c->fncount; i++) {
     if (strcmp(c->fns[i]->name, "fuzz_target") == 0) {
@@ -2130,7 +2146,7 @@ void AotEmitStdlibArenaAndTasks(FILE *f) {
   fprintf(f, "    }\n");
 }
 
-void AotEmitStdlibTailAndCall(FILE *f) {
+void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "    if (strcmp(name, \"chanrecv\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue chanval = POP();\n");
@@ -2472,7 +2488,9 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "        const char *as = (valtype(av) == VALSTR && valtostrptr(av) && valtostrptr(av)->data) ? valtostrptr(av)->data : \"\";\n");
   fprintf(f, "        const char *bs = (valtype(bv) == VALSTR && valtostrptr(bv) && valtostrptr(bv)->data) ? valtostrptr(bv)->data : \"\";\n");
   fprintf(f, "        int bl = (valtype(bv) == VALSTR && valtostrptr(bv)) ? valtostrptr(bv)->len : 0;\n");
-  {
+  if (split_mode) {
+    fprintf(f, "        AKSValue r = aot_secret_auth_fetch(vm, ms, us, valtype(hv) == VALINT, (uint32_t)(valtype(hv) == VALINT ? valtoint(hv) : 0), hs, as, bs, bl, g_aks_baked_net_rules, g_aks_baked_net_restricted);\n");
+  } else {
     extern int AksCapExportNetAllowList(char *out, size_t cap, int *out_restricted);
     char net_rules[2048]; int net_restricted = 0;
     int exp_rc = AksCapExportNetAllowList(net_rules, sizeof(net_rules), &net_restricted);
@@ -2545,7 +2563,26 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    }\n");
   fprintf(f, "    VMTask task; task.stacktop = argc;\n");
   fprintf(f, "    for (int i = 0; i < argc; i++) task.stack[i] = valcopy(args[i]);\n");
-  {
+  if (split_mode) {
+    fprintf(f, "    static uint32_t cached_perms = 0;\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "    static INIT_ONCE cap_once = INIT_ONCE_STATIC_INIT; static volatile LONG cap_done = 0;\n");
+    fprintf(f, "    if (!cap_done) { BOOL cap_pend = FALSE; if (InitOnceBeginInitialize(&cap_once, 0, &cap_pend, NULL) && cap_pend) {\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "    static pthread_mutex_t cap_mx = PTHREAD_MUTEX_INITIALIZER; static int cap_done = 0;\n");
+    fprintf(f, "    if (!cap_done) { pthread_mutex_lock(&cap_mx); if (!cap_done) {\n");
+    fprintf(f, "#endif\n");
+    fprintf(f, "        cached_perms = g_aks_baked_perms;\n");
+    fprintf(f, "        if (getenv(\"AKSSANDBOX\")) cached_perms &= ~(0x10u | 0x08u | 0x20u);\n");
+    fprintf(f, "        if (getenv(\"AKSLOCKDOWN\")) cached_perms = 0;\n");
+    fprintf(f, "        const char *cm = getenv(\"AKS_CAP_MASK\");\n");
+    fprintf(f, "        if (cm && *cm) { while (*cm==' '||*cm=='\\t') cm++; if (*cm=='-') cached_perms = 0; else { errno = 0; char *ep = NULL; unsigned long v = strtoul(cm, &ep, 0); if (errno || ep == cm || *ep != '\\0') cached_perms = 0; else cached_perms &= (uint32_t)v; } }\n");
+    fprintf(f, "#ifdef _WIN32\n");
+    fprintf(f, "        InterlockedExchange(&cap_done, 1); InitOnceComplete(&cap_once, 0, NULL); } }\n");
+    fprintf(f, "#else\n");
+    fprintf(f, "        __sync_lock_test_and_set(&cap_done, 1); } pthread_mutex_unlock(&cap_mx); }\n");
+    fprintf(f, "#endif\n");
+  } else {
     extern int gLockdownMode, gSandboxEnabled;
     extern uint32_t gCapAllowMask;
     uint32_t baked_perms = (gLockdownMode || gSandboxEnabled) ? (gCapAllowMask & 0x7Fu) : 0xFFFFFFFFu;
@@ -2629,4 +2666,8 @@ void AotEmitStdlibTailAndCall(FILE *f) {
   fprintf(f, "    valfree(&callee);\n");
   fprintf(f, "    return ret;\n");
   fprintf(f, "}\n\n");
+}
+
+void AotEmitStdlibTailAndCall(FILE *f) {
+  AotEmitStdlibTailAndCallEx(f, 0);
 }

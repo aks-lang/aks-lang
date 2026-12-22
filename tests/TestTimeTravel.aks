@@ -1,0 +1,82 @@
+// Reliable VM time-travel debugging acceptance suite.
+let tt1 = TimeTravelRun(r'
+let mut __aks_tt_rate = 5;
+let mut __aks_tt_total = 0;
+let mut i = 1;
+while (i <= 5) {
+    __aks_tt_total = __aks_tt_total + __aks_tt_rate + i;
+    i = i + 1;
+}
+let __aks_tt_out = __aks_tt_total;
+');
+assert(tt1[1], "tt1 completed");
+assert(tt1[3] == 40, "tt1 expected 40");
+let wc = TimeTravelWhoChanged(tt1[0], "__aks_tt_total", tt1[2]);
+assert(wc[0] && wc[4] == 40, "WhoChanged final total=40");
+assert(TimeTravelRewind(tt1[0], wc[1]), "rewind to final mutation");
+assert(TimeTravelGetVar(tt1[0], "__aks_tt_total") == wc[3], "pre-exec value matches old_val");
+let prev_step = TimeTravelStepBack(tt1[0]);
+assert(prev_step >= 0, "step back succeeded");
+let wc_prev = TimeTravelWhoChanged(tt1[0], "__aks_tt_total", wc[1] - 1);
+assert(wc_prev[0] && wc_prev[4] == wc[3], "chained WhoChanged matches previous mutation");
+let cf_final = TimeTravelFork(tt1[0], wc[1], "__aks_tt_rate", 100);
+assert(cf_final[0] && cf_final[1] == 40 && cf_final[2] == 40, "fork at OPSTOREGLOBAL after RHS eval keeps 40");
+let cf_prev = TimeTravelFork(tt1[0], wc_prev[1], "__aks_tt_rate", 100);
+assert(cf_prev[0] && cf_prev[1] == 40 && cf_prev[2] == 135, "counterfactual fork before final iteration expected 135");
+let wc_rate = TimeTravelWhoChanged(tt1[0], "__aks_tt_rate", tt1[2]);
+let cf_rate = TimeTravelFork(tt1[0], wc_rate[1] + 1, "__aks_tt_rate", 100);
+assert(cf_rate[0] && cf_rate[1] == 40 && cf_rate[2] == 515, "counterfactual fork right after rate init expected 515");
+TimeTravelFree(tt1[0]);
+
+// Recursive call frame scoping test: verify WhoChanged and GetVar respect active frame.
+let tt2 = TimeTravelRun(r'
+fn fact(n: int) -> int {
+    let mut acc = n;
+    if (n <= 1) { return 1; }
+    acc = n * fact(n - 1);
+    return acc;
+}
+let __aks_tt_out = fact(5);
+');
+assert(tt2[1] && tt2[3] == 120, "tt2 factorial(5) == 120");
+let wc2 = TimeTravelWhoChanged(tt2[0], "acc", tt2[2]);
+assert(wc2[0] && wc2[4] == 120, "final acc mutation is 120");
+TimeTravelRewind(tt2[0], wc2[1]);
+assert(TimeTravelGetVar(tt2[0], "acc") == 5, "outer frame acc before final store must be 5");
+TimeTravelFree(tt2[0]);
+
+// Counterfactual fork with global set to null before fork.
+let tt3 = TimeTravelRun(r'
+let mut x = 10;
+x = null;
+let mut y = 0;
+if (x == null) { y = 7; } else { y = 99; }
+let __aks_tt_out = y;
+');
+assert(tt3[1] && tt3[3] == 7, "tt3 null branch == 7");
+let wy = TimeTravelWhoChanged(tt3[0], "y", tt3[2]);
+let cf3 = TimeTravelFork(tt3[0], wy[1], "y", 42);
+assert(cf3[0] && cf3[1] == 7, "tt3 original == 7");
+TimeTravelFree(tt3[0]);
+
+// Sparse-snapshot fork beyond step 4096 (non-multiple-of-8 fork step).
+let tt4 = TimeTravelRun(r'
+let mut __aks_tt_bonus = 1;
+let mut __aks_tt_sum = 0;
+let mut j = 1;
+while (j <= 400) {
+    __aks_tt_sum = __aks_tt_sum + __aks_tt_bonus;
+    j = j + 1;
+}
+let __aks_tt_out = __aks_tt_sum;
+');
+assert(tt4[1] && tt4[3] == 400 && tt4[2] > 4200, "tt4 ran past 4096 steps");
+let wc4 = TimeTravelWhoChanged(tt4[0], "__aks_tt_sum", 4200);
+assert(wc4[0] && wc4[1] > 4096, "tt4 mutation found past 4096");
+let fork4_step = (wc4[1] % 8 == 0) ? (wc4[1] + 1) : wc4[1];
+let cf4 = TimeTravelFork(tt4[0], fork4_step, "__aks_tt_bonus", 10);
+let remaining4 = 400 - wc4[4];
+assert(cf4[0] && cf4[1] == 400 && cf4[2] == 400 + remaining4 * 9, "sparse snapshot fork past 4096 exact");
+TimeTravelFree(tt4[0]);
+
+println("ALL TIME-TRAVEL TESTS PASSED!");

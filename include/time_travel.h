@@ -83,6 +83,7 @@ typedef struct AksTtSession {
     uint32_t       user_start_pc;
     int            armed;
     int            pause_only_mode;
+    uint32_t       target_pause_step;
     AksTtStepInfo *steps;
     uint32_t       step_count;
     uint32_t       step_cap;
@@ -98,6 +99,7 @@ typedef struct AksTtSession {
     uint32_t       cursor;
     int64_t        final_result_i64;
     int            completed;
+    int            truncated;
     int            oom;
     char           failure_reason[256];
 } AksTtSession;
@@ -133,9 +135,11 @@ void AksTtFreeSession(AksTtSession *sess);
 
 int AksTtRewindTo(AksTtSession *sess, uint32_t target_step);
 int AksTtStepBack(AksTtSession *sess);
+int AksTtStepForward(AksTtSession *sess);
 int AksTtGetGlobalAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64);
 int AksTtGetLocalAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64);
 int AksTtGetVarAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64);
+int AksTtGetVarScalarAtCursor(const AksTtSession *sess, const char *name, AksTtScalar *out_val);
 int AksTtWhoChanged(const AksTtSession *sess, const char *var_name,
                     uint32_t at_or_before_step, AksTtWatchEvent *out_ev);
 

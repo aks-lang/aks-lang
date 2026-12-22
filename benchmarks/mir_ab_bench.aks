@@ -1,0 +1,32 @@
+// General scalar/algebraic kernel for measuring AKSMIR optimizations (A/B with --no-mir-opt).
+fn fold_identity(x: int, y: int) -> int {
+    let a = (x + 0) * 1;
+    let b = (a - 0) + (y ^ y);
+    let c = (x & 0) + (b | 0);
+    let d = (10 * 4) + (80 / 2) - (16 >> 2);
+    let e = d + (3 << 2) - (~(-1));
+    let f = (c + e) - (c + e);
+    return f + b + e;
+}
+
+fn inline_leaf_add(a: int, b: int) -> int {
+    return a + b;
+}
+
+fn kernel(n: int) -> int {
+    let mut s = 0;
+    let mut i = 0;
+    while (i < n) {
+        let t = fold_identity(i, i + 1);
+        let u = inline_leaf_add(t, i);
+        let v = (i * 2) + (i * 3) + (i * 2);
+        s = s + u + (v - v);
+        i = i + 1;
+    }
+    return s;
+}
+
+let t0 = TimerNowNanos();
+let r = kernel(10000000);
+let t1 = TimerNowNanos();
+println("res=" + str(r) + " ms=" + str((t1 - t0) / 1000000.0));

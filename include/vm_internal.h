@@ -373,21 +373,39 @@ static inline void VMRegHotLoopStep(VM *vm, VMTask *task, RegInst **regip_ptr,
                                     const RegInst *target_inst, const RegInst *curr_inst) {
   int targetoffset = target_inst->bytecodeoffset;
   int endoffset = curr_inst->bytecodeoffset;
-  if (targetoffset >= 0 && targetoffset < (*frameptr)->fn->chunk.count) {
-    (*frameptr)->fn->chunk.loopcounters[targetoffset]++;
-    if (DetectHotLoop(vm, (*frameptr)->fn, targetoffset) &&
-        !VMHasJITCompiled((*frameptr)->fn, targetoffset, vm)) {
-      VMTriggerJIT(vm, (*frameptr)->fn, targetoffset, endoffset);
+  FnProto *fn = (*frameptr)->fn;
+  if (targetoffset >= 0 && targetoffset < fn->chunk.count &&
+      fn->chunk.loopcounters && fn->chunk.loopcounters[targetoffset] >= 0) {
+    fn->chunk.loopcounters[targetoffset]++;
+    if (DetectHotLoop(vm, fn, targetoffset) &&
+        !VMHasJITCompiled(fn, targetoffset, vm)) {
+      VMTriggerJIT(vm, fn, targetoffset, endoffset);
     }
-    if (VMHasJITCompiled((*frameptr)->fn, targetoffset, vm)) {
+    if (VMHasJITCompiled(fn, targetoffset, vm)) {
+      int slotsbase = (*frameptr)->slotsbase;
+      int need = slotsbase + fn->maxregisters + 64;
+      if (need > task->stackcap) {
+        ptrdiff_t so = *stacktopptr - task->stack;
+        VMStackEnsure(task, need);
+        *stacktopptr = task->stack + so;
+        *frameslotsptr = task->stack + slotsbase;
+      }
       task->tracingmode = 0;
       task->tracestepcount = 0;
       task->stacktop = (int)(*stacktopptr - task->stack);
-      VMExecuteJITCompiled(vm, task, (*frameptr)->fn, targetoffset, stacktopptr,
+      *ipptr = fn->chunk.code + targetoffset;
+      VMExecuteJITCompiled(vm, task, fn, targetoffset, stacktopptr,
                            frameptr, frameslotsptr, ipptr);
+      int resumeoffset = (int)(*ipptr - fn->chunk.code);
+      if (resumeoffset > targetoffset && resumeoffset < fn->chunk.count &&
+          fn->offsettomap && fn->offsettomap[resumeoffset] >= 0 &&
+          fn->offsettomap[resumeoffset] < fn->regcount) {
+        *regip_ptr = (RegInst *)fn->regcode + fn->offsettomap[resumeoffset];
+        return;
+      }
     }
   }
-  *regip_ptr = (RegInst *)(*frameptr)->fn->regcode + curr_inst->targetip;
+  *regip_ptr = (RegInst *)fn->regcode + curr_inst->targetip;
 }
 
 int VMVerifyBytecode(const VM *vm);

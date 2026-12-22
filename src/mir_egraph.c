@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Anoop Kumar Sharma. All rights reserved.
 #include "mir_egraph.h"
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -298,12 +299,13 @@ static void EGApplyRewritesFP(EGraph *eg, ENode n, int ec, int ca, int cb,
   }
 
   if (n.op == EOP_ADD) {
-    if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0)
+    /* Only fold exact algebraic identities for f64 where IEEE-754 signed zero cannot change */
+    if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0 && signbit(eg->const_fval[cb]))
       EGMerge(eg, ec, ca);
-    if (ca >= 0 && eg->has_const[ca] && eg->const_fval[ca] == 0.0)
+    if (ca >= 0 && eg->has_const[ca] && eg->const_fval[ca] == 0.0 && signbit(eg->const_fval[ca]))
       EGMerge(eg, ec, cb);
   } else if (n.op == EOP_SUB) {
-    if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0)
+    if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 0.0 && !signbit(eg->const_fval[cb]))
       EGMerge(eg, ec, ca);
   } else if (n.op == EOP_MUL) {
     if (cb >= 0 && eg->has_const[cb]) {
@@ -320,36 +322,8 @@ static void EGApplyRewritesFP(EGraph *eg, ENode n, int ec, int ca, int cb,
     if (cb >= 0 && eg->has_const[cb] && eg->const_fval[cb] == 1.0)
       EGMerge(eg, ec, ca);
   }
-
-  if ((n.op == EOP_ADD || n.op == EOP_MUL) &&
-      ((ca >= 0 && eg->has_const[ca]) || (cb >= 0 && eg->has_const[cb]))) {
-    int c_class = (cb >= 0 && eg->has_const[cb]) ? cb : ca;
-    int sub_class = (c_class == cb) ? ca : cb;
-    double c2 = eg->const_fval[c_class];
-    for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
-      ENode *sn = &eg->nodes[k];
-      if (EGFind(eg, sn->eclass) != sub_class || sn->op != n.op)
-        continue;
-      int sa = EGFind(eg, sn->a);
-      int sb = EGFind(eg, sn->b);
-      int sc_cls = -1, x_cls = -1;
-      if (sb >= 0 && eg->has_const[sb]) {
-        sc_cls = sb;
-        x_cls = sa;
-      } else if (sa >= 0 && eg->has_const[sa]) {
-        sc_cls = sa;
-        x_cls = sb;
-      }
-      if (sc_cls >= 0 && x_cls >= 0) {
-        double c1 = eg->const_fval[sc_cls];
-        double combined = (n.op == EOP_ADD) ? (c1 + c2) : (c1 * c2);
-        int cc = EGAddConstF64(eg, combined);
-        if (cc >= 0)
-          EGMerge(eg, ec, EGAddNode(eg, n.op, x_cls, cc, 0));
-        break;
-      }
-    }
-  }
+  /* Skip associative constant reassociation on f64 (rounding is non-associative). */
+  (void)snap;
 }
 
 static void EGApplyRewrites(EGraph *eg) {
@@ -542,8 +516,8 @@ static void EGApplyRewrites(EGraph *eg) {
                 }
               }
             }
-            /* Distributivity factoring (both i64 and f64): (a * b) + (a * c) -> a * (b + c) */
-            if (n.op == EOP_ADD && ca >= 0 && cb >= 0) {
+            /* Distributivity factoring (i64 only; f64 is not distributive): (a * b) + (a * c) -> a * (b + c) */
+            if (!eg->is_fp && n.op == EOP_ADD && ca >= 0 && cb >= 0) {
               for (int k = 0; k < snap && eg->node_count < EG_MAX_NODES - 4; k++) {
                 ENode *ml = &eg->nodes[k];
                 if (EGFind(eg, ml->eclass) != ca || ml->op != EOP_MUL)
@@ -981,6 +955,9 @@ static void CompactLinearSuperblocks(MIRFunc *fn) {
       bb->inst_count--;
       for (int i = 0; i < tb->inst_count; i++) {
         bb->insts[bb->inst_count++] = tb->insts[i];
+        tb->insts[i].sval = NULL;
+        tb->insts[i].args = NULL;
+        tb->insts[i].argc = 0;
       }
       memset(&tb->insts[0], 0, sizeof(MIRInst));
       tb->insts[0].op = MIR_RET;

@@ -484,6 +484,10 @@ typedef struct {
     int snap_debug_build;
     int next_anon_fn_id;
     int is_prelude_compile;
+    int prelude_fncount;
+    int prelude_fn0_end;
+    int prelude_strcount;
+    int prelude_fn0_localcount;
     AksSecretVerifyReport last_secret_report;
     int has_secret_leak;
     /* Const variable tracking for immutability enforcement and constant folding */

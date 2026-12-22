@@ -165,13 +165,25 @@ void AksTtRecordStep(void *vm_ptr, void *task_ptr, void *frame_ptr,
     CallFrame *frame = (CallFrame *)frame_ptr;
     if (!vm || !vm->tt_ctx || !task || !frame || !frame->fn || !ip) return;
     AksTtSession *sess = (AksTtSession *)vm->tt_ctx;
-    if (sess->oom || sess->step_count >= 131072u) return;
+    if (sess->oom) return;
+    if (sess->step_count >= 131072u) {
+        sess->truncated = 1;
+        return;
+    }
 
     int pc = (int)(ip - frame->fn->chunk.code);
-    if (sess->pause_only_mode) {
+    if (sess->pause_only_mode == 1) {
         if (task->framecount == 1 && (uint32_t)pc >= sess->user_start_pc) {
             task->teleport_paused = 1;
         }
+        return;
+    }
+    if (sess->pause_only_mode == 2) {
+        if (sess->step_count >= sess->target_pause_step) {
+            task->teleport_paused = 1;
+            return;
+        }
+        sess->step_count++;
         return;
     }
     if (!sess->armed) {
@@ -379,6 +391,12 @@ int AksTtStepBack(AksTtSession *sess) {
     return 1;
 }
 
+int AksTtStepForward(AksTtSession *sess) {
+    if (!sess || sess->cursor >= sess->step_count) return 0;
+    sess->cursor++;
+    return 1;
+}
+
 static const AksTtSnapshot *FindSnapshotAtOrBefore(const AksTtSession *sess, uint32_t step) {
     const AksTtSnapshot *best = NULL;
     for (uint32_t i = 0; i < sess->snap_count; i++) {
@@ -388,69 +406,103 @@ static const AksTtSnapshot *FindSnapshotAtOrBefore(const AksTtSession *sess, uin
     return best;
 }
 
+static int GetCursorFrameInfo(const AksTtSession *sess, uint16_t *out_frame_idx,
+                              const char **out_fn_name) {
+    if (!sess || sess->step_count == 0) return 0;
+    uint32_t idx = (sess->cursor < sess->step_count) ? sess->cursor : (sess->step_count - 1);
+    const AksTtStepInfo *st = &sess->steps[idx];
+    if (out_frame_idx) *out_frame_idx = (uint16_t)(st->framecount > 0 ? st->framecount - 1 : 0);
+    if (out_fn_name) *out_fn_name = st->fn_name;
+    return 1;
+}
+
 int AksTtGetGlobalAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64) {
     if (!sess || !name || !out_i64) return 0;
+    AksTtScalar sc;
+    memset(&sc, 0, sizeof(sc));
     const AksTtSnapshot *sn = FindSnapshotAtOrBefore(sess, sess->cursor);
     if (!sn) return 0;
 
     int found = 0;
-    int64_t val = 0;
     for (uint32_t g = 0; g < sn->globalcount; g++) {
         if (strcmp(sn->globals[g].name, name) == 0) {
             found = 1;
-            val = sn->globals[g].val.ival;
+            sc = sn->globals[g].val;
             break;
         }
     }
-    /* Apply exact deltas between snapshot step and cursor (exclusive of cursor's own pre-exec state,
-     * since cursor step has not executed yet -> apply deltas strictly < sess->cursor) */
     for (uint32_t i = 0; i < sess->delta_count; i++) {
         const AksTtDelta *d = &sess->deltas[i];
         if (d->step >= sn->step && d->step < sess->cursor &&
             d->delta_kind == TT_DELTA_GLOBAL && strcmp(d->var_name, name) == 0) {
             found = 1;
-            val = d->new_val.ival;
+            sc = d->new_val;
         }
     }
-    if (found) *out_i64 = val;
+    if (found) *out_i64 = sc.ival;
     return found;
+}
+
+static int FindScopedLocalDelta(const AksTtSession *sess, const char *name,
+                                AksTtScalar *out_sc) {
+    uint16_t cur_frame = 0;
+    const char *cur_fn = "";
+    if (!GetCursorFrameInfo(sess, &cur_frame, &cur_fn)) return 0;
+    for (uint32_t i = sess->delta_count; i > 0; i--) {
+        const AksTtDelta *d = &sess->deltas[i - 1];
+        if (d->step >= sess->cursor || d->delta_kind != TT_DELTA_LOCAL) continue;
+        if (d->frame_idx == cur_frame && strcmp(d->fn_name, cur_fn) == 0 &&
+            strcmp(d->var_name, name) == 0) {
+            *out_sc = d->new_val;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int AksTtGetLocalAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64) {
     if (!sess || !name || !out_i64) return 0;
+    AksTtScalar sc;
+    memset(&sc, 0, sizeof(sc));
+    if (FindScopedLocalDelta(sess, name, &sc)) {
+        *out_i64 = sc.ival;
+        return 1;
+    }
+    return 0;
+}
+
+int AksTtGetVarScalarAtCursor(const AksTtSession *sess, const char *name, AksTtScalar *out_val) {
+    if (!sess || !name || !out_val) return 0;
+    memset(out_val, 0, sizeof(*out_val));
+    if (FindScopedLocalDelta(sess, name, out_val))
+        return 1;
+    const AksTtSnapshot *sn = FindSnapshotAtOrBefore(sess, sess->cursor);
+    if (!sn) return 0;
     int found = 0;
-    int64_t val = 0;
-    for (uint32_t i = 0; i < sess->delta_count; i++) {
-        const AksTtDelta *d = &sess->deltas[i];
-        if (d->step < sess->cursor && d->delta_kind == TT_DELTA_LOCAL && strcmp(d->var_name, name) == 0) {
+    for (uint32_t g = 0; g < sn->globalcount; g++) {
+        if (strcmp(sn->globals[g].name, name) == 0) {
             found = 1;
-            val = d->new_val.ival;
+            *out_val = sn->globals[g].val;
+            break;
         }
     }
-    if (found) *out_i64 = val;
+    for (uint32_t i = 0; i < sess->delta_count; i++) {
+        const AksTtDelta *d = &sess->deltas[i];
+        if (d->step >= sn->step && d->step < sess->cursor &&
+            d->delta_kind == TT_DELTA_GLOBAL && strcmp(d->var_name, name) == 0) {
+            found = 1;
+            *out_val = d->new_val;
+        }
+    }
     return found;
 }
 
 int AksTtGetVarAtCursor(const AksTtSession *sess, const char *name, int64_t *out_i64) {
     if (!sess || !name || !out_i64) return 0;
-    int has_delta = 0;
-    uint32_t best_step = 0;
-    int64_t best_val = 0;
-    for (uint32_t i = 0; i < sess->delta_count; i++) {
-        const AksTtDelta *d = &sess->deltas[i];
-        if (d->step < sess->cursor && strcmp(d->var_name, name) == 0) {
-            if (!has_delta || d->step >= best_step) {
-                has_delta = 1;
-                best_step = d->step;
-                best_val = d->new_val.ival;
-            }
-        }
-    }
-    if (has_delta) {
-        *out_i64 = best_val;
-        return 1;
-    }
-    return AksTtGetGlobalAtCursor(sess, name, out_i64);
+    AksTtScalar sc;
+    if (!AksTtGetVarScalarAtCursor(sess, name, &sc)) return 0;
+    *out_i64 = sc.ival;
+    return 1;
 }
 
 int AksTtWhoChanged(const AksTtSession *sess, const char *var_name,
@@ -550,7 +602,6 @@ int AksTtForkCounterfactual(const AksTtSession *sess, uint32_t fork_step,
     }
 
     for (uint32_t g = 0; g < sn->globalcount && !err; g++) {
-        if (sn->globals[g].val.kind == TT_VAL_NULL) continue;
         for (int idx = 0; idx < vm2->globalcount; idx++) {
             if (vm2->globals[idx].name && strcmp(vm2->globals[idx].name, sn->globals[g].name) == 0) {
                 ValFree(&vm2->globals[idx].val);
@@ -560,43 +611,32 @@ int AksTtForkCounterfactual(const AksTtSession *sess, uint32_t fork_step,
         }
     }
 
-    /* Replay intermediate deltas when sn->step precedes fork_step */
-    if (!err && sn->step < fork_step && sess->deltas) {
-        for (uint32_t i = 0; i < sess->delta_count; i++) {
-            const AksTtDelta *d = &sess->deltas[i];
-            if (d->step <= sn->step || d->step > fork_step) continue;
-            if (d->delta_kind == TT_DELTA_GLOBAL && d->var_name[0]) {
-                for (int idx = 0; idx < vm2->globalcount; idx++) {
-                    if (vm2->globals[idx].name && strcmp(vm2->globals[idx].name, d->var_name) == 0) {
-                        ValFree(&vm2->globals[idx].val);
-                        vm2->globals[idx].val = TtScalarToVal(&d->new_val, vm2->stackcanary);
-                        break;
-                    }
-                }
-            } else if (d->delta_kind == TT_DELTA_LOCAL) {
-                int f = (int)d->frame_idx;
-                if (f >= 0 && f < t->framecount) {
-                    int abs_slot = t->frames[f].slotsbase + (int)d->slot_idx;
-                    if (abs_slot >= 0 && abs_slot < t->stacktop) {
-                        ValFree(&t->stack[abs_slot]);
-                        t->stack[abs_slot] = TtScalarToVal(&d->new_val, vm2->stackcanary);
-                    }
-                }
-            }
+    /* Advance vm2 from the snapshot step to fork_step so ip, stack, and globals are exact. */
+    if (!err && sn->step < fork_step) {
+        AksTtSession step_ctrl;
+        memset(&step_ctrl, 0, sizeof(step_ctrl));
+        step_ctrl.pause_only_mode = 2;
+        step_ctrl.step_count = sn->step;
+        step_ctrl.target_pause_step = fork_step;
+        vm2->tt_ctx = &step_ctrl;
+        t->teleport_paused = 0;
+        t->state = 0;
+        t->worker_done = 0;
+        WorkerPushTail(&vm2->workers[0], t);
+        while (!VMAtomicLoadInt(&t->worker_done) && !VMAtomicLoadInt(&vm2->shouldterminate)) {
+            SleepMs(1);
         }
+        vm2->tt_ctx = NULL;
+        if (!t->teleport_paused || t->haserror || VMAtomicLoadInt(&vm2->shouldterminate)) {
+            err = 1;
+        }
+        t->teleport_paused = 0;
     }
 
-    /* Apply any counterfactual variable override to BOTH matching global and active local slots */
+    /* Override innermost matching active local frame first; fall back to global or recent delta slot. */
     int overridden = 0;
     if (!err && var_name && var_name[0]) {
-        for (int idx = 0; idx < vm2->globalcount; idx++) {
-            if (vm2->globals[idx].name && strcmp(vm2->globals[idx].name, var_name) == 0) {
-                ValFree(&vm2->globals[idx].val);
-                vm2->globals[idx].val = ValInt(override_i64);
-                overridden = 1;
-            }
-        }
-        for (int f = t->framecount - 1; f >= 0; f--) {
+        for (int f = t->framecount - 1; f >= 0 && !overridden; f--) {
             FnProto *ffn = t->frames[f].fn;
             if (!ffn) continue;
             for (int l = 0; l < ffn->localcount; l++) {
@@ -606,15 +646,24 @@ int AksTtForkCounterfactual(const AksTtSession *sess, uint32_t fork_step,
                         ValFree(&t->stack[abs_slot]);
                         t->stack[abs_slot] = ValInt(override_i64);
                         overridden = 1;
+                        break;
                     }
                 }
             }
         }
-        /* Even if var_name wasn't in locals array (e.g. unnamed or not yet materialized), try matching delta slots */
+        if (!overridden) {
+            for (int idx = 0; idx < vm2->globalcount; idx++) {
+                if (vm2->globals[idx].name && strcmp(vm2->globals[idx].name, var_name) == 0) {
+                    ValFree(&vm2->globals[idx].val);
+                    vm2->globals[idx].val = ValInt(override_i64);
+                    overridden = 1;
+                }
+            }
+        }
         if (!overridden) {
             for (uint32_t i = sess->delta_count; i > 0; i--) {
                 const AksTtDelta *d = &sess->deltas[i - 1];
-                if (d->step <= sn->step && strcmp(d->var_name, var_name) == 0 && d->delta_kind == TT_DELTA_LOCAL) {
+                if (d->step < fork_step && strcmp(d->var_name, var_name) == 0 && d->delta_kind == TT_DELTA_LOCAL) {
                     int f = (int)d->frame_idx;
                     if (f >= 0 && f < t->framecount) {
                         int abs_slot = t->frames[f].slotsbase + (int)d->slot_idx;

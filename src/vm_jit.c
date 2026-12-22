@@ -17,27 +17,44 @@ VMProfilingStats gVMProfiling = {0};
 
 static int VMOptimizeJitTrace(TraceStep *trace, int stepcount) {
   if (!trace || stepcount < 2) return stepcount;
+  uint8_t *is_target = (uint8_t *)calloc((size_t)stepcount, 1);
+  if (!is_target) return stepcount;
+  for (int i = 0; i < stepcount; i++) {
+    if (trace[i].op == OPJUMP || trace[i].op == OPJUMPIFFALSE ||
+        trace[i].op == OPJUMPIFNULL || trace[i].op == OPCOALESCE) {
+      int tgt = trace[i].ipoffset + 5 + trace[i].jumpoffset;
+      for (int k = 0; k < stepcount; k++) {
+        if (trace[k].ipoffset == tgt) is_target[k] = 1;
+      }
+    }
+  }
   int out = 0;
   for (int i = 0; i < stepcount; i++) {
-    if (out >= 2 &&
+    if (!is_target[i] && out >= 2 &&
+        (i == 0 || !is_target[i - 1]) &&
         trace[out - 2].op == OPPUSHINT &&
         trace[out - 1].op == OPPUSHINT &&
         (trace[i].op == OPADD || trace[i].op == OPSUB || trace[i].op == OPMUL)) {
       int64_t a = trace[out - 2].pushival;
       int64_t b = trace[out - 1].pushival;
-      int64_t res = (trace[i].op == OPADD) ? (a + b) : (trace[i].op == OPSUB ? (a - b) : (a * b));
-      trace[out - 2].pushival = res;
-      out -= 1;
-      continue;
-    }
-    if (out >= 1 && trace[out - 1].op == OPPUSHINT &&
-        ((trace[out - 1].pushival == 0 && (trace[i].op == OPADD || trace[i].op == OPSUB)) ||
-         (trace[out - 1].pushival == 1 && trace[i].op == OPMUL))) {
-      out -= 1;
-      continue;
+      int64_t res = 0;
+      int ok = 0;
+      if (trace[i].op == OPADD && ((b >= 0 && a <= INT64_MAX - b) || (b < 0 && a >= INT64_MIN - b))) {
+        res = a + b; ok = 1;
+      } else if (trace[i].op == OPSUB && ((b >= 0 && a >= INT64_MIN + b) || (b < 0 && a <= INT64_MAX + b))) {
+        res = a - b; ok = 1;
+      } else if (trace[i].op == OPMUL && (a == 0 || b == 0 || (llabs(a) < (1LL << 23) && llabs(b) < (1LL << 23)))) {
+        res = a * b; ok = 1;
+      }
+      if (ok && res >= -(1LL << 47) && res <= ((1LL << 47) - 1)) {
+        trace[out - 2].pushival = res;
+        out -= 1;
+        continue;
+      }
     }
     trace[out++] = trace[i];
   }
+  free(is_target);
   return out;
 }
 
@@ -51,7 +68,8 @@ int DetectHotFunction(VM *vm, FnProto *fn) {
   if (fn->chunk.loopcounters && calls >= 1) {
     int total_iters = 0;
     for (int i = 0; i < fn->chunk.count; i++) {
-      total_iters += fn->chunk.loopcounters[i];
+      if (fn->chunk.loopcounters[i] > 0)
+        total_iters += fn->chunk.loopcounters[i];
       if (total_iters >= thresh) return 1;
     }
   }
@@ -188,6 +206,17 @@ void VMTriggerJIT(VM *vm, FnProto *fn, int startoffset, int endoffset) {
         }
       }
       free(trace);
+    }
+    if (fn->chunk.loopcounters && startoffset >= 0 && startoffset < fn->chunk.count)
+      fn->chunk.loopcounters[startoffset] = -1;
+    if (vm->jitloopcount < vm->jitloopcap) {
+      int idx = vm->jitloopcount++;
+      vm->jitloops[idx].fnid = fn->id;
+      vm->jitloops[idx].targetoffset = startoffset;
+      vm->jitloops[idx].libhandle = NULL;
+      vm->jitloops[idx].jitfn = NULL;
+      vm->jitloops[idx].exec_count = 0;
+      vm->jitloops[idx].evolved = 1;
     }
     MutexUnlockNative(vm->globallock);
     return;
@@ -1443,7 +1472,20 @@ void VMTriggerMethodJIT(VM *vm, VMTask *task, FnProto *fn) {
   free(trace);
 }
 
-static double BenchMethodJitKernel(VM *vm, VMJitLoopFn jitfn, int nlocals,
+static int IsFnPureForEvolve(const FnProto *fn) {
+  if (!fn || !fn->chunk.code || fn->chunk.count <= 0) return 0;
+  for (int ip = 0; ip < fn->chunk.count;) {
+    uint8_t op = fn->chunk.code[ip];
+    if (op == OPSTOREGLOBAL || op == OPARRSET || op == OPSETFIELD ||
+        op == OPCALL || op == OPCALLDYNAMIC || op == OPSPAWN ||
+        op == OPPRINTLN || op == OPINPUTSTR || op == OPTHROW)
+      return 0;
+    ip += VMGetInstrLen(op, &fn->chunk.code[ip]);
+  }
+  return 1;
+}
+
+static double BenchMethodJitKernel(VM *vm, VMJitLoopFn jitfn, int paramcount, int nlocals,
                                    const AKSValue *sample_args, int argc) {
   AKSValue stack[128];
   memset(stack, 0, sizeof(stack));
@@ -1458,8 +1500,12 @@ static double BenchMethodJitKernel(VM *vm, VMJitLoopFn jitfn, int nlocals,
     for (int a = 0; a < argc && a < max_loc; a++) locals[a] = ValCopy(sample_args[a]);
     int top = 1 + max_loc;
     jitfn(stack, &top, locals, (void *)vm, ValCopy, ValFreeFunc);
-    while (top > 0) ValFree(&stack[--top]);
-    for (int l = 0; l < max_loc; l++) ValFree(&locals[l]);
+    /* Entry wrapper already frees locals[0..paramcount-1]; only free remaining stack/result. */
+    while (top > 0) {
+      top--;
+      if (top < 1 || top >= 1 + paramcount)
+        ValFree(&stack[top]);
+    }
   }
   BenchResult br = BenchEnd("jit_evolve", (uint64_t)iters);
   return br.ns_per_op;
@@ -1481,7 +1527,7 @@ int VMJitTryEvolveMethod(VM *vm, FnProto *fn, const AKSValue *sample_args, int a
   }
   if (slot_idx < 0 || !base_fn) return 0;
 
-  double base_ns = BenchMethodJitKernel(vm, base_fn, fn->localcount, sample_args, argc);
+  double base_ns = BenchMethodJitKernel(vm, base_fn, fn->paramcount, fn->localcount, sample_args, argc);
   if (base_ns_out) *base_ns_out = base_ns;
 
   void *cand_raw = NULL;
@@ -1499,7 +1545,7 @@ int VMJitTryEvolveMethod(VM *vm, FnProto *fn, const AKSValue *sample_args, int a
   }
 
   VMJitLoopFn cand_fn = (VMJitLoopFn)(intptr_t)cand_raw;
-  double cand_ns = BenchMethodJitKernel(vm, cand_fn, fn->localcount, sample_args, argc);
+  double cand_ns = BenchMethodJitKernel(vm, cand_fn, fn->paramcount, fn->localcount, sample_args, argc);
   if (evolved_ns_out) *evolved_ns_out = cand_ns;
 
   if (cand_ns < base_ns) {
@@ -1512,13 +1558,19 @@ int VMJitTryEvolveMethod(VM *vm, FnProto *fn, const AKSValue *sample_args, int a
 }
 
 int VMHasJITCompiled(FnProto *fn, int targetoffset, VM *vm) {
+  if (!fn || !vm) return 0;
+  int found = 0;
+  MutexLockNative(vm->globallock);
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
-        vm->jitloops[i].targetoffset == targetoffset) {
-      return 1;
+        vm->jitloops[i].targetoffset == targetoffset &&
+        vm->jitloops[i].jitfn != NULL) {
+      found = 1;
+      break;
     }
   }
-  return 0;
+  MutexUnlockNative(vm->globallock);
+  return found;
 }
 
 void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
@@ -1526,55 +1578,63 @@ void VMExecuteJITCompiled(VM *vm, VMTask *task, FnProto *fn,
                                CallFrame **frameptr, AKSValue **frameslotsptr,
                                uint8_t **ipptr) {
   if (!fn->chunk.code || fn->chunk.count == 0)
-    return; /* guard against empty stubs */
+    return;
+  VMJitLoopFn jitfn = NULL;
+  AKSValue sample_args[4];
+  memset(sample_args, 0, sizeof(sample_args));
+  int sample_argc = 0;
+  int want_evolve = 0;
+
+  MutexLockNative(vm->globallock);
   for (int i = 0; i < vm->jitloopcount; i++) {
     if (vm->jitloops[i].fnid == fn->id &&
-        vm->jitloops[i].targetoffset == targetoffset) {
-      AKSValue sample_args[4];
-      memset(sample_args, 0, sizeof(sample_args));
-      int sample_argc = 0;
-      int want_evolve = 0;
+        vm->jitloops[i].targetoffset == targetoffset &&
+        vm->jitloops[i].jitfn != NULL) {
+      jitfn = vm->jitloops[i].jitfn;
       if (targetoffset == -1 && !vm->jitloops[i].evolved) {
         vm->jitloops[i].exec_count++;
         if (vm->jitloops[i].exec_count == 5000 && !vm->sandboxenabled &&
             fn->paramcount >= 0 && fn->paramcount <= 4) {
-          AKSValue *locs = task->stack + (*frameptr)->slotsbase;
-          int scalars_only = 1;
-          for (int a = 0; a < fn->paramcount; a++) {
-            ValType t = ValKind(locs[a]);
-            if (t != VALINT && t != VALFLOAT && t != VALBOOL && t != VALNULL) {
-              scalars_only = 0;
-              break;
+          vm->jitloops[i].evolved = 1;
+          if (IsFnPureForEvolve(fn)) {
+            AKSValue *locs = task->stack + (*frameptr)->slotsbase;
+            int scalars_only = 1;
+            for (int a = 0; a < fn->paramcount; a++) {
+              ValType t = ValKind(locs[a]);
+              if (t != VALINT && t != VALFLOAT && t != VALBOOL && t != VALNULL) {
+                scalars_only = 0;
+                break;
+              }
             }
-          }
-          if (scalars_only) {
-            want_evolve = 1;
-            vm->jitloops[i].evolved = 1;
-            sample_argc = fn->paramcount;
-            for (int a = 0; a < sample_argc; a++) {
-              sample_args[a] = ValCopy(locs[a]);
+            if (scalars_only) {
+              want_evolve = 1;
+              sample_argc = fn->paramcount;
+              for (int a = 0; a < sample_argc; a++) {
+                sample_args[a] = ValCopy(locs[a]);
+              }
             }
-          } else {
-            vm->jitloops[i].evolved = 1;
           }
         }
       }
-      int top = (int)(*stacktopptr - task->stack);
-      int resumeoffset = vm->jitloops[i].jitfn(
-          task->stack, &top, task->stack + (*frameptr)->slotsbase,
-          (void *)vm, ValCopy, ValFreeFunc);
-      *stacktopptr = task->stack + top;
-      gVMProfiling.native_executions++;
-      if (resumeoffset >= 0 && resumeoffset < fn->chunk.count) {
-        *ipptr = fn->chunk.code + resumeoffset;
-      }
-      if (want_evolve) {
-        VMJitTryEvolveMethod(vm, fn, sample_args, sample_argc, NULL, NULL);
-        for (int a = 0; a < sample_argc; a++) {
-          ValFree(&sample_args[a]);
-        }
-      }
-      return;
+      break;
+    }
+  }
+  MutexUnlockNative(vm->globallock);
+  if (!jitfn) return;
+
+  int top = (int)(*stacktopptr - task->stack);
+  int resumeoffset = jitfn(
+      task->stack, &top, task->stack + (*frameptr)->slotsbase,
+      (void *)vm, ValCopy, ValFreeFunc);
+  *stacktopptr = task->stack + top;
+  gVMProfiling.native_executions++;
+  if (resumeoffset >= 0 && resumeoffset < fn->chunk.count) {
+    *ipptr = fn->chunk.code + resumeoffset;
+  }
+  if (want_evolve) {
+    VMJitTryEvolveMethod(vm, fn, sample_args, sample_argc, NULL, NULL);
+    for (int a = 0; a < sample_argc; a++) {
+      ValFree(&sample_args[a]);
     }
   }
 }

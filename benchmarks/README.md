@@ -29,20 +29,31 @@ Measured on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (5 timed runs + 1 w
 
 | Target | Version | Flags | MatMul 64x64 (ms) | Alloc 50k (ms) | HashMap 20k (ms) | Startup (ms) | Output Size |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| AKS VM | aks 1.2.6 (x86_64-unknown-linux-gnu) | `default` | 132.24 +/- 7.80 | 50.17 +/- 4.47 | 38.74 +/- 1.48 | 88.34 +/- 202.91 ms (warm; ~580 ms cold) | 3,264,184 B |
-| AKS --jit | aks 1.2.6 (x86_64-unknown-linux-gnu) | `--jit` | 129.89 +/- 1.92 | 48.03 +/- 1.24 | 36.51 +/- 1.07 | 88.62 +/- 2.72 ms | 3,264,184 B |
-| AKS AOT | aks 1.2.6 (x86_64-unknown-linux-gnu) | `compile-aot` (`gcc -O3`) | 6.21 ms (5.73–7.23) | 4.97 ms (4.61–5.03) | 3.73 ms (3.52–5.40) | n/a | 4.2M |
-| C (gcc) | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-O3` | 0.15 +/- 0.03 | 0.27 +/- 0.03 | 2.01 +/- 0.24 | 7.72 +/- 0.23 ms | 16,224 B |
-| C++ (g++) | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-std=c++17 -O3` | 0.09 +/- 0.01 | 0.01 +/- 0.00 | 1.00 +/- 0.03 | 6.57 +/- 0.10 ms | 21,840 B |
+| AKS VM | aks 1.3.1 (x86_64-unknown-linux-gnu) | `default` | 12.46 +/- 2.58 | 28.90 +/- 1.49 | 32.17 +/- 1.41 | 40.44 +/- 202.05 ms (warm) | 3,683,080 B |
+| AKS --jit | aks 1.3.1 (x86_64-unknown-linux-gnu) | `--jit` | 12.22 +/- 1.35 | 30.82 +/- 4.03 | 31.89 +/- 1.25 | 38.54 +/- 1.36 ms | 3,683,080 B |
+| AKS AOT | aks 1.3.1 (x86_64-unknown-linux-gnu) | `compile-aot` | 9.85 +/- 0.13 | 6.04 +/- 0.29 | 4.67 +/- 0.47 | n/a | 4,671,112 B |
+| C (gcc) | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-O3` | 0.17 +/- 0.06 | 0.29 +/- 0.17 | 2.33 +/- 1.48 | 6.81 +/- 1.24 ms | 16,224 B |
+| C++ (g++) | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-std=c++17 -O3` | 0.09 +/- 0.01 | 0.01 +/- 0.00 | 1.03 +/- 0.06 | 6.09 +/- 0.15 ms | 21,840 B |
 | Rust | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
 | Go | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
 | Zig | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
-| Python | Python 3.14.4 | `CPython default` | 17.56 +/- 3.80 | 8.66 +/- 1.08 | 5.10 +/- 0.50 | n/a | n/a (script) |
+| Node.js | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
+| Python | Python 3.14.4 | `CPython default` | 15.42 +/- 0.71 | 7.62 +/- 0.50 | 4.40 +/- 0.23 | n/a | n/a (script) |
 
-> **Transparent assessment:** Native C open-addressed `HashMap` dispatch cut `HashMap 20k` from ~1.4 s to ~38 ms (~36x), `--jit` now outpaces the interpreter baseline (fixing Register VM + JIT parity from ~237 ms to ~130 ms), and `.aks_cache` + `is_prelude_compile` lowered startup from ~1.1 s to ~88 ms warm (~580 ms cold uncached). C `-O3`, C++ `-std=c++17 -O3`, and CPython still outperform AKS on untyped/boxed dense array loops because `AKSValue` NaN-boxing/RC overhead remains in `MatMul 64x64` (`workloads.aks`) unless scalar MIR lowering applies directly to array indexing.
+> **Transparent assessment:** Supporting `OP_STATIC_RELEASE` in the x86-64 trace JIT, adding a negative cache for unsupported hot loops, running `JitPropagateValTypes` optimistically before SSA optimization, and fusing zero-RC `OPLOAD arr + OPLOAD idx + OPARRGET` dropped `MatMul 64x64` from `132.24 ms` (`129.89 ms` `--jit`) to **`12.46 ms` (`12.22 ms` `--jit`)** — ~10.6x faster and ahead of CPython 3.14.4 (`15.42 ms`) on the same machine. `Alloc 50k` dropped from `50.17 ms` to `28.90 ms`, `HashMap 20k` from `38.74 ms` to `32.17 ms`, and warm startup from `88.34 ms` to `40.44 ms`. `C -O3` and `C++ -std=c++17 -O3` remain far faster across all three workloads, and CPython still leads on `Alloc 50k` and `HashMap 20k` due to `AKSValue` boxing/RC overhead. Note that `rustc`, `go`, `zig`, and `node` are not installed on this WSL2 machine, and ARM64 JIT hardware execution is exercised on `macos-latest` CI (no local `aarch64` hardware or emulator).
+
+### AKSMIR Optimization A/B (`mir_ab_bench.aks`)
+
+Measured on WSL2 with `--profile=debug` (`-O0` backend, `n = 10,000,000`, 3 runs, checksum `100000870000000`):
+
+| Configuration | IR Insts (before -> after) | Generated C Lines | Timed Runs (ms) | Median (ms) |
+| :--- | :--- | ---: | :--- | ---: |
+| `--no-mir-opt --mir-stats` | `103 -> 103` (`delta=0`) | 189,791 | `208.574 / 293.696 / 359.912` | 293.696 |
+| default `--mir-stats` | `103 -> 64` (`delta=-39`, -37.9%) | 189,731 (`-60`) | `71.1406 / 97.6385 / 80.8338` | 80.8338 |
 
 All workload sources live side-by-side in `benchmarks/`:
 - [`run_benchmarks.aks`](run_benchmarks.aks) — Benchmark orchestrator
+- [`mir_ab_bench.aks`](mir_ab_bench.aks) — AKSMIR on/off A/B scalar kernel
 - [`workloads.aks`](workloads.aks) / [`startup.aks`](startup.aks)
 - [`workloads.c`](workloads.c)
 - [`workloads.cpp`](workloads.cpp)

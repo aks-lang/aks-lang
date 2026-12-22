@@ -32,6 +32,11 @@ typedef struct {
     int target_blk;
 } X64BlkPatch;
 
+static inline void X64PatchI32(uint8_t *code, int off, int32_t rel) {
+    memcpy(code + off, &rel, 4);
+}
+#define JITPatchI32 X64PatchI32
+
 static void X64MovRR(JITBuffer *b, int dst, int src) {
     if (dst == src) return;
     uint8_t rex = 0x48 | ((src >= 8) ? 4 : 0) | ((dst >= 8) ? 1 : 0);
@@ -134,6 +139,7 @@ static void X64CallAbs(JITBuffer *b, void *fnptr) {
 static int X64LocId(const JitMethodSSA *ssa, int vreg) {
     if (vreg < 0 || vreg >= ssa->nvregs) return -1;
     if (ssa->intervals[vreg].phys_reg >= 0) return ssa->intervals[vreg].phys_reg; /* 0..7 */
+    if (ssa->intervals[vreg].spill_slot < 0) return -2;
     return 100 + ssa->intervals[vreg].spill_slot;
 }
 
@@ -523,6 +529,11 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
                                       (inst->kind == JIR_MUL) ? 0x59 : 0x5E;
                         JITEmitBytes(&buf, (const uint8_t[]){0xF2, 0x0F, sop, 0xC1}, 4);
                         JITEmitBytes(&buf, (const uint8_t[]){0x66, 0x48, 0x0F, 0x7E, 0xC0}, 5);
+                        /* Canonicalize any NaN so negative QNaN cannot collide with NaN-boxed tags. */
+                        X64MovRI64(&buf, 1 /* RCX */, 0x7FF0000000000000ULL);
+                        JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC2, 0x48, 0x21, 0xCA, 0x48, 0x39, 0xCA}, 9);
+                        JITEmitBytes(&buf, (const uint8_t[]){0x75, 0x0A}, 2);
+                        X64MovRI64(&buf, 0 /* RAX */, 0x7FF8000000000000ULL);
                     } else {
                         void *h = (inst->kind == JIR_ADD) ? (void *)JITHelperAdd :
                                   (inst->kind == JIR_SUB) ? (void *)JITHelperSub :
@@ -617,18 +628,90 @@ void *CompileX64Method(VM *vm, FnProto *fn) {
                     X64StoreVReg(&buf, &lay, ssa, inst->dst, 0);
                     break;
                 }
-                case JIR_ARRGET:
+                case JIR_ARRGET: {
+                    X64LoadVReg(&buf, &lay, ssa, inst->src1, 0 /* RAX = arr */);
+                    X64LoadVReg(&buf, &lay, ssa, inst->src2, 1 /* RCX = idx */);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 48, 0x66, 0x81, 0xFA, 0xF5, 0xFF}, 12);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                    int p_fb1 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xCA, 0x48, 0xC1, 0xEA, 48, 0x66, 0x81, 0xFA, 0xF1, 0xFF}, 12);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                    int p_fb2 = buf.size; JITEmitDword(&buf, 0);
+                    X64MovRI64(&buf, 2 /* RDX */, 0x0000FFFFFFFFFFFFULL);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x21, 0xD0}, 3);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x83, 0x78, 0x14, 0x00, 0x0F, 0x85}, 6);
+                    int p_fb3 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE1, 16, 0x48, 0xC1, 0xF9, 16}, 8);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x63, 0x50, 0x08, 0x48, 0x39, 0xD1, 0x0F, 0x83}, 9);
+                    int p_fb4 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x00, 0x48, 0x8B, 0x04, 0xC8}, 7);
+                    X64MovRI64(&buf, 2 /* RDX */, VAL_PRIMITIVE_LIMIT);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x39, 0xD0, 0x0F, 0x83}, 5);
+                    int p_fb5 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitByte(&buf, 0xE9);
+                    int p_done = buf.size; JITEmitDword(&buf, 0);
+                    int fb = buf.size;
+                    JITPatchI32(buf.code, p_fb1, (int32_t)(fb - p_fb1 - 4));
+                    JITPatchI32(buf.code, p_fb2, (int32_t)(fb - p_fb2 - 4));
+                    JITPatchI32(buf.code, p_fb3, (int32_t)(fb - p_fb3 - 4));
+                    JITPatchI32(buf.code, p_fb4, (int32_t)(fb - p_fb4 - 4));
+                    JITPatchI32(buf.code, p_fb5, (int32_t)(fb - p_fb5 - 4));
                     X64LoadVReg(&buf, &lay, ssa, inst->src1, 0);
                     X64LoadVReg(&buf, &lay, ssa, inst->src2, 1);
                     X64EmitCall2(&buf, (void *)JitMethodArrGet, 0, 1);
+                    int done = buf.size;
+                    JITPatchI32(buf.code, p_done, (int32_t)(done - p_done - 4));
                     X64StoreVReg(&buf, &lay, ssa, inst->dst, 0);
                     break;
-                case JIR_ARRSET:
+                }
+                case JIR_ARRSET: {
+                    X64LoadVReg(&buf, &lay, ssa, inst->src3, 2 /* RDX = val */);
+                    X64LoadVReg(&buf, &lay, ssa, inst->src1, 0 /* RAX = arr */);
+                    X64LoadVReg(&buf, &lay, ssa, inst->src2, 1 /* RCX = idx */);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 48, 0x66, 0x81, 0xFA, 0xF5, 0xFF}, 12);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                    int p_fb1 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0xCA, 0x48, 0xC1, 0xEA, 48, 0x66, 0x81, 0xFA, 0xF1, 0xFF}, 12);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x85}, 2);
+                    int p_fb2 = buf.size; JITEmitDword(&buf, 0);
+                    X64MovRI64(&buf, 2 /* RDX */, 0x0000FFFFFFFFFFFFULL);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x21, 0xD0}, 3);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x83, 0x78, 0x14, 0x00, 0x0F, 0x85}, 6);
+                    int p_fb3 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0xC1, 0xE1, 16, 0x48, 0xC1, 0xF9, 16}, 8);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x63, 0x50, 0x08, 0x48, 0x39, 0xD1, 0x0F, 0x83}, 9);
+                    int p_fb4 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x8B, 0x00, 0x48, 0x8B, 0x14, 0xC8}, 7);
+                    X64MovRI64(&buf, 2 /* RDX */, VAL_PRIMITIVE_LIMIT);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x3B, 0x14, 0xC8, 0x0F, 0x86}, 6);
+                    int p_fb5 = buf.size; JITEmitDword(&buf, 0);
+                    X64Push(&buf, 0 /* items */);
+                    X64Push(&buf, 1 /* idx */);
+                    X64LoadVReg(&buf, &lay, ssa, inst->src3, 0 /* val */);
+                    X64MovRI64(&buf, 2 /* RDX */, VAL_PRIMITIVE_LIMIT);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x39, 0xD0}, 3);
+                    X64Pop(&buf, 1 /* idx */);
+                    X64Pop(&buf, 2 /* items */);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x0F, 0x83}, 2);
+                    int p_fb6 = buf.size; JITEmitDword(&buf, 0);
+                    JITEmitBytes(&buf, (const uint8_t[]){0x48, 0x89, 0x04, 0xCA}, 4);
+                    JITEmitByte(&buf, 0xE9);
+                    int p_done = buf.size; JITEmitDword(&buf, 0);
+                    int fb = buf.size;
+                    JITPatchI32(buf.code, p_fb1, (int32_t)(fb - p_fb1 - 4));
+                    JITPatchI32(buf.code, p_fb2, (int32_t)(fb - p_fb2 - 4));
+                    JITPatchI32(buf.code, p_fb3, (int32_t)(fb - p_fb3 - 4));
+                    JITPatchI32(buf.code, p_fb4, (int32_t)(fb - p_fb4 - 4));
+                    JITPatchI32(buf.code, p_fb5, (int32_t)(fb - p_fb5 - 4));
+                    JITPatchI32(buf.code, p_fb6, (int32_t)(fb - p_fb6 - 4));
                     X64LoadVReg(&buf, &lay, ssa, inst->src3, 0 /* val */);
                     X64LoadVReg(&buf, &lay, ssa, inst->src1, 1 /* arr */);
                     X64LoadVReg(&buf, &lay, ssa, inst->src2, 2 /* idx */);
                     X64EmitCall3(&buf, (void *)JitMethodArrSet, 0, 1, 2);
+                    int done = buf.size;
+                    JITPatchI32(buf.code, p_done, (int32_t)(done - p_done - 4));
                     break;
+                }
                 case JIR_LOADGLOBAL:
                     X64MovRM_Rbp(&buf, 0 /* vm */, lay.vm_off);
                     X64MovRI64(&buf, 1 /* gsid */, (uint64_t)(uint32_t)inst->slot);

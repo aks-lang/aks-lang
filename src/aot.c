@@ -6,303 +6,84 @@
 
 extern const char *gcompiletarget;
 
-static int32_t GetJumpOffset(uint8_t op, uint8_t *ip) {
-  return (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
-                   ((uint32_t)ip[3] << 8) | (uint32_t)ip[4]);
-}
-
-static int GetMaxLocalSlot(FnProto *fn) {
-  int maxslot = fn->localcount - 1;
-  int ip = 0;
-  while (ip < fn->chunk.count) {
-    uint8_t op = fn->chunk.code[ip];
-    int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
-    if (op == OPLOAD || op == OPSTORE) {
-      uint16_t slot = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-      if (slot > maxslot) {
-        maxslot = slot;
-      }
-    }
-    ip += len;
-  }
-  return maxslot;
-}
-
-int CompAot(Compiler *c, const char *outputpath) {
-  FILE *f = fopen(outputpath, "w");
-  if (!f)
-    return 0;
-
-  // Tree-shaking analysis: detect used subsystems across all functions
+int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_limit) {
   int has_channels = 0;
   int has_threads = 0;
-  for (int i = 0; i < c->fncount; i++) {
-    FnProto *fn = c->fns[i];
-    if (!fn)
-      continue;
-    int ip = 0;
-    while (ip < fn->chunk.count) {
-      uint8_t op = fn->chunk.code[ip];
-      int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
-      if (op == OPSPAWN || op == OPAWAIT) {
-        has_threads = 1;
+  if (split_mode) {
+    has_channels = 1;
+    has_threads = 1;
+  } else {
+    for (int i = 0; i < fn_limit; i++) {
+      FnProto *fn = c->fns[i];
+      if (!fn)
+        continue;
+      int ip = 0;
+      while (ip < fn->chunk.count) {
+        uint8_t op = fn->chunk.code[ip];
+        int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
+        if (op == OPSPAWN || op == OPAWAIT) {
+          has_threads = 1;
+        }
+        if (op == OPSELECT) {
+          has_channels = 1;
+          has_threads = 1;
+        }
+        ip += len;
       }
-      if (op == OPSELECT) {
-        has_channels = 1;
-        has_threads = 1;
-      }
-      ip += len;
     }
-  }
-  for (int k = 0; k < c->strcount; k++) {
-    if (c->strpool && c->strpool[k]) {
-      if (strcmp(c->strpool[k], "chan") == 0 ||
-          strcmp(c->strpool[k], "chanrecv") == 0 ||
-          strcmp(c->strpool[k], "chansend") == 0 ||
-          strcmp(c->strpool[k], "chanclose") == 0) {
-        has_channels = 1;
-        has_threads = 1;
+    for (int k = 0; k < c->strcount; k++) {
+      if (c->strpool && c->strpool[k]) {
+        if (strcmp(c->strpool[k], "chan") == 0 ||
+            strcmp(c->strpool[k], "chanrecv") == 0 ||
+            strcmp(c->strpool[k], "chansend") == 0 ||
+            strcmp(c->strpool[k], "chanclose") == 0) {
+          has_channels = 1;
+          has_threads = 1;
+        }
       }
     }
   }
 
   AotEmitRuntimeHeader(f, has_threads, has_channels);
 
-  fprintf(f, "#define MAXSTACK 4096\n\n");
-
-  if (gcompiletarget && strcmp(gcompiletarget, "android") == 0) {
+  if (!split_mode && gcompiletarget && strcmp(gcompiletarget, "android") == 0) {
     fprintf(f, "// Target Mobile: Android\n");
     fprintf(f, "#include <android/log.h>\n");
     fprintf(f, "#define printf(...) __android_log_print(ANDROID_LOG_INFO, "
                "\"AKSAOT\", __VA_ARGS__)\n\n");
-  } else if (gcompiletarget && strcmp(gcompiletarget, "ios") == 0) {
+  } else if (!split_mode && gcompiletarget && strcmp(gcompiletarget, "ios") == 0) {
     fprintf(f, "// Target Mobile: iOS\n");
     fprintf(f, "#define printf(...) NSLog(@\"%%s\", __VA_ARGS__)\n\n");
   }
 
-  fprintf(f, "typedef enum {\n");
-  fprintf(f, "    VALFLOAT = 0,\n");
-  fprintf(f, "    VALINT = 1,\n");
-  fprintf(f, "    VALBOOL = 2,\n");
-  fprintf(f, "    VALNULL = 3,\n");
-  fprintf(f, "    VALSTR = 4,\n");
-  fprintf(f, "    VALARR = 5,\n");
-  fprintf(f, "    VALSTRUCT = 6,\n");
-  fprintf(f, "    VALFN = 7,\n");
-  fprintf(f, "    VALTASK = 8,\n");
-  fprintf(f, "    VALCHANNEL = 9,\n");
-  fprintf(f, "    VALMUTEX = 10,\n");
-  fprintf(f, "    VALSEM = 11,\n");
-  fprintf(f, "    VALBOUNDMETHOD = 12,\n");
-  fprintf(f, "    VALARENA = 13\n");
-  fprintf(f, "} ValType;\n\n");
+  AotEmitCoreValueDefs(f);
+  fprintf(f, "static void aot_secure_zero(void *p, size_t n);\n");
+  fprintf(f, "static int aot_lookup_method_fnid(const char *t, const char *m);\n\n");
 
-  fprintf(f, "typedef uint64_t AKSValue;\n");
-  fprintf(f, "typedef struct AKSString AKSString;\n");
-  fprintf(f, "typedef struct AKSArray AKSArray;\n");
-  fprintf(f, "typedef struct AKSStruct AKSStruct;\n");
-  fprintf(f, "typedef struct AKSBoundMethod AKSBoundMethod;\n");
-  fprintf(f, "typedef struct AKSArena AKSArena;\n\n");
-  fprintf(f, "static void aot_secure_zero(void *p, size_t n);\n\n");
-  fprintf(f, "struct AKSString {\n");
-  fprintf(f, "    char *data;\n");
-  fprintf(f, "    int len;\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    int is_secret;\n");
-  fprintf(f, "};\n\n");
-  fprintf(f, "struct AKSBoundMethod {\n");
-  fprintf(f, "    AKSValue *receiver, recv_in;\n");
-  fprintf(f, "    char *name, name_in[64];\n");
-  fprintf(f, "    LONG refcount;\n");
-  fprintf(f, "};\n\n");
-  fprintf(f, "struct AKSArena {\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    void **allocations;\n");
-  fprintf(f, "    int *alloc_types;\n");
-  fprintf(f, "    int count;\n");
-  fprintf(f, "    int capacity;\n");
-  fprintf(f, "    int invalidated;\n");
-  fprintf(f, "};\n\n");
-  fprintf(f, "static inline AKSArena *valtoarena(AKSValue v) {\n");
-  fprintf(f, "    return (AKSArena*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valarena(AKSArena *a) {\n");
-  fprintf(f, "    return (0xFFFDULL << 48) | ((uintptr_t)a & "
-             "0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "#define VALFLOATLIMIT 0xFFF1000000000000ULL\n\n");
-  fprintf(f, "static inline ValType valtype(AKSValue v) {\n");
-  fprintf(f, "    if (v < VALFLOATLIMIT) return VALFLOAT;\n");
-  fprintf(f, "    return (ValType)((v >> 48) - 0xFFF0);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline int64_t valtoint(AKSValue v) {\n");
-  fprintf(f, "    return ((int64_t)(v << 16)) >> 16;\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline double valtofloat(AKSValue v) {\n");
-  fprintf(f, "    union { uint64_t u; double d; } u;\n");
-  fprintf(f, "    u.u = v;\n");
-  fprintf(f, "    return u.d;\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline int valtobool(AKSValue v) {\n");
-  fprintf(f, "    return (int)(v & 1);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline int valtofn(AKSValue v) {\n");
-  fprintf(f, "    return (int)(v & 0xFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSString *valtostrptr(AKSValue v) {\n");
-  fprintf(f,
-          "    return (AKSString*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSArray *valtoarr(AKSValue v) {\n");
-  fprintf(f, "    return (AKSArray*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSStruct *valtoobj(AKSValue v) {\n");
-  fprintf(f,
-          "    return (AKSStruct*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline void* valtotask(AKSValue v) {\n");
-  fprintf(f, "    return (void*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline void* valtochan(AKSValue v) {\n");
-  fprintf(f, "    return (void*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSBoundMethod *valtoboundmethod(AKSValue v) {\n");
-  fprintf(
-      f,
-      "    return (AKSBoundMethod*)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valint(int64_t i) {\n");
-  fprintf(f, "    return (0xFFF1ULL << 48) | ((uint64_t)i & "
-             "0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valfloat(double f) {\n");
-  fprintf(f, "    union { uint64_t u; double d; } u;\n");
-  fprintf(f, "    u.d = f;\n");
-  fprintf(
-      f, "    if ((u.u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) {\n");
-  fprintf(f, "        u.u = 0x7FF8000000000000ULL;\n");
-  fprintf(f, "    }\n");
-  fprintf(f, "    return u.u;\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valbool(int b) {\n");
-  fprintf(f, "    return (0xFFF2ULL << 48) | (b ? 1 : 0);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valnull(void) {\n");
-  fprintf(f, "    return (0xFFF3ULL << 48);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valfn(int fnid) {\n");
-  fprintf(f, "    return (0xFFF7ULL << 48) | (uint32_t)fnid;\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "AKSValue valstr(const char *s);\n");
-  fprintf(f, "AKSValue valarr(int cap);\n");
-  fprintf(f, "AKSValue valarr_arena(int cap, void *arena);\n");
-  fprintf(f, "AKSValue valstruct(const char *typename);\n");
-  fprintf(f, "AKSValue valstruct_arena(const char *typename, void *arena);\n");
-  fprintf(f, "AKSValue valclonestruct(AKSValue srcval);\n");
-  fprintf(f, "AKSValue valboundmethod(AKSValue receiver, const char *name);\nstatic int aot_lookup_method_fnid(const char *t, const char *m);\nAKSValue aot_call_method(AKSValue recv, int gsid, AKSValue *args, int argc);\n");
-  fprintf(f, "AKSValue valcopy_heap(AKSValue v);\n");
-  fprintf(f, "#if defined(_MSC_VER)\n");
-  fprintf(f, "#define ALWAYS_INLINE static __forceinline\n");
-  fprintf(f, "#elif defined(__GNUC__) || defined(__clang__)\n");
-  fprintf(
-      f,
-      "#define ALWAYS_INLINE static inline __attribute__((always_inline))\n");
-  fprintf(f, "#else\n");
-  fprintf(f, "#define ALWAYS_INLINE static inline\n");
-  fprintf(f, "#endif\n\n");
-  fprintf(f, "ALWAYS_INLINE AKSValue valcopy(AKSValue v) { if (v < "
-             "0xFFF4000000000000ULL) return v; return valcopy_heap(v); }\n");
-  fprintf(f, "void valfreefunc(AKSValue *v);\n");
-  fprintf(f, "ALWAYS_INLINE void valfree(AKSValue *v) { if (v && *v >= "
-             "0xFFF4000000000000ULL) valfreefunc(v); }\n\n");
-
-  fprintf(f, "typedef struct AKSDetachedBuffer AKSDetachedBuffer;\n");
-  fprintf(f, "struct AKSDetachedBuffer {\n");
-  fprintf(f, "    AKSValue *items;\n");
-  fprintf(f, "    int count;\n");
-  fprintf(f, "    AKSDetachedBuffer *next;\n");
-  fprintf(f, "};\n\n");
-  fprintf(f, "struct AKSArray {\n");
-  fprintf(f, "    AKSValue *items;\n");
-  fprintf(f, "    int count;\n");
-  fprintf(f, "    int capacity;\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    int invalidated;\n");
-  fprintf(f, "    int isstack;\n");
-  fprintf(f, "    int isslice;\n");
-  fprintf(f, "    int has_slices;\n");
-  fprintf(f, "    AKSValue parent;\n");
-  fprintf(f, "    void *arena;\n");
-  fprintf(f, "    AKSDetachedBuffer *detached;\n");
-  fprintf(f, "};\n\n");
-
-  fprintf(f, "struct AKSStruct {\n");
-  fprintf(f, "    char *typename, tn_in[32];\n");
-  fprintf(f, "    int fieldcount, fieldcap;\n");
-  fprintf(f, "    char **fieldnames; char *in_names[8];\n");
-  fprintf(f, "    AKSValue *fieldvals; AKSValue in_vals[8];\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    int invalidated;\n");
-  fprintf(f, "    int isstack;\n");
-  fprintf(f, "    void *arena;\n");
-  fprintf(f, "    void *native_data;\n");
-  fprintf(f, "    void (*native_free)(void *);\n");
-  fprintf(f, "};\n\n");
-
-  fprintf(f, "typedef struct {\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    HANDLE threadhandle;\n");
-  fprintf(f, "    CRITICAL_SECTION lock;\n");
-  fprintf(f, "    CONDITIONVAR cond;\n");
-  fprintf(f, "    int completed;\n");
-  fprintf(f, "    AKSValue result;\n");
-  fprintf(f, "    int cancelled;\n");
-  fprintf(f, "    int was_cancelled;\n");
-  fprintf(f, "    CRITICAL_SECTION *blocked_lock;\n");
-  fprintf(f, "    CONDITIONVAR *blocked_cond;\n");
-  fprintf(f, "} AOTTask;\n\n");
-  fprintf(f, "#ifndef THREAD_LOCAL_DEF\n");
-  fprintf(f, "#define THREAD_LOCAL_DEF\n");
-  fprintf(f, "#ifdef _MSC_VER\n");
-  fprintf(f, "#define THREAD_LOCAL __declspec(thread)\n");
-  fprintf(f, "#else\n");
-  fprintf(f, "#define THREAD_LOCAL __thread\n");
-  fprintf(f, "#endif\n");
-  fprintf(f, "#endif\n\n");
   fprintf(f, "THREAD_LOCAL AOTTask *g_current_task = NULL;\n");
-  fprintf(f, "static void aot_raise_cancelled(void);\n\n");
+  fprintf(f, "%svoid aot_raise_cancelled(void);\n\n", split_mode ? "" : "static ");
 
-  fprintf(f, "typedef struct {\n");
-  fprintf(f, "    int refcount;\n");
-  fprintf(f, "    int capacity;\n");
-  fprintf(f, "    int head;\n");
-  fprintf(f, "    int tail;\n");
-  fprintf(f, "    int count;\n");
-  fprintf(f, "    int isclosed;\n");
-  fprintf(f, "    AKSValue *buffer;\n");
-  fprintf(f, "    CRITICAL_SECTION lock;\n");
-  fprintf(f, "    CONDITIONVAR cond;\n");
-  fprintf(f, "    HANDLE wait_events[32];\n");
-  fprintf(f, "    int wait_event_count;\n");
-  fprintf(f, "} AOTChannel;\n\n");
-
-  fprintf(f, "typedef struct {\n");
-  fprintf(f, "    int fnid;\n");
-  fprintf(f, "    int argc;\n");
-  fprintf(f, "    AKSValue args[32];\n");
-  fprintf(f, "    void *task;\n");
-  fprintf(f, "} SpawnThreadArgs;\n\n");
-
-  // diagnostic tracking & memory safety configuration
   fprintf(f, "int gActiveStrs = 0;\n");
   fprintf(f, "int gactivearrs = 0;\n");
   fprintf(f, "int gactivestructs = 0;\n");
-  extern int gLockdownMode, gSandboxEnabled;
-  fprintf(f, "int gNoBoundsCheck = %d;\n", (gLockdownMode || gSandboxEnabled) ? 0 : gNoBoundsCheck);
-  fprintf(f, "int gStrictOvf = %d;\n", gStrictOvf);
-  fprintf(f, "int gTypeCheckingEnabled = %d;\n", gTypeCheckingEnabled);
-  fprintf(f, "int gBorrowCheckerEnabled = %d;\n", gBorrowCheckerEnabled);
-  fprintf(f, "int gImmutableByDefault = %d;\n\n", gImmutableByDefault);
+  if (split_mode) {
+    fprintf(f, "extern int gNoBoundsCheck;\n");
+    fprintf(f, "extern int gStrictOvf;\n");
+    fprintf(f, "extern int gTypeCheckingEnabled;\n");
+    fprintf(f, "extern int gBorrowCheckerEnabled;\n");
+    fprintf(f, "extern int gImmutableByDefault;\n");
+    fprintf(f, "extern const uint32_t g_aks_baked_perms;\n");
+    fprintf(f, "extern const char *g_aks_baked_trace_path;\n");
+    fprintf(f, "extern const char *g_aks_baked_net_rules;\n");
+    fprintf(f, "extern const int g_aks_baked_net_restricted;\n\n");
+  } else {
+    extern int gLockdownMode, gSandboxEnabled;
+    fprintf(f, "int gNoBoundsCheck = %d;\n", (gLockdownMode || gSandboxEnabled) ? 0 : gNoBoundsCheck);
+    fprintf(f, "int gStrictOvf = %d;\n", gStrictOvf);
+    fprintf(f, "int gTypeCheckingEnabled = %d;\n", gTypeCheckingEnabled);
+    fprintf(f, "int gBorrowCheckerEnabled = %d;\n", gBorrowCheckerEnabled);
+    fprintf(f, "int gImmutableByDefault = %d;\n\n", gImmutableByDefault);
+  }
 
   // overflow helper functions
   fprintf(
@@ -425,14 +206,6 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    if (name) { size_t nl = strlen(name); if (nl < 64) { memcpy(bm->name_in, name, nl + 1); bm->name = bm->name_in; } else bm->name = strdup(name); } else bm->name = NULL;\n");
   fprintf(f, "    bm->refcount = 1;\n");
   fprintf(f, "    return ((uint64_t)0xFFFC << 48) | ((uintptr_t)bm & "
-             "0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valtask(void *t) {\n");
-  fprintf(f, "    return ((uint64_t)0xFFF8 << 48) | ((uintptr_t)t & "
-             "0x0000FFFFFFFFFFFFULL);\n");
-  fprintf(f, "}\n\n");
-  fprintf(f, "static inline AKSValue valchannel(void *c) {\n");
-  fprintf(f, "    return ((uint64_t)0xFFF9 << 48) | ((uintptr_t)c & "
              "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "}\n\n");
 
@@ -1573,17 +1346,21 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    return valarrset_slow(val, arr, idx);\n");
   fprintf(f, "}\n\n");
 
-  // dynamic global variable array
-  fprintf(f, "typedef struct {\n");
-  fprintf(f, "    char *name;\n");
-  fprintf(f, "    AKSValue val;\n");
-  fprintf(f, "} GlobalVar;\n");
   fprintf(f, "GlobalVar *globals = NULL;\n");
   fprintf(f, "int globalcount = 0, globalcap = 0;\n\n");
 
-  fprintf(f, "static const char *strpool[%d];\n",
-          c->strcount > 0 ? c->strcount : 1);
-  fprintf(f, "static int strcount = %d;\n\n", c->strcount);
+  if (split_mode) {
+    fprintf(f, "extern const char *strpool[];\n");
+    fprintf(f, "extern int strcount;\n");
+    fprintf(f, "extern const char *gfnnames[];\n");
+    fprintf(f, "extern const int gfncount;\n");
+    fprintf(f, "extern int aks_user_fn_expects_self(int fnid);\n");
+    fprintf(f, "extern AKSValue aks_user_callfn(int fnid, AKSValue *args, int argc);\n\n");
+  } else {
+    fprintf(f, "static const char *strpool[%d];\n",
+            c->strcount > 0 ? c->strcount : 1);
+    fprintf(f, "static int strcount = %d;\n\n", c->strcount);
+  }
 
   fprintf(f, "AKSValue getglobal(int gsid) {\n");
   fprintf(f, "    const char *name = strpool[gsid];\n");
@@ -1611,14 +1388,18 @@ int CompAot(Compiler *c, const char *outputpath) {
 
   fprintf(f, "int fn_expects_self(int fnid) {\n");
   fprintf(f, "    switch (fnid) {\n");
-  for (int i = 0; i < c->fncount; i++) {
+  for (int i = split_mode ? 1 : 0; i < fn_limit; i++) {
     FnProto *fn = c->fns[i];
     if (fn->paramcount > 0 && fn->locals &&
         strcmp(fn->locals[0].name, "self") == 0) {
       fprintf(f, "        case %d: return 1;\n", i);
     }
   }
-  fprintf(f, "        default: return 0;\n");
+  if (split_mode) {
+    fprintf(f, "        default: return aks_user_fn_expects_self(fnid);\n");
+  } else {
+    fprintf(f, "        default: return 0;\n");
+  }
   fprintf(f, "    }\n");
   fprintf(f, "}\n\n");
 
@@ -1796,12 +1577,14 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    int capmode;\n");
   fprintf(f, "} VM;\n\n");
 
-  fprintf(f, "static const char *gfnnames[] = {\n");
-  for (int i = 0; i < c->fncount; i++) {
-    fprintf(f, "    \"%s\",\n", c->fns[i]->name);
+  if (!split_mode) {
+    fprintf(f, "static const char *gfnnames[] = {\n");
+    for (int i = 0; i < c->fncount; i++) {
+      fprintf(f, "    \"%s\",\n", c->fns[i]->name);
+    }
+    fprintf(f, "};\n");
+    fprintf(f, "static const int gfncount = %d;\n", c->fncount);
   }
-  fprintf(f, "};\n");
-  fprintf(f, "static const int gfncount = %d;\n", c->fncount);
   fprintf(f, "static int aot_lookup_method_fnid(const char *t, const char *m) {\n");
   fprintf(f, "    if (!t || !m) return -1;\n");
   fprintf(f, "    static int *ht = NULL; static int hcap = 0;\n");
@@ -1817,13 +1600,11 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    while (ht[idx] >= 0) { const char *nm = gfnnames[ht[idx]]; if (strncmp(nm, t, tl) == 0 && nm[tl] == '.' && strcmp(nm + tl + 1, m) == 0) return ht[idx]; idx = (idx + 1) & (hcap - 1); }\n");
   fprintf(f, "    return -1; }\n\n");
 
-  // dynamic exception handlers & try catch stacks
-  fprintf(f, "typedef struct { jmp_buf buf; int vtop; void *frame_ptr; int def_base; } TryHandler;\n");
   fprintf(f, "THREAD_LOCAL TryHandler *tryhandlers = NULL;\n");
   fprintf(f, "THREAD_LOCAL int tryhandlercount = 0, tryhandlercap = 0;\n");
   fprintf(f, "THREAD_LOCAL AKSValue gexception;\n");
   fprintf(f, "static inline int aot_ensure_try(void) { if (tryhandlercount >= tryhandlercap) { int nc = tryhandlercap ? tryhandlercap * 2 : 32; TryHandler *nt = realloc(tryhandlers, (size_t)nc * sizeof(TryHandler)); if (!nt) abort(); tryhandlers = nt; tryhandlercap = nc; } return 1; }\n\n");
-  fprintf(f, "static void aot_raise_cancelled(void) {\n");
+  fprintf(f, "%svoid aot_raise_cancelled(void) {\n", split_mode ? "" : "static ");
   fprintf(f,
           "    gexception = valstr(\"CancelledError: task was cancelled\");\n");
   fprintf(f, "    if (tryhandlercount > 0) {\n");
@@ -1836,7 +1617,7 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "}\n\n");
 
   AotEmitStdlibHelpers(f);
-  AotEmitExtraRuntimeHelpers(f);
+  AotEmitExtraRuntimeHelpersEx(f, split_mode);
 
   // embedded stdlib execution code
   fprintf(f, "static int executestdlib(VM *vm, VMTask *task, const char *name, "
@@ -2430,80 +2211,28 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  AotEmitStdlibTailAndCall(f);
+  AotEmitStdlibTailAndCallEx(f, split_mode);
 
-  // Output forward declarations for all compiled AKS user functions
-  for (int i = 0; i < c->fncount; i++) {
-    fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc);\n", i);
+  for (int i = split_mode ? 1 : 0; i < fn_limit; i++) {
+    fprintf(f, "%sAKSValue fn_%d(AKSValue *args, int argc);\n",
+            split_mode ? "" : "static ", i);
   }
-  MIRModule *mir = (MIRModule *)c->mir_mod;
-  int *mir_eligible =
-      c->fncount > 0 ? (int *)calloc((size_t)c->fncount, sizeof(int)) : NULL;
-  const MIRFunc **mir_funcs =
-      c->fncount > 0 ? (const MIRFunc **)calloc((size_t)c->fncount,
-                                                sizeof(const MIRFunc *))
-                     : NULL;
-  if (mir && mir_eligible && mir_funcs) {
-    for (int i = 0; i < c->fncount; i++) {
-      FnProto *fn = c->fns[i];
-      if (!fn)
-        continue;
-      const MIRFunc *mfn = AotFindMIRFunc(mir, fn->name);
-      if (AotCanLowerFuncScalarMIR(fn, mfn)) {
-        mir_eligible[i] = 1;
-        mir_funcs[i] = mfn;
-      }
-    }
-    int changed_elig = 1;
-    while (changed_elig) {
-      changed_elig = 0;
-      for (int i = 0; i < c->fncount; i++) {
-        if (!mir_eligible[i])
-          continue;
-        const MIRFunc *mfn = mir_funcs[i];
-        for (int b = 0; b < mfn->block_count && mir_eligible[i]; b++) {
-          const MIRBlock *bb = &mfn->blocks[b];
-          for (int k = 0; k < bb->inst_count; k++) {
-            const MIRInst *in = &bb->insts[k];
-            if (in->op == MIR_CALL) {
-              int tid = AotFindFnIndex(c, in->sval);
-              if (tid >= 0 && (!mir_eligible[tid] || !mir_funcs[tid] ||
-                               mir_funcs[tid]->param_count != in->argc)) {
-                mir_eligible[i] = 0;
-                changed_elig = 1;
-                break;
-              }
-            }
-          }
-        }
-      }
-    }
-    for (int i = 0; i < c->fncount; i++) {
-      if (!mir_eligible[i])
-        continue;
-      const MIRFunc *mfn = mir_funcs[i];
-      fprintf(f, "static %s aot_mir_%d(", AotCTypeFromMIR(mfn->ret_ty.kind),
-              c->fns[i]->id);
-      for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
-        fprintf(f, "%s%s", p ? ", " : "",
-                AotCTypeFromMIR(mfn->locals[p].ty.kind));
-      }
-      if (mfn->param_count == 0)
-        fprintf(f, "void");
-      fprintf(f, ");\n");
-    }
-  }
-  fprintf(f, "\n");
+  return 1;
+}
 
-  // dynamic call helper
+void AotEmitCallDynamicPublic(FILE *f, int split_mode, int fn_limit) {
   fprintf(
       f, "AKSValue calldynamic(AKSValue callee, AKSValue *args, int argc) {\n");
   fprintf(f, "    if (valtype(callee) == VALFN) {\n");
   fprintf(f, "        switch (valtofn(callee)) {\n");
-  for (int i = 0; i < c->fncount; i++) {
+  for (int i = split_mode ? 1 : 0; i < fn_limit; i++) {
     fprintf(f, "            case %d: return fn_%d(args, argc);\n", i, i);
   }
-  fprintf(f, "            default: break;\n");
+  if (split_mode) {
+    fprintf(f, "            default: return aks_user_callfn(valtofn(callee), args, argc);\n");
+  } else {
+    fprintf(f, "            default: break;\n");
+  }
   fprintf(f, "        }\n");
   fprintf(f, "    } else if (valtype(callee) == VALSTR) {\n");
   fprintf(
@@ -2582,8 +2311,76 @@ int CompAot(Compiler *c, const char *outputpath) {
   fprintf(f, "    }\n");
   fprintf(f, "    return valnull();\n");
   fprintf(f, "}\n\n");
+}
 
-  // Translate and output all functions
+int CompAot(Compiler *c, const char *outputpath) {
+  FILE *f = fopen(outputpath, "w");
+  if (!f)
+    return 0;
+
+  AotEmitRuntimeAndPreludePublic(c, f, 0, c->fncount);
+
+  MIRModule *mir = (MIRModule *)c->mir_mod;
+  int *mir_eligible =
+      c->fncount > 0 ? (int *)calloc((size_t)c->fncount, sizeof(int)) : NULL;
+  const MIRFunc **mir_funcs =
+      c->fncount > 0 ? (const MIRFunc **)calloc((size_t)c->fncount,
+                                                sizeof(const MIRFunc *))
+                     : NULL;
+  if (mir && mir_eligible && mir_funcs) {
+    for (int i = 0; i < c->fncount; i++) {
+      FnProto *fn = c->fns[i];
+      if (!fn)
+        continue;
+      const MIRFunc *mfn = AotFindMIRFunc(mir, fn->name);
+      if (AotCanLowerFuncScalarMIR(fn, mfn)) {
+        mir_eligible[i] = 1;
+        mir_funcs[i] = mfn;
+      }
+    }
+    int changed_elig = 1;
+    while (changed_elig) {
+      changed_elig = 0;
+      for (int i = 0; i < c->fncount; i++) {
+        if (!mir_eligible[i])
+          continue;
+        const MIRFunc *mfn = mir_funcs[i];
+        for (int b = 0; b < mfn->block_count && mir_eligible[i]; b++) {
+          const MIRBlock *bb = &mfn->blocks[b];
+          for (int k = 0; k < bb->inst_count; k++) {
+            const MIRInst *in = &bb->insts[k];
+            if (in->op == MIR_CALL) {
+              int tid = AotFindFnIndex(c, in->sval);
+              if (tid >= 0 && (!mir_eligible[tid] || !mir_funcs[tid] ||
+                               mir_funcs[tid]->param_count != in->argc)) {
+                mir_eligible[i] = 0;
+                changed_elig = 1;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    for (int i = 0; i < c->fncount; i++) {
+      if (!mir_eligible[i])
+        continue;
+      const MIRFunc *mfn = mir_funcs[i];
+      fprintf(f, "static %s aot_mir_%d(", AotCTypeFromMIR(mfn->ret_ty.kind),
+              c->fns[i]->id);
+      for (int p = 0; p < mfn->param_count && p < mfn->local_count; p++) {
+        fprintf(f, "%s%s", p ? ", " : "",
+                AotCTypeFromMIR(mfn->locals[p].ty.kind));
+      }
+      if (mfn->param_count == 0)
+        fprintf(f, "void");
+      fprintf(f, ");\n");
+    }
+  }
+  fprintf(f, "\n");
+
+  AotEmitCallDynamicPublic(f, 0, c->fncount);
+
   for (int fidx = 0; fidx < c->fncount; fidx++) {
     FnProto *fn = c->fns[fidx];
     fprintf(f, "// Function: %s\n", fn->name);
@@ -2591,838 +2388,9 @@ int CompAot(Compiler *c, const char *outputpath) {
       AotEmitMIRFuncPair(f, c, fn, mir_funcs[fidx]);
       continue;
     }
-    if (fn->id != 0 && fn->chunk.count == 0) {
-      fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
-      fprintf(f, "    return callstdlib(\"%s\", args, argc);\n", fn->name);
-      fprintf(f, "}\n\n");
-      continue;
-    }
-    fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
-
-    // analyze stack depths
-    int *depths = malloc(fn->chunk.count * sizeof(int));
-    for (int i = 0; i < fn->chunk.count; i++)
-      depths[i] = -1;
-
-    int max_iters = fn->chunk.count + 256;
-    depths[0] = 0;
-    int changed = 1;
-    int iter = 0;
-    uint8_t *is_jt = calloc((size_t)(fn->chunk.count > 0 ? fn->chunk.count : 1), 1);
-    int has_defers = 0;
-    while (changed) {
-      iter++;
-      if (iter > max_iters) {
-        break;
-      }
-      changed = 0;
-      int ip = 0;
-      while (ip < fn->chunk.count) {
-        int currentdepth = depths[ip];
-        if (currentdepth == -1) {
-          uint8_t op = fn->chunk.code[ip];
-          ip += AotGetInstrLen(op, &fn->chunk.code[ip]);
-          continue;
-        }
-        uint8_t op = fn->chunk.code[ip];
-        int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
-        int nextdepth =
-            currentdepth + AotGetStackEffect(op, &fn->chunk.code[ip]);
-
-        if (op != OPJUMP && op != OPRETURN && op != OPRETURNVAL &&
-            op != OPDEFERRET && op != OPHALT && op != OPTHROW &&
-            op != OPTAILCALL) {
-          if (ip + len < fn->chunk.count && depths[ip + len] != nextdepth) {
-            depths[ip + len] = nextdepth;
-            changed = 1;
-          }
-        }
-
-        if (op == OPDEFERPUSH || op == OPERRDEFERPUSH) has_defers = 1;
-        if (op == OPJUMP || op == OPJUMPIFFALSE || op == OPJUMPIFNULL ||
-            op == OPCOALESCE || op == OPTRYPUSH ||
-            op == OPDEFERPUSH || op == OPERRDEFERPUSH) {
-          int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-          int target = ip + len + offset;
-          int targetdepth =
-              (op == OPJUMP || op == OPDEFERPUSH || op == OPERRDEFERPUSH)
-                  ? currentdepth
-                  : ((op == OPTRYPUSH) ? (currentdepth + 1) : nextdepth);
-          if (target >= 0 && target < fn->chunk.count) is_jt[target] = 1;
-          if (target >= 0 && target < fn->chunk.count &&
-              depths[target] != targetdepth) {
-            depths[target] = targetdepth;
-            changed = 1;
-          }
-        }
-        ip += len;
-      }
-    }
-
-    int maxstackdepth = 0;
-    for (int i = 0; i < fn->chunk.count; i++) {
-      if (depths[i] > maxstackdepth)
-        maxstackdepth = depths[i];
-    }
-    int numregs = maxstackdepth + 8;
-    if (numregs < 8)
-      numregs = 8;
-    if (has_defers)
-      fprintf(f, "    int def_lbls[64]; uint8_t def_err[64]; int def_cnt = 0, def_min = 0, def_unwind = 0, def_rethrow = 0;\n");
-
-    // parameters to locals
-    int maxlocalslot = GetMaxLocalSlot(fn);
-    for (int i = 0; i <= maxlocalslot; i++) {
-      if (i < fn->paramcount) {
-        fprintf(f,
-                "    AKSValue local_%d = (%d < argc) ? valcopy(args[%d]) : "
-                "valnull();\n",
-                i, i, i);
-      } else {
-        fprintf(f, "    AKSValue local_%d = valnull();\n", i);
-      }
-    }
-
-    // pre-declare evaluation stack register variables sized to analyzed depth
-    fprintf(f, "    AKSValue r0");
-    for (int i = 1; i < numregs; i++)
-      fprintf(f, ", r%d", i);
-    fprintf(f, ";\n");
-    for (int i = 0; i < numregs; i++)
-      fprintf(f, "    r%d = valnull();\n", i);
-
-    fprintf(f, "    int vtop = 0;\n");
-    fprintf(f, "    #define FREESTACKFROM(start) do { ");
-    for (int i = 0; i < numregs; i++) {
-      fprintf(f, "if ((start) <= %d) { valfree(&r%d); r%d = valnull(); } ", i,
-              i, i);
-    }
-    fprintf(f, "} while(0)\n\n");
-
-    // translate instructions linearly
-    int ip = 0;
-    while (ip < fn->chunk.count) {
-      uint8_t op = fn->chunk.code[ip];
-      int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
-      int d = depths[ip];
-
-      fprintf(f, "label_%d:\n", ip);
-
-      if (d == -1) {
-        // unreachable instruction
-        ip += len;
-        continue;
-      }
-
-      switch (op) {
-      case OPHALT:
-        fprintf(f, "    goto cleanupfn%d;\n", fn->id);
-        break;
-      case OPPUSHINT: {
-        int64_t val = 0;
-        for (int k = 0; k < 8; k++)
-          val = (val << 8) | fn->chunk.code[ip + 1 + k];
-        fprintf(f, "    r%d = valint(%lld);\n", d, (long long)val);
-        break;
-      }
-      case OPPUSHFLOAT: {
-        uint64_t bits = 0;
-        for (int k = 0; k < 8; k++)
-          bits = (bits << 8) | fn->chunk.code[ip + 1 + k];
-        double dval;
-        memcpy(&dval, &bits, 8);
-        fprintf(f, "    r%d = valfloat(%g);\n", d, dval);
-        break;
-      }
-      case OPPUSHSTR: {
-        uint16_t sid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = valstr(strpool[%d]);\n", d, sid);
-        break;
-      }
-      case OPPUSHBOOL: {
-        uint8_t val = fn->chunk.code[ip + 1];
-        fprintf(f, "    r%d = valbool(%d);\n", d, val);
-        break;
-      }
-      case OPPUSHNULL:
-        fprintf(f, "    r%d = valnull();\n", d);
-        break;
-      case OPLOAD: {
-        uint16_t slot = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = valcopy(local_%d);\n", d, slot);
-        break;
-      }
-      case OPLOADGLOBAL: {
-        uint16_t gsid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = getglobal(%d);\n", d, gsid);
-        break;
-      }
-      case OPSTORE: {
-        uint16_t slot = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    valfree(&local_%d); local_%d = r%d; r%d = valnull();\n", slot, slot,
-                d - 1, d - 1);
-        break;
-      }
-      case OPSTOREGLOBAL: {
-        uint16_t gsid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    setglobal(%d, r%d); r%d = valnull();\n", gsid, d - 1, d - 1);
-        break;
-      }
-      case OPDUP:
-        fprintf(f, "    r%d = valcopy(r%d);\n", d, d - 1);
-        break;
-      case OPPOP:
-        fprintf(f, "    valfree(&r%d);\n", d - 1);
-        break;
-      case OPPRINTLN:
-        fprintf(f, "    valprintln(r%d); valfree(&r%d);\n", d - 1, d - 1);
-        break;
-      case OPINPUTSTR: {
-        uint16_t sid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    {\n");
-        fprintf(f, "        char buf[1024];\n");
-        fprintf(
-            f,
-            "        if (!fgets(buf, sizeof(buf), stdin)) buf[0] = '\\0';\n");
-        fprintf(f, "        size_t len = strlen(buf);\n");
-        fprintf(f, "        if (len > 0 && buf[len - 1] == '\\n') {\n");
-        fprintf(f, "            buf[len - 1] = '\\0';\n");
-        fprintf(f, "            if (len > 1 && buf[len - 2] == '\\r') buf[len "
-                   "- 2] = '\\0';\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        setglobal(%d, valstr(buf));\n", sid);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPADD:
-        fprintf(f,
-                "    { AKSValue res = valadd(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPSUB:
-        fprintf(f,
-                "    { AKSValue res = valsub(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPMUL:
-        fprintf(f,
-                "    { AKSValue res = valmul(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPDIV:
-        fprintf(f,
-                "    { AKSValue res = valdiv(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPMOD:
-        fprintf(f,
-                "    { AKSValue res = valmod(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPSHL:
-        fprintf(f,
-                "    { AKSValue res = valint(valtoint(r%d) << valtoint(r%d)); "
-                "valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPSHR:
-        fprintf(f,
-                "    { AKSValue res = valint(valtoint(r%d) >> valtoint(r%d)); "
-                "valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPBITAND:
-        fprintf(f,
-                "    { AKSValue res = valint(valtoint(r%d) & valtoint(r%d)); "
-                "valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPBITOR:
-        fprintf(f,
-                "    { AKSValue res = valint(valtoint(r%d) | valtoint(r%d)); "
-                "valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPBITXOR:
-        fprintf(f,
-                "    { AKSValue res = valint(valtoint(r%d) ^ valtoint(r%d)); "
-                "valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPBITNOT:
-        fprintf(f,
-                "    { AKSValue res = valint(~valtoint(r%d)); valfree(&r%d); "
-                "r%d = res; }\n",
-                d - 1, d - 1, d - 1);
-        break;
-      case OPTYPEOF:
-        fprintf(f,
-                "    { AKSValue res = valtypeof(r%d); valfree(&r%d); r%d = "
-                "res; }\n",
-                d - 1, d - 1, d - 1);
-        break;
-      case OPAPPLY: {
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue arrval = r%d;\n", d - 2);
-        fprintf(f, "        AKSValue calleeval = r%d;\n", d - 1);
-        fprintf(f, "        if (valtype(arrval) != VALARR) { \n");
-        fprintf(f, "            fprintf(stderr, \"Runtime error: apply "
-                   "argument must be an array\\n\");\n");
-        fprintf(f, "            exit(1);\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        AKSValue ret = calldynamic(calleeval, "
-                   "valtoarr(arrval)->items, valtoarr(arrval)->count);\n");
-        fprintf(f, "        valfree(&arrval);\n");
-        fprintf(f, "        valfree(&calleeval);\n");
-        fprintf(f, "        r%d = ret;\n", d - 2);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPRESTARGS: {
-        uint8_t paramidx = fn->chunk.code[ip + 1];
-        fprintf(f, "    {\n");
-        fprintf(f, "        int count = argc - %d;\n", paramidx);
-        fprintf(f, "        if (count < 0) count = 0;\n");
-        fprintf(f, "        AKSValue arrval = valarr(count);\n");
-        fprintf(f, "        valtoarr(arrval)->count = count;\n");
-        fprintf(f, "        for (int i = 0; i < count; i++) {\n");
-        fprintf(
-            f,
-            "            valtoarr(arrval)->items[i] = valcopy(args[%d + i]);\n",
-            paramidx);
-        fprintf(f, "        }\n");
-        fprintf(f, "        valfree(&local_%d);\n", paramidx);
-        fprintf(f, "        local_%d = arrval;\n", paramidx);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPLT:
-        fprintf(f,
-                "    { AKSValue res = vallt(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPGT:
-        fprintf(f,
-                "    { AKSValue res = valgt(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPLTE:
-        fprintf(f,
-                "    { AKSValue res = vallte(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPGTE:
-        fprintf(f,
-                "    { AKSValue res = valgte(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPEQ:
-        fprintf(f,
-                "    { AKSValue res = valeq(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPNEQ:
-        fprintf(f,
-                "    { AKSValue res = valneq(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPAND:
-        fprintf(f,
-                "    { AKSValue res = valand(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPOR:
-        fprintf(f,
-                "    { AKSValue res = valor(r%d, r%d); valfree(&r%d); "
-                "valfree(&r%d); r%d = res; }\n",
-                d - 2, d - 1, d - 2, d - 1, d - 2);
-        break;
-      case OPNOT:
-        fprintf(
-            f,
-            "    { AKSValue res = valnot(r%d); valfree(&r%d); r%d = res; }\n",
-            d - 1, d - 1, d - 1);
-        break;
-      case OPNEG:
-        fprintf(
-            f,
-            "    { AKSValue res = valneg(r%d); valfree(&r%d); r%d = res; }\n",
-            d - 1, d - 1, d - 1);
-        break;
-      case OPJUMP: {
-        int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    goto label_%d;\n", ip + len + offset);
-        break;
-      }
-      case OPJUMPIFFALSE: {
-        int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    {\n");
-        fprintf(f, "        int truth = valistruthy(r%d);\n", d - 1);
-        fprintf(f, "        valfree(&r%d);\n", d - 1);
-        fprintf(f, "        if (!truth) goto label_%d;\n", ip + len + offset);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPJUMPIFNULL: {
-        int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    if (valtype(r%d) == VALNULL) goto label_%d;\n", d - 1,
-                ip + len + offset);
-        break;
-      }
-      case OPCOALESCE: {
-        int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f,
-                "    if (valtype(r%d) != VALNULL) goto label_%d; else "
-                "valfree(&r%d);\n",
-                d - 1, ip + len + offset, d - 1);
-        break;
-      }
-      case OPCALL: {
-        uint16_t fnid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        uint8_t argc = fn->chunk.code[ip + 3];
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue callargs[%d];\n", argc > 0 ? argc : 1);
-        if (fnid == 65535) {
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        callargs[%d] = r%d;\n", k, d - argc - 1 + k);
-          }
-          fprintf(f, "        AKSValue ret = calldynamic(r%d, callargs, %d);\n",
-                  d - 1, argc);
-          fprintf(f, "        valfree(&r%d);\n", d - 1);
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        valfree(&r%d);\n", d - argc - 1 + k);
-          }
-          fprintf(f, "        r%d = ret;\n", d - argc - 1);
-        } else {
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        callargs[%d] = r%d;\n", k, d - argc + k);
-          }
-          fprintf(f, "        AKSValue ret = fn_%d(callargs, %d);\n", fnid,
-                  argc);
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        valfree(&r%d);\n", d - argc + k);
-          }
-          fprintf(f, "        r%d = ret;\n", d - argc);
-        }
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPCALLDYNAMIC: {
-        uint8_t argc = fn->chunk.code[ip + 1];
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue callargs[%d];\n", argc > 0 ? argc : 1);
-        for (int k = 0; k < argc; k++) {
-          fprintf(f, "        callargs[%d] = r%d;\n", k, d - argc - 1 + k);
-        }
-        fprintf(f, "        AKSValue ret = calldynamic(r%d, callargs, %d);\n",
-                d - 1, argc);
-        fprintf(f, "        valfree(&r%d);\n", d - 1);
-        for (int k = 0; k < argc; k++) {
-          fprintf(f, "        valfree(&r%d);\n", d - argc - 1 + k);
-        }
-        fprintf(f, "        r%d = ret;\n", d - argc - 1);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPNEWARR: {
-        uint16_t count = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        int actual_count = count & 0x7FFF;
-        int is_stack = (count & 0x8000) != 0;
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue arr = valarr(%d);\n", actual_count);
-        fprintf(f, "        valtoarr(arr)->count = %d;\n", actual_count);
-        if (is_stack) {
-          fprintf(f, "        valtoarr(arr)->isstack = 1;\n");
-        }
-        for (int k = 0; k < actual_count; k++) {
-          fprintf(f, "        valtoarr(arr)->items[%d] = r%d;\n", k,
-                  d - actual_count + k);
-        }
-        fprintf(f, "        r%d = arr;\n", d - actual_count);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPARRGET:
-        fprintf(f, "    r%d = valarrget(r%d, r%d);\n", d - 2, d - 2, d - 1);
-        break;
-      case OPARRSET:
-        fprintf(f, "    r%d = valarrset(r%d, r%d, r%d);\n", d - 3, d - 3, d - 2,
-                d - 1);
-        break;
-      case OPNEWSTRUCT: {
-        uint16_t tid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = valstruct(strpool[%d]);\n", d, tid);
-        break;
-      }
-      case OPGETFIELD: {
-        uint16_t fid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        if (ip + len + 2 <= fn->chunk.count && !is_jt[ip + len] && fn->chunk.code[ip + len] == OPCALLDYNAMIC) {
-          uint8_t argc = fn->chunk.code[ip + len + 1];
-          fprintf(f, "    { AKSValue callargs[%d]; ", argc > 0 ? argc : 1);
-          for (int k = 0; k < argc; k++) fprintf(f, "callargs[%d] = r%d; ", k, d - argc - 1 + k);
-          fprintf(f, "AKSValue ret = aot_call_method(r%d, %d, callargs, %d); valfree(&r%d); ", d - 1, fid, argc, d - 1);
-          for (int k = 0; k < argc; k++) fprintf(f, "valfree(&r%d); ", d - argc - 1 + k);
-          fprintf(f, "r%d = ret; }\n", d - argc - 1);
-          len += 2;
-        } else {
-          fprintf(f, "    r%d = valstructget(r%d, %d);\n", d - 1, d - 1, fid);
-        }
-        break;
-      }
-      case OPSETFIELD: {
-        uint16_t fid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = valstructset(r%d, r%d, %d);\n", d - 2, d - 2,
-                d - 1, fid);
-        break;
-      }
-      case OPINC:
-        fprintf(f, "    r%d = valinc(r%d);\n", d - 1, d - 1);
-        break;
-      case OPDEC:
-        fprintf(f, "    r%d = valdec(r%d);\n", d - 1, d - 1);
-        break;
-      case OPPUSHFN: {
-        uint16_t fnid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        fprintf(f, "    r%d = valfn(%d);\n", d, fnid);
-        break;
-      }
-      case OPRANGE:
-        fprintf(f, "    r%d = valrange(r%d, r%d);\n", d - 2, d - 2, d - 1);
-        break;
-      case OPCLONESTRUCT:
-        fprintf(f, "    r%d = valclonestruct(r%d);\n", d - 1, d - 1);
-        break;
-      case OPTRYPUSH: {
-        int32_t offset = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    if (aot_ensure_try()) {\n");
-        fprintf(f, "        tryhandlers[tryhandlercount].vtop = vtop; tryhandlers[tryhandlercount].frame_ptr = &vtop; tryhandlers[tryhandlercount].def_base = %s;\n", has_defers ? "def_cnt" : "0");
-        fprintf(f, "        if (setjmp(tryhandlers[tryhandlercount].buf) != 0) {\n");
-        fprintf(f, "            vtop = tryhandlers[tryhandlercount].vtop; FREESTACKFROM(vtop); tryhandlercount--;\n");
-        fprintf(f, "            r%d = gexception; gexception = valnull(); vtop++; goto label_%d;\n", d, ip + len + offset);
-        fprintf(f, "        }\n");
-        fprintf(f, "        tryhandlercount++;\n");
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPTRYPOP:
-        fprintf(f, "    if (tryhandlercount > 0) tryhandlercount--;\n");
-        break;
-      case OPDEFERPUSH:
-      case OPERRDEFERPUSH: {
-        int32_t off = GetJumpOffset(op, &fn->chunk.code[ip]);
-        fprintf(f, "    if (def_cnt < 64) { def_lbls[def_cnt] = %d; def_err[def_cnt++] = %d; }\n", ip + len + off, op == OPERRDEFERPUSH ? 1 : 0);
-        break;
-      }
-      case OPDEFERPOP:
-        fprintf(f, "    if (def_cnt > 0) def_cnt--;\n");
-        break;
-      case OPDEFERRET:
-        fprintf(f, "    if (def_unwind) goto unwind_defers_%d;\n", fn->id);
-        break;
-      case OPTHROW:
-        fprintf(f, "    gexception = r%d; r%d = valnull();\n", d - 1, d - 1);
-        if (has_defers)
-          fprintf(f, "    def_min = (tryhandlercount > 0 && tryhandlers[tryhandlercount-1].frame_ptr == &vtop) ? tryhandlers[tryhandlercount-1].def_base : 0; if (def_cnt > def_min) { def_rethrow = 1; goto unwind_defers_%d; }\n", fn->id);
-        fprintf(f, "    if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
-        fprintf(f, "    fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
-        break;
-      case OPCASTINT: fprintf(f, "    r%d = aot_cast_int(r%d);\n", d - 1, d - 1); break;
-      case OPCASTFLOAT: fprintf(f, "    r%d = aot_cast_float(r%d);\n", d - 1, d - 1); break;
-      case OPCASTBOOL: fprintf(f, "    r%d = aot_cast_bool(r%d);\n", d - 1, d - 1); break;
-      case OPCASTSTR: fprintf(f, "    r%d = aot_cast_str(r%d);\n", d - 1, d - 1); break;
-      case OPISERR: fprintf(f, "    r%d = aot_iserr(r%d);\n", d - 1, d - 1); break;
-      case OPUNWRAP: fprintf(f, "    r%d = aot_unwrap(r%d);\n", d - 1, d - 1); break;
-      case OPPRINTREPL: fprintf(f, "    valprintln(r%d); valfree(&r%d); r%d = valnull();\n", d - 1, d - 1, d - 1); break;
-      case OPPUSHREF: { uint16_t slot = (fn->chunk.code[ip+1]<<8)|fn->chunk.code[ip+2]; fprintf(f, "    r%d = valcopy(local_%d);\n", d, slot); break; }
-      case OPDEREF:
-      case OP_STATIC_RELEASE: break;
-      case OPNEWTUPLE: {
-        uint16_t cnt = (uint16_t)(((fn->chunk.code[ip+1]<<8)|fn->chunk.code[ip+2]) & 0x7FFF);
-        fprintf(f, "    { AKSValue arr = valarr(%d); valtoarr(arr)->count = %d; ", cnt, cnt);
-        for (int k = 0; k < cnt; k++) fprintf(f, "valtoarr(arr)->items[%d] = r%d; r%d = valnull(); ", k, d - cnt + k, d - cnt + k);
-        fprintf(f, "r%d = arr; }\n", d - cnt);
-        break;
-      }
-      case OPRETURN:
-        fprintf(f, "    goto cleanupfn%d;\n", fn->id);
-        break;
-      case OPRETURNVAL:
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue ret = valcopy(r%d);\n", d - 1);
-        fprintf(f, "        valfree(&r%d);\n", d - 1);
-        fprintf(f, "        // Free local variables\n");
-        for (int k = 0; k <= maxlocalslot; k++) {
-          fprintf(f, "        valfree(&local_%d);\n", k);
-        }
-        fprintf(f, "        return ret;\n");
-        fprintf(f, "    }\n");
-        break;
-      case OPTAILCALL: {
-        uint16_t fnid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        uint8_t argc = fn->chunk.code[ip + 3];
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue callargs[%d];\n", argc > 0 ? argc : 1);
-        if (fnid == 65535) {
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        callargs[%d] = r%d;\n", k, d - argc - 1 + k);
-          }
-          fprintf(f, "        AKSValue ret = calldynamic(r%d, callargs, %d);\n",
-                  d - 1, argc);
-          fprintf(f, "        valfree(&r%d);\n", d - 1);
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        valfree(&r%d);\n", d - argc - 1 + k);
-          }
-          fprintf(f, "        // Free local variables\n");
-          for (int k = 0; k <= maxlocalslot; k++) {
-            fprintf(f, "        valfree(&local_%d);\n", k);
-          }
-          fprintf(f, "        return ret;\n");
-        } else {
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        callargs[%d] = r%d;\n", k, d - argc + k);
-          }
-          fprintf(f, "        AKSValue ret = fn_%d(callargs, %d);\n", fnid,
-                  argc);
-          for (int k = 0; k < argc; k++) {
-            fprintf(f, "        valfree(&r%d);\n", d - argc + k);
-          }
-          // Free local variables
-          for (int k = 0; k <= maxlocalslot; k++) {
-            fprintf(f, "        valfree(&local_%d);\n", k);
-          }
-          fprintf(f, "        return ret;\n");
-        }
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPSPAWN: {
-        uint16_t fnid = (fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2];
-        uint8_t argc = fn->chunk.code[ip + 3];
-        fprintf(f, "    {\n");
-        int safe_argc = (argc < 32) ? argc : 32;
-        fprintf(f, "        SpawnThreadArgs *args = malloc(sizeof(SpawnThreadArgs));\n");
-        fprintf(f, "        if (!args) abort();\n");
-        fprintf(f, "        args->argc = %d;\n", safe_argc);
-        if (fnid == 65535) {
-          fprintf(f, "        AKSValue calleeval = r%d;\n", d - 1);
-          fprintf(f, "        if (valtype(calleeval) != VALFN) {\n");
-          fprintf(f, "            fprintf(stderr, \"Callee is not a "
-                     "function\\\\n\");\n");
-          fprintf(f, "            exit(1);\n");
-          fprintf(f, "        }\n");
-          fprintf(f, "        args->fnid = valtofn(calleeval);\n");
-        } else {
-          fprintf(f, "        args->fnid = %d;\n", fnid);
-        }
-        for (int k = 0; k < safe_argc; k++) {
-          int baseidx = (fnid == 65535) ? (d - argc - 1) : (d - argc);
-          fprintf(f, "        args->args[%d] = valcopy(r%d);\n", k,
-                  baseidx + k);
-        }
-        fprintf(f, "        AOTTask *task = calloc(1, sizeof(AOTTask));\n");
-        fprintf(f, "        task->refcount = 2;\n");
-        fprintf(f, "        InitializeCriticalSection(&task->lock);\n");
-        fprintf(f, "        InitializeConditionVariable(&task->cond);\n");
-        fprintf(f, "        args->task = task;\n");
-        fprintf(f, "        task->threadhandle = CreateThread(NULL, 0, "
-                   "SpawnThreadProc, args, CREATE_SUSPENDED, NULL);\n");
-        fprintf(f, "        ResumeThread(task->threadhandle);\n");
-        if (fnid == 65535) {
-          fprintf(f, "        valfree(&r%d);\n", d - 1);
-        }
-        for (int k = 0; k < argc; k++) {
-          int baseidx = (fnid == 65535) ? (d - argc - 1) : (d - argc);
-          fprintf(f, "        valfree(&r%d);\n", baseidx + k);
-        }
-        int destidx = (fnid == 65535) ? (d - argc - 1) : (d - argc);
-        fprintf(f, "        AKSValue vtask = valtask(task);\n");
-        fprintf(f, "        r%d = vtask;\n", destidx);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPAWAIT: {
-        fprintf(f, "    {\n");
-        fprintf(f, "        AKSValue timeoutval = r%d;\n", d - 1);
-        fprintf(f, "        AKSValue taskval = r%d;\n", d - 2);
-        fprintf(f, "        if (valtype(taskval) != VALTASK) {\n");
-        fprintf(f, "            fprintf(stderr, \"await operand is not a "
-                   "task\\\\n\");\n");
-        fprintf(f, "            exit(1);\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        AOTTask *t = (AOTTask*)valtotask(taskval);\n");
-        fprintf(f, "        uint64_t t_ms = 0xFFFFFFFFFFFFFFFFULL;\n");
-        fprintf(f, "        if (valtype(timeoutval) == VALINT) t_ms = "
-                   "(uint64_t)valtoint(timeoutval);\n");
-        fprintf(f, "        else if (valtype(timeoutval) == VALFLOAT) t_ms = "
-                   "(uint64_t)valtofloat(timeoutval);\n");
-        fprintf(f, "        AOTTask *curr = g_current_task;\n");
-        fprintf(f, "        int timed_out = 0;\n");
-        fprintf(f, "        uint64_t start_time = aot_get_time_ms();\n");
-        fprintf(f, "        if (curr) {\n");
-        fprintf(f, "            EnterCriticalSection(&curr->lock);\n");
-        fprintf(f, "            curr->blocked_lock = &t->lock;\n");
-        fprintf(f, "            curr->blocked_cond = &t->cond;\n");
-        fprintf(f, "            LeaveCriticalSection(&curr->lock);\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        while (1) {\n");
-        fprintf(f, "            if (curr) {\n");
-        fprintf(f, "                EnterCriticalSection(&curr->lock);\n");
-        fprintf(f, "                if (curr->cancelled) {\n");
-        fprintf(f, "                    curr->cancelled = 0;\n");
-        fprintf(f, "                    curr->blocked_lock = NULL;\n");
-        fprintf(f, "                    curr->blocked_cond = NULL;\n");
-        fprintf(f, "                    LeaveCriticalSection(&curr->lock);\n");
-        fprintf(f, "                    aot_raise_cancelled();\n");
-        fprintf(f, "                }\n");
-        fprintf(f, "                LeaveCriticalSection(&curr->lock);\n");
-        fprintf(f, "            }\n");
-        fprintf(f, "            EnterCriticalSection(&t->lock);\n");
-        fprintf(f, "            if (t->completed) {\n");
-        fprintf(f, "                LeaveCriticalSection(&t->lock);\n");
-        fprintf(f, "                break;\n");
-        fprintf(f, "            }\n");
-        fprintf(f, "            LeaveCriticalSection(&t->lock);\n");
-        fprintf(f, "            if (t_ms != 0xFFFFFFFFFFFFFFFFULL) {\n");
-        fprintf(f, "                uint64_t now = aot_get_time_ms();\n");
-        fprintf(f, "                if (now - start_time >= t_ms) {\n");
-        fprintf(f, "                    timed_out = 1;\n");
-        fprintf(f, "                    break;\n");
-        fprintf(f, "                }\n");
-        fprintf(f, "            }\n");
-        fprintf(f, "            sleepms(1);\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        if (curr) {\n");
-        fprintf(f, "            EnterCriticalSection(&curr->lock);\n");
-        fprintf(f, "            curr->blocked_lock = NULL;\n");
-        fprintf(f, "            curr->blocked_cond = NULL;\n");
-        fprintf(f, "            LeaveCriticalSection(&curr->lock);\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        if (timed_out) {\n");
-        fprintf(f, "            gexception = valstr(\"TimeoutError: await "
-                   "timed out\");\n");
-        fprintf(f, "            if (tryhandlercount > 0) {\n");
-        fprintf(f, "                longjmp(tryhandlers[tryhandlercount - "
-                   "1].buf, 1);\n");
-        fprintf(f, "            } else {\n");
-        fprintf(f, "                fprintf(stderr, \"Unhandled exception: "
-                   "TimeoutError: await timed out\\\\n\");\n");
-        fprintf(f, "                exit(1);\n");
-        fprintf(f, "            }\n");
-        fprintf(f, "        }\n");
-        fprintf(f, "        EnterCriticalSection(&t->lock);\n");
-        fprintf(f, "        AKSValue res = valcopy(t->result);\n");
-        fprintf(f, "        LeaveCriticalSection(&t->lock);\n");
-        fprintf(f, "        valfree(&taskval);\n");
-        fprintf(f, "        valfree(&timeoutval);\n");
-        fprintf(f, "        r%d = res;\n", d - 2);
-        fprintf(f, "    }\n");
-        break;
-      }
-      case OPSELECT: {
-        uint16_t count =
-            (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
-        uint8_t has_default = fn->chunk.code[ip + 3];
-
-        int *case_targets = malloc(count * sizeof(int));
-        for (int i = 0; i < count; i++) {
-          int offset_pos = ip + 4 + i * 2;
-          int16_t rel_offset = (int16_t)((fn->chunk.code[offset_pos] << 8) |
-                                         fn->chunk.code[offset_pos + 1]);
-          case_targets[i] = offset_pos + 2 + rel_offset;
-        }
-        int default_target = -1;
-        if (has_default) {
-          int offset_pos = ip + 4 + count * 2;
-          int16_t rel_offset = (int16_t)((fn->chunk.code[offset_pos] << 8) |
-                                         fn->chunk.code[offset_pos + 1]);
-          default_target = offset_pos + 2 + rel_offset;
-        }
-
-        fprintf(f, "    {\n");
-        fprintf(f, "        AOTChannel *chans[%d];\n", count);
-        fprintf(f, "        int is_send[%d];\n", count);
-        fprintf(f, "        AKSValue send_vals[%d];\n", count);
-        for (int i = 0; i < count; i++) {
-          int base = d - 3 * count + i * 3;
-          fprintf(f, "        chans[%d] = (AOTChannel*)valtochan(r%d);\n", i,
-                  base);
-          fprintf(f, "        send_vals[%d] = r%d;\n", i, base + 1);
-          fprintf(f, "        is_send[%d] = (int)valtoint(r%d);\n", i,
-                  base + 2);
-        }
-
-        fprintf(f, "        int chosen = aotselect(chans, is_send, %d, %d);\n",
-                count, (int)has_default);
-
-        if (has_default) {
-          fprintf(f, "        if (chosen == -1) {\n");
-          for (int i = 0; i < count; i++) {
-            int base = d - 3 * count + i * 3;
-            fprintf(f, "            valfree(&r%d);\n", base);
-            fprintf(f, "            valfree(&r%d);\n", base + 1);
-            fprintf(f, "            valfree(&r%d);\n", base + 2);
-          }
-          fprintf(f, "            r%d = valnull();\n", d - 3 * count);
-          fprintf(f, "            goto label_%d;\n", default_target);
-          fprintf(f, "        }\n");
-        }
-
-        for (int i = 0; i < count; i++) {
-          fprintf(f, "        if (chosen == %d) {\n", i);
-          for (int j = 0; j < count; j++) {
-            int base = d - 3 * count + j * 3;
-            fprintf(f, "            valfree(&r%d);\n", base);
-            if (j != i) {
-              fprintf(f, "            valfree(&r%d);\n", base + 1);
-            }
-            fprintf(f, "            valfree(&r%d);\n", base + 2);
-          }
-          fprintf(f, "            AOTChannel *c = chans[%d];\n", i);
-          fprintf(f, "            if (is_send[%d]) {\n", i);
-          fprintf(f, "                aotchansend(c, send_vals[%d]);\n", i);
-          fprintf(f, "                valfree(&r%d);\n",
-                  d - 3 * count + i * 3 + 1);
-          fprintf(f, "                r%d = valnull();\n", d - 3 * count);
-          fprintf(f, "            } else {\n");
-          fprintf(f, "                r%d = aotchanrecv(c);\n", d - 3 * count);
-          fprintf(f, "            }\n");
-          fprintf(f, "            goto label_%d;\n", case_targets[i]);
-          fprintf(f, "        }\n");
-        }
-        fprintf(f, "    }\n");
-
-        free(case_targets);
-        break;
-      }
-      default:
-        break;
-      }
-      ip += len;
-    }
-
-    AotEmitDeferDispatcher(f, fn);
-    // output function cleanup label
-    fprintf(f, "cleanupfn%d:\n", fn->id);
-    for (int i = 0; i <= maxlocalslot; i++) {
-      fprintf(f, "    valfree(&local_%d);\n", i);
-    }
-    fprintf(f, "    return valnull();\n");
-    fprintf(f, "    #undef FREESTACKFROM\n");
-    fprintf(f, "}\n\n");
-
-    free(depths); free(is_jt);
+    char fname[64];
+    snprintf(fname, sizeof(fname), "fn_%d", fn->id);
+    AotEmitFnBody(f, fn, 0, fn->chunk.count, fname, 1, 0);
   }
 
   AotEmitStrPoolAndEntry(f, c, outputpath);

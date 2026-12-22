@@ -166,7 +166,7 @@ jobs:
           ./build/aks run tests/ConformanceSuite.aks
           ./build/aks run --sanitize=address,thread tests/TestSanitizers.aks
           ./build/aks run tests/testCrypto.aks
-          ./build/aks run tests/TestNextGenBreakthroughs.aks
+          ./build/aks run tests/TestVerificationSuite.aks
           ./build/aks run tests/TestRuntimeSystemsSuite.aks
 
   build-and-test-macos:
@@ -181,7 +181,7 @@ jobs:
       - name: Build runtime and developer tools
         run: CC=clang bash build.sh
 
-      - name: Run POSIX smoke and protocol tests
+      - name: Run POSIX smoke, JIT, and protocol tests
         run: |
           ./build/aks --version
           ./build/aks test tests/TestGenerics.aks
@@ -189,6 +189,9 @@ jobs:
           ./build/aks run tests/testCrypto.aks
           ./build/aks run tests/TestCoreSecurity.aks
           ./build/aks --lockdown --allow-net=api.example.com:443 run examples/SecretFlowDemo.aks
+          ./build/aks run --jit tests/TestJitHotLoop.aks
+          ./build/aks run --jit tests/TestJitRegisterHotLoop.aks
+          ./build/aks run --jit tests/TestJitOsrRegAlloc.aks
           ./build/tests/TestProtocols
 
   performance-proof-matrix:

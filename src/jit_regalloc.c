@@ -719,8 +719,10 @@ static void EmitBlockRename(SsaBuildCtx *ctx, int b) {
 }
 
 static void JitPropagateValTypes(JitMethodSSA *ssa) {
-    JitValType *vtypes = (JitValType *)calloc((size_t)(ssa->nvregs + 1), sizeof(JitValType));
-    if (!vtypes) return;
+    int nv = ssa->nvregs + 1;
+    JitValType *vtypes = (JitValType *)calloc((size_t)nv, sizeof(JitValType));
+    uint8_t *known = (uint8_t *)calloc((size_t)nv, 1);
+    if (!vtypes || !known) { free(vtypes); free(known); return; }
     int changed = 1;
     for (int iter = 0; changed && iter < 16; iter++) {
         changed = 0;
@@ -729,25 +731,31 @@ static void JitPropagateValTypes(JitMethodSSA *ssa) {
             for (int i = 0; i < blk->inst_count; i++) {
                 JitIRInst *inst = &blk->insts[i];
                 JitValType nt = JVT_ANY;
+                uint8_t nk = 1;
                 switch (inst->kind) {
                     case JIR_CONST_INT: nt = JVT_INT; break;
                     case JIR_CONST_FLOAT: nt = JVT_FLOAT; break;
                     case JIR_CONST_BOOL: nt = JVT_BOOL; break;
                     case JIR_CONST_NULL: nt = JVT_NULL; break;
-                    case JIR_MOV: nt = vtypes[inst->src1]; break;
+                    case JIR_MOV: nt = known[inst->src1] ? vtypes[inst->src1] : JVT_ANY; nk = known[inst->src1]; break;
                     case JIR_CASTINT: nt = JVT_INT; break;
                     case JIR_CASTFLOAT: nt = JVT_FLOAT; break;
                     case JIR_CASTBOOL: nt = JVT_BOOL; break;
                     case JIR_NEG:
                     case JIR_INC:
                     case JIR_DEC:
-                        nt = vtypes[inst->src1];
+                        nt = known[inst->src1] ? vtypes[inst->src1] : JVT_ANY;
+                        nk = known[inst->src1];
                         break;
                     case JIR_ADD: case JIR_SUB: case JIR_MUL: case JIR_DIV: case JIR_MOD:
                     case JIR_SHL: case JIR_SHR: case JIR_BITAND: case JIR_BITOR: case JIR_BITXOR:
                     case JIR_EQ: case JIR_NEQ: case JIR_LT: case JIR_GT: case JIR_LTE: case JIR_GTE:
                     case JIR_AND: case JIR_OR:
-                        nt = JitInferBinType(inst->kind, vtypes[inst->src1], vtypes[inst->src2]);
+                        if (!known[inst->src1] || !known[inst->src2]) {
+                            nt = JVT_ANY; nk = 0;
+                        } else {
+                            nt = JitInferBinType(inst->kind, vtypes[inst->src1], vtypes[inst->src2]);
+                        }
                         break;
                     case JIR_NOT:
                         nt = JVT_BOOL;
@@ -756,18 +764,20 @@ static void JitPropagateValTypes(JitMethodSSA *ssa) {
                         nt = JVT_INT;
                         break;
                     case JIR_PHI: {
-                        if (inst->phi_count > 0) {
-                            nt = vtypes[inst->phi_args[0]];
-                            for (int p = 1; p < inst->phi_count; p++) {
-                                JitValType pt = vtypes[inst->phi_args[p]];
-                                if (pt == JVT_ANY) { nt = JVT_ANY; break; }
-                                if (pt != nt) {
-                                    if ((pt == JVT_FLOAT && nt == JVT_INT) || (pt == JVT_INT && nt == JVT_FLOAT)) {
-                                        nt = JVT_FLOAT;
-                                    } else {
-                                        nt = JVT_ANY;
-                                        break;
-                                    }
+                        int first = 1;
+                        nk = 0;
+                        for (int p = 0; p < inst->phi_count; p++) {
+                            int pa = inst->phi_args[p];
+                            if (pa < 0 || pa >= nv || !known[pa]) continue;
+                            JitValType pt = vtypes[pa];
+                            if (first) { nt = pt; nk = 1; first = 0; continue; }
+                            if (pt == JVT_ANY) { nt = JVT_ANY; break; }
+                            if (pt != nt) {
+                                if ((pt == JVT_FLOAT && nt == JVT_INT) || (pt == JVT_INT && nt == JVT_FLOAT)) {
+                                    nt = JVT_FLOAT;
+                                } else {
+                                    nt = JVT_ANY;
+                                    break;
                                 }
                             }
                         }
@@ -777,27 +787,35 @@ static void JitPropagateValTypes(JitMethodSSA *ssa) {
                         nt = JVT_ANY;
                         break;
                 }
-                inst->vtype = nt;
-                if (inst->dst >= 0 && vtypes[inst->dst] != nt) {
-                    vtypes[inst->dst] = nt;
-                    changed = 1;
+                if (inst->dst >= 0 && inst->dst < nv) {
+                    if (known[inst->dst] != nk || vtypes[inst->dst] != nt) {
+                        known[inst->dst] = nk;
+                        vtypes[inst->dst] = nt;
+                        changed = 1;
+                    }
                 }
             }
         }
     }
-    /* Annotate terminal condition vtype too */
+    /* Finalize any unresolved optimistic vregs back to JVT_ANY before emitting code. */
+    for (int v = 0; v < nv; v++) {
+        if (!known[v]) vtypes[v] = JVT_ANY;
+    }
     for (int r = 0; r < ssa->n_rpo; r++) {
         JitCfgBlock *blk = &ssa->blocks[ssa->rpo_order[r]];
         for (int i = 0; i < blk->inst_count; i++) {
             JitIRInst *inst = &blk->insts[i];
-            if ((inst->kind == JIR_JIF || inst->kind == JIR_JIN) && inst->src1 >= 0) {
-                inst->vtype = vtypes[inst->src1];
+            if (inst->kind == JIR_JIF || inst->kind == JIR_JIN) {
+                if (inst->src1 >= 0 && inst->src1 < nv) inst->vtype = vtypes[inst->src1];
+            } else if (inst->dst >= 0 && inst->dst < nv) {
+                inst->vtype = vtypes[inst->dst];
             }
         }
     }
     if (ssa->intervals) {
         for (int v = 0; v < ssa->nvregs; v++) ssa->intervals[v].vtype = vtypes[v];
     }
+    free(known);
     free(vtypes);
 }
 
@@ -1982,9 +2000,11 @@ JitMethodSSA *JitCompileMethodSSA(FnProto *fn, int num_callee_regs, int num_call
         return NULL;
     }
 
+    JitPropagateValTypes(ssa);
     JitOptimizeMethodSSA(ssa);
     if (gAksJitExtraOptPasses > 0) {
         for (int p = 0; p < gAksJitExtraOptPasses && p < 3; p++) {
+            JitPropagateValTypes(ssa);
             JitOptimizeMethodSSA(ssa);
         }
     }

@@ -525,10 +525,43 @@ static void *ParallelBytecodeWorkerPOSIX(void *param) {
 
 void CompilerParallelOptimizeBytecode(Compiler *c) {
     if (!c || c->fncount <= 0) return;
-    int num_fns = c->fncount;
+    int first_fn = 0;
+    if (c->prelude_fncount > 0) {
+        if (c->fns[0] && c->prelude_fn0_end >= 0 &&
+            c->fns[0]->chunk.count > c->prelude_fn0_end) {
+            Chunk *ch = &c->fns[0]->chunk;
+            int off = c->prelude_fn0_end;
+            int ulen = ch->count - off;
+            Chunk u;
+            memset(&u, 0, sizeof(u));
+            u.code = (uint8_t *)malloc((size_t)ulen);
+            if (u.code) {
+                memcpy(u.code, ch->code + off, (size_t)ulen);
+                if (ch->lines) {
+                    u.lines = (int *)malloc((size_t)ulen * sizeof(int));
+                    if (u.lines)
+                        memcpy(u.lines, ch->lines + off, (size_t)ulen * sizeof(int));
+                }
+                u.count = ulen;
+                u.cap = ulen;
+                CompOptBytecode(&u);
+                if (u.count <= ulen) {
+                    memcpy(ch->code + off, u.code, (size_t)u.count);
+                    if (ch->lines && u.lines)
+                        memcpy(ch->lines + off, u.lines, (size_t)u.count * sizeof(int));
+                    ch->count = off + u.count;
+                }
+                free(u.code);
+                free(u.lines);
+            }
+        }
+        first_fn = c->prelude_fncount;
+    }
+    int num_fns = c->fncount - first_fn;
+    if (num_fns <= 0) return;
     int pcomp = c->parallel_compilation > 0 ? c->parallel_compilation : gParallelCompilation;
     if (num_fns < 4 || pcomp <= 1) {
-        for (int i = 0; i < num_fns; i++) {
+        for (int i = first_fn; i < c->fncount; i++) {
             if (c->fns[i]) CompOptBytecode(&c->fns[i]->chunk);
         }
         return;
@@ -545,9 +578,9 @@ void CompilerParallelOptimizeBytecode(Compiler *c) {
     int spawned = 0;
 
     for (int t = 0; t < nthreads; t++) {
-        int start = t * chunk_size;
+        int start = first_fn + t * chunk_size;
         int end = start + chunk_size;
-        if (end > num_fns) end = num_fns;
+        if (end > c->fncount) end = c->fncount;
         if (start >= end) break;
 
         tasks[t].c = c;
@@ -569,9 +602,9 @@ void CompilerParallelOptimizeBytecode(Compiler *c) {
     int spawned = 0;
 
     for (int t = 0; t < nthreads; t++) {
-        int start = t * chunk_size;
+        int start = first_fn + t * chunk_size;
         int end = start + chunk_size;
-        if (end > num_fns) end = num_fns;
+        if (end > c->fncount) end = c->fncount;
         if (start >= end) break;
 
         tasks[t].c = c;

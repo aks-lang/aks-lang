@@ -2384,6 +2384,7 @@ void MIRGvn(MIRModule *m) {
 
     typedef struct {
       MIROp op;
+      MIRTypeKind ty;
       int lhs;
       int rhs;
       int dst;
@@ -2413,7 +2414,8 @@ void MIRGvn(MIRModule *m) {
         }
         int found_dst = -1;
         for (int e = 0; e < cnt; e++) {
-          if (tbl[e].op == in->op && tbl[e].lhs == l && tbl[e].rhs == r &&
+          if (tbl[e].op == in->op && tbl[e].ty == in->ty.kind &&
+              tbl[e].lhs == l && tbl[e].rhs == r &&
               MIRDominates(idom, tbl[e].block, b)) {
             found_dst = tbl[e].dst;
             break;
@@ -2432,7 +2434,7 @@ void MIRGvn(MIRModule *m) {
             tbl = nt;
             cap = nc;
           }
-          tbl[cnt++] = (GvnEntry){in->op, l, r, in->dst, b};
+          tbl[cnt++] = (GvnEntry){in->op, in->ty.kind, l, r, in->dst, b};
         }
       }
     }
@@ -2450,7 +2452,7 @@ static const MIRFunc *MIRFindLeafCandidate(const MIRModule *m, const char *name,
     if (fn == caller || !fn->name || strcmp(fn->name, name) != 0)
       continue;
     if (fn->block_count != 1 || fn->blocks[0].inst_count > 24 ||
-        fn->next_vreg <= 0)
+        fn->next_vreg <= 0 || fn->unsupported_nodes > 0)
       continue;
     int ok = 1;
     const MIRBlock *bb = &fn->blocks[0];
@@ -2594,6 +2596,9 @@ void MIRInlineSmallLeafFuncs(MIRModule *m) {
             if (cloned.cond >= 0 && cloned.cond < callee->next_vreg &&
                 vmap[cloned.cond] >= 0)
               cloned.cond = vmap[cloned.cond];
+            if (cloned.val >= 0 && cloned.val < callee->next_vreg &&
+                vmap[cloned.val] >= 0)
+              cloned.val = vmap[cloned.val];
             bb->insts[wpos++] = cloned;
           }
         }
@@ -2601,6 +2606,11 @@ void MIRInlineSmallLeafFuncs(MIRModule *m) {
         if (call->dst >= 0 && ret_vreg >= 0) {
           MIRRewriteVregUsesInFunc(caller, call->dst, ret_vreg);
         }
+        free(call->sval);
+        call->sval = NULL;
+        free(call->args);
+        call->args = NULL;
+        call->argc = 0;
         call->op = MIR_NOP;
         free(vmap);
       }
@@ -2735,23 +2745,31 @@ void MIRStrengthReduce(MIRModule *m) {
           is_ci[in->dst] = 1;
           ci[in->dst] = in->ival;
         } else if (in->dst >= 0 && in->lhs >= 0 && in->rhs >= 0 &&
-                   in->lhs < fn->next_vreg && in->rhs < fn->next_vreg) {
+                   in->lhs < fn->next_vreg && in->rhs < fn->next_vreg &&
+                   (in->ty.kind == MIR_TY_I64 || in->ty.kind == MIR_TY_I32 ||
+                    in->ty.kind == MIR_TY_I1)) {
           if ((in->op == MIR_ADD && is_ci[in->rhs] && ci[in->rhs] == 0) ||
               (in->op == MIR_SUB && is_ci[in->rhs] && ci[in->rhs] == 0) ||
               (in->op == MIR_MUL && is_ci[in->rhs] && ci[in->rhs] == 1) ||
-              (in->op == MIR_DIV && is_ci[in->rhs] && ci[in->rhs] == 1)) {
+              (in->op == MIR_DIV && is_ci[in->rhs] && ci[in->rhs] == 1) ||
+              (in->op == MIR_OR  && is_ci[in->rhs] && ci[in->rhs] == 0) ||
+              (in->op == MIR_XOR && is_ci[in->rhs] && ci[in->rhs] == 0)) {
             MIRRewriteVregUsesInFunc(fn, in->dst, in->lhs);
             in->op = MIR_NOP;
-          } else if ((in->op == MIR_ADD && is_ci[in->lhs] &&
-                      ci[in->lhs] == 0) ||
-                     (in->op == MIR_MUL && is_ci[in->lhs] &&
-                      ci[in->lhs] == 1)) {
+          } else if ((in->op == MIR_ADD && is_ci[in->lhs] && ci[in->lhs] == 0) ||
+                     (in->op == MIR_MUL && is_ci[in->lhs] && ci[in->lhs] == 1) ||
+                     (in->op == MIR_OR  && is_ci[in->lhs] && ci[in->lhs] == 0) ||
+                     (in->op == MIR_XOR && is_ci[in->lhs] && ci[in->lhs] == 0)) {
             MIRRewriteVregUsesInFunc(fn, in->dst, in->rhs);
             in->op = MIR_NOP;
-          } else if (in->op == MIR_MUL &&
-                     (in->ty.kind == MIR_TY_I64 ||
-                      in->ty.kind == MIR_TY_I32 ||
-                      in->ty.kind == MIR_TY_I1) &&
+          } else if ((in->op == MIR_SUB || in->op == MIR_XOR) && in->lhs == in->rhs) {
+            in->op = MIR_CONST_INT;
+            in->ival = 0;
+            in->lhs = -1;
+            in->rhs = -1;
+            is_ci[in->dst] = 1;
+            ci[in->dst] = 0;
+          } else if ((in->op == MIR_MUL || in->op == MIR_AND) &&
                      ((is_ci[in->rhs] && ci[in->rhs] == 0) ||
                       (is_ci[in->lhs] && ci[in->lhs] == 0))) {
             in->op = MIR_CONST_INT;
@@ -2786,154 +2804,155 @@ void MIRConstFoldAndDCE(MIRModule *m) {
       free(uses);
       continue;
     }
-    for (int b = 0; b < fn->block_count; b++) {
-      MIRBlock *bb = &fn->blocks[b];
-      for (int i = 0; i < bb->inst_count; i++) {
-        MIRInst *in = &bb->insts[i];
-        if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
-          if (in->dst >= 0 && in->dst < fn->next_vreg) {
-            is_const_i[in->dst] = 1;
-            const_i[in->dst] = in->ival;
+    for (int iter = 0; iter < 4; iter++) {
+      int iter_changes = 0;
+      memset(uses, 0, (size_t)fn->next_vreg * sizeof(int));
+      for (int b = 0; b < fn->block_count; b++) {
+        MIRBlock *bb = &fn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+          MIRInst *in = &bb->insts[i];
+          if (in->op == MIR_CONST_INT || in->op == MIR_CONST_BOOL) {
+            if (in->dst >= 0 && in->dst < fn->next_vreg) {
+              is_const_i[in->dst] = 1;
+              const_i[in->dst] = in->ival;
+            }
+          } else if (in->lhs >= 0 && in->rhs < 0 && in->lhs < fn->next_vreg &&
+                     is_const_i[in->lhs] && in->ty.kind != MIR_TY_F64) {
+            int64_t a = const_i[in->lhs], res = 0;
+            int folded = 1;
+            switch (in->op) {
+            case MIR_NEG: res = (int64_t)(0ULL - (uint64_t)a); break;
+            case MIR_NOT: res = !a; break;
+            case MIR_BITNOT: res = ~a; break;
+            default: folded = 0; break;
+            }
+            if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
+              if (in->ty.kind == MIR_TY_I32 && in->op == MIR_NEG)
+                res = (int64_t)(int32_t)(uint32_t)res;
+              in->op = (in->op == MIR_NOT || in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
+              in->ival = res; in->lhs = -1;
+              is_const_i[in->dst] = 1; const_i[in->dst] = res;
+              iter_changes++;
+            }
+          } else if (in->lhs >= 0 && in->rhs >= 0 && in->lhs < fn->next_vreg &&
+                     in->rhs < fn->next_vreg && is_const_i[in->lhs] &&
+                     is_const_i[in->rhs] &&
+                     in->ty.kind != MIR_TY_F64) {
+            int64_t a = const_i[in->lhs], c = const_i[in->rhs], res = 0;
+            int is_i32 = (in->ty.kind == MIR_TY_I32);
+            int folded = 1;
+            switch (in->op) {
+            case MIR_ADD: res = (int64_t)((uint64_t)a + (uint64_t)c); break;
+            case MIR_SUB: res = (int64_t)((uint64_t)a - (uint64_t)c); break;
+            case MIR_MUL: res = (int64_t)((uint64_t)a * (uint64_t)c); break;
+            case MIR_AND: res = a & c; break;
+            case MIR_OR:  res = a | c; break;
+            case MIR_XOR: res = a ^ c; break;
+            case MIR_SHL:
+              if (c >= 0 && c < (is_i32 ? 32 : 64))
+                res = (int64_t)((uint64_t)a << (unsigned)c);
+              else folded = 0;
+              break;
+            case MIR_SHR:
+              if (c >= 0 && c < (is_i32 ? 32 : 64))
+                res = is_i32 ? (int64_t)((int32_t)a >> (unsigned)c) : (a >> (unsigned)c);
+              else folded = 0;
+              break;
+            case MIR_DIV:
+              if (is_i32) {
+                int32_t a32 = (int32_t)a, c32 = (int32_t)c;
+                if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1)) res = (int64_t)(a32 / c32);
+                else folded = 0;
+              } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
+                res = a / c;
+              } else folded = 0;
+              break;
+            case MIR_MOD:
+              if (is_i32) {
+                int32_t a32 = (int32_t)a, c32 = (int32_t)c;
+                if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1)) res = (int64_t)(a32 % c32);
+                else folded = 0;
+              } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
+                res = a % c;
+              } else folded = 0;
+              break;
+            case MIR_EQ:  res = (a == c); break;
+            case MIR_NEQ: res = (a != c); break;
+            case MIR_LT:  res = (a < c); break;
+            case MIR_GT:  res = (a > c); break;
+            case MIR_LTE: res = (a <= c); break;
+            case MIR_GTE: res = (a >= c); break;
+            default: folded = 0; break;
+            }
+            if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
+              if (is_i32 && (in->op == MIR_ADD || in->op == MIR_SUB || in->op == MIR_MUL || in->op == MIR_SHL))
+                res = (int64_t)(int32_t)(uint32_t)res;
+              in->op = (in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
+              in->ival = res; in->lhs = -1; in->rhs = -1;
+              is_const_i[in->dst] = 1; const_i[in->dst] = res;
+              iter_changes++;
+            }
+          } else if (in->op == MIR_CONDBR && in->cond >= 0 &&
+                     in->cond < fn->next_vreg && is_const_i[in->cond]) {
+            int keep = const_i[in->cond] ? in->target_bb : in->else_bb;
+            int drop = const_i[in->cond] ? in->else_bb : in->target_bb;
+            in->op = MIR_BR;
+            in->target_bb = keep;
+            in->else_bb = -1;
+            in->cond = -1;
+            if (drop >= 0 && drop < fn->block_count && drop != keep) {
+              MIRBlock *dbb = &fn->blocks[drop];
+              int w = 0;
+              for (int p = 0; p < dbb->pred_count; p++) {
+                if (dbb->preds[p] != b) dbb->preds[w++] = dbb->preds[p];
+              }
+              dbb->pred_count = w;
+            }
+            if (bb->succs && bb->succ_count > 0) {
+              if (keep >= 0) { bb->succs[0] = keep; bb->succ_count = 1; }
+              else bb->succ_count = 0;
+            }
+            iter_changes++;
           }
-        } else if (in->lhs >= 0 && in->rhs >= 0 && in->lhs < fn->next_vreg &&
-                   in->rhs < fn->next_vreg && is_const_i[in->lhs] &&
-                   is_const_i[in->rhs] &&
-                   in->ty.kind != MIR_TY_F64) {
-          int64_t a = const_i[in->lhs], c = const_i[in->rhs], res = 0;
-          int is_i32 = (in->ty.kind == MIR_TY_I32);
-          int folded = 1;
-          switch (in->op) {
-          case MIR_ADD:
-            res = (int64_t)((uint64_t)a + (uint64_t)c);
-            break;
-          case MIR_SUB:
-            res = (int64_t)((uint64_t)a - (uint64_t)c);
-            break;
-          case MIR_MUL:
-            res = (int64_t)((uint64_t)a * (uint64_t)c);
-            break;
-          case MIR_DIV:
-            if (is_i32) {
-              int32_t a32 = (int32_t)a, c32 = (int32_t)c;
-              if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1))
-                res = (int64_t)(a32 / c32);
-              else
-                folded = 0;
-            } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
-              res = a / c;
-            } else {
-              folded = 0;
-            }
-            break;
-          case MIR_MOD:
-            if (is_i32) {
-              int32_t a32 = (int32_t)a, c32 = (int32_t)c;
-              if (c32 != 0 && !(a32 == INT32_MIN && c32 == -1))
-                res = (int64_t)(a32 % c32);
-              else
-                folded = 0;
-            } else if (c != 0 && !(a == INT64_MIN && c == -1)) {
-              res = a % c;
-            } else {
-              folded = 0;
-            }
-            break;
-          case MIR_EQ:
-            res = (a == c);
-            break;
-          case MIR_NEQ:
-            res = (a != c);
-            break;
-          case MIR_LT:
-            res = (a < c);
-            break;
-          case MIR_GT:
-            res = (a > c);
-            break;
-          case MIR_LTE:
-            res = (a <= c);
-            break;
-          case MIR_GTE:
-            res = (a >= c);
-            break;
-          default:
-            folded = 0;
-            break;
-          }
-          if (folded && in->dst >= 0 && in->dst < fn->next_vreg) {
-            if (is_i32 && (in->op == MIR_ADD || in->op == MIR_SUB || in->op == MIR_MUL)) {
-              res = (int64_t)(int32_t)(uint32_t)res;
-            }
-            in->op =
-                (in->ty.kind == MIR_TY_I1) ? MIR_CONST_BOOL : MIR_CONST_INT;
-            in->ival = res;
-            in->lhs = -1;
-            in->rhs = -1;
-            is_const_i[in->dst] = 1;
-            const_i[in->dst] = res;
-          }
-        } else if (in->op == MIR_CONDBR && in->cond >= 0 &&
-                   in->cond < fn->next_vreg && is_const_i[in->cond]) {
-          int keep = const_i[in->cond] ? in->target_bb : in->else_bb;
-          int drop = const_i[in->cond] ? in->else_bb : in->target_bb;
-          in->op = MIR_BR;
-          in->target_bb = keep;
-          in->else_bb = -1;
-          in->cond = -1;
-          if (drop >= 0 && drop < fn->block_count && drop != keep) {
-            MIRBlock *dbb = &fn->blocks[drop];
-            int w = 0;
-            for (int p = 0; p < dbb->pred_count; p++) {
-              if (dbb->preds[p] != b)
-                dbb->preds[w++] = dbb->preds[p];
-            }
-            dbb->pred_count = w;
-          }
-          if (bb->succs && bb->succ_count > 0) {
-            if (keep >= 0) {
-              bb->succs[0] = keep;
-              bb->succ_count = 1;
-            } else {
-              bb->succ_count = 0;
-            }
+        }
+        for (int i = 0; i < bb->inst_count; i++) {
+          MIRInst *in = &bb->insts[i];
+          if (in->op == MIR_NOP) continue;
+          if (in->lhs >= 0 && in->lhs < fn->next_vreg) uses[in->lhs]++;
+          if (in->rhs >= 0 && in->rhs < fn->next_vreg) uses[in->rhs]++;
+          if (in->val >= 0 && in->val < fn->next_vreg) uses[in->val]++;
+          if (in->cond >= 0 && in->cond < fn->next_vreg) uses[in->cond]++;
+          for (int a = 0; a < in->argc; a++) {
+            if (in->args[a] >= 0 && in->args[a] < fn->next_vreg) uses[in->args[a]]++;
           }
         }
       }
-      for (int i = 0; i < bb->inst_count; i++) {
-        MIRInst *in = &bb->insts[i];
-        if (in->lhs >= 0 && in->lhs < fn->next_vreg)
-          uses[in->lhs]++;
-        if (in->rhs >= 0 && in->rhs < fn->next_vreg)
-          uses[in->rhs]++;
-        if (in->val >= 0 && in->val < fn->next_vreg)
-          uses[in->val]++;
-        if (in->cond >= 0 && in->cond < fn->next_vreg)
-          uses[in->cond]++;
-        for (int a = 0; a < in->argc; a++) {
-          if (in->args[a] >= 0 && in->args[a] < fn->next_vreg)
-            uses[in->args[a]]++;
+      for (int b = 0; b < fn->block_count; b++) {
+        MIRBlock *bb = &fn->blocks[b];
+        for (int i = 0; i < bb->inst_count; i++) {
+          MIRInst *in = &bb->insts[i];
+          int dead_safe_div = (in->op == MIR_DIV || in->op == MIR_MOD) &&
+                              in->rhs >= 0 && in->rhs < fn->next_vreg &&
+                              is_const_i[in->rhs] && const_i[in->rhs] != 0;
+          if (in->op != MIR_NOP && in->dst >= 0 && in->dst < fn->next_vreg &&
+              uses[in->dst] == 0 && in->op != MIR_ALLOCA && in->op != MIR_CALL &&
+              in->op != MIR_CALL_INDIRECT && in->op != MIR_SPAWN &&
+              in->op != MIR_AWAIT && in->op != MIR_PERFORM &&
+              in->op != MIR_STRUCT_INIT && in->op != MIR_ARRAY_INIT &&
+              in->op != MIR_CLOSURE &&
+              ((in->op != MIR_DIV && in->op != MIR_MOD) || dead_safe_div) &&
+              in->op != MIR_PTR_LOAD && in->op != MIR_PTR_STORE &&
+              in->op != MIR_GEP_INDEX && in->op != MIR_GEP_FIELD &&
+              in->op != MIR_FIELD_STORE && in->op != MIR_INDEX_STORE &&
+              in->op != MIR_RESUME && in->op != MIR_HANDLE &&
+              in->op != MIR_THROW && in->op != MIR_PRINT &&
+              in->op != MIR_ASSUME) {
+            in->op = MIR_NOP;
+            iter_changes++;
+          }
         }
       }
-    }
-    for (int b = 0; b < fn->block_count; b++) {
-      MIRBlock *bb = &fn->blocks[b];
-      for (int i = 0; i < bb->inst_count; i++) {
-        MIRInst *in = &bb->insts[i];
-        if (in->op != MIR_NOP && in->dst >= 0 && in->dst < fn->next_vreg &&
-            uses[in->dst] == 0 && in->op != MIR_ALLOCA && in->op != MIR_CALL &&
-            in->op != MIR_CALL_INDIRECT && in->op != MIR_SPAWN &&
-            in->op != MIR_AWAIT && in->op != MIR_PERFORM &&
-            in->op != MIR_STRUCT_INIT && in->op != MIR_ARRAY_INIT &&
-            in->op != MIR_CLOSURE && in->op != MIR_DIV && in->op != MIR_MOD &&
-            in->op != MIR_PTR_LOAD && in->op != MIR_PTR_STORE &&
-            in->op != MIR_GEP_INDEX && in->op != MIR_GEP_FIELD &&
-            in->op != MIR_FIELD_STORE && in->op != MIR_INDEX_STORE &&
-            in->op != MIR_RESUME && in->op != MIR_HANDLE &&
-            in->op != MIR_THROW && in->op != MIR_PRINT &&
-            in->op != MIR_ASSUME) {
-          in->op = MIR_NOP;
-        }
-      }
+      if (!iter_changes) break;
     }
     free(is_const_i);
     free(const_i);

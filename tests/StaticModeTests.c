@@ -1429,7 +1429,7 @@ static void test_io_replay_capsule_hooks(void) {
 }
 
 static void test_mir_runtime_advanced_passes(void);
-static void test_nextgen_world_breakthroughs_and_audit(void);
+static void test_verification_runtime_and_audit(void);
 static void test_secret_taint_regressions(void);
 static void test_zkvm_complexity_bounds(void);
 static void test_fhe_noise_and_depth_bounds(void);
@@ -1487,7 +1487,7 @@ int main(void) {
     test_autopar_automatic_plan_and_exec();
     test_io_replay_capsule_hooks();
     test_mir_runtime_advanced_passes();
-    test_nextgen_world_breakthroughs_and_audit();
+    test_verification_runtime_and_audit();
     test_secret_taint_regressions();
     test_zkvm_complexity_bounds();
     test_fhe_noise_and_depth_bounds();
@@ -2131,7 +2131,7 @@ static int CompileSnippetSucceeds(const char *src) {
     return ok;
 }
 
-static void test_nextgen_world_breakthroughs_and_audit(void) {
+static void test_verification_runtime_and_audit(void) {
     /* 29. Language Audit Fixes: Goldilocks F_p field inv, StructAppend O(N) safety & INT48_MIN / -1 parity */
     {
         uint64_t a = UINT64_C(12345678901234567);
@@ -2395,7 +2395,7 @@ static void test_nextgen_world_breakthroughs_and_audit(void) {
         int ch_bad = CompileSnippetSucceeds(
             "choreo BadChoice(A, B, C) { choice A { Yes => { A -> B : M(int); } No => { C -> B : N(int); } } }\n");
 
-        test("Native Breakthrough Syntax (@zkprove/@dp/@ephemeral/@realtime/choreo): compile-time pass & rejection",
+        test("Native Verification Syntax (@zkprove/@dp/@ephemeral/@realtime/choreo): compile-time pass & rejection",
              zk_ok && !zk_bad && dp_ok && !dp_bad && eph_ok && !eph_bad &&
              rt_ok && !rt_bad && ch_ok && !ch_bad);
     }

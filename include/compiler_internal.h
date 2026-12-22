@@ -216,15 +216,27 @@ const char *AotCTypeFromMIR(MIRTypeKind k);
 void AotEmitStdlibHelpers(FILE *f);
 void AotEmitStdlibArenaAndTasks(FILE *f);
 void AotEmitStdlibTailAndCall(FILE *f);
+void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode);
 void AotEmitStdlibBenchmarks(FILE *f);
 void AotEmitSecretRuntime(FILE *f);
+void AotEmitSecretRuntimeEx(FILE *f, int split_mode);
 void AotEmitRuntimeHeader(FILE *f, int has_threads, int has_channels);
 const MIRFunc *AotFindMIRFunc(const MIRModule *mir, const char *name);
 int AotFindFnIndex(Compiler *c, const char *name);
 int AotCanLowerFuncScalarMIR(const FnProto *fn, const MIRFunc *mfn);
 void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn, const MIRFunc *mfn);
+void AotEmitCastHelpers(FILE *f);
 void AotEmitExtraRuntimeHelpers(FILE *f);
+void AotEmitExtraRuntimeHelpersEx(FILE *f, int split_mode);
 void AotEmitDeferDispatcher(FILE *f, FnProto *fn);
+void AotEmitDeferDispatcherRange(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *cleanup_label);
+void AotEmitEntryPoint(FILE *f, Compiler *c, const char *outputpath);
 void AotEmitStrPoolAndEntry(FILE *f, Compiler *c, const char *outputpath);
+void AotEmitCoreValueDefs(FILE *f);
+void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c_name, int is_static, int split_fn0_mode);
+int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path, int emit_rt, const char *outputpath);
+int AotCacheCompileBinary(Compiler *c, const char *sourcepath, const char *outputpath,
+                          const char *optflag, const char *dbgflag, const char *sanflag,
+                          const char *ltoflags, const char *targetflags, const char *vcvars);
 
 #endif

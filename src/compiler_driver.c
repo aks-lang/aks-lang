@@ -6,6 +6,8 @@
 #include "compiler_internal.h"
 #include "secret_taint.h"
 extern int gStrictSecrets;
+int gDisableMirOpt = 0;
+int gMirStats = 0;
 #include "diagnostic.h"
 #include "effects.h"
 #include "mir_autopar.h"
@@ -722,9 +724,27 @@ int CompCompile(Compiler *c, Node *program) {
       MIRFreeModule((MIRModule *)c->mir_mod);
       c->mir_mod = NULL;
     }
+    int no_opt = gDisableMirOpt || (getenv("AKS_NO_MIR_OPT") != NULL);
+    int want_stats = gMirStats || (getenv("AKS_MIR_STATS") != NULL);
     MIRModule *mir = MIRLowerProgram(program, NULL);
     if (mir) {
-      MIRRunStandardPasses(mir);
+      int ir_before = 0, ir_after = 0;
+      if (want_stats) {
+        for (int mf = 0; mf < mir->func_count; mf++)
+          for (int mb = 0; mb < mir->funcs[mf].block_count; mb++)
+            for (int mi = 0; mi < mir->funcs[mf].blocks[mb].inst_count; mi++)
+              if (mir->funcs[mf].blocks[mb].insts[mi].op != MIR_NOP) ir_before++;
+      }
+      if (!no_opt)
+        MIRRunStandardPasses(mir);
+      if (want_stats) {
+        for (int mf = 0; mf < mir->func_count; mf++)
+          for (int mb = 0; mb < mir->funcs[mf].block_count; mb++)
+            for (int mi = 0; mi < mir->funcs[mf].blocks[mb].inst_count; mi++)
+              if (mir->funcs[mf].blocks[mb].insts[mi].op != MIR_NOP) ir_after++;
+        fprintf(stderr, "[mir-stats] opt=%s funcs=%d insts_before=%d insts_after=%d delta=%d\n",
+                no_opt ? "off" : "on", mir->func_count, ir_before, ir_after, ir_after - ir_before);
+      }
       MIRVerify(mir, stderr);
       c->mir_mod = mir;
       for (int fi = 0; fi < c->fncount; fi++) {

@@ -420,6 +420,10 @@ static void DAPTakeSnapshot(VMTask *Task, CallFrame *Frame, int Line) {
     
     // Save to ring buffer
     int Idx = GSnapshotCount % MAX_SNAPSHOTS;
+    if (GSnapshotCount >= MAX_SNAPSHOTS) {
+        for (int s = 0; s < GSnapshots[Idx].stacktop; s++)
+            ValFree(&GSnapshots[Idx].stack[s]);
+    }
     snprintf(GSnapshots[Idx].FnName, sizeof(GSnapshots[Idx].FnName), "%s", Frame->fn->name);
     GSnapshots[Idx].Line = Line;
     GSnapshots[Idx].framecount = Task->framecount;
@@ -430,27 +434,36 @@ static void DAPTakeSnapshot(VMTask *Task, CallFrame *Frame, int Line) {
         return;
     }
     
-    // Snapshot frames and the task stack
-    memcpy(GSnapshots[Idx].frames, Task->frames, Task->framecount * sizeof(CallFrame));
-    memcpy(GSnapshots[Idx].stack, Task->stack, Task->stacktop * sizeof(AKSValue));
+    memcpy(GSnapshots[Idx].frames, Task->frames, (size_t)Task->framecount * sizeof(CallFrame));
+    for (int s = 0; s < Task->stacktop; s++)
+        GSnapshots[Idx].stack[s] = ValCopy(Task->stack[s]);
     
     GSnapshotCount++;
     GSnapshotIndex = Idx;
 }
 
 static int DAPReStoreSnapshot(VMTask *Task, int HistIdx) {
-    if (HistIdx < 0 || HistIdx >= GSnapshotCount || !GSnapshots) return 0;
+    int valid_count = (GSnapshotCount < MAX_SNAPSHOTS) ? GSnapshotCount : MAX_SNAPSHOTS;
+    if (!Task || !GSnapshots || valid_count <= 0 || HistIdx < 0 || HistIdx >= valid_count) return 0;
     
     DAPSnapshot *S = &GSnapshots[HistIdx];
+    if (S->framecount <= 0 || S->framecount > MAXFRAMES || S->stacktop < 0 || S->stacktop > MAXSTACK)
+        return 0;
+    int prev_top = Task->stacktop;
+    for (int s = 0; s < prev_top; s++)
+        ValFree(&Task->stack[s]);
     Task->framecount = S->framecount;
     Task->stacktop = S->stacktop;
     
-    memcpy(Task->frames, S->frames, S->framecount * sizeof(CallFrame));
-    memcpy(Task->stack, S->stack, S->stacktop * sizeof(AKSValue));
+    memcpy(Task->frames, S->frames, (size_t)S->framecount * sizeof(CallFrame));
+    for (int s = 0; s < S->stacktop; s++)
+        Task->stack[s] = ValCopy(S->stack[s]);
     
-    // Point the current frame to the saved frame state
     CallFrame *Cf = &Task->frames[Task->framecount - 1];
-    Cf->ip = Cf->fn->chunk.code + (S->Line - Cf->fn->chunk.lines[0]); // best effort matching
+    if (Cf->fn && Cf->fn->chunk.code &&
+        (Cf->ip < Cf->fn->chunk.code || Cf->ip > Cf->fn->chunk.code + Cf->fn->chunk.count)) {
+        Cf->ip = Cf->fn->chunk.code;
+    }
     
     GSnapshotIndex = HistIdx;
     return 1;
@@ -922,9 +935,8 @@ static void HandleDAPRequest(JsonValue *Req) {
     }
     else if (strcmp(command, "reverseContinue") == 0 && GActiveVm) {
         VMTask *Task = GActiveVm->maintask;
-        // Go back to snapshot index 0 or until a breakpoint is hit
-        if (GSnapshotCount > 1) {
-            DAPReStoreSnapshot(Task, 0);
+        int oldest = (GSnapshotCount > MAX_SNAPSHOTS) ? (GSnapshotCount % MAX_SNAPSHOTS) : 0;
+        if (GSnapshotCount > 1 && DAPReStoreSnapshot(Task, oldest)) {
             DAPSendResponse(Id, "reverseContinue", "{}");
             DAPSendEvent("stopped", "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
         } else {

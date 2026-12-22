@@ -1,4 +1,4 @@
-print("Running Next-Generation Breakthrough Verification Suite (ZK-VM, TimeTravel, Choreo, DBSP, DP, Epochs, HotUpgrade)...");
+print("Running Verification Suite (ZK-VM, TimeTravel, Choreo, DBSP, DP, Epochs, HotUpgrade)...");
 
 // 1. Native ZK-VM Execution Prover (@zkprove)
 let zk_res = ZkProveExec(r'
@@ -200,4 +200,4 @@ if (!ch_native[0] || !ch_native[1] || ch_native[4] != 4) {
 print("  [AKS] Native Syntax (@zkprove/@dp/@realtime/@ephemeral/choreo) ZkCall=");
 print(zcall[5]);
 
-print("ALL NEXT-GEN WORLD BREAKTHROUGH TESTS PASSED!");
+print("ALL VERIFICATION SUITE TESTS PASSED!");
