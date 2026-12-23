@@ -3399,7 +3399,7 @@ static int FastBuiltin_slice(VM *vm, VMTask *task, int argc,
   int slicelen = (int)(end - start);
   if (ValKind(arr) == VALSTR) {
     const char *s = ValToStrPtr(arr)->data;
-    *stacktop++ = ValStrLen(s + start, slicelen);
+    *stacktop++ = ValToStrPtr(arr)->is_secret ? ValSecretStrLen(s + start, slicelen) : ValStrLen(s + start, slicelen);
   } else {
     AKSValue res = ValArr(slicelen);
     ValToArr(res)->count = slicelen;

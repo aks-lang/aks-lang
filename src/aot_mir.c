@@ -2361,6 +2361,23 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        if (argc != 3) return -1;\n");
   fprintf(f, "        AKSValue endval = POP(); AKSValue startval = POP(); "
              "AKSValue arrval = POP();\n");
+  fprintf(f, "        if (valtype(arrval) == VALSTR && valtype(startval) == VALINT && valtype(endval) == VALINT) {\n");
+  fprintf(f, "            int64_t start = valtoint(startval); int64_t end = valtoint(endval);\n");
+  fprintf(f, "            int64_t count = valtostrptr(arrval)->len;\n");
+  fprintf(f, "            if (start < 0) start = 0; if (end < 0) end = 0;\n");
+  fprintf(f, "            if (start > count) start = count; if (end > count) end = count;\n");
+  fprintf(f, "            if (start > end) start = end;\n");
+  fprintf(f, "            int length = (int)(end - start);\n");
+  fprintf(f, "            int is_sec = valtostrptr(arrval)->is_secret;\n");
+  fprintf(f, "            char *sub = malloc((size_t)length + 1);\n");
+  fprintf(f, "            if (length > 0 && valtostrptr(arrval)->data) memcpy(sub, valtostrptr(arrval)->data + start, (size_t)length);\n");
+  fprintf(f, "            sub[length] = '\\0';\n");
+  fprintf(f, "            AKSValue r = valstr(sub);\n");
+  fprintf(f, "            if (is_sec && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
+  fprintf(f, "            if (is_sec) aot_secure_zero(sub, (size_t)length + 1);\n");
+  fprintf(f, "            free(sub); PUSH(r);\n");
+  fprintf(f, "            valfree(&arrval); valfree(&startval); valfree(&endval); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "        }\n");
   fprintf(f, "        if (valtype(arrval) != VALARR || valtype(startval) != "
              "VALINT || valtype(endval) != VALINT) {\n");
   fprintf(f, "            valfree(&arrval); valfree(&startval); "
@@ -2410,7 +2427,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        PUSH(valstr(buf)); valfree(&arg); *stacktopptr = "
              "stacktop; return 1;\n");
   fprintf(f, "    }\n");
-  fprintf(f, "    if (strcmp(name, \"substr\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"substr\") == 0 || strcmp(name, \"Substring\") == 0) {\n");
   fprintf(f, "        if (argc != 3) return -1;\n");
   fprintf(f, "        AKSValue lenval = POP(); AKSValue startval = POP(); "
              "AKSValue strval = POP();\n");
@@ -2434,7 +2451,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        AKSValue r = valstr(sub);\n");
   fprintf(f, "        if (is_sec && valtostrptr(r)) { "
              "valtostrptr(r)->is_secret = 1; "
-             "if (length > 0) aot_secure_zero(sub, (size_t)length); }\n");
+             "aot_secure_zero(sub, (size_t)length + 1); }\n");
   fprintf(f, "        PUSH(r); free(sub);\n");
   fprintf(f, "        valfree(&lenval); valfree(&startval); valfree(&strval); "
              "*stacktopptr = stacktop; return 1;\n");
@@ -2602,6 +2619,62 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   AotEmitStdlibBenchmarks(f);
+  fprintf(f, "    if (strcmp(name, \"trim\") == 0 && argc == 1) {\n");
+  fprintf(f, "        AKSValue sv = POP();\n");
+  fprintf(f, "        if (valtype(sv) != VALSTR || !valtostrptr(sv)) { valfree(&sv); return -1; }\n");
+  fprintf(f, "        AKSString *sp = valtostrptr(sv); const char *d = sp->data ? sp->data : \"\"; int a = 0, b = sp->len;\n");
+  fprintf(f, "        while (a < b && (d[a]==' '||d[a]=='\\t'||d[a]=='\\r'||d[a]=='\\n')) a++;\n");
+  fprintf(f, "        while (b > a && (d[b-1]==' '||d[b-1]=='\\t'||d[b-1]=='\\r'||d[b-1]=='\\n')) b--;\n");
+  fprintf(f, "        int ln = b - a; char *sub = (char *)malloc((size_t)ln + 1);\n");
+  fprintf(f, "        if (ln > 0) memcpy(sub, d + a, (size_t)ln); sub[ln] = '\\0';\n");
+  fprintf(f, "        AKSValue r = valstr(sub);\n");
+  fprintf(f, "        if (sp->is_secret && valtostrptr(r)) { valtostrptr(r)->is_secret = 1; aot_secure_zero(sub, (size_t)ln + 1); }\n");
+  fprintf(f, "        free(sub); valfree(&sv); PUSH(r); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"lower\") == 0 && argc == 1) {\n");
+  fprintf(f, "        AKSValue sv = POP();\n");
+  fprintf(f, "        if (valtype(sv) != VALSTR || !valtostrptr(sv)) { valfree(&sv); return -1; }\n");
+  fprintf(f, "        AKSString *sp = valtostrptr(sv); const char *d = sp->data ? sp->data : \"\"; int ln = sp->len;\n");
+  fprintf(f, "        char *sub = (char *)malloc((size_t)ln + 1);\n");
+  fprintf(f, "        for (int i = 0; i < ln; i++) { char ch = d[i]; sub[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch; } sub[ln] = '\\0';\n");
+  fprintf(f, "        AKSValue r = valstr(sub);\n");
+  fprintf(f, "        if (sp->is_secret && valtostrptr(r)) { valtostrptr(r)->is_secret = 1; aot_secure_zero(sub, (size_t)ln + 1); }\n");
+  fprintf(f, "        free(sub); valfree(&sv); PUSH(r); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if (strcmp(name, \"split\") == 0 && argc == 2) {\n");
+  fprintf(f, "        AKSValue sepv = POP(); AKSValue sv = POP();\n");
+  fprintf(f, "        if (valtype(sv) != VALSTR || valtype(sepv) != VALSTR || !valtostrptr(sv) || !valtostrptr(sepv)) { valfree(&sepv); valfree(&sv); return -1; }\n");
+  fprintf(f, "        AKSString *sp = valtostrptr(sv); AKSString *sepp = valtostrptr(sepv);\n");
+  fprintf(f, "        const char *d = sp->data ? sp->data : \"\"; const char *sep = sepp->data ? sepp->data : \"\"; int slen = sepp->len;\n");
+  fprintf(f, "        int is_sec = sp->is_secret || sepp->is_secret; AKSValue arr = valarr(4);\n");
+  fprintf(f, "        if (slen <= 0) {\n");
+  fprintf(f, "            AKSValue r = valstr(d); if (is_sec && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
+  fprintf(f, "            AKSArray *ar = valtoarr(arr); ar->items[ar->count++] = r;\n");
+  fprintf(f, "        } else {\n");
+  fprintf(f, "            const char *cur = d, *end = d + sp->len;\n");
+  fprintf(f, "            while (1) {\n");
+  fprintf(f, "                const char *hit = strstr(cur, sep);\n");
+  fprintf(f, "                size_t cl = hit ? (size_t)(hit - cur) : (size_t)(end - cur);\n");
+  fprintf(f, "                char *sub = (char *)malloc(cl + 1); if (cl > 0) memcpy(sub, cur, cl); sub[cl] = '\\0';\n");
+  fprintf(f, "                AKSValue r = valstr(sub);\n");
+  fprintf(f, "                if (is_sec && valtostrptr(r)) { valtostrptr(r)->is_secret = 1; aot_secure_zero(sub, cl + 1); }\n");
+  fprintf(f, "                free(sub); AKSArray *ar = valtoarr(arr);\n");
+  fprintf(f, "                if (ar->count >= ar->capacity) { int nc = ar->capacity ? ar->capacity * 2 : 4; ar->items = (AKSValue *)realloc(ar->items, (size_t)nc * sizeof(AKSValue)); ar->capacity = nc; }\n");
+  fprintf(f, "                ar->items[ar->count++] = r;\n");
+  fprintf(f, "                if (!hit) break; cur = hit + slen;\n");
+  fprintf(f, "            }\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "        valfree(&sepv); valfree(&sv); PUSH(arr); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    if ((strcmp(name, \"JSONStringifyC\") == 0 || strcmp(name, \"JsonStringify\") == 0) && argc >= 1) {\n");
+  fprintf(f, "        for (int ei = 1; ei < argc; ei++) { AKSValue ex = POP(); valfree(&ex); }\n");
+  fprintf(f, "        AKSValue v = POP(); AotJsonBuf jb = {0, 0, 0, 0};\n");
+  fprintf(f, "        aot_jbuf_val(&jb, v, 0);\n");
+  fprintf(f, "        AKSValue r = valstr(jb.buf ? jb.buf : \"null\");\n");
+  fprintf(f, "        if (jb.is_sec && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
+  fprintf(f, "        if (jb.buf) { if (jb.is_sec) aot_secure_zero(jb.buf, jb.cap); free(jb.buf); }\n");
+  fprintf(f, "        valfree(&v); PUSH(r); *stacktopptr = stacktop; return 1;\n");
+  fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"SecretProtectVal\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
@@ -2611,14 +2684,15 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "    if (strcmp(name, \"SecretBind\") == 0 && argc >= 1) {\n");
   fprintf(f, "        AKSValue sv = POP();\n");
   fprintf(f, "        const char *p = (valtype(sv) == VALSTR && valtostrptr(sv) && valtostrptr(sv)->data) ? valtostrptr(sv)->data : \"\";\n");
-  fprintf(f, "        uint32_t h = aot_secret_bind((const uint8_t *)p, strlen(p));\n");
+  fprintf(f, "        size_t plen = (valtype(sv) == VALSTR && valtostrptr(sv)) ? (size_t)valtostrptr(sv)->len : strlen(p);\n");
+  fprintf(f, "        uint32_t h = aot_secret_bind((const uint8_t *)p, plen);\n");
   fprintf(f, "        valfree(&sv); PUSH(valint((int64_t)h)); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"SecretVerifyEqual\") == 0 && argc >= 2) {\n");
   fprintf(f, "        AKSValue cv = POP(); AKSValue hv = POP();\n");
   fprintf(f, "        uint32_t h1 = (uint32_t)valtoint(hv); int eq = 0;\n");
   fprintf(f, "        if (valtype(cv) == VALINT) eq = aot_secret_verify_handles(h1, (uint32_t)valtoint(cv));\n");
-  fprintf(f, "        else { const char *c = (valtype(cv) == VALSTR && valtostrptr(cv) && valtostrptr(cv)->data) ? valtostrptr(cv)->data : \"\"; eq = aot_secret_verify_eq(h1, (const uint8_t *)c, strlen(c)); }\n");
+  fprintf(f, "        else { const char *c = (valtype(cv) == VALSTR && valtostrptr(cv) && valtostrptr(cv)->data) ? valtostrptr(cv)->data : \"\"; size_t clen = (valtype(cv) == VALSTR && valtostrptr(cv)) ? (size_t)valtostrptr(cv)->len : strlen(c); eq = aot_secret_verify_eq(h1, (const uint8_t *)c, clen); }\n");
   fprintf(f, "        valfree(&hv); valfree(&cv); PUSH(valbool(eq)); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (strcmp(name, \"SecretHash\") == 0 && argc >= 1) {\n");
@@ -2634,7 +2708,8 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "    if (strcmp(name, \"SecretDeclassify\") == 0 && argc >= 2) {\n");
   fprintf(f, "        AKSValue rv = POP(); AKSValue sv = POP();\n");
   fprintf(f, "        const char *rs = (valtype(rv) == VALSTR && valtostrptr(rv) && valtostrptr(rv)->data) ? valtostrptr(rv)->data : \"\";\n");
-  fprintf(f, "        if (!rs[0]) { valfree(&rv); valfree(&sv); return -1; }\n");
+  fprintf(f, "        const char *rp = rs; while (*rp==' '||*rp=='\\t'||*rp=='\\r'||*rp=='\\n') rp++;\n");
+  fprintf(f, "        if (!*rp) { valfree(&rv); valfree(&sv); return -1; }\n");
   fprintf(f, "        aot_trace_cap(\"SecretDeclassify\", \"SECRET_DECLASSIFY\", \"allow\", rs);\n");
   fprintf(f, "        AKSValue out = (valtype(sv) == VALSTR && valtostrptr(sv)) ? valstr(valtostrptr(sv)->data ? valtostrptr(sv)->data : \"\") : valcopy(sv);\n");
   fprintf(f, "        valfree(&rv); valfree(&sv); PUSH(out); *stacktopptr = stacktop; return 1;\n");

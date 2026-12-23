@@ -1361,8 +1361,8 @@ void ValFreeFunc(AKSValue *v) {
         if (gAksAsanActive)
           AksSanQuarantinePtr(str);
         if (str->data) {
-          if (str->is_secret && str->len > 0)
-            AksCryptoSecureZero(str->data, (size_t)str->len);
+          if (str->is_secret)
+            AksCryptoSecureZero(str->data, (size_t)str->len + 1);
           free(str->data);
         }
         free(str);

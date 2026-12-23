@@ -770,7 +770,8 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         AKSValue sv = (*stacktopptr)[-1];
         *stacktopptr -= 1;
         const char *p = ExtCStr(sv);
-        uint32_t h = AksSecretBind((const uint8_t *)p, strlen(p));
+        size_t plen = (ValKind(sv) == VALSTR && ValToStrPtr(sv)) ? (size_t)ValToStrPtr(sv)->len : strlen(p);
+        uint32_t h = AksSecretBind((const uint8_t *)p, plen);
         ValFree(&sv);
         *(*stacktopptr)++ = ValInt((int64_t)h);
         return 1;

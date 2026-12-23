@@ -628,7 +628,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode,
       f,
       "            { AKSString *sp = valtostrptr(*v); if(sp && "
       "InterlockedDecrement(&sp->refcount) <= 0) { if(sp->data) { "
-      "if(sp->is_secret) aot_secure_zero(sp->data, (size_t)sp->len); "
+      "if(sp->is_secret) aot_secure_zero(sp->data, (size_t)sp->len + 1); "
       "free(sp->data); } free(sp); InterlockedDecrement(&gActiveStrs); } }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALARR:\n");
@@ -1278,6 +1278,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode,
   fprintf(f, "        memcpy(sub, valtostrptr(arr)->data + start, length);\n");
   fprintf(f, "        sub[length] = '\\0';\n");
   fprintf(f, "        AKSValue sliceval = valstr(sub);\n");
+  fprintf(f, "        if (valtostrptr(arr)->is_secret && valtostrptr(sliceval)) valtostrptr(sliceval)->is_secret = 1;\n");
+  fprintf(f, "        aot_secure_zero(sub, (size_t)length + 1);\n");
   fprintf(f, "        free(sub);\n");
   fprintf(f, "        valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        return sliceval;\n");
@@ -1294,6 +1296,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode,
   fprintf(f,
           "        char charstr[2] = { valtostrptr(arr)->data[i], '\\0' };\n");
   fprintf(f, "        AKSValue ret = valstr(charstr);\n");
+  fprintf(f, "        if (valtostrptr(arr)->is_secret && valtostrptr(ret)) valtostrptr(ret)->is_secret = 1;\n");
+  fprintf(f, "        aot_secure_zero(charstr, sizeof(charstr));\n");
   fprintf(f, "        valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        return ret;\n");
   fprintf(f, "    } else if (valtype(arr) == VALSTRUCT && valtype(idx) == "

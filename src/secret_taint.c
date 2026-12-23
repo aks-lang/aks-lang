@@ -196,6 +196,16 @@ static int TaintIsParamName(const TaintScope *sc, const char *name) {
     return 0;
 }
 
+static int TaintHasBinding(const TaintScope *sc, const char *name) {
+    if (!sc || !name) return 0;
+    for (const TaintScope *cur = sc; cur; cur = cur->parent) {
+        for (int i = cur->count - 1; i >= 0; i--) {
+            if (strcmp(cur->names[i], name) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
 static void TaintScopeClone(TaintScope *dst, const TaintScope *src) {
     memset(dst, 0, sizeof(*dst));
     dst->parent = src->parent;
@@ -387,7 +397,32 @@ static int IsValidAuthFetchCall(const Node *e, uint32_t tainted_mask, int extra_
         unsigned char ch = (unsigned char)*p;
         if (ch <= 0x20 || ch == '@' || ch == '/' || ch == '?' || ch == '#' || ch == '\\' || ch == '%') return 0;
     }
-    if (url && url->type == NSTR && url->sval && !StartsWithHttpsCI(url->sval)) return 0;
+    if (url && url->type == NSTR && url->sval) {
+        if (!StartsWithHttpsCI(url->sval)) return 0;
+        const char *hp = url->sval + 8, *pend = hp;
+        while (*pend && *pend != '/' && *pend != '?' && *pend != '#') {
+            unsigned char ch = (unsigned char)*pend;
+            if (ch <= 0x20 || ch == '@' || ch == '\\' || ch == '%') return 0;
+            pend++;
+        }
+        const char *hend = hp;
+        if (*hp == '[') {
+            const char *rb = (const char *)memchr(hp + 1, ']', (size_t)(pend - (hp + 1)));
+            if (!rb) return 0;
+            hp = hp + 1;
+            hend = rb;
+        } else {
+            while (hend < pend && *hend != ':') hend++;
+        }
+        size_t uhl = (size_t)(hend - hp), ahl = strlen(host->sval);
+        if (uhl == 0 || uhl != ahl) return 0;
+        for (size_t i = 0; i < uhl; i++) {
+            char a = hp[i], b = host->sval[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) return 0;
+        }
+    }
     return 1;
 }
 
@@ -459,10 +494,30 @@ static int ExprMayBeSinkAlias(const Node *e, const TaintScope *sc) {
     if (!e) return 0;
     if (e->type == NIDENT || e->type == NMEMBER) {
         const char *fn = CalleeName(e);
-        if (!fn) return 0;
-        if (IsForbiddenLeakSinkFn(fn) || TaintIsSinkAlias(sc, fn)) return 1;
-        FnTaintSummary *sum = sc->secret_fns ? SecretFnFindSummary(sc->secret_fns, fn) : NULL;
-        return sum && (sum->param_sinks != 0 || sum->extra_param_sink);
+        if (fn && (IsForbiddenLeakSinkFn(fn) || TaintIsSinkAlias(sc, fn))) return 1;
+        if (fn) {
+            FnTaintSummary *sum = sc->secret_fns ? SecretFnFindSummary(sc->secret_fns, fn) : NULL;
+            if (sum && (sum->param_sinks != 0 || sum->extra_param_sink)) return 1;
+        }
+        if (e->type == NMEMBER) return ExprMayBeSinkAlias(e->member.obj, sc);
+        return 0;
+    }
+    if (e->type == NINDEX) return ExprMayBeSinkAlias(e->index.arr, sc);
+    if (e->type == NARRLIT) {
+        for (int i = 0; i < e->arrlit.count; i++)
+            if (ExprMayBeSinkAlias(e->arrlit.elems[i], sc)) return 1;
+        return 0;
+    }
+    if (e->type == NMAPLIT) {
+        for (int i = 0; i < e->maplit.count; i++)
+            if (ExprMayBeSinkAlias(e->maplit.vals[i], sc)) return 1;
+        return 0;
+    }
+    if (e->type == NSTRUCTINIT) {
+        if (e->structinit.spread && ExprMayBeSinkAlias(e->structinit.spread, sc)) return 1;
+        for (int i = 0; i < e->structinit.fc; i++)
+            if (ExprMayBeSinkAlias(e->structinit.fvals[i], sc)) return 1;
+        return 0;
     }
     if (e->type == NCALL) {
         const char *fn = (e->call.callee && e->call.callee->type == NIDENT) ? e->call.callee->sval : NULL;
@@ -544,10 +599,7 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         const char *fname = CalleeName(n->call.callee);
         char cc[64] = {0};
         int callee_tainted = !is_direct_ident ? CheckExprTaint(n->call.callee, sc, cc, sizeof(cc)) : 0;
-        if (is_direct_ident && IsSecretSourceFn(sc, fname)) {
-            if (culprit && clen > 0) snprintf(culprit, clen, "%.60s()", fname);
-            return 1;
-        }
+        int is_secret_src = (is_direct_ident && IsSecretSourceFn(sc, fname));
         int any_arg_tainted = 0;
         int extra_tainted = 0;
         uint32_t tainted_mask = 0;
@@ -565,24 +617,32 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         if (callee_tainted && any_arg_tainted) {
             RecordLeak(sc, n->line, "indirect_call", ac);
         }
-        if (is_direct_ident && strcmp(fname, "SecretDeclassify") == 0) {
+        int shadowed_user_fn = is_direct_ident && fname &&
+            ((sc->secret_fns && SecretFnFindSummary(sc->secret_fns, fname) != NULL) ||
+             TaintIsParamName(sc, fname) || TaintHasBinding(sc, fname));
+        if (is_direct_ident && strcmp(fname, "SecretDeclassify") == 0 && !shadowed_user_fn) {
             if (!IsValidDeclassifyCall(n)) {
                 RecordLeak(sc, n->line, "SecretDeclassify_invalid_reason", ac[0] ? ac : "reason");
                 return 1;
             }
             return 0;
         }
-        if (is_direct_ident && strcmp(fname, "SecretAuthFetch") == 0) {
+        if (is_direct_ident && strcmp(fname, "SecretAuthFetch") == 0 && !shadowed_user_fn) {
             if (!IsValidAuthFetchCall(n, tainted_mask, extra_tainted)) {
                 RecordLeak(sc, n->line, "SecretAuthFetch_invalid_scope", ac[0] ? ac : "scope");
                 return 1;
             }
             return 0;
         }
-        if (is_direct_ident && IsSanitizerFn(fname)) {
+        if (is_direct_ident && IsSanitizerFn(fname) && !shadowed_user_fn) {
             return 0; /* Declassified via constant-time compare / hash / MAC */
         }
-        if (is_direct_ident && (strcmp(fname, "append") == 0 || strcmp(fname, "set") == 0) &&
+        if (is_direct_ident &&
+            (strcmp(fname, "append") == 0 || strcmp(fname, "set") == 0 ||
+             strcmp(fname, "insert") == 0 || strcmp(fname, "unshift") == 0 ||
+             strcmp(fname, "push") == 0 || strcmp(fname, "Push") == 0 ||
+             strcmp(fname, "MapSet") == 0 || strcmp(fname, "ArraySet") == 0 ||
+             strcmp(fname, "extend") == 0 || strcmp(fname, "merge") == 0) &&
             n->call.argc >= 2 && (extra_tainted || (tainted_mask & ~1u) != 0)) {
             const char *root = RootIdentName(n->call.args[0]);
             if (root) TaintSet(sc, root, 1, NULL, n->line);
@@ -594,7 +654,9 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
              strcmp(fname, "PushFront") == 0 || strcmp(fname, "Add") == 0 ||
              strcmp(fname, "Insert") == 0 || strcmp(fname, "Append") == 0 ||
              strcmp(fname, "Enqueue") == 0 || strcmp(fname, "Offer") == 0 ||
-             strcmp(fname, "Store") == 0)) {
+             strcmp(fname, "Store") == 0 || strcmp(fname, "Write") == 0 ||
+             strcmp(fname, "Send") == 0 || strcmp(fname, "Extend") == 0 ||
+             strcmp(fname, "Merge") == 0 || strcmp(fname, "Update") == 0)) {
             const char *root = RootIdentName(n->call.callee->member.obj);
             if (root) TaintSet(sc, root, 1, NULL, n->line);
         }
@@ -607,6 +669,8 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
             RecordLeak(sc, n->line, "indirect_call", ac);
         } else if (any_arg_tainted && (IsForbiddenLeakSinkFn(fname) || TaintIsSinkAlias(sc, fname))) {
             RecordLeak(sc, n->line, fname, ac);
+        } else if (any_arg_tainted && !is_direct_ident && ExprMayBeSinkAlias(n->call.callee, sc)) {
+            RecordLeak(sc, n->line, fname ? fname : "indirect_sink", ac);
         } else if (any_arg_tainted && TaintIsParamName(sc, fname)) {
             RecordLeak(sc, n->line, "callback_sink", ac);
         }
@@ -618,6 +682,11 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
             sum->checked_epoch < sc->secret_fns->taint_epoch) {
             sum->checked_epoch = sc->secret_fns->taint_epoch;
             CheckStmtTaint(sum->fn_node, sc);
+        }
+        if (is_secret_src) {
+            if (!ac[0] && culprit && clen > 0) snprintf(culprit, clen, "%.60s()", fname);
+            else if ((any_arg_tainted || callee_tainted) && culprit && clen > 0) snprintf(culprit, clen, "%.63s", ac);
+            return 1;
         }
         if ((any_arg_tainted || callee_tainted) && culprit && clen > 0) snprintf(culprit, clen, "%.63s", ac);
         if (sum && (sum->param_rets != 0 || sum->param_sinks != 0 || sum->extra_param_ret || sum->extra_param_sink)) {
@@ -785,9 +854,14 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
                 const char *root = RootIdentName(n->assign.target);
                 if (root) TaintSet(sc, root, 1, NULL, n->line);
             }
-        } else if (n->assign.target && n->assign.target->type == NMEMBER && t) {
+            if (ExprMayBeSinkAlias(n->assign.value, sc)) {
+                const char *root = RootIdentName(n->assign.target);
+                if (root) TaintSetSinkAlias(sc, root, 1, n->line);
+            }
+        } else if (n->assign.target && n->assign.target->type == NMEMBER) {
             const char *root = RootIdentName(n->assign.target);
-            if (root) TaintSet(sc, root, 1, NULL, n->line);
+            if (t && root) TaintSet(sc, root, 1, NULL, n->line);
+            if (root && ExprMayBeSinkAlias(n->assign.value, sc)) TaintSetSinkAlias(sc, root, 1, n->line);
         }
         break;
     }
@@ -937,11 +1011,22 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         TaintScopeFree(&fn_sc);
         break;
     }
-    case NTRYCATCH:
-        CheckStmtTaint(n->trycatch.tryblock, sc);
-        CheckStmtTaint(n->trycatch.catchblock, sc);
-        CheckStmtTaint(n->trycatch.finallyblock, sc);
+    case NTRYCATCH: {
+        TaintScope t_sc, c_sc, f_sc;
+        TaintScopeClone(&t_sc, sc);
+        CheckStmtTaint(n->trycatch.tryblock, &t_sc);
+        TaintScopeMergeUnion(sc, &t_sc);
+        TaintScopeClone(&c_sc, sc);
+        CheckStmtTaint(n->trycatch.catchblock, &c_sc);
+        TaintScopeMergeUnion(sc, &c_sc);
+        TaintScopeClone(&f_sc, sc);
+        CheckStmtTaint(n->trycatch.finallyblock, &f_sc);
+        TaintScopeMergeUnion(sc, &f_sc);
+        TaintScopeFree(&t_sc);
+        TaintScopeFree(&c_sc);
+        TaintScopeFree(&f_sc);
         break;
+    }
     case NTHROW: {
         char c[64] = {0};
         if (CheckExprTaint(n->single.expr, sc, c, sizeof(c))) {
@@ -957,7 +1042,14 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
         break;
     }
     case NDEFER:
-    case NERRDEFER:
+    case NERRDEFER: {
+        TaintScope d_sc;
+        TaintScopeClone(&d_sc, sc);
+        CheckStmtTaint(n->single.expr, &d_sc);
+        TaintScopeMergeUnion(sc, &d_sc);
+        TaintScopeFree(&d_sc);
+        break;
+    }
     case NMODULE:
     case NUNSAFE:
         CheckStmtTaint(n->single.expr, sc);
@@ -1006,9 +1098,21 @@ static void CheckStmtTaint(const Node *n, TaintScope *sc) {
             if (n->selectn.cases && CheckExprTaint(n->selectn.cases[i], sc, c, sizeof(c))) {
                 RecordLeak(sc, n->line, "secret_branch", c);
             }
-            if (n->selectn.bodies) CheckStmtTaint(n->selectn.bodies[i], sc);
+            if (n->selectn.bodies) {
+                TaintScope s_sc;
+                TaintScopeClone(&s_sc, sc);
+                CheckStmtTaint(n->selectn.bodies[i], &s_sc);
+                TaintScopeMergeUnion(sc, &s_sc);
+                TaintScopeFree(&s_sc);
+            }
         }
-        CheckStmtTaint(n->selectn.defaultbody, sc);
+        if (n->selectn.defaultbody) {
+            TaintScope d_sc;
+            TaintScopeClone(&d_sc, sc);
+            CheckStmtTaint(n->selectn.defaultbody, &d_sc);
+            TaintScopeMergeUnion(sc, &d_sc);
+            TaintScopeFree(&d_sc);
+        }
         break;
     case NACTORDECL:
         for (int i = 0; i < n->actordecl.fc; i++) {

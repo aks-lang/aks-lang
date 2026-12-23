@@ -1988,7 +1988,8 @@ enter_register_interpreter_loop:
           continue;
         }
         char charstr[2] = {ValToStrPtr(arrval)->data[idx], '\0'};
-        res = ValStrLen(charstr, 1);
+        res = ValToStrPtr(arrval)->is_secret ? ValSecretStrLen(charstr, 1) : ValStrLen(charstr, 1);
+        { volatile char *zp = charstr; zp[0] = 0; }
       } else {
         RaiseX(vm, "Index target not array/struct or index not integer/string",
                &ip, &stacktop, &frame, &frameslots);
