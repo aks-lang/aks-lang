@@ -254,7 +254,7 @@ static int test_lsp(void) {
     const char *sec_action_resp = strstr(full_output, "\"id\":14");
     int got_cross_sig = (sig_resp != NULL && strstr(sig_resp, "fn cross_mul(a: int, b: int) -> int") != NULL);
     int got_sec_diag = (strstr(full_output, "\"code\":\"SEC001\"") != NULL);
-    int got_sec_action = (sec_action_resp != NULL && strstr(sec_action_resp, "\"edit\"") != NULL && strstr(sec_action_resp, "SecretHash(api_key)") != NULL);
+    int got_sec_action = (sec_action_resp != NULL && strstr(sec_action_resp, "\"edit\"") != NULL && strstr(sec_action_resp, "SecretDeclassify(api_key, \\\"REVIEW_REASON\\\")") != NULL);
 
     if (got_init_response && got_diag && got_related && got_code_action && got_symbols && got_formatting &&
         got_inlay && got_sig_help && got_ws_sym && got_cross_def && got_cross_hover && got_cross_sig &&

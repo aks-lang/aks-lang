@@ -19,7 +19,9 @@ typedef struct {
 /* Static AST Information-Flow Verifier for `secret` values:
  * tracks taint propagation from SecretBind/SecretWrap/secret_* params and rejects
  * leaks into print, filesystem/network/process sinks, secret-dependent branches,
- * or non-sanitized public returns (must pass SecretHash/SecretVerifyEqual/PolicySeal). */
+ * or non-sanitized public returns. Unkeyed SecretHash() remains tainted to avoid
+ * low-entropy dictionary guessing; intentional disclosure requires explicit
+ * SecretDeclassify(val, "reason") (audited via --trace-caps / AKS_CAP_TRACE). */
 int AksSecretVerifyProgram(const char *src, AksSecretVerifyReport *report_out);
 
 struct Node;

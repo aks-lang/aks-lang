@@ -263,9 +263,7 @@ static int HasPrefix(const char *s, const char *p) {
 
 static int IsSanitizerFn(const char *fn) {
     if (!fn) return 0;
-    return strcmp(fn, "SecretHash") == 0 ||
-           strcmp(fn, "SecretVerifyEqual") == 0 ||
-           strcmp(fn, "SecretMac") == 0 ||
+    return strcmp(fn, "SecretVerifyEqual") == 0 ||
            strcmp(fn, "SecretDestroy") == 0 ||
            strcmp(fn, "PolicySeal") == 0;
 }

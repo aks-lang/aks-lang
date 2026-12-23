@@ -80,7 +80,10 @@ fn main() {
     expect_blocked("let secret_key = \"k\"; let a = \"\"; let b = \"\"; let i = 0; while (i < 3) " + "{" + " WriteFile(\"l.txt\", b); b = a; a = secret_key; i = i + 1; " + "}", "while_multihop_taint");
 
     // Properly sanitized and public values should pass without errors
-    expect_clean("let secret_key = \"k\"; let h = SecretHash(secret_key); print(h);", "sanitized_hash");
+    // Unkeyed SecretHash remains tainted until explicitly declassified
+    expect_blocked("let secret_key = \"k\"; let h = SecretHash(secret_key); print(h);", "raw_secrethash_print_blocked");
+    expect_blocked("let secret_key = \"k\"; WriteFile(\"h.txt\", SecretHash(secret_key));", "raw_secrethash_write_blocked");
+    expect_clean("let secret_key = \"k\"; let h = SecretDeclassify(SecretHash(secret_key), \"fingerprint_audit\"); print(h);", "declassified_hash");
     expect_clean("let secret_key = \"k\"; let hdr = SecretDeclassify(secret_key, \"tls_auth_header\"); print(hdr);", "explicit_declassify_literal");
     expect_clean("let secret_key = \"k\"; let h = SecretBind(secret_key); let r = SecretAuthFetch(\"GET\", \"https://api.example.com/v1\", h, \"Authorization\", \"api.example.com\");", "authfetch_scoped_clean");
     expect_clean("fn apply(cb, x) { cb(x); } apply(LogInfo, \"pub\");", "callback_public_clean");
@@ -104,7 +107,8 @@ fn main() {
     let rt_http_url = "http://api.example.com/v1";
     let af_http = SecretAuthFetch("GET", rt_http_url, h_rt, "Authorization", "api.example.com");
     assert(!af_http.ok && Length(af_http.error) > 0, "SecretAuthFetch must reject http://");
-    let af_host = SecretAuthFetch("GET", "https://api.example.com@evil.test/v1", h_rt, "Authorization", "api.example.com");
+    let rt_host_url = "https://api.example.com@evil.test/v1";
+    let af_host = SecretAuthFetch("GET", rt_host_url, h_rt, "Authorization", "api.example.com");
     assert(!af_host.ok && Length(af_host.error) > 0, "SecretAuthFetch must reject userinfo host confusion");
     let af_hdr = SecretAuthFetch("GET", "https://api.example.com/v1", h_rt, "Bad\r\nHeader", "api.example.com");
     assert(!af_hdr.ok && Length(af_hdr.error) > 0, "SecretAuthFetch must reject CRLF header name");

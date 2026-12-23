@@ -39,6 +39,39 @@ extern int AotTryEmitTypedLoopRegion(FILE *f, const Compiler *c, FnProto *fn,
                                      int sroa_max, int sroa_gcnt,
                                      const int *sroa_fc, const int *sroa_fids);
 
+static void EmitUnescapedCStr(FILE *f, const char *s) {
+  fputc('"', f);
+  if (s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+      unsigned char ch = *p;
+      if (ch == '\\') {
+        p++;
+        if (*p == 'n') { fputs("\\n", f); p++; }
+        else if (*p == 't') { fputs("\\t", f); p++; }
+        else if (*p == 'r') { fputs("\\r", f); p++; }
+        else if (*p == 'b') { fputs("\\b", f); p++; }
+        else if (*p == 'f') { fputs("\\f", f); p++; }
+        else if (*p == '"') { fputs("\\\"", f); p++; }
+        else if (*p == '\\') { fputs("\\\\", f); p++; }
+        else if (*p == '/') { fputc('/', f); p++; }
+        else { fputs("\\\\", f); }
+      } else {
+        p++;
+        if (ch == '"') fputs("\\\"", f);
+        else if (ch == '\n') fputs("\\n", f);
+        else if (ch == '\r') fputs("\\r", f);
+        else if (ch == '\t') fputs("\\t", f);
+        else if (ch == '\b') fputs("\\b", f);
+        else if (ch == '\f') fputs("\\f", f);
+        else if (ch < 0x20) fprintf(f, "\\%03o", (unsigned)ch);
+        else fputc((int)ch, f);
+      }
+    }
+  }
+  fputc('"', f);
+}
+
 static int32_t GetJumpOffset(uint8_t op, const uint8_t *ip) {
   (void)op;
   return (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
@@ -641,6 +674,9 @@ static void EmitSroaFreeAll(FILE *f, const AotSroaPlan *sroa, const char *indent
 
 
 static const Compiler *g_aot_cur_comp = NULL;
+static int g_aot_allow_fast_helpers = 0;
+
+void AotSetCurrentCompiler(const Compiler *c) { g_aot_cur_comp = c; }
 
 void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c_name,
                    int is_static, int split_fn0_mode) {
@@ -1021,7 +1057,13 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     }
     case OPPUSHSTR: {
       uint16_t sid = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
-      fprintf(f, "    r%d = valstr(strpool[%d]);\n", d, sid);
+      if (g_aot_cur_comp && sid < g_aot_cur_comp->strcount && g_aot_cur_comp->strpool[sid]) {
+        fprintf(f, "    r%d = valstr(", d);
+        EmitUnescapedCStr(f, g_aot_cur_comp->strpool[sid]);
+        fprintf(f, ");\n");
+      } else {
+        fprintf(f, "    r%d = valstr(strpool[%d]);\n", d, sid);
+      }
       break;
     }
     case OPPUSHBOOL: {
@@ -1216,7 +1258,7 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     case OPCALL: {
       uint16_t fnid = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
       uint8_t argc = fn->chunk.code[ip + 3];
-      if (split_fn0_mode == 0 && is_static && argc == 2 && g_aot_cur_comp &&
+      if (g_aot_allow_fast_helpers && split_fn0_mode == 0 && is_static && argc == 2 && g_aot_cur_comp &&
           fnid < g_aot_cur_comp->fncount && g_aot_cur_comp->fns[fnid] &&
           strcmp(g_aot_cur_comp->fns[fnid]->name, "append") == 0) {
         if (ip + len < end_ip && !is_jt[ip + len] && fn->chunk.code[ip + len] == OPPOP) {
@@ -1294,7 +1336,7 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
       uint16_t fid = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
       if (ip + len + 2 <= end_ip && !is_jt[ip + len] && fn->chunk.code[ip + len] == OPCALLDYNAMIC) {
         uint8_t argc = fn->chunk.code[ip + len + 1];
-        const char *mname = (g_aot_cur_comp && fid < g_aot_cur_comp->strcount)
+        const char *mname = (g_aot_allow_fast_helpers && g_aot_cur_comp && fid < g_aot_cur_comp->strcount)
                                 ? g_aot_cur_comp->strpool[fid]
                                 : NULL;
         if (mname && argc == 2 && strcmp(mname, "Put") == 0) {
@@ -1393,7 +1435,7 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
         fprintf(f, "    def_min = (tryhandlercount > 0 && tryhandlers[tryhandlercount-1].frame_ptr == &vtop) ? tryhandlers[tryhandlercount-1].def_base : 0; if (def_cnt > def_min) { def_rethrow = 1; goto unwind_defers_%d; }\n",
                 fn->id);
       fprintf(f, "    if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
-      fprintf(f, "    fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
+      fprintf(f, "    fprintf(stderr, \"Unhandled exception: \"); if (aot_val_has_secret(gexception)) fprintf(stderr, \"[REDACTED:secret]\\n\"); else valprintln(gexception); exit(1);\n");
       break;
     case OPCASTINT:
       fprintf(f, "    r%d = aot_cast_int(r%d);\n", d - 1, d - 1);
@@ -2158,7 +2200,8 @@ static void EmitSplitUserPreamble(FILE *f) {
       "#define valarrget aks_fast_valarrget\n"
       "#define valarrset aks_fast_valarrset\n"
       "#define valistruthy aks_fast_valistruthy\n"
-      "#define aot_ensure_try aks_rt_ensure_try\n\n",
+      "#define aot_ensure_try aks_rt_ensure_try\n"
+      "extern int aot_val_has_secret(AKSValue v);\n\n",
       f);
   AotEmitCastHelpers(f);
 }
@@ -2189,6 +2232,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
       return 0;
     AotEmitRuntimeAndPreludePublic(c, rf, 1, c->prelude_fncount);
     AotEmitCallDynamicPublic(rf, 1, c->prelude_fncount);
+    g_aot_cur_comp = c;
     AotEmitFnBody(rf, c->fns[0], 0, c->prelude_fn0_end, "aks_prelude_fn0", 0, 1);
     for (int i = 1; i < c->prelude_fncount; i++) {
       FnProto *fn = c->fns[i];
@@ -2199,6 +2243,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
       fprintf(rf, "// Function: %s\n", fn->name);
       AotEmitFnBody(rf, fn, 0, fn->chunk.count, fname, 0, 0);
     }
+    g_aot_cur_comp = NULL;
     EmitRtWrappers(rf);
     int rerr = ferror(rf);
     if (fclose(rf) != 0 || rerr)
@@ -2373,6 +2418,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
 
   fprintf(uf, "// Function: %s (user slice)\n", c->fns[0]->name);
   g_aot_cur_comp = c;
+  g_aot_allow_fast_helpers = 1;
   AotEmitFnBody(uf, c->fns[0], c->prelude_fn0_end, c->fns[0]->chunk.count, "fn_0", 1, 2);
   for (int i = c->prelude_fncount; i < c->fncount; i++) {
     FnProto *fn = c->fns[i];
@@ -2387,6 +2433,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
       AotEmitFnBody(uf, fn, 0, fn->chunk.count, fname, 1, 0);
     }
   }
+  g_aot_allow_fast_helpers = 0;
   g_aot_cur_comp = NULL;
 
   AotEmitEntryPoint(uf, c, outputpath);

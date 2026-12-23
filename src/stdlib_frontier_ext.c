@@ -786,7 +786,8 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
             eq = AksSecretVerifyHandlesEqual(h1, (uint32_t)ValToInt(cand_v));
         } else {
             const char *c = ExtCStr(cand_v);
-            eq = AksSecretVerifyEqual(h1, (const uint8_t *)c, strlen(c));
+            size_t clen = (ValKind(cand_v) == VALSTR && ValToStrPtr(cand_v)) ? (size_t)ValToStrPtr(cand_v)->len : strlen(c);
+            eq = AksSecretVerifyEqual(h1, (const uint8_t *)c, clen);
         }
         ValFree(&h_v); ValFree(&cand_v);
         *(*stacktopptr)++ = ValBool(eq);
@@ -814,7 +815,9 @@ int ExecuteStdlibFrontierExt(VM *vm, VMTask *task, const char *name,
         *stacktopptr -= 2;
         const char *reason = (ValKind(r_v) == VALSTR && ValToStrPtr(r_v) && ValToStrPtr(r_v)->data)
                                  ? ValToStrPtr(r_v)->data : "";
-        if (!reason[0]) {
+        const char *rp = reason;
+        while (*rp == ' ' || *rp == '\t' || *rp == '\r' || *rp == '\n') rp++;
+        if (!*rp) {
             ValFree(&r_v); ValFree(&s_v);
             fprintf(stderr, "Runtime error: SecretDeclassify() requires a non-empty reason string\n");
             return -1;

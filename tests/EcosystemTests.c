@@ -1022,24 +1022,26 @@ int main(void) {
         int safe_secret_flow = eco_run_src(
             "let h = SecretBind(\"pw123\");\n"
             "@secret let sh = h;\n"
-            "let d = SecretHash(sh);\n"
+            "let d = SecretDeclassify(SecretHash(sh), \"eco_fingerprint_check\");\n"
             "let eq = SecretVerifyEqual(sh, \"pw123\");\n"
             "if (!eq) { throw \"eco_err_1\"; }\n"
             "if (len(d) != 64) { throw \"eco_err_2\"; }\n");
         eco_reset_sec();
+
+        int bad_raw_hash = !eco_compile_src("@secret let s = \"pw123\";\nprint(SecretHash(s));\n", NULL);
 
         int normal_heur_ok = eco_compile_src("let secret_token = \"xyz\";\nprint(secret_token);\n", NULL);
         gStrictSecrets = 1;
         int strict_heur_fail = !eco_compile_src("let secret_token = \"xyz\";\nprint(secret_token);\n", NULL);
         eco_reset_sec();
 
-        if (bad_secret_print && bad_secret_fn && bad_secret_branch &&
+        if (bad_secret_print && bad_secret_fn && bad_secret_branch && bad_raw_hash &&
             safe_secret_flow && strict_heur_fail && normal_heur_ok) {
-            printf("PASS: [@secret taint, SecretHash sanitizer & --strict-secrets]\n");
+            printf("PASS: [@secret taint, audited SecretDeclassify & --strict-secrets]\n");
             g_pass_count++;
         } else {
-            printf("FAIL: [@secret: p=%d f=%d b=%d safe=%d str=%d norm=%d]\n",
-                   bad_secret_print, bad_secret_fn, bad_secret_branch,
+            printf("FAIL: [@secret: p=%d f=%d b=%d rh=%d safe=%d str=%d norm=%d]\n",
+                   bad_secret_print, bad_secret_fn, bad_secret_branch, bad_raw_hash,
                    safe_secret_flow, strict_heur_fail, normal_heur_ok);
             g_fail_count++;
         }

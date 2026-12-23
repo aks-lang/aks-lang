@@ -1555,8 +1555,8 @@ static int LspIsIdentCh(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-static int LspBuildSecretHashEdit(const char *uri, int line, const char *msg,
-                                  int *col_out, int *len_out, char *var_out, size_t var_cap) {
+static int LspBuildSecretDeclassifyEdit(const char *uri, int line, const char *msg,
+                                        int *col_out, int *len_out, char *var_out, size_t var_cap) {
     if (!uri || !msg || line < 0 || !var_out || var_cap == 0) return 0;
     const char *lp = strrchr(msg, '(');
     const char *rp = lp ? strchr(lp + 1, ')') : NULL;
@@ -1682,22 +1682,22 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
             int sc_col = 0, sc_len = 0;
             char sc_var[128] = {0};
-            if (LspBuildSecretHashEdit(uri, line, msg, &sc_col, &sc_len, sc_var, sizeof(sc_var))) {
+            if (LspBuildSecretDeclassifyEdit(uri, line, msg, &sc_col, &sc_len, sc_var, sizeof(sc_var))) {
                 char esc_uri[1024];
                 char act[2048];
                 LspJsonEsc(uri ? uri : "", esc_uri, sizeof(esc_uri));
                 snprintf(act, sizeof(act),
-                         "{\"title\":\"Wrap '%s' with SecretHash()\","
+                         "{\"title\":\"Explicitly declassify '%s' with audited SecretDeclassify() reason (do not disclose low-entropy hashes)\","
                          "\"kind\":\"quickfix\","
                          "\"isPreferred\":true,"
                          "\"edit\":{\"changes\":{\"%s\":["
-                         "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\"SecretHash(%s)\"}"
+                         "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\"SecretDeclassify(%s, \\\"REVIEW_REASON\\\")\"}"
                          "]}}}",
                          sc_var, esc_uri, line, sc_col, line, sc_col + sc_len, sc_var);
                 LspSafeCat(actions, sizeof(actions), act);
             } else {
                 LspSafeCat(actions, sizeof(actions),
-                           "{\"title\":\"Sanitize secret with SecretHash() or wrap explicit boundary with SecretDeclassify(val, \\\"reason\\\")\","
+                           "{\"title\":\"Wrap explicit boundary with SecretDeclassify(val, \\\"reason\\\") (unkeyed SecretHash() remains tainted)\","
                            "\"kind\":\"quickfix\","
                            "\"isPreferred\":true}");
             }

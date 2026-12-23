@@ -2606,6 +2606,8 @@ int CompAot(Compiler *c, const char *outputpath) {
 
   AotEmitCallDynamicPublic(f, 0, c->fncount);
 
+  extern void AotSetCurrentCompiler(const Compiler *c);
+  AotSetCurrentCompiler(c);
   for (int fidx = 0; fidx < c->fncount; fidx++) {
     FnProto *fn = c->fns[fidx];
     fprintf(f, "// Function: %s\n", fn->name);
@@ -2617,6 +2619,7 @@ int CompAot(Compiler *c, const char *outputpath) {
     snprintf(fname, sizeof(fname), "fn_%d", fn->id);
     AotEmitFnBody(f, fn, 0, fn->chunk.count, fname, 1, 0);
   }
+  AotSetCurrentCompiler(NULL);
 
   AotEmitStrPoolAndEntry(f, c, outputpath);
 

@@ -61,7 +61,7 @@ print(tel[3]);
 // 3. Taint-Tracked Encrypted-RAM `secret` Verifier & Blinded Vault
 let safe_secret_prog = "
 fn auth(secret_key: str, candidate: str): bool {
-    let digest = SecretHash(secret_key);
+    let digest = SecretDeclassify(SecretHash(secret_key), \"auth_digest_log\");
     let ok = SecretVerifyEqual(secret_key, candidate);
     print(digest);
     return ok;
@@ -90,7 +90,7 @@ let sh = SecretBind("ultra_secret_token_2026");
 if (!SecretVerifyEqual(sh, "ultra_secret_token_2026") || SecretVerifyEqual(sh, "wrong_token")) {
     panic("SecretVerifyEqual failed");
 }
-let digest_hex = SecretHash(sh);
+let digest_hex = SecretDeclassify(SecretHash(sh), "runtime_suite_digest_log");
 if (Length(digest_hex) != 64 || !SecretDestroy(sh)) {
     panic("SecretHash / SecretDestroy failed");
 }

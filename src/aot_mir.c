@@ -1825,7 +1825,7 @@ void AotEmitDeferDispatcherRange(FILE *f, FnProto *fn, int start_ip, int end_ip,
   fprintf(f, "    def_cnt = def_min; def_unwind = 0;\n");
   fprintf(f, "    if (def_rethrow) {\n");
   fprintf(f, "        if (tryhandlercount > 0) longjmp(tryhandlers[tryhandlercount - 1].buf, 1);\n");
-  fprintf(f, "        fprintf(stderr, \"Unhandled exception: \"); valprintln(gexception); exit(1);\n");
+  fprintf(f, "        fprintf(stderr, \"Unhandled exception: \"); if (aot_val_has_secret(gexception)) fprintf(stderr, \"[REDACTED:secret]\\n\"); else valprintln(gexception); exit(1);\n");
   fprintf(f, "    }\n");
   fprintf(f, "    goto %s;\n", cleanup_label);
 }
@@ -2668,10 +2668,10 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "    }\n");
   fprintf(f, "    if ((strcmp(name, \"JSONStringifyC\") == 0 || strcmp(name, \"JsonStringify\") == 0) && argc >= 1) {\n");
   fprintf(f, "        for (int ei = 1; ei < argc; ei++) { AKSValue ex = POP(); valfree(&ex); }\n");
-  fprintf(f, "        AKSValue v = POP(); AotJsonBuf jb = {0, 0, 0, 0};\n");
+  fprintf(f, "        AKSValue v = POP(); AotJsonBuf jb = {0, 0, 0, 0, 0};\n");
   fprintf(f, "        aot_jbuf_val(&jb, v, 0);\n");
-  fprintf(f, "        AKSValue r = valstr(jb.buf ? jb.buf : \"null\");\n");
-  fprintf(f, "        if (jb.is_sec && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
+  fprintf(f, "        AKSValue r = jb.oom ? valnull() : valstr(jb.buf ? jb.buf : \"null\");\n");
+  fprintf(f, "        if (!jb.oom && jb.is_sec && valtostrptr(r)) valtostrptr(r)->is_secret = 1;\n");
   fprintf(f, "        if (jb.buf) { if (jb.is_sec) aot_secure_zero(jb.buf, jb.cap); free(jb.buf); }\n");
   fprintf(f, "        valfree(&v); PUSH(r); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
