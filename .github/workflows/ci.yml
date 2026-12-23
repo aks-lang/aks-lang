@@ -227,7 +227,7 @@ jobs:
         if: matrix.runner == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc clang make cmake liburing-dev mesa-vulkan-drivers libvulkan1
+          sudo apt-get install -y gcc clang make cmake liburing-dev mesa-vulkan-drivers libvulkan1 rustc golang-go nodejs python3
 
       - name: Build AKS runtime and developer tools (Windows)
         if: matrix.runner == 'windows'
@@ -237,6 +237,11 @@ jobs:
       - name: Build AKS runtime and developer tools (POSIX)
         if: matrix.runner != 'windows'
         run: bash build.sh
+
+      - name: Run multi-language benchmark matrix (POSIX)
+        if: matrix.runner != 'windows'
+        run: |
+          ./build/aks run benchmarks/run_benchmarks.aks | tee benchmarks_matrix.md
 
       - name: Execute reproducible benchmark suite (Windows)
         if: matrix.runner == 'windows'
@@ -270,6 +275,7 @@ jobs:
         with:
           name: benchmark-results-${{ matrix.os }}
           path: |
+            benchmarks_matrix.md
             tests/NativeBenchmarkProof*
             tests/TestSpeedProof*
             tests/TestPiProof*

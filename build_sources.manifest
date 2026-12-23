@@ -11,6 +11,7 @@ src/prelude_os.c
 src/bind.c
 src/dap.c
 src/aot.c
+src/aot_loop.c
 src/aot_mir.c
 src/aot_secret.c
 src/aot_cache.c

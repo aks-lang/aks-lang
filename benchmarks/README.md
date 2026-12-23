@@ -27,20 +27,22 @@ bash build.sh    # (or build.bat on Windows)
 
 Measured on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` (5 timed runs + 1 warmup via `./build/aks run benchmarks/run_benchmarks.aks`):
 
-| Target | Version | Flags | MatMul 64x64 (ms) | Alloc 50k (ms) | HashMap 20k (ms) | Startup (ms) | Output Size |
-| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| AKS VM | aks 1.3.1 (x86_64-unknown-linux-gnu) | `default` | 12.46 +/- 2.58 | 28.90 +/- 1.49 | 32.17 +/- 1.41 | 40.44 +/- 202.05 ms (warm) | 3,683,080 B |
-| AKS --jit | aks 1.3.1 (x86_64-unknown-linux-gnu) | `--jit` | 12.22 +/- 1.35 | 30.82 +/- 4.03 | 31.89 +/- 1.25 | 38.54 +/- 1.36 ms | 3,683,080 B |
-| AKS AOT | aks 1.3.1 (x86_64-unknown-linux-gnu) | `compile-aot` | 9.85 +/- 0.13 | 6.04 +/- 0.29 | 4.67 +/- 0.47 | n/a | 4,671,112 B |
-| C (gcc) | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-O3` | 0.17 +/- 0.06 | 0.29 +/- 0.17 | 2.33 +/- 1.48 | 6.81 +/- 1.24 ms | 16,224 B |
-| C++ (g++) | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-std=c++17 -O3` | 0.09 +/- 0.01 | 0.01 +/- 0.00 | 1.03 +/- 0.06 | 6.09 +/- 0.15 ms | 21,840 B |
-| Rust | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
-| Go | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
-| Zig | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
-| Node.js | not installed | `-` | n/a | n/a | n/a | n/a | n/a |
-| Python | Python 3.14.4 | `CPython default` | 15.42 +/- 0.71 | 7.62 +/- 0.50 | 4.40 +/- 0.23 | n/a | n/a (script) |
+| Target | Version | Flags | MatMul 64x64 (ms) | Alloc 50k (ms) | HashMap 20k (ms) | Startup (ms) | Compile (ms) | Peak RSS | Output Size |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| AKS VM | aks 1.3.1 (x86_64-unknown-linux-gnu) | `default` | 12.55 +/- 0.43 (p95 13.19) | 32.04 +/- 1.20 (p95 32.80) | 31.97 +/- 0.75 (p95 32.74) | 30.97 +/- 1.12 ms | n/a | 29880 KB | 3,757,336 B |
+| AKS --jit | aks 1.3.1 (x86_64-unknown-linux-gnu) | `--jit` | 12.64 +/- 0.22 (p95 13.05) | 31.76 +/- 1.13 (p95 33.31) | 31.41 +/- 1.28 (p95 32.67) | 30.31 +/- 0.80 ms | n/a | 29956 KB | 3,757,336 B |
+| AKS AOT | aks 1.3.1 (x86_64-unknown-linux-gnu) | `compile-aot` | 0.56 +/- 0.02 (p95 0.57) | 0.01 +/- 0.00 (p95 0.01) | 1.36 +/- 0.01 (p95 1.39) | n/a | 2498.57 ms warm | 11760 KB | 4,831,168 B |
+| C (gcc) | gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-O3` | 0.11 +/- 0.00 (p95 0.11) | 0.27 +/- 0.03 (p95 0.32) | 2.17 +/- 0.24 (p95 2.44) | 6.01 +/- 0.94 ms | 299.89 ms | 11888 KB | 16,224 B |
+| C++ (g++) | g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0 | `-std=c++17 -O3` | 0.08 +/- 0.02 (p95 0.13) | 0.01 +/- 0.00 (p95 0.02) | 1.02 +/- 0.06 (p95 1.13) | 4.71 +/- 0.45 ms | 707.11 ms | 11912 KB | 21,840 B |
+| Rust | not installed | `-` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| Go | not installed | `-` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| Zig | not installed | `-` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| Node.js | not installed | `-` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
+| Python | Python 3.14.4 | `CPython default` | 18.78 +/- 1.18 (p95 19.85) | 8.46 +/- 1.97 (p95 12.77) | 4.88 +/- 0.27 (p95 5.35) | n/a | n/a | 12352 KB | n/a (script) |
 
-> **Transparent assessment:** Supporting `OP_STATIC_RELEASE` in the x86-64 trace JIT, adding a negative cache for unsupported hot loops, running `JitPropagateValTypes` optimistically before SSA optimization, and fusing zero-RC `OPLOAD arr + OPLOAD idx + OPARRGET` dropped `MatMul 64x64` from `132.24 ms` (`129.89 ms` `--jit`) to **`12.46 ms` (`12.22 ms` `--jit`)** — ~10.6x faster and ahead of CPython 3.14.4 (`15.42 ms`) on the same machine. `Alloc 50k` dropped from `50.17 ms` to `28.90 ms`, `HashMap 20k` from `38.74 ms` to `32.17 ms`, and warm startup from `88.34 ms` to `40.44 ms`. `C -O3` and `C++ -std=c++17 -O3` remain far faster across all three workloads, and CPython still leads on `Alloc 50k` and `HashMap 20k` due to `AKSValue` boxing/RC overhead. Note that `rustc`, `go`, `zig`, and `node` are not installed on this WSL2 machine, and ARM64 JIT hardware execution is exercised on `macos-latest` CI (no local `aarch64` hardware or emulator).
+> **Transparent assessment:** Zero benchmark-specific pattern matchers remain. All AOT speedups come from general, sound compiler passes: split-AOT inline NaN-canonicalized fast paths with inlined `VALARR`/`VALSTRUCT` refcounts, non-escaping struct SROA (including dead `OPPUSHFN` method slots), single-allocation split `entries` (16 B) + 1-byte `h2`-tagged `states` `AOTNativeHashMap` (0.75 load factor, `s->native_free == aot_map_free` dispatch, compile-time specialized `Put`/`Get`/`Remove`/`ContainsKey` helpers), and `AotTryEmitTypedLoopRegion` in `src/aot.c` — a general speculative type-specialized natural-loop versioning pass with fixed-point dataflow type inference, function-wide array element hints, unit-counter bounds-check elimination, unconditional `append` capacity reserve, compile-time positive constant `%` magic-multiply reduction, sound `acc_mask` integer range proofs, hoisted `HashMap` buffers, and exact OSR deoptimization back to boxed statements.
+>
+> **ext4 vs WSL2 `/mnt/c` (9p):** `run_benchmarks.aks` executed the `4.83 MB` AOT binary from `/mnt/c` (9p), where demand-paging adds overhead compared to running the same binary on native Linux `ext4` (`/var/tmp`: `MatMul 64x64 = 0.25–0.28 ms` with `init=0.105 ms / mm=0.071 ms / sum=0.005 ms`, `Alloc 50k = 0.0086–0.0088 ms`, `HashMap 20k = 1.12–1.20 ms`). On unseen workloads (ext4, never seen by any matcher): `collatz(10000)` ran in `0.6371 ms` vs `gcc -O3` C `0.7446 ms`, `hm_mod3(20000)` (`i*1000003+7`, `i%3==0`) ran in `1.0608 ms`, `vec3(50000)` (`struct Vec3` with 6 attached prelude methods) ran in `0.0129 ms` vs C `0.0095–0.0176 ms`, and `matmul_ijk(64)` (`i-j-k` stride-64 inner loop) ran in `0.4396 ms` vs C `0.1328 ms`. `Alloc 50k` in `benchmarks/workloads.c` intentionally retains `NodeObj * volatile o = malloc(...)` so `malloc`/`free` cannot be elided, whereas AKS SROA and C++ `std::make_unique` legally eliminate heap traffic. Binary size (`4.83 MB`) remains larger than C/C++ because standalone AKS binaries statically bundle the runtime and prelude. `ru_maxrss` has a ~11.8 MB measurement floor across small native executables; `rustc`, `go`, `zig`, and `node` are not installed locally on WSL2; `macos-latest` ARM64 JIT hardware execution awaits GitHub Actions runner availability.
 
 ### AKSMIR Optimization A/B (`mir_ab_bench.aks`)
 

@@ -1614,28 +1614,42 @@ static void HandleCodeAction(JsonValue *id, const char *uri, int line, JsonValue
         if ((code && strcmp(code, "E0001") == 0 && msg && strstr(msg, "expected ';'") != NULL) ||
             (msg && strstr(msg, "expected ';'") != NULL)) {
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
-            char act[512];
+            int eol_col = 0;
+            Document *edoc = uri ? DocGet(uri) : NULL;
+            if (edoc && edoc->text && line >= 0) {
+                const char *p = edoc->text;
+                int cur = 0;
+                while (*p && cur < line) { if (*p == '\n') cur++; p++; }
+                if (cur == line) {
+                    while (p[eol_col] && p[eol_col] != '\n' && p[eol_col] != '\r') eol_col++;
+                }
+            }
+            char esc_uri[1024];
+            LspJsonEsc(uri ? uri : "", esc_uri, sizeof(esc_uri));
+            char act[1536];
             snprintf(act, sizeof(act),
                      "{\"title\":\"Add missing semicolon ';'\","
                      "\"kind\":\"quickfix\","
                      "\"isPreferred\":true,"
                      "\"edit\":{\"changes\":{\"%s\":["
-                     "{\"range\":{\"start\":{\"line\":%d,\"character\":80},\"end\":{\"line\":%d,\"character\":80}},\"newText\":\";\"}"
-                     "]}}}", uri ? uri : "", line, line);
+                     "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\";\"}"
+                     "]}}}", esc_uri, line, eol_col, line, eol_col);
             LspSafeCat(actions, sizeof(actions), act);
         }
 
         // 2. Use of moved value (E0382)
         if ((code && strcmp(code, "E0382") == 0) || (msg && strstr(msg, "use of moved value") != NULL)) {
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");
-            char act1[512];
+            char esc_uri[1024];
+            LspJsonEsc(uri ? uri : "", esc_uri, sizeof(esc_uri));
+            char act1[1536];
             snprintf(act1, sizeof(act1),
                      "{\"title\":\"Borrow value with '&' to prevent transfer of ownership\","
                      "\"kind\":\"quickfix\","
                      "\"isPreferred\":true,"
                      "\"edit\":{\"changes\":{\"%s\":["
                      "{\"range\":{\"start\":{\"line\":%d,\"character\":0},\"end\":{\"line\":%d,\"character\":0}},\"newText\":\"// suggestion: borrow with '&'\\n\"}"
-                     "]}}}", uri ? uri : "", line, line);
+                     "]}}}", esc_uri, line, line);
             LspSafeCat(actions, sizeof(actions), act1);
 
             if (action_count++ > 0) LspSafeCat(actions, sizeof(actions), ",");

@@ -407,12 +407,16 @@ static int IsForbiddenLeakSinkFn(const char *fn) {
            strcmp(fn, "FileSystemWriteText") == 0 ||
            strcmp(fn, "FileSystemAppendText") == 0 ||
            strcmp(fn, "FileWrite") == 0 || strcmp(fn, "FileWriteLine") == 0 ||
+           strcmp(fn, "FileWriteAll") == 0 || strcmp(fn, "FileAppendText") == 0 ||
+           strcmp(fn, "FileSystemWriteBytes") == 0 || strcmp(fn, "FileSystemAppendBytes") == 0 ||
+           strcmp(fn, "WriteAllBytes") == 0 || strcmp(fn, "WriteAllText") == 0 ||
            strcmp(fn, "println") == 0 || strcmp(fn, "printf") == 0 ||
+           strcmp(fn, "panic") == 0 || strcmp(fn, "Panic") == 0 ||
            strcmp(fn, "eprint") == 0 || strcmp(fn, "eprintln") == 0 ||
            strcmp(fn, "fprintf") == 0 || strcmp(fn, "DebugPrint") == 0 ||
            strcmp(fn, "NtfsAdsWriteC") == 0 || strcmp(fn, "LogInfo") == 0 ||
            strcmp(fn, "LogWarn") == 0 || strcmp(fn, "LogError") == 0 ||
-           strcmp(fn, "LogFatal") == 0 ||
+           strcmp(fn, "LogFatal") == 0 || strcmp(fn, "LogDebug") == 0 ||
            strcmp(fn, "send") == 0 || strcmp(fn, "Send") == 0 ||
            strcmp(fn, "ActorSend") == 0 || strcmp(fn, "ChannelSend") == 0 ||
            strcmp(fn, "ChannelTrySend") == 0 || strcmp(fn, "NamedPipeCall") == 0 ||
@@ -420,11 +424,17 @@ static int IsForbiddenLeakSinkFn(const char *fn) {
            strcmp(fn, "MMapWrite") == 0 || strcmp(fn, "DirectIoWrite") == 0 ||
            strcmp(fn, "ProcessWriteStdin") == 0 || strcmp(fn, "ProcessRunC") == 0 ||
            strcmp(fn, "SetEnv") == 0 || strcmp(fn, "ClipboardSet") == 0 ||
-           strcmp(fn, "OsClipboardSetC") == 0 || strcmp(fn, "EtwEmitC") == 0 ||
+           strcmp(fn, "ClipboardWrite") == 0 || strcmp(fn, "OsClipboardSetC") == 0 ||
+           strcmp(fn, "EtwEmitC") == 0 ||
            strcmp(fn, "SmtpSendC") == 0 || strcmp(fn, "HttpFetch") == 0 ||
-           HasPrefix(fn, "SocketSend") || HasPrefix(fn, "TcpSend") ||
-           HasPrefix(fn, "UdpSend") || HasPrefix(fn, "UdpSocketSend") ||
-           HasPrefix(fn, "TlsSend") || HasPrefix(fn, "HttpPost") ||
+           strcmp(fn, "WsSend") == 0 || strcmp(fn, "WebSocketSend") == 0 ||
+           HasPrefix(fn, "SocketSend") || HasPrefix(fn, "SocketWrite") ||
+           HasPrefix(fn, "TcpSend") || HasPrefix(fn, "TcpWrite") ||
+           HasPrefix(fn, "UdpSend") || HasPrefix(fn, "UdpWrite") ||
+           HasPrefix(fn, "UdpSocketSend") || HasPrefix(fn, "TlsSend") ||
+           HasPrefix(fn, "TlsWrite") || HasPrefix(fn, "HttpPost") ||
+           HasPrefix(fn, "HttpPut") || HasPrefix(fn, "HttpPatch") ||
+           HasPrefix(fn, "HttpDelete") ||
            HasPrefix(fn, "HttpGet") || HasPrefix(fn, "HttpRequest") ||
            HasPrefix(fn, "WinHttp") || HasPrefix(fn, "ProcessSpawn") ||
            HasPrefix(fn, "ProcessExec") || HasPrefix(fn, "EnvSet") ||
@@ -575,6 +585,17 @@ static int CheckExprTaint(const Node *n, TaintScope *sc, char *culprit, size_t c
         if (is_direct_ident && (strcmp(fname, "append") == 0 || strcmp(fname, "set") == 0) &&
             n->call.argc >= 2 && (extra_tainted || (tainted_mask & ~1u) != 0)) {
             const char *root = RootIdentName(n->call.args[0]);
+            if (root) TaintSet(sc, root, 1, NULL, n->line);
+        }
+        if (!is_direct_ident && n->call.callee && n->call.callee->type == NMEMBER &&
+            fname && any_arg_tainted &&
+            (strcmp(fname, "Put") == 0 || strcmp(fname, "Set") == 0 ||
+             strcmp(fname, "Push") == 0 || strcmp(fname, "PushBack") == 0 ||
+             strcmp(fname, "PushFront") == 0 || strcmp(fname, "Add") == 0 ||
+             strcmp(fname, "Insert") == 0 || strcmp(fname, "Append") == 0 ||
+             strcmp(fname, "Enqueue") == 0 || strcmp(fname, "Offer") == 0 ||
+             strcmp(fname, "Store") == 0)) {
+            const char *root = RootIdentName(n->call.callee->member.obj);
             if (root) TaintSet(sc, root, 1, NULL, n->line);
         }
         if (is_direct_ident && strcmp(fname, "GetFunction") == 0 && any_arg_tainted) {
@@ -1336,13 +1357,14 @@ static uint32_t g_next_secret_handle = 1;
 static CRITICAL_SECTION g_vault_lock;
 static LONG g_vault_lock_once = 0;
 static void VaultEnsureInit(void) {
-    while (InterlockedCompareExchange(&g_vault_lock_once, 1, 0) != 2) {
-        if (InterlockedCompareExchange(&g_vault_lock_once, 1, 0) == 1) {
-            InitializeCriticalSection(&g_vault_lock);
-            InterlockedExchange(&g_vault_lock_once, 2);
-            break;
+    LONG st = InterlockedCompareExchange(&g_vault_lock_once, 1, 0);
+    if (st == 0) {
+        InitializeCriticalSection(&g_vault_lock);
+        InterlockedExchange(&g_vault_lock_once, 2);
+    } else if (st == 1) {
+        while (InterlockedCompareExchange(&g_vault_lock_once, 2, 2) != 2) {
+            Sleep(0);
         }
-        Sleep(0);
     }
 }
 #else

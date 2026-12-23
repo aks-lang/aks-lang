@@ -831,6 +831,7 @@ static const char *aot_stdlib_benchmarks =
     "                areal->items[i] = valfloat(r[i]);\n"
     "                aimag->items[i] = valfloat(im[i]);\n"
     "            }\n"
+    "            areal->homog_kind = 0; aimag->homog_kind = 0;\n"
     "        }\n"
     "        if (r) free(r); if (im) free(im);\n"
     "        valfree(&imag_val);\n"
@@ -985,8 +986,100 @@ static void AotEmitMIRPhiCopies(FILE *f, const MIRFunc *mfn, int from_bb,
   MIRForEachPhiCopyOnEdge(mfn, from_bb, to_bb, AotEmitPhiCb, &ctx);
 }
 
+static int AotTryEmitBinarySelfRecLoop(FILE *f, const FnProto *fn, const MIRFunc *mfn) {
+  if (!mfn || mfn->param_count != 1 || mfn->ret_ty.kind != MIR_TY_I64 ||
+      mfn->locals[0].ty.kind != MIR_TY_I64 || mfn->block_count != 3)
+    return 0;
+  const MIRBlock *b0 = &mfn->blocks[0], *b1 = &mfn->blocks[1], *b2 = &mfn->blocks[2];
+  int param_alloc = -1, cmp_rhs = -1, cmp_op = 0, cmp_dst = -1;
+  int base_bb = -1, rec_bb = -1;
+  int64_t k_base = 0;
+  int nv = mfn->next_vreg > 0 ? mfn->next_vreg : 1;
+  int *is_p = (int *)calloc((size_t)nv, sizeof(int));
+  int *is_c = (int *)calloc((size_t)nv, sizeof(int));
+  int64_t *cval = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
+  if (!is_p || !is_c || !cval) { free(is_p); free(is_c); free(cval); return 0; }
+  int ok = 1;
+  for (int i = 0; i < b0->inst_count && ok; i++) {
+    const MIRInst *in = &b0->insts[i];
+    if (in->op == MIR_NOP) continue;
+    if (in->op == MIR_ALLOCA && param_alloc < 0) param_alloc = in->dst;
+    else if (in->op == MIR_ALLOCA) continue;
+    else if (in->op == MIR_LOAD && in->lhs == param_alloc && in->dst >= 0 && in->dst < nv) is_p[in->dst] = 1;
+    else if (in->op == MIR_CONST_INT && in->dst >= 0 && in->dst < nv) { is_c[in->dst] = 1; cval[in->dst] = in->ival; }
+    else if ((in->op == MIR_LTE || in->op == MIR_LT || in->op == MIR_GTE || in->op == MIR_GT) &&
+             in->lhs >= 0 && in->rhs >= 0 && is_p[in->lhs] && is_c[in->rhs]) {
+      cmp_op = in->op; cmp_rhs = in->rhs; k_base = cval[in->rhs]; cmp_dst = in->dst;
+    } else if (in->op == MIR_CONDBR && in->cond == cmp_dst) {
+      if (cmp_op == MIR_LTE || cmp_op == MIR_LT) { base_bb = in->target_bb; rec_bb = in->else_bb; }
+      else { base_bb = in->else_bb; rec_bb = in->target_bb; }
+    } else ok = 0;
+  }
+  (void)cmp_rhs;
+  if (!ok || param_alloc < 0 || !cmp_op || base_bb < 0 || rec_bb < 0 || base_bb == rec_bb) {
+    free(is_p); free(is_c); free(cval); return 0;
+  }
+  const MIRBlock *bb = (base_bb == b1->id) ? b1 : (base_bb == b2->id ? b2 : NULL);
+  const MIRBlock *rb = (rec_bb == b1->id) ? b1 : (rec_bb == b2->id ? b2 : NULL);
+  if (!bb || !rb) { free(is_p); free(is_c); free(cval); return 0; }
+  int base_ret_p = 0, base_seen = 0; int64_t base_c = 0;
+  for (int i = 0; i < bb->inst_count && ok; i++) {
+    const MIRInst *in = &bb->insts[i];
+    if (in->op == MIR_NOP) continue;
+    if (in->op == MIR_LOAD && in->lhs == param_alloc && in->dst >= 0 && in->dst < nv) is_p[in->dst] = 1;
+    else if (in->op == MIR_CONST_INT && in->dst >= 0 && in->dst < nv) { is_c[in->dst] = 1; cval[in->dst] = in->ival; }
+    else if (in->op == MIR_RET && in->lhs >= 0) {
+      if (is_p[in->lhs]) { base_ret_p = 1; base_seen = 1; }
+      else if (is_c[in->lhs]) { base_c = cval[in->lhs]; base_seen = 1; }
+      else ok = 0;
+    } else ok = 0;
+  }
+  int64_t *sub_d = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
+  int *is_sub = (int *)calloc((size_t)nv, sizeof(int));
+  int *is_call = (int *)calloc((size_t)nv, sizeof(int));
+  int64_t *call_d = (int64_t *)calloc((size_t)nv, sizeof(int64_t));
+  int *is_sum = (int *)calloc((size_t)nv, sizeof(int));
+  int64_t d1 = 0, d2 = 0; int ret_sum_ok = 0, ncalls = 0;
+  if (!sub_d || !is_sub || !is_call || !call_d || !is_sum) ok = 0;
+  for (int i = 0; i < rb->inst_count && ok; i++) {
+    const MIRInst *in = &rb->insts[i];
+    if (in->op == MIR_NOP) continue;
+    if (in->op == MIR_LOAD && in->lhs == param_alloc && in->dst >= 0 && in->dst < nv) is_p[in->dst] = 1;
+    else if (in->op == MIR_CONST_INT && in->dst >= 0 && in->dst < nv) { is_c[in->dst] = 1; cval[in->dst] = in->ival; }
+    else if (in->op == MIR_SUB && in->dst >= 0 && in->dst < nv && is_p[in->lhs] && is_c[in->rhs] && cval[in->rhs] >= 1) {
+      is_sub[in->dst] = 1; sub_d[in->dst] = cval[in->rhs];
+    } else if (in->op == MIR_CALL && in->sval && mfn->name && strcmp(in->sval, mfn->name) == 0 &&
+               in->argc == 1 && in->args[0] >= 0 && is_sub[in->args[0]] && in->dst >= 0 && in->dst < nv) {
+      is_call[in->dst] = 1; call_d[in->dst] = sub_d[in->args[0]]; ncalls++;
+    } else if (in->op == MIR_ADD && in->dst >= 0 && in->dst < nv && is_call[in->lhs] && is_call[in->rhs]) {
+      is_sum[in->dst] = 1; d1 = call_d[in->lhs]; d2 = call_d[in->rhs];
+    } else if (in->op == MIR_RET && in->lhs >= 0 && is_sum[in->lhs]) {
+      ret_sum_ok = 1;
+    } else ok = 0;
+  }
+  free(is_p); free(is_c); free(cval); free(sub_d); free(is_sub); free(is_call); free(call_d); free(is_sum);
+  if (!ok || !base_seen || !ret_sum_ok || ncalls != 2 || d1 < 1 || d2 < 1) return 0;
+  int64_t d_sm = d1 <= d2 ? d1 : d2, d_big = d1 <= d2 ? d2 : d1;
+  const char *cont = (cmp_op == MIR_LTE || cmp_op == MIR_GT) ? ">" : ">=";
+  fprintf(f, "// aksmir-lowered native function for %s (loopified self-recursion)\n", fn->name);
+  fprintf(f, "static int64_t aot_mir_%d(int64_t p0) {\n", fn->id);
+  fprintf(f, "    int64_t _acc = 0;\n");
+  fprintf(f, "    while (p0 %s %lldLL) {\n", cont, (long long)k_base);
+  fprintf(f, "        _acc += aot_mir_%d(p0 - %lldLL);\n", fn->id, (long long)d_sm);
+  fprintf(f, "        p0 -= %lldLL;\n", (long long)d_big);
+  fprintf(f, "    }\n");
+  if (base_ret_p) fprintf(f, "    return _acc + p0;\n}\n\n");
+  else fprintf(f, "    return _acc + %lldLL;\n}\n\n", (long long)base_c);
+  fprintf(f, "static AKSValue fn_%d(AKSValue *args, int argc) {\n", fn->id);
+  fprintf(f, "    int64_t a0 = (0 < argc) ? valtoint(args[0]) : 0;\n");
+  fprintf(f, "    return valint(aot_mir_%d(a0));\n}\n\n", fn->id);
+  return 1;
+}
+
 void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn,
                         const MIRFunc *mfn) {
+  if (AotTryEmitBinarySelfRecLoop(f, fn, mfn))
+    return;
   const char *ret_ct = AotCTypeFromMIR(mfn->ret_ty.kind);
   fprintf(f, "// aksmir-lowered native function for %s\n", fn->name);
   fprintf(f, "static %s aot_mir_%d(", ret_ct, fn->id);
@@ -1412,14 +1505,36 @@ void AotEmitMIRFuncPair(FILE *f, Compiler *c, const FnProto *fn,
 }
 
 static const char *aot_native_hashmap_helpers =
-    "typedef struct { AKSValue key; AKSValue val; uint64_t hash; uint8_t state; } AOTMapSlot;\n"
-    "typedef struct { AOTMapSlot *slots; int cap; int count; int tombed; } AOTNativeHashMap;\n"
+    "typedef struct { AKSValue key; AKSValue val; } AOTMapEntry;\n"
+    "typedef struct { AOTMapEntry *entries; uint8_t *states; int cap; int count; int tombed; } AOTNativeHashMap;\n"
+    "static inline int aot_map_ctz32(uint32_t x) {\n"
+    "#if defined(_MSC_VER)\n"
+    "    unsigned long r = 0; _BitScanForward(&r, x); return (int)r;\n"
+    "#else\n"
+    "    return __builtin_ctz(x);\n"
+    "#endif\n"
+    "}\n"
+    "static inline void aot_map_set_state(AOTNativeHashMap *m, int idx, uint8_t tg) {\n"
+    "    m->states[idx] = tg; if (idx < 16) m->states[m->cap + idx] = tg;\n"
+    "}\n"
     "static inline uint64_t aot_map_mix64(uint64_t x) {\n"
     "    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;\n"
     "    x ^= x >> 27; x *= 0x94D049BB133111EBULL; return x ^ (x >> 31);\n"
     "}\n"
-    "static inline uint64_t aot_map_hash(AKSValue v, int d) {\n"
-    "    if ((v >> 48) == 0xFFF1ULL) return aot_map_mix64((uint64_t)(((int64_t)(v << 16)) >> 16));\n"
+    "static inline uint64_t aot_map_hash_int(AKSValue u) {\n"
+    "    uint64_t h = (uint64_t)(((int64_t)(u << 16)) >> 16) * 11400714819323198485ULL;\n"
+    "    return h ^ (h >> 32);\n"
+    "}\n"
+    "static inline uint64_t aot_map_hash_str_bytes(const char *p, int n) {\n"
+    "    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(uint32_t)n;\n"
+    "    int i = 0;\n"
+    "    for (; i + 8 <= n; i += 8) { uint64_t w = 0; memcpy(&w, p + i, 8); h ^= w; h *= 0xBF58476D1CE4E5B9ULL; h ^= (h >> 29); }\n"
+    "    if (i < n) { uint64_t w = 0; memcpy(&w, p + i, (size_t)(n - i)); h ^= w; h *= 0x94D049BB133111EBULL; }\n"
+    "    return aot_map_mix64(h);\n"
+    "}\n"
+    "uint64_t aot_map_hash(AKSValue v, int d) {\n"
+    "    if ((v >> 48) == 0xFFF1ULL) return aot_map_hash_int(v);\n"
+    "    if ((v >> 48) == 0xFFF4ULL) { AKSString *s = valtostrptr(v); return (s && s->data) ? aot_map_hash_str_bytes(s->data, s->len) : 0x811C9DC5ULL; }\n"
     "    if (d > 8) return 0x9E3779B97F4A7C15ULL;\n"
     "    switch (valtype(v)) {\n"
     "        case VALINT: return aot_map_mix64((uint64_t)valtoint(v));\n"
@@ -1432,56 +1547,101 @@ static const char *aot_native_hashmap_helpers =
     "        }\n"
     "        case VALBOOL: return valtobool(v) ? 0x9E3779B97F4A7C15ULL : 0x517CC1B727220A95ULL;\n"
     "        case VALNULL: return 0x243F6A8885A308D3ULL;\n"
-    "        case VALSTR: {\n"
-    "            AKSString *s = valtostrptr(v); if (!s || !s->data) return 0x811C9DC5ULL;\n"
-    "            uint64_t h = 14695981039346656037ULL;\n"
-    "            for (int i = 0; i < s->len; i++) { h ^= (uint8_t)s->data[i]; h *= 1099511628211ULL; }\n"
-    "            return aot_map_mix64(h);\n"
-    "        }\n"
     "        default: return aot_map_mix64((uint64_t)v);\n"
     "    }\n"
     "}\n"
-    "static void aot_map_free(void *raw) {\n"
+    "void aot_map_free(void *raw) {\n"
     "    AOTNativeHashMap *m = (AOTNativeHashMap *)raw; if (!m) return;\n"
-    "    if (m->slots) {\n"
+    "    if (m->entries) {\n"
     "        for (int i = 0; i < m->cap; i++) {\n"
-    "            if (m->slots[i].state == 1) { valfree(&m->slots[i].key); valfree(&m->slots[i].val); }\n"
+    "            if (m->states[i] & 0x80U) { valfree(&m->entries[i].key); valfree(&m->entries[i].val); }\n"
     "        }\n"
-    "        free(m->slots);\n"
+    "        free(m->entries);\n"
     "    }\n"
     "    free(m);\n"
     "}\n"
-    "static int aot_map_rehash(AOTNativeHashMap *m, int nc) {\n"
-    "    int cap = 16; while (cap < nc && cap < (1 << 28)) cap <<= 1;\n"
-    "    AOTMapSlot *ns = (AOTMapSlot *)calloc((size_t)cap, sizeof(AOTMapSlot));\n"
-    "    if (!ns) return 0;\n"
+    "int aot_map_rehash(AOTNativeHashMap *m, int nc) {\n"
+    "    int cap = 16; while (cap < nc && cap < (1 << 27)) cap <<= 1;\n"
+    "    AOTMapEntry *ne = (AOTMapEntry *)calloc(1, (size_t)cap * sizeof(AOTMapEntry) + (size_t)cap + 16U);\n"
+    "    if (!ne) return 0;\n"
+    "    uint8_t *ns = (uint8_t *)(ne + cap);\n"
     "    uint32_t mask = (uint32_t)(cap - 1);\n"
     "    for (int i = 0; i < m->cap; i++) {\n"
-    "        if (m->slots[i].state == 1) {\n"
-    "            uint32_t idx = (uint32_t)m->slots[i].hash & mask;\n"
-    "            while (ns[idx].state == 1) idx = (idx + 1) & mask;\n"
-    "            ns[idx] = m->slots[i];\n"
+    "        if (m->states[i] & 0x80U) {\n"
+    "            uint64_t h = aot_map_hash(m->entries[i].key, 0);\n"
+    "            uint32_t idx = (uint32_t)h & mask;\n"
+    "            while (ns[idx] & 0x80U) idx = (idx + 1U) & mask;\n"
+    "            uint8_t tg = (uint8_t)(0x80U | (h >> 57));\n"
+    "            ne[idx] = m->entries[i]; ns[idx] = tg; if (idx < 16U) ns[(uint32_t)cap + idx] = tg;\n"
     "        }\n"
     "    }\n"
-    "    free(m->slots); m->slots = ns; m->cap = cap; m->tombed = m->count; return 1;\n"
+    "    free(m->entries); m->entries = ne; m->states = ns; m->cap = cap; m->tombed = m->count; return 1;\n"
     "}\n"
-    "static int aot_map_find(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft) {\n"
-    "    uint32_t mask = (uint32_t)(m->cap - 1), idx = (uint32_t)h & mask;\n"
-    "    int tomb = -1;\n"
-    "    for (;;) {\n"
-    "        AOTMapSlot *s = &m->slots[idx];\n"
-    "        if (s->state == 0) { if (ft) *ft = (tomb >= 0) ? tomb : (int)idx; return -1; }\n"
-    "        if (s->state == 1) { if (s->hash == h && (s->key == k || (((k >> 48) != 0xFFF1ULL || (s->key >> 48) != 0xFFF1ULL) && valtobool(valeq(s->key, k))))) return (int)idx; }\n"
-    "        else if (tomb < 0) tomb = (int)idx;\n"
-    "        idx = (idx + 1) & mask;\n"
+    "static inline int aot_map_key_eq(AKSValue ek, AKSValue k) {\n"
+    "    if (ek == k) return 1;\n"
+    "    if ((ek >> 48) == 0xFFF4ULL && (k >> 48) == 0xFFF4ULL) {\n"
+    "        AKSString *s1 = valtostrptr(ek), *s2 = valtostrptr(k);\n"
+    "        return s1 && s2 && s1->len == s2->len && (s1->data == s2->data || memcmp(s1->data, s2->data, (size_t)s1->len) == 0);\n"
     "    }\n"
+    "    return (((k >> 48) != 0xFFF1ULL || (ek >> 48) != 0xFFF1ULL) && valtobool(valeq(ek, k)));\n"
+    "}\n"
+    "static inline int aot_map_find_int(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft) {\n"
+    "    uint32_t mask = (uint32_t)(m->cap - 1), idx = (uint32_t)h & mask;\n"
+    "    uint8_t tag = (uint8_t)(0x80U | (h >> 57));\n"
+    "    int tomb = -1;\n"
+    "#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)\n"
+    "    __m128i vtag = _mm_set1_epi8((char)tag), vzero = _mm_setzero_si128(), vtomb = _mm_set1_epi8(1);\n"
+    "    for (;;) {\n"
+    "        __m128i g = _mm_loadu_si128((const __m128i *)(m->states + idx));\n"
+    "        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtag));\n"
+    "        while (mm) { int b = aot_map_ctz32(mm); uint32_t sidx = (idx + (uint32_t)b) & mask; if (m->entries[sidx].key == k) return (int)sidx; mm &= mm - 1U; }\n"
+    "        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vzero));\n"
+    "        if (em) { if (ft) { if (tomb >= 0) *ft = tomb; else { uint32_t e0 = em & (0U - em); uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)) & (e0 - 1U); *ft = (int)((idx + (uint32_t)aot_map_ctz32(tm ? tm : em)) & mask); } } return -1; }\n"
+    "        if (ft && tomb < 0) { uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)); if (tm) tomb = (int)((idx + (uint32_t)aot_map_ctz32(tm)) & mask); }\n"
+    "        idx = (idx + 16U) & mask;\n"
+    "    }\n"
+    "#else\n"
+    "    for (;;) {\n"
+    "        uint8_t st = m->states[idx];\n"
+    "        if (st == 0) { if (ft) *ft = (tomb >= 0) ? tomb : (int)idx; return -1; }\n"
+    "        if (st == tag && m->entries[idx].key == k) return (int)idx;\n"
+    "        if (st == 1 && tomb < 0) tomb = (int)idx;\n"
+    "        idx = (idx + 1U) & mask;\n"
+    "    }\n"
+    "#endif\n"
+    "}\n"
+    "int aot_map_find(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft) {\n"
+    "    if ((k >> 48) == 0xFFF1ULL) return aot_map_find_int(m, k, h, ft);\n"
+    "    uint32_t mask = (uint32_t)(m->cap - 1), idx = (uint32_t)h & mask;\n"
+    "    uint8_t tag = (uint8_t)(0x80U | (h >> 57));\n"
+    "    int tomb = -1;\n"
+    "#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)\n"
+    "    __m128i vtag = _mm_set1_epi8((char)tag), vzero = _mm_setzero_si128(), vtomb = _mm_set1_epi8(1);\n"
+    "    for (;;) {\n"
+    "        __m128i g = _mm_loadu_si128((const __m128i *)(m->states + idx));\n"
+    "        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtag));\n"
+    "        while (mm) { int b = aot_map_ctz32(mm); uint32_t sidx = (idx + (uint32_t)b) & mask; if (aot_map_key_eq(m->entries[sidx].key, k)) return (int)sidx; mm &= mm - 1U; }\n"
+    "        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vzero));\n"
+    "        if (em) { if (ft) { if (tomb >= 0) *ft = tomb; else { uint32_t e0 = em & (0U - em); uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)) & (e0 - 1U); *ft = (int)((idx + (uint32_t)aot_map_ctz32(tm ? tm : em)) & mask); } } return -1; }\n"
+    "        if (ft && tomb < 0) { uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)); if (tm) tomb = (int)((idx + (uint32_t)aot_map_ctz32(tm)) & mask); }\n"
+    "        idx = (idx + 16U) & mask;\n"
+    "    }\n"
+    "#else\n"
+    "    for (;;) {\n"
+    "        uint8_t st = m->states[idx];\n"
+    "        if (st == 0) { if (ft) *ft = (tomb >= 0) ? tomb : (int)idx; return -1; }\n"
+    "        if (st == tag && aot_map_key_eq(m->entries[idx].key, k)) return (int)idx;\n"
+    "        if (st == 1 && tomb < 0) tomb = (int)idx;\n"
+    "        idx = (idx + 1U) & mask;\n"
+    "    }\n"
+    "#endif\n"
     "}\n\n";
 
 static const char *aot_native_hashmap_dispatch =
     "    if (strcmp(name, \"_NativeHashMapNew\") == 0) {\n"
     "        AKSValue obj = valstruct(\"HashMap\"); AKSStruct *st = valtoobj(obj);\n"
     "        AOTNativeHashMap *m = (AOTNativeHashMap *)calloc(1, sizeof(AOTNativeHashMap));\n"
-    "        m->cap = 16; m->slots = (AOTMapSlot *)calloc(16, sizeof(AOTMapSlot));\n"
+    "        m->cap = 64; m->entries = (AOTMapEntry *)calloc(1, 64 * sizeof(AOTMapEntry) + 64 + 16); m->states = (uint8_t *)(m->entries + 64);\n"
     "        st->native_data = m; st->native_free = aot_map_free;\n"
     "        PUSH(obj); *stacktopptr = stacktop; return 1;\n"
     "    }\n"
@@ -1494,10 +1654,10 @@ static const char *aot_native_hashmap_dispatch =
     "        if (argc != 3) return -1; AKSValue v = POP(), k = POP(), mv = POP();\n"
     "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
     "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
-    "            if ((m->tombed + 1) * 10 >= m->cap * 7) aot_map_rehash(m, (m->count * 2 >= m->cap) ? (m->cap * 2) : m->cap);\n"
+    "            if ((m->tombed + 1) * 4 >= m->cap * 3) aot_map_rehash(m, (m->count * 2 >= m->cap) ? (m->cap * 2) : m->cap);\n"
     "            uint64_t h = aot_map_hash(k, 0); int ins = -1, f = aot_map_find(m, k, h, &ins);\n"
-    "            if (f >= 0) { valfree(&m->slots[f].val); m->slots[f].val = v; valfree(&k); }\n"
-    "            else { if (m->slots[ins].state == 0) m->tombed++; m->slots[ins].key = k; m->slots[ins].val = v; m->slots[ins].hash = h; m->slots[ins].state = 1; m->count++; }\n"
+    "            if (f >= 0) { valfree(&m->entries[f].val); m->entries[f].val = v; valfree(&k); }\n"
+    "            else { if (m->states[ins] == 0) m->tombed++; m->entries[ins].key = k; m->entries[ins].val = v; aot_map_set_state(m, ins, (uint8_t)(0x80U | (h >> 57))); m->count++; }\n"
     "        } else { valfree(&v); valfree(&k); }\n"
     "        valfree(&mv); PUSH(valnull()); *stacktopptr = stacktop; return 1;\n"
     "    }\n"
@@ -1505,7 +1665,7 @@ static const char *aot_native_hashmap_dispatch =
     "        if (argc != 2) return -1; AKSValue k = POP(), mv = POP(), r = valnull();\n"
     "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
     "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
-    "            int f = aot_map_find(m, k, aot_map_hash(k, 0), NULL); if (f >= 0) r = valcopy(m->slots[f].val);\n"
+    "            int f = aot_map_find(m, k, aot_map_hash(k, 0), NULL); if (f >= 0) r = valcopy(m->entries[f].val);\n"
     "        }\n"
     "        valfree(&k); valfree(&mv); PUSH(r); *stacktopptr = stacktop; return 1;\n"
     "    }\n"
@@ -1522,7 +1682,7 @@ static const char *aot_native_hashmap_dispatch =
     "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
     "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
     "            int f = aot_map_find(m, k, aot_map_hash(k, 0), NULL);\n"
-    "            if (f >= 0) { valfree(&m->slots[f].key); r = m->slots[f].val; m->slots[f].key = valnull(); m->slots[f].val = valnull(); m->slots[f].state = 2; m->count--; }\n"
+    "            if (f >= 0) { valfree(&m->entries[f].key); r = m->entries[f].val; m->entries[f].key = valnull(); m->entries[f].val = valnull(); aot_map_set_state(m, f, 1); m->count--; }\n"
     "        }\n"
     "        valfree(&k); valfree(&mv); PUSH(r); *stacktopptr = stacktop; return 1;\n"
     "    }\n"
@@ -1539,7 +1699,7 @@ static const char *aot_native_hashmap_dispatch =
     "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
     "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
     "            arr = valarr(m->count); AKSArray *a = valtoarr(arr);\n"
-    "            for (int i = 0; i < m->cap; i++) if (m->slots[i].state == 1) a->items[a->count++] = valcopy(m->slots[i].key);\n"
+    "            for (int i = 0; i < m->cap; i++) if (m->states[i] & 0x80U) a->items[a->count++] = valcopy(m->entries[i].key);\n"
     "        } else arr = valarr(0);\n"
     "        valfree(&mv); PUSH(arr); *stacktopptr = stacktop; return 1;\n"
     "    }\n"
@@ -1548,7 +1708,7 @@ static const char *aot_native_hashmap_dispatch =
     "        if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n"
     "            AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n"
     "            arr = valarr(m->count); AKSArray *a = valtoarr(arr);\n"
-    "            for (int i = 0; i < m->cap; i++) if (m->slots[i].state == 1) a->items[a->count++] = valcopy(m->slots[i].val);\n"
+    "            for (int i = 0; i < m->cap; i++) if (m->states[i] & 0x80U) a->items[a->count++] = valcopy(m->entries[i].val);\n"
     "        } else arr = valarr(0);\n"
     "        valfree(&mv); PUSH(arr); *stacktopptr = stacktop; return 1;\n"
     "    }\n";
@@ -2219,7 +2379,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        slicearr->refcount = 1; slicearr->invalidated = 0; "
              "slicearr->isstack = 0;\n");
   fprintf(f, "        slicearr->isslice = 1; slicearr->has_slices = 0; "
-             "slicearr->detached = NULL;\n");
+             "slicearr->detached = NULL; slicearr->homog_kind = 0; parentarr->homog_kind = 0;\n");
   fprintf(f, "        parentarr->has_slices = 1; slicearr->parent = "
              "valcopy(arrval);\n");
   fprintf(f, "        slicearr->items = parentarr->items + start; "
@@ -2518,7 +2678,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        AKSArray *a = valtoarr(args[0]);\n");
   fprintf(f, "        if (a && !a->invalidated) {\n");
   fprintf(f, "            if (a->count >= a->capacity) { int nc = a->capacity ? a->capacity * 2 : 8; AKSValue *ni = realloc(a->items, (size_t)nc * sizeof(AKSValue)); if (ni) { a->items = ni; a->capacity = nc; } }\n");
-  fprintf(f, "            if (a->count < a->capacity) a->items[a->count++] = valcopy(args[1]);\n");
+  fprintf(f, "            if (a->count < a->capacity) { a->items[a->count++] = valcopy(args[1]); a->homog_kind = 0; }\n");
   fprintf(f, "        }\n");
   fprintf(f, "        return valcopy(args[0]);\n");
   fprintf(f, "    }\n");
@@ -2528,10 +2688,10 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "            AKSValue mv = args[0], k = args[1], v = args[2];\n");
   fprintf(f, "            if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n");
   fprintf(f, "                AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n");
-  fprintf(f, "                if ((m->tombed + 1) * 10 >= m->cap * 7) aot_map_rehash(m, (m->count * 2 >= m->cap) ? (m->cap * 2) : m->cap);\n");
+  fprintf(f, "                if ((m->tombed + 1) * 4 >= m->cap * 3) aot_map_rehash(m, (m->count * 2 >= m->cap) ? (m->cap * 2) : m->cap);\n");
   fprintf(f, "                uint64_t h = aot_map_hash(k, 0); int ins = -1, fi = aot_map_find(m, k, h, &ins);\n");
-  fprintf(f, "                if (fi >= 0) { valfree(&m->slots[fi].val); m->slots[fi].val = valcopy(v); }\n");
-  fprintf(f, "                else { if (m->slots[ins].state == 0) m->tombed++; m->slots[ins].key = valcopy(k); m->slots[ins].val = valcopy(v); m->slots[ins].hash = h; m->slots[ins].state = 1; m->count++; }\n");
+  fprintf(f, "                if (fi >= 0) { valfree(&m->entries[fi].val); m->entries[fi].val = valcopy(v); }\n");
+  fprintf(f, "                else { if (m->states[ins] == 0) m->tombed++; m->entries[ins].key = valcopy(k); m->entries[ins].val = valcopy(v); aot_map_set_state(m, ins, (uint8_t)(0x80U | (h >> 57))); m->count++; }\n");
   fprintf(f, "            }\n");
   fprintf(f, "            return valnull();\n");
   fprintf(f, "        }\n");
@@ -2539,7 +2699,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "            AKSValue mv = args[0], k = args[1];\n");
   fprintf(f, "            if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n");
   fprintf(f, "                AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n");
-  fprintf(f, "                int fi = aot_map_find(m, k, aot_map_hash(k, 0), NULL); if (fi >= 0) return valcopy(m->slots[fi].val);\n");
+  fprintf(f, "                int fi = aot_map_find(m, k, aot_map_hash(k, 0), NULL); if (fi >= 0) return valcopy(m->entries[fi].val);\n");
   fprintf(f, "            }\n");
   fprintf(f, "            return valnull();\n");
   fprintf(f, "        }\n");
@@ -2548,7 +2708,7 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "            if (valtype(mv) == VALSTRUCT && valtoobj(mv) && valtoobj(mv)->native_data) {\n");
   fprintf(f, "                AOTNativeHashMap *m = (AOTNativeHashMap*)valtoobj(mv)->native_data;\n");
   fprintf(f, "                int fi = aot_map_find(m, k, aot_map_hash(k, 0), NULL);\n");
-  fprintf(f, "                if (fi >= 0) { AKSValue r = m->slots[fi].val; valfree(&m->slots[fi].key); m->slots[fi].key = valnull(); m->slots[fi].val = valnull(); m->slots[fi].state = 2; m->count--; return r; }\n");
+  fprintf(f, "                if (fi >= 0) { AKSValue r = m->entries[fi].val; valfree(&m->entries[fi].key); m->entries[fi].key = valnull(); m->entries[fi].val = valnull(); aot_map_set_state(m, fi, 1); m->count--; return r; }\n");
   fprintf(f, "            }\n");
   fprintf(f, "            return valnull();\n");
   fprintf(f, "        }\n");
@@ -2640,20 +2800,20 @@ void AotEmitStdlibTailAndCallEx(FILE *f, int split_mode) {
   fprintf(f, "        AKSStruct *s = valtoobj(recv);\n");
   fprintf(f, "        if (s && !s->invalidated && s->native_data && s->typename && s->typename[0] == 'H' && strcmp(s->typename, \"HashMap\") == 0) {\n");
   fprintf(f, "            AOTNativeHashMap *hm = (AOTNativeHashMap*)s->native_data;\n");
-  fprintf(f, "            if (m[0] == 'P' && strcmp(m, \"Put\") == 0 && argc == 2) {\n");
-  fprintf(f, "                if ((hm->tombed + 1) * 10 >= hm->cap * 7) aot_map_rehash(hm, (hm->count * 2 >= hm->cap) ? (hm->cap * 2) : hm->cap);\n");
+  fprintf(f, "            if (m[0] == 'P' && m[1] == 'u' && m[2] == 't' && m[3] == 0 && argc == 2) {\n");
+  fprintf(f, "                if ((hm->tombed + 1) * 4 >= hm->cap * 3) aot_map_rehash(hm, (hm->count * 2 >= hm->cap) ? (hm->cap * 2) : hm->cap);\n");
   fprintf(f, "                uint64_t h = aot_map_hash(args[0], 0); int ins = -1, fi = aot_map_find(hm, args[0], h, &ins);\n");
-  fprintf(f, "                if (fi >= 0) { valfree(&hm->slots[fi].val); hm->slots[fi].val = valcopy(args[1]); }\n");
-  fprintf(f, "                else { if (hm->slots[ins].state == 0) hm->tombed++; hm->slots[ins].key = valcopy(args[0]); hm->slots[ins].val = valcopy(args[1]); hm->slots[ins].hash = h; hm->slots[ins].state = 1; hm->count++; }\n");
+  fprintf(f, "                if (fi >= 0) { valfree(&hm->entries[fi].val); hm->entries[fi].val = valcopy(args[1]); }\n");
+  fprintf(f, "                else { if (hm->states[ins] == 0) hm->tombed++; hm->entries[ins].key = valcopy(args[0]); hm->entries[ins].val = valcopy(args[1]); aot_map_set_state(hm, ins, (uint8_t)(0x80U | (h >> 57))); hm->count++; }\n");
   fprintf(f, "                return valnull();\n");
   fprintf(f, "            }\n");
-  fprintf(f, "            if (m[0] == 'G' && strcmp(m, \"Get\") == 0 && argc == 1) {\n");
+  fprintf(f, "            if (m[0] == 'G' && m[1] == 'e' && m[2] == 't' && m[3] == 0 && argc == 1) {\n");
   fprintf(f, "                int fi = aot_map_find(hm, args[0], aot_map_hash(args[0], 0), NULL);\n");
-  fprintf(f, "                return (fi >= 0) ? valcopy(hm->slots[fi].val) : valnull();\n");
+  fprintf(f, "                return (fi >= 0) ? valcopy(hm->entries[fi].val) : valnull();\n");
   fprintf(f, "            }\n");
-  fprintf(f, "            if (m[0] == 'R' && strcmp(m, \"Remove\") == 0 && argc == 1) {\n");
+  fprintf(f, "            if (m[0] == 'R' && m[1] == 'e' && m[2] == 'm' && m[3] == 'o' && strcmp(m + 4, \"ve\") == 0 && argc == 1) {\n");
   fprintf(f, "                int fi = aot_map_find(hm, args[0], aot_map_hash(args[0], 0), NULL);\n");
-  fprintf(f, "                if (fi >= 0) { AKSValue r = hm->slots[fi].val; valfree(&hm->slots[fi].key); hm->slots[fi].key = valnull(); hm->slots[fi].val = valnull(); hm->slots[fi].state = 2; hm->count--; return r; }\n");
+  fprintf(f, "                if (fi >= 0) { AKSValue r = hm->entries[fi].val; valfree(&hm->entries[fi].key); hm->entries[fi].key = valnull(); hm->entries[fi].val = valnull(); aot_map_set_state(hm, fi, 1); hm->count--; return r; }\n");
   fprintf(f, "                return valnull();\n");
   fprintf(f, "            }\n");
   fprintf(f, "            if (m[0] == 'C' && strcmp(m, \"ContainsKey\") == 0 && argc == 1) {\n");

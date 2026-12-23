@@ -32,8 +32,14 @@ extern uint32_t gCapAllowMask;
 extern const char *gcompiletarget;
 extern int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_limit);
 extern void AotEmitCallDynamicPublic(FILE *f, int split_mode, int fn_limit);
+extern int AotTryEmitTypedLoopRegion(FILE *f, const Compiler *c, FnProto *fn,
+                                     int start_ip, int end_ip, int loop_ip,
+                                     const int *depths, const uint8_t *is_jt,
+                                     int maxlocalslot, const int *slot_to_group,
+                                     int sroa_max, int sroa_gcnt,
+                                     const int *sroa_fc, const int *sroa_fids);
 
-static int32_t GetJumpOffset(uint8_t op, uint8_t *ip) {
+static int32_t GetJumpOffset(uint8_t op, const uint8_t *ip) {
   (void)op;
   return (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) |
                    ((uint32_t)ip[3] << 8) | (uint32_t)ip[4]);
@@ -180,6 +186,9 @@ void AotEmitCoreValueDefs(FILE *f) {
   fprintf(f, "AKSValue valclonestruct(AKSValue srcval);\n");
   fprintf(f, "AKSValue valboundmethod(AKSValue receiver, const char *name);\n");
   fprintf(f, "AKSValue aot_call_method(AKSValue recv, int gsid, AKSValue *args, int argc);\n");
+  fprintf(f, "#ifndef AKS_SPLIT_USER_FAST_METHOD\n");
+  fprintf(f, "#define aks_fast_call_method(r, fid, m, args, argc) aot_call_method(r, fid, args, argc)\n");
+  fprintf(f, "#endif\n");
   fprintf(f, "AKSValue valcopy_heap(AKSValue v);\n");
   fprintf(f, "#if defined(_MSC_VER)\n");
   fprintf(f, "#define ALWAYS_INLINE static __forceinline\n");
@@ -210,6 +219,7 @@ void AotEmitCoreValueDefs(FILE *f) {
   fprintf(f, "    AKSValue parent;\n");
   fprintf(f, "    void *arena;\n");
   fprintf(f, "    AKSDetachedBuffer *detached;\n");
+  fprintf(f, "    uint8_t homog_kind;\n");
   fprintf(f, "};\n\n");
 
   fprintf(f, "struct AKSStruct {\n");
@@ -281,6 +291,356 @@ static void EmitPreludeWriteback(FILE *f, int maxlocalslot) {
             k, k, k, k, k);
   }
 }
+
+#define AOT_SROA_MAX_LOCALS 128
+#define AOT_SROA_MAX_GROUPS 8
+#define AOT_SROA_MAX_FIELDS 16
+
+typedef struct {
+  int active;
+  int owner_slot;
+  int ns_ip;
+  int max_use_ip;
+  int field_count;
+  int field_ids[AOT_SROA_MAX_FIELDS];
+  int has_copy;
+} AotSroaGroup;
+
+typedef struct {
+  int group_count;
+  AotSroaGroup groups[AOT_SROA_MAX_GROUPS];
+  int slot_to_group[AOT_SROA_MAX_LOCALS];
+} AotSroaPlan;
+
+static int SroaFindRoot(int *parent, int x) {
+  while (parent[x] != x) {
+    parent[x] = parent[parent[x]];
+    x = parent[x];
+  }
+  return x;
+}
+
+static void SroaUnion(int *parent, int a, int b) {
+  int ra = SroaFindRoot(parent, a);
+  int rb = SroaFindRoot(parent, b);
+  if (ra != rb)
+    parent[rb] = ra;
+}
+
+static int SroaAddField(AotSroaGroup *g, int fid) {
+  for (int i = 0; i < g->field_count; i++) {
+    if (g->field_ids[i] == fid)
+      return i;
+  }
+  if (g->field_count >= AOT_SROA_MAX_FIELDS)
+    return -1;
+  g->field_ids[g->field_count] = fid;
+  return g->field_count++;
+}
+
+static int SroaFindField(const AotSroaGroup *g, int fid) {
+  for (int i = 0; i < g->field_count; i++) {
+    if (g->field_ids[i] == fid)
+      return i;
+  }
+  return -1;
+}
+
+static uint16_t ReadU16BE(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void AotBuildSroaPlan(FnProto *fn, int start_ip, int end_ip,
+                             const uint8_t *is_jt, int maxlocalslot,
+                             int split_fn0_mode, AotSroaPlan *plan) {
+  memset(plan, 0, sizeof(*plan));
+  for (int i = 0; i < AOT_SROA_MAX_LOCALS; i++)
+    plan->slot_to_group[i] = -1;
+  if (split_fn0_mode != 0 || maxlocalslot < 0 || maxlocalslot >= AOT_SROA_MAX_LOCALS)
+    return;
+
+  int parent[AOT_SROA_MAX_LOCALS];
+  uint8_t bad[AOT_SROA_MAX_LOCALS];
+  int ns_count[AOT_SROA_MAX_LOCALS];
+  int ns_ip[AOT_SROA_MAX_LOCALS];
+  int ns_tid[AOT_SROA_MAX_LOCALS];
+  int min_cp_ip[AOT_SROA_MAX_LOCALS];
+  int min_use_ip[AOT_SROA_MAX_LOCALS];
+  int max_use_ip[AOT_SROA_MAX_LOCALS];
+  uint8_t is_alias[AOT_SROA_MAX_LOCALS];
+  int alias_src[AOT_SROA_MAX_LOCALS];
+  int copy_count[AOT_SROA_MAX_LOCALS];
+  for (int i = 0; i <= maxlocalslot; i++) {
+    parent[i] = i;
+    bad[i] = (i < fn->paramcount) ? 1 : 0;
+    ns_count[i] = 0;
+    ns_ip[i] = -1;
+    ns_tid[i] = -1;
+    min_cp_ip[i] = 0x7FFFFFFF;
+    min_use_ip[i] = 0x7FFFFFFF;
+    max_use_ip[i] = -1;
+    is_alias[i] = 0;
+    alias_src[i] = -1;
+    copy_count[i] = 0;
+  }
+
+  int ip = start_ip;
+  while (ip < end_ip) {
+    uint8_t op = fn->chunk.code[ip];
+    if (op == OPTRYPUSH || op == OPDEFERPUSH || op == OPERRDEFERPUSH ||
+        op == OPSPAWN || op == OPPUSHREF)
+      return;
+    ip += AotGetInstrLen(op, &fn->chunk.code[ip]);
+  }
+
+  ip = start_ip;
+  while (ip < end_ip) {
+    uint8_t op = fn->chunk.code[ip];
+    int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
+    if (op == OPNEWSTRUCT && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      int tid = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int slot = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if (slot <= maxlocalslot) {
+        if (ns_tid[slot] >= 0 && ns_tid[slot] != tid)
+          bad[slot] = 1;
+        ns_tid[slot] = tid;
+        ns_count[slot]++;
+        ns_ip[slot] = ip;
+        if (ip > max_use_ip[slot])
+          max_use_ip[slot] = ip;
+      }
+      ip += 6;
+      continue;
+    }
+    if (op == OPLOAD && ip + 10 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 4] &&
+        !is_jt[ip + 7] && fn->chunk.code[ip + 3] == OPDUP &&
+        fn->chunk.code[ip + 4] == OPSTORE && fn->chunk.code[ip + 7] == OPGETFIELD &&
+        !(ip + 10 < end_ip && !is_jt[ip + 10] && fn->chunk.code[ip + 10] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int t = (int)ReadU16BE(&fn->chunk.code[ip + 5]);
+      if (s <= maxlocalslot && t <= maxlocalslot) {
+        SroaUnion(parent, s, t);
+        if (t != s) {
+          is_alias[t] = 1;
+          alias_src[t] = s;
+          copy_count[t]++;
+          if (ip < min_cp_ip[t])
+            min_cp_ip[t] = ip;
+        }
+        if (ip < min_use_ip[s])
+          min_use_ip[s] = ip;
+        if (ip + 7 > max_use_ip[s])
+          max_use_ip[s] = ip + 7;
+        if (ip > max_use_ip[t])
+          max_use_ip[t] = ip;
+      }
+      ip += 10;
+      continue;
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int t = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if (s <= maxlocalslot && t <= maxlocalslot) {
+        SroaUnion(parent, s, t);
+        if (t != s) {
+          is_alias[t] = 1;
+          alias_src[t] = s;
+          copy_count[t]++;
+          if (ip < min_cp_ip[t])
+            min_cp_ip[t] = ip;
+        }
+        if (ip < min_use_ip[s])
+          min_use_ip[s] = ip;
+        if (ip > max_use_ip[s])
+          max_use_ip[s] = ip;
+        if (ip > max_use_ip[t])
+          max_use_ip[t] = ip;
+      }
+      ip += 6;
+      continue;
+    }
+    if (op == OPLOAD && ip + 7 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 6] &&
+        fn->chunk.code[ip + 3] == OPSETFIELD && fn->chunk.code[ip + 6] == OPPOP) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      if (s <= maxlocalslot) {
+        if (ip < min_use_ip[s])
+          min_use_ip[s] = ip;
+        if (ip + 6 > max_use_ip[s])
+          max_use_ip[s] = ip + 6;
+      }
+      ip += 7;
+      continue;
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPGETFIELD &&
+        !(ip + 6 < end_ip && !is_jt[ip + 6] && fn->chunk.code[ip + 6] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      if (s <= maxlocalslot) {
+        if (ip < min_use_ip[s])
+          min_use_ip[s] = ip;
+        if (ip + 3 > max_use_ip[s])
+          max_use_ip[s] = ip + 3;
+      }
+      ip += 6;
+      continue;
+    }
+    if (op == OPLOAD || op == OPSTORE) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      if (s <= maxlocalslot)
+        bad[s] = 1;
+    }
+    ip += len;
+  }
+
+  for (int i = 0; i <= maxlocalslot; i++) {
+    if (bad[i])
+      bad[SroaFindRoot(parent, i)] = 1;
+  }
+
+  int root_to_group[AOT_SROA_MAX_LOCALS];
+  for (int i = 0; i <= maxlocalslot; i++)
+    root_to_group[i] = -1;
+
+  for (int r = 0; r <= maxlocalslot; r++) {
+    if (SroaFindRoot(parent, r) != r || bad[r])
+      continue;
+    int owners = 0, owner = -1, has_copy = 0, gmax = -1;
+    for (int s = 0; s <= maxlocalslot; s++) {
+      if (SroaFindRoot(parent, s) != r)
+        continue;
+      if (ns_count[s] > 0) {
+        owners += ns_count[s];
+        owner = s;
+      }
+      if (is_alias[s])
+        has_copy = 1;
+      if (max_use_ip[s] > gmax)
+        gmax = max_use_ip[s];
+    }
+    if (owners == 0 || owner < 0)
+      continue;
+    if (has_copy) {
+      if (owners != 1)
+        continue;
+      int ok = 1;
+      for (int s = 0; s <= maxlocalslot; s++) {
+        if (SroaFindRoot(parent, s) != r || s == owner)
+          continue;
+        if (copy_count[s] != 1 || alias_src[s] != owner ||
+            min_cp_ip[s] <= ns_ip[owner] || min_use_ip[s] < min_cp_ip[s]) {
+          ok = 0;
+          break;
+        }
+      }
+      if (ok) {
+        for (int k = ns_ip[owner] + 1; k <= gmax && k < end_ip; k++) {
+          if (is_jt[k]) {
+            ok = 0;
+            break;
+          }
+        }
+      }
+      if (!ok)
+        continue;
+    }
+    if (plan->group_count >= AOT_SROA_MAX_GROUPS)
+      break;
+    int gid = plan->group_count++;
+    AotSroaGroup *g = &plan->groups[gid];
+    g->active = 1;
+    g->owner_slot = owner;
+    g->ns_ip = ns_ip[owner];
+    g->max_use_ip = gmax;
+    g->has_copy = has_copy;
+    root_to_group[r] = gid;
+  }
+
+  for (int s = 0; s <= maxlocalslot; s++) {
+    int r = SroaFindRoot(parent, s);
+    if (root_to_group[r] >= 0)
+      plan->slot_to_group[s] = root_to_group[r];
+  }
+
+  ip = start_ip;
+  while (ip < end_ip) {
+    uint8_t op = fn->chunk.code[ip];
+    int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
+    if (op == OPLOAD && ip + 10 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 4] &&
+        !is_jt[ip + 7] && fn->chunk.code[ip + 3] == OPDUP &&
+        fn->chunk.code[ip + 4] == OPSTORE && fn->chunk.code[ip + 7] == OPGETFIELD &&
+        !(ip + 10 < end_ip && !is_jt[ip + 10] && fn->chunk.code[ip + 10] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 8]);
+      if (s <= maxlocalslot && plan->slot_to_group[s] >= 0) {
+        AotSroaGroup *g = &plan->groups[plan->slot_to_group[s]];
+        if (SroaAddField(g, fid) < 0)
+          g->active = 0;
+      }
+      ip += 10;
+      continue;
+    }
+    if (op == OPLOAD && ip + 7 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 6] &&
+        fn->chunk.code[ip + 3] == OPSETFIELD && fn->chunk.code[ip + 6] == OPPOP) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if (s <= maxlocalslot && plan->slot_to_group[s] >= 0) {
+        AotSroaGroup *g = &plan->groups[plan->slot_to_group[s]];
+        if (SroaAddField(g, fid) < 0)
+          g->active = 0;
+      }
+      ip += 7;
+      continue;
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPGETFIELD &&
+        !(ip + 6 < end_ip && !is_jt[ip + 6] && fn->chunk.code[ip + 6] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if (s <= maxlocalslot && plan->slot_to_group[s] >= 0) {
+        AotSroaGroup *g = &plan->groups[plan->slot_to_group[s]];
+        if (SroaAddField(g, fid) < 0)
+          g->active = 0;
+      }
+      ip += 6;
+      continue;
+    }
+    if (op == OPNEWSTRUCT && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      ip += 6;
+      continue;
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      ip += 6;
+      continue;
+    }
+    ip += len;
+  }
+
+  for (int gid = 0; gid < plan->group_count; gid++) {
+    if (plan->groups[gid].field_count == 0)
+      plan->groups[gid].active = 0;
+  }
+  for (int s = 0; s <= maxlocalslot; s++) {
+    int gid = plan->slot_to_group[s];
+    if (gid >= 0 && !plan->groups[gid].active)
+      plan->slot_to_group[s] = -1;
+  }
+}
+
+static void EmitSroaFreeAll(FILE *f, const AotSroaPlan *sroa, const char *indent) {
+  for (int gid = 0; gid < sroa->group_count; gid++) {
+    if (!sroa->groups[gid].active)
+      continue;
+    for (int k = 0; k < sroa->groups[gid].field_count; k++)
+      fprintf(f, "%svalfree(&sroa_g%d_%d);\n", indent, gid, k);
+  }
+}
+
+
+static const Compiler *g_aot_cur_comp = NULL;
 
 void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c_name,
                    int is_static, int split_fn0_mode) {
@@ -376,6 +736,8 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
   int maxlocalslot = (split_fn0_mode == 2)
                          ? GetMaxLocalSlotRange(fn, 0, fn->chunk.count)
                          : GetMaxLocalSlotRange(fn, 0, end_ip);
+  AotSroaPlan sroa;
+  AotBuildSroaPlan(fn, start_ip, end_ip, is_jt, maxlocalslot, split_fn0_mode, &sroa);
   if (split_fn0_mode == 1) {
     for (int i = 0; i <= maxlocalslot; i++) {
       fprintf(f, "    AKSValue local_%d = (%d < fn0_nlocals) ? fn0_locals[%d] : valnull();\n",
@@ -383,12 +745,20 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     }
   } else {
     for (int i = 0; i <= maxlocalslot; i++) {
+      if (i < AOT_SROA_MAX_LOCALS && sroa.slot_to_group[i] >= 0)
+        continue;
       if (i < fn->paramcount) {
         fprintf(f, "    AKSValue local_%d = (%d < argc) ? valcopy(args[%d]) : valnull();\n",
                 i, i, i);
       } else {
         fprintf(f, "    AKSValue local_%d = valnull();\n", i);
       }
+    }
+    for (int gid = 0; gid < sroa.group_count; gid++) {
+      if (!sroa.groups[gid].active)
+        continue;
+      for (int k = 0; k < sroa.groups[gid].field_count; k++)
+        fprintf(f, "    AKSValue sroa_g%d_%d = valnull();\n", gid, k);
     }
   }
 
@@ -431,6 +801,17 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
   }
 
   int ip = start_ip;
+  int tlv_skip_until = -1;
+  int sroa_fc[AOT_SROA_MAX_GROUPS];
+  int sroa_fids[AOT_SROA_MAX_GROUPS * AOT_SROA_MAX_FIELDS];
+  memset(sroa_fc, 0, sizeof(sroa_fc));
+  memset(sroa_fids, 0, sizeof(sroa_fids));
+  for (int g = 0; g < sroa.group_count && g < AOT_SROA_MAX_GROUPS; g++) {
+    if (!sroa.groups[g].active) continue;
+    sroa_fc[g] = sroa.groups[g].field_count;
+    for (int fi = 0; fi < sroa.groups[g].field_count && fi < AOT_SROA_MAX_FIELDS; fi++)
+      sroa_fids[g * AOT_SROA_MAX_FIELDS + fi] = sroa.groups[g].field_ids[fi];
+  }
   while (ip < end_ip) {
     uint8_t op = fn->chunk.code[ip];
     int len = AotGetInstrLen(op, &fn->chunk.code[ip]);
@@ -439,6 +820,182 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     fprintf(f, "label_%d:\n", ip);
     if (d == -1) {
       ip += len;
+      continue;
+    }
+
+    if (split_fn0_mode == 0 && d == 0 && ip >= tlv_skip_until && g_aot_cur_comp != NULL) {
+      int rend = AotTryEmitTypedLoopRegion(f, g_aot_cur_comp, fn, start_ip, end_ip, ip,
+                                           depths, is_jt, maxlocalslot,
+                                           sroa.slot_to_group, AOT_SROA_MAX_LOCALS,
+                                           sroa.group_count, sroa_fc, sroa_fids);
+      if (rend > ip) tlv_skip_until = rend;
+    }
+
+    if (op == OPNEWSTRUCT && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      int slot = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      int gid = (slot < AOT_SROA_MAX_LOCALS) ? sroa.slot_to_group[slot] : -1;
+      if (gid >= 0) {
+        for (int k = 0; k < sroa.groups[gid].field_count; k++)
+          fprintf(f, "    aks_fast_drop(sroa_g%d_%d); sroa_g%d_%d = valnull();\n", gid, k, gid, k);
+        ip += 6;
+        continue;
+      }
+    }
+    if (op == OPLOAD && ip + 10 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 4] &&
+        !is_jt[ip + 7] && fn->chunk.code[ip + 3] == OPDUP &&
+        fn->chunk.code[ip + 4] == OPSTORE && fn->chunk.code[ip + 7] == OPGETFIELD &&
+        !(ip + 10 < end_ip && !is_jt[ip + 10] && fn->chunk.code[ip + 10] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 8]);
+      int gid = (s < AOT_SROA_MAX_LOCALS) ? sroa.slot_to_group[s] : -1;
+      if (gid >= 0) {
+        int fidx = SroaFindField(&sroa.groups[gid], fid);
+        if (fidx >= 0) {
+          fprintf(f, "    r%d = valcopy(sroa_g%d_%d);\n", d, gid, fidx);
+          ip += 10;
+          continue;
+        }
+      }
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPSTORE) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int gid = (s < AOT_SROA_MAX_LOCALS) ? sroa.slot_to_group[s] : -1;
+      if (gid >= 0) {
+        ip += 6;
+        continue;
+      }
+    }
+    if (op == OPLOAD && ip + 7 <= end_ip && !is_jt[ip + 3] && !is_jt[ip + 6] &&
+        fn->chunk.code[ip + 3] == OPSETFIELD && fn->chunk.code[ip + 6] == OPPOP && d >= 1) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      int gid = (s < AOT_SROA_MAX_LOCALS) ? sroa.slot_to_group[s] : -1;
+      if (gid >= 0) {
+        int fidx = SroaFindField(&sroa.groups[gid], fid);
+        if (fidx >= 0) {
+          fprintf(f, "    aks_fast_drop(sroa_g%d_%d); sroa_g%d_%d = r%d; r%d = valnull();\n",
+                  gid, fidx, gid, fidx, d - 1, d - 1);
+          ip += 7;
+          continue;
+        }
+      }
+    }
+    if (op == OPLOAD && ip + 6 <= end_ip && !is_jt[ip + 3] &&
+        fn->chunk.code[ip + 3] == OPGETFIELD &&
+        !(ip + 6 < end_ip && !is_jt[ip + 6] && fn->chunk.code[ip + 6] == OPCALLDYNAMIC)) {
+      int s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int fid = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      int gid = (s < AOT_SROA_MAX_LOCALS) ? sroa.slot_to_group[s] : -1;
+      if (gid >= 0) {
+        int fidx = SroaFindField(&sroa.groups[gid], fid);
+        if (fidx >= 0) {
+          fprintf(f, "    r%d = valcopy(sroa_g%d_%d);\n", d, gid, fidx);
+          ip += 6;
+          continue;
+        }
+      }
+    }
+    if (split_fn0_mode == 0 && op == OPLOAD && ip + 15 <= end_ip &&
+        !is_jt[ip + 3] && !is_jt[ip + 6] && !is_jt[ip + 9] &&
+        !is_jt[ip + 10] && !is_jt[ip + 13] && !is_jt[ip + 14] &&
+        fn->chunk.code[ip + 3] == OPLOAD &&
+        fn->chunk.code[ip + 6] == OPLOAD &&
+        fn->chunk.code[ip + 9] == OPMUL &&
+        fn->chunk.code[ip + 10] == OPLOAD &&
+        fn->chunk.code[ip + 13] == OPADD &&
+        fn->chunk.code[ip + 14] == OPARRGET) {
+      int arr_s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int row_s = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      int str_s = (int)ReadU16BE(&fn->chunk.code[ip + 7]);
+      int col_s = (int)ReadU16BE(&fn->chunk.code[ip + 11]);
+      if ((arr_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[arr_s] < 0) &&
+          (row_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[row_s] < 0) &&
+          (str_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[str_s] < 0) &&
+          (col_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[col_s] < 0)) {
+        fprintf(f, "    r%d = aks_fast_valarrget2d_borrow(local_%d, local_%d, local_%d, local_%d);\n",
+                d, arr_s, row_s, str_s, col_s);
+        ip += 15;
+        continue;
+      }
+    }
+    if (split_fn0_mode == 0 && op == OPLOAD && ip + 7 <= end_ip && !is_jt[ip + 3] &&
+        !is_jt[ip + 6] && fn->chunk.code[ip + 3] == OPLOAD &&
+        fn->chunk.code[ip + 6] == OPARRGET) {
+      int arr_s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int idx_s = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if ((arr_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[arr_s] < 0) &&
+          (idx_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[idx_s] < 0)) {
+        fprintf(f, "    r%d = aks_fast_valarrget_borrow(local_%d, local_%d);\n", d, arr_s, idx_s);
+        ip += 7;
+        continue;
+      }
+    }
+    if (split_fn0_mode == 0 && op == OPLOAD && ip + 8 <= end_ip && !is_jt[ip + 3] &&
+        !is_jt[ip + 6] && !is_jt[ip + 7] && fn->chunk.code[ip + 3] == OPLOAD &&
+        fn->chunk.code[ip + 6] == OPARRSET && fn->chunk.code[ip + 7] == OPPOP && d >= 1) {
+      int arr_s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+      int idx_s = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+      if ((arr_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[arr_s] < 0) &&
+          (idx_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[idx_s] < 0)) {
+        fprintf(f, "    aks_fast_valarrset_borrow_void(r%d, local_%d, local_%d); r%d = valnull();\n",
+                d - 1, arr_s, idx_s, d - 1);
+        ip += 8;
+        continue;
+      }
+    }
+    if (split_fn0_mode == 0 && op == OPLOAD && ip + 12 <= end_ip &&
+        !is_jt[ip + 3] && !is_jt[ip + 6] && !is_jt[ip + 7] &&
+        fn->chunk.code[ip + 3] == OPLOAD &&
+        fn->chunk.code[ip + 7] == OPJUMPIFFALSE) {
+      uint8_t cop = fn->chunk.code[ip + 6];
+      if (cop == OPLT || cop == OPGT || cop == OPLTE || cop == OPGTE || cop == OPEQ || cop == OPNEQ) {
+        int a_s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+        int b_s = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+        if ((a_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[a_s] < 0) &&
+            (b_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[b_s] < 0)) {
+          int32_t offset = GetJumpOffset(OPJUMPIFFALSE, &fn->chunk.code[ip + 7]);
+          const char *cmp_fn = (cop == OPLT) ? "aks_fast_lt_b" :
+                               (cop == OPGT) ? "aks_fast_gt_b" :
+                               (cop == OPLTE) ? "aks_fast_lte_b" :
+                               (cop == OPGTE) ? "aks_fast_gte_b" :
+                               (cop == OPEQ) ? "aks_fast_eq_b" : "aks_fast_neq_b";
+          fprintf(f, "    if (!%s(local_%d, local_%d)) goto label_%d;\n",
+                  cmp_fn, a_s, b_s, ip + 12 + offset);
+          ip += 12;
+          continue;
+        }
+      }
+    }
+    if (split_fn0_mode == 0 && op == OPLOAD && ip + 7 <= end_ip &&
+        !is_jt[ip + 3] && !is_jt[ip + 6] && fn->chunk.code[ip + 3] == OPLOAD) {
+      uint8_t bop = fn->chunk.code[ip + 6];
+      if (bop == OPADD || bop == OPSUB || bop == OPMUL) {
+        int a_s = (int)ReadU16BE(&fn->chunk.code[ip + 1]);
+        int b_s = (int)ReadU16BE(&fn->chunk.code[ip + 4]);
+        if ((a_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[a_s] < 0) &&
+            (b_s >= AOT_SROA_MAX_LOCALS || sroa.slot_to_group[b_s] < 0)) {
+          const char *bfn = (bop == OPADD) ? "valadd" : (bop == OPSUB) ? "valsub" : "valmul";
+          fprintf(f, "    r%d = %s(local_%d, local_%d);\n", d, bfn, a_s, b_s);
+          ip += 7;
+          continue;
+        }
+      }
+    }
+    if (split_fn0_mode == 0 && d >= 2 &&
+        (op == OPLT || op == OPGT || op == OPLTE || op == OPGTE || op == OPEQ || op == OPNEQ) &&
+        ip + len + 5 <= end_ip && !is_jt[ip + len] &&
+        fn->chunk.code[ip + len] == OPJUMPIFFALSE) {
+      int32_t offset = GetJumpOffset(OPJUMPIFFALSE, &fn->chunk.code[ip + len]);
+      const char *cmp_fn = (op == OPLT) ? "aks_fast_lt_b" :
+                           (op == OPGT) ? "aks_fast_gt_b" :
+                           (op == OPLTE) ? "aks_fast_lte_b" :
+                           (op == OPGTE) ? "aks_fast_gte_b" :
+                           (op == OPEQ) ? "aks_fast_eq_b" : "aks_fast_neq_b";
+      fprintf(f, "    { int _t = %s(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = valnull(); r%d = valnull(); if (!_t) goto label_%d; }\n",
+              cmp_fn, d - 2, d - 1, d - 2, d - 1, d - 2, d - 1, ip + len + 5 + offset);
+      ip += len + 5;
       continue;
     }
 
@@ -487,7 +1044,7 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     }
     case OPSTORE: {
       uint16_t slot = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
-      fprintf(f, "    valfree(&local_%d); local_%d = r%d; r%d = valnull();\n", slot, slot, d - 1, d - 1);
+      fprintf(f, "    aks_fast_drop(local_%d); local_%d = r%d; r%d = valnull();\n", slot, slot, d - 1, d - 1);
       break;
     }
     case OPSTOREGLOBAL: {
@@ -519,24 +1076,24 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
       break;
     }
     case OPADD:
-      fprintf(f, "    { AKSValue res = valadd(r%d, r%d); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-              d - 2, d - 1, d - 2, d - 1, d - 2);
+      fprintf(f, "    { AKSValue res = valadd(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = res; r%d = valnull(); }\n",
+              d - 2, d - 1, d - 2, d - 1, d - 2, d - 1);
       break;
     case OPSUB:
-      fprintf(f, "    { AKSValue res = valsub(r%d, r%d); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-              d - 2, d - 1, d - 2, d - 1, d - 2);
+      fprintf(f, "    { AKSValue res = valsub(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = res; r%d = valnull(); }\n",
+              d - 2, d - 1, d - 2, d - 1, d - 2, d - 1);
       break;
     case OPMUL:
-      fprintf(f, "    { AKSValue res = valmul(r%d, r%d); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-              d - 2, d - 1, d - 2, d - 1, d - 2);
+      fprintf(f, "    { AKSValue res = valmul(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = res; r%d = valnull(); }\n",
+              d - 2, d - 1, d - 2, d - 1, d - 2, d - 1);
       break;
     case OPDIV:
-      fprintf(f, "    { AKSValue res = valdiv(r%d, r%d); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-              d - 2, d - 1, d - 2, d - 1, d - 2);
+      fprintf(f, "    { AKSValue res = valdiv(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = res; r%d = valnull(); }\n",
+              d - 2, d - 1, d - 2, d - 1, d - 2, d - 1);
       break;
     case OPMOD:
-      fprintf(f, "    { AKSValue res = valmod(r%d, r%d); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
-              d - 2, d - 1, d - 2, d - 1, d - 2);
+      fprintf(f, "    { AKSValue res = valmod(r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = res; r%d = valnull(); }\n",
+              d - 2, d - 1, d - 2, d - 1, d - 2, d - 1);
       break;
     case OPSHL:
       fprintf(f, "    { AKSValue res = valint(valtoint(r%d) << valtoint(r%d)); valfree(&r%d); valfree(&r%d); r%d = res; }\n",
@@ -659,6 +1216,19 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     case OPCALL: {
       uint16_t fnid = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
       uint8_t argc = fn->chunk.code[ip + 3];
+      if (split_fn0_mode == 0 && is_static && argc == 2 && g_aot_cur_comp &&
+          fnid < g_aot_cur_comp->fncount && g_aot_cur_comp->fns[fnid] &&
+          strcmp(g_aot_cur_comp->fns[fnid]->name, "append") == 0) {
+        if (ip + len < end_ip && !is_jt[ip + len] && fn->chunk.code[ip + len] == OPPOP) {
+          fprintf(f, "    aks_fast_append_void(r%d, r%d); r%d = valnull(); r%d = valnull();\n",
+                  d - 2, d - 1, d - 2, d - 1);
+          len += 1;
+          break;
+        }
+        fprintf(f, "    r%d = aks_fast_append(r%d, r%d); r%d = valnull();\n",
+                d - 2, d - 2, d - 1, d - 1);
+        break;
+      }
       fprintf(f, "    {\n");
       fprintf(f, "        AKSValue callargs[%d];\n", argc > 0 ? argc : 1);
       if (fnid == 65535) {
@@ -724,11 +1294,38 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
       uint16_t fid = (uint16_t)((fn->chunk.code[ip + 1] << 8) | fn->chunk.code[ip + 2]);
       if (ip + len + 2 <= end_ip && !is_jt[ip + len] && fn->chunk.code[ip + len] == OPCALLDYNAMIC) {
         uint8_t argc = fn->chunk.code[ip + len + 1];
+        const char *mname = (g_aot_cur_comp && fid < g_aot_cur_comp->strcount)
+                                ? g_aot_cur_comp->strpool[fid]
+                                : NULL;
+        if (mname && argc == 2 && strcmp(mname, "Put") == 0) {
+          fprintf(f, "    { AKSValue _r = aks_fast_hm_put(r%d, %d, r%d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = _r; r%d = valnull(); r%d = valnull(); }\n",
+                  d - 1, fid, d - 3, d - 2, d - 1, d - 3, d - 2, d - 3, d - 2, d - 1);
+          len += 2;
+          break;
+        }
+        if (mname && argc == 1 && strcmp(mname, "Get") == 0) {
+          fprintf(f, "    { AKSValue _r = aks_fast_hm_get(r%d, %d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = _r; r%d = valnull(); }\n",
+                  d - 1, fid, d - 2, d - 1, d - 2, d - 2, d - 1);
+          len += 2;
+          break;
+        }
+        if (mname && argc == 1 && strcmp(mname, "Remove") == 0) {
+          fprintf(f, "    { AKSValue _r = aks_fast_hm_remove(r%d, %d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = _r; r%d = valnull(); }\n",
+                  d - 1, fid, d - 2, d - 1, d - 2, d - 2, d - 1);
+          len += 2;
+          break;
+        }
+        if (mname && argc == 1 && strcmp(mname, "ContainsKey") == 0) {
+          fprintf(f, "    { AKSValue _r = aks_fast_hm_has(r%d, %d, r%d); aks_fast_drop(r%d); aks_fast_drop(r%d); r%d = _r; r%d = valnull(); }\n",
+                  d - 1, fid, d - 2, d - 1, d - 2, d - 2, d - 1);
+          len += 2;
+          break;
+        }
         fprintf(f, "    { AKSValue callargs[%d]; ", argc > 0 ? argc : 1);
         for (int k = 0; k < argc; k++)
           fprintf(f, "callargs[%d] = r%d; ", k, d - argc - 1 + k);
-        fprintf(f, "AKSValue ret = aot_call_method(r%d, %d, callargs, %d); valfree(&r%d); ",
-                d - 1, fid, argc, d - 1);
+        fprintf(f, "AKSValue ret = aks_fast_call_method(r%d, %d, strpool[%d], callargs, %d); valfree(&r%d); ",
+                d - 1, fid, fid, argc, d - 1);
         for (int k = 0; k < argc; k++)
           fprintf(f, "valfree(&r%d); ", d - argc - 1 + k);
         fprintf(f, "r%d = ret; }\n", d - argc - 1);
@@ -847,8 +1444,12 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
       } else {
         fprintf(f, "        AKSValue ret = valcopy(r%d);\n", d - 1);
         fprintf(f, "        valfree(&r%d);\n", d - 1);
-        for (int k = 0; k <= maxlocalslot; k++)
+        for (int k = 0; k <= maxlocalslot; k++) {
+          if (k < AOT_SROA_MAX_LOCALS && sroa.slot_to_group[k] >= 0)
+            continue;
           fprintf(f, "        valfree(&local_%d);\n", k);
+        }
+        EmitSroaFreeAll(f, &sroa, "        ");
         fprintf(f, "        return ret;\n");
       }
       fprintf(f, "    }\n");
@@ -877,8 +1478,12 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
         EmitPreludeWriteback(f, maxlocalslot);
         fprintf(f, "        return;\n");
       } else {
-        for (int k = 0; k <= maxlocalslot; k++)
+        for (int k = 0; k <= maxlocalslot; k++) {
+          if (k < AOT_SROA_MAX_LOCALS && sroa.slot_to_group[k] >= 0)
+            continue;
           fprintf(f, "        valfree(&local_%d);\n", k);
+        }
+        EmitSroaFreeAll(f, &sroa, "        ");
         fprintf(f, "        return ret;\n");
       }
       fprintf(f, "    }\n");
@@ -1021,8 +1626,12 @@ void AotEmitFnBody(FILE *f, FnProto *fn, int start_ip, int end_ip, const char *c
     EmitPreludeWriteback(f, maxlocalslot);
     fprintf(f, "    return;\n");
   } else {
-    for (int i = 0; i <= maxlocalslot; i++)
+    for (int i = 0; i <= maxlocalslot; i++) {
+      if (i < AOT_SROA_MAX_LOCALS && sroa.slot_to_group[i] >= 0)
+        continue;
       fprintf(f, "    valfree(&local_%d);\n", i);
+    }
+    EmitSroaFreeAll(f, &sroa, "    ");
     fprintf(f, "    return valnull();\n");
   }
   fprintf(f, "    #undef FREESTACKFROM\n");
@@ -1131,27 +1740,424 @@ static void EmitSplitUserPreamble(FILE *f) {
       "extern AKSValue aks_rt_valarrset(AKSValue v, AKSValue a, AKSValue i);\n"
       "extern int aks_rt_valistruthy(AKSValue v);\n"
       "extern int aks_rt_ensure_try(void);\n"
+      "typedef struct { AKSValue key; AKSValue val; } AOTMapEntry;\n"
+      "typedef struct { AOTMapEntry *entries; uint8_t *states; int cap; int count; int tombed; } AOTNativeHashMap;\n"
+      "extern int aot_map_rehash(AOTNativeHashMap *m, int nc);\n"
+      "extern void aot_map_free(void *raw);\n"
+      "extern uint64_t aot_map_hash(AKSValue v, int d);\n"
+      "extern int aot_map_find(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft);\n"
+      "#define AKS_SPLIT_USER_FAST_METHOD 1\n"
+      "#undef aks_fast_call_method\n"
       "extern void aks_prelude_fn0(AKSValue *fn0_locals, int fn0_nlocals);\n"
-      "#define valadd aks_rt_valadd\n"
-      "#define valsub aks_rt_valsub\n"
-      "#define valmul aks_rt_valmul\n"
-      "#define valdiv aks_rt_valdiv\n"
-      "#define valmod aks_rt_valmod\n"
-      "#define valneg aks_rt_valneg\n"
-      "#define vallt aks_rt_vallt\n"
-      "#define valgt aks_rt_valgt\n"
-      "#define vallte aks_rt_vallte\n"
-      "#define valgte aks_rt_valgte\n"
-      "#define valeq aks_rt_valeq\n"
-      "#define valneq aks_rt_valneq\n"
+      "#if defined(__GNUC__) || defined(__clang__)\n"
+      "#define AKS_UNLIKELY(x) __builtin_expect(!!(x), 0)\n"
+      "#define AKS_LIKELY(x) __builtin_expect(!!(x), 1)\n"
+      "#define AKS_NOINLINE __attribute__((noinline))\n"
+      "#else\n"
+      "#define AKS_UNLIKELY(x) (x)\n"
+      "#define AKS_LIKELY(x) (x)\n"
+      "#define AKS_NOINLINE __declspec(noinline)\n"
+      "#endif\n"
+      "ALWAYS_INLINE AKSValue aks_fast_valcopy(AKSValue v) {\n"
+      "    if (AKS_LIKELY(v < 0xFFF4000000000000ULL)) return v;\n"
+      "    uint64_t t = v >> 48;\n"
+      "    if (t == 0xFFF4ULL) { AKSString *sp = (AKSString *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL); if (AKS_LIKELY(sp)) InterlockedIncrement(&sp->refcount); return v; }\n"
+      "    if (t == 0xFFF5ULL) { AKSArray *a = (AKSArray *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL); if (AKS_LIKELY(a)) a->refcount++; return v; }\n"
+      "    if (t == 0xFFF6ULL) { AKSStruct *s = (AKSStruct *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL); if (AKS_LIKELY(s)) s->refcount++; return v; }\n"
+      "    return valcopy_heap(v);\n"
+      "}\n"
+      "ALWAYS_INLINE void aks_fast_drop(AKSValue v) {\n"
+      "    if (AKS_LIKELY(v < 0xFFF4000000000000ULL)) return;\n"
+      "    uint64_t t = v >> 48;\n"
+      "    if (t == 0xFFF5ULL) { AKSArray *a = (AKSArray *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL); if (AKS_LIKELY(a && a->refcount > 1)) { a->refcount--; return; } }\n"
+      "    else if (t == 0xFFF6ULL) { AKSStruct *s = (AKSStruct *)(uintptr_t)(v & 0x0000FFFFFFFFFFFFULL); if (AKS_LIKELY(s && s->refcount > 1)) { s->refcount--; return; } }\n"
+      "    AKSValue _t = v; valfreefunc(&_t);\n"
+      "}\n"
+      "#define valcopy aks_fast_valcopy\n"
+      "static inline AKSValue aks_fast_valadd(AKSValue a, AKSValue b) {\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n"
+      "        int64_t res = (((int64_t)(a << 16)) >> 16) + (((int64_t)(b << 16)) >> 16);\n"
+      "        if (res >= -140737488355328LL && res <= 140737488355327LL)\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)res & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n"
+      "        union { uint64_t u; double d; } ua, ub, ur;\n"
+      "        ua.u = a; ub.u = b; ur.d = ua.d + ub.d;\n"
+      "        return (ur.u >= VALFLOATLIMIT) ? 0x7FF8000000000000ULL : ur.u;\n"
+      "    }\n"
+      "    return aks_rt_valadd(a, b);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valsub(AKSValue a, AKSValue b) {\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n"
+      "        int64_t res = (((int64_t)(a << 16)) >> 16) - (((int64_t)(b << 16)) >> 16);\n"
+      "        if (res >= -140737488355328LL && res <= 140737488355327LL)\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)res & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n"
+      "        union { uint64_t u; double d; } ua, ub, ur;\n"
+      "        ua.u = a; ub.u = b; ur.d = ua.d - ub.d;\n"
+      "        return (ur.u >= VALFLOATLIMIT) ? 0x7FF8000000000000ULL : ur.u;\n"
+      "    }\n"
+      "    return aks_rt_valsub(a, b);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valmul(AKSValue a, AKSValue b) {\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n"
+      "        int64_t ia = ((int64_t)(a << 16)) >> 16;\n"
+      "        int64_t ib = ((int64_t)(b << 16)) >> 16;\n"
+      "        int64_t res = 0;\n"
+      "#if defined(__GNUC__) || defined(__clang__)\n"
+      "        if (!__builtin_mul_overflow(ia, ib, &res) && res >= -140737488355328LL && res <= 140737488355327LL)\n"
+      "#else\n"
+      "        res = ia * ib;\n"
+      "        if ((ia == 0 || (res / ia == ib)) && res >= -140737488355328LL && res <= 140737488355327LL)\n"
+      "#endif\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)res & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n"
+      "        union { uint64_t u; double d; } ua, ub, ur;\n"
+      "        ua.u = a; ub.u = b; ur.d = ua.d * ub.d;\n"
+      "        return (ur.u >= VALFLOATLIMIT) ? 0x7FF8000000000000ULL : ur.u;\n"
+      "    }\n"
+      "    return aks_rt_valmul(a, b);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valdiv(AKSValue a, AKSValue b) {\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n"
+      "        int64_t ib = ((int64_t)(b << 16)) >> 16;\n"
+      "        if (ib != 0) {\n"
+      "            int64_t ia = ((int64_t)(a << 16)) >> 16;\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)(ia / ib) & 0x0000FFFFFFFFFFFFULL);\n"
+      "        }\n"
+      "    }\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n"
+      "        union { uint64_t u; double d; } ua, ub, ur;\n"
+      "        ua.u = a; ub.u = b; ur.d = ua.d / ub.d;\n"
+      "        return (ur.u >= VALFLOATLIMIT) ? 0x7FF8000000000000ULL : ur.u;\n"
+      "    }\n"
+      "    return aks_rt_valdiv(a, b);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valmod(AKSValue a, AKSValue b) {\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) {\n"
+      "        int64_t ib = ((int64_t)(b << 16)) >> 16;\n"
+      "        if (ib != 0) {\n"
+      "            int64_t ia = ((int64_t)(a << 16)) >> 16;\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)(ia % ib) & 0x0000FFFFFFFFFFFFULL);\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_rt_valmod(a, b);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valneg(AKSValue a) {\n"
+      "    if ((a >> 48) == 0xFFF1ULL) {\n"
+      "        int64_t ia = ((int64_t)(a << 16)) >> 16;\n"
+      "        if (ia > -140737488355328LL)\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)(-ia) & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    if (a < VALFLOATLIMIT) {\n"
+      "        union { uint64_t u; double d; } ua, ur;\n"
+      "        ua.u = a; ur.d = -ua.d;\n"
+      "        return (ur.u >= VALFLOATLIMIT) ? 0x7FF8000000000000ULL : ur.u;\n"
+      "    }\n"
+      "    return aks_rt_valneg(a);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valinc(AKSValue v) {\n"
+      "    if ((v >> 48) == 0xFFF1ULL) {\n"
+      "        int64_t ia = ((int64_t)(v << 16)) >> 16;\n"
+      "        if (ia < 140737488355327LL)\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)(ia + 1) & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    return aks_rt_valinc(v);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valdec(AKSValue v) {\n"
+      "    if ((v >> 48) == 0xFFF1ULL) {\n"
+      "        int64_t ia = ((int64_t)(v << 16)) >> 16;\n"
+      "        if (ia > -140737488355328LL)\n"
+      "            return (0xFFF1ULL << 48) | ((uint64_t)(ia - 1) & 0x0000FFFFFFFFFFFFULL);\n"
+      "    }\n"
+      "    return aks_rt_valdec(v);\n"
+      "}\n"
+      "static inline int aks_fast_valistruthy(AKSValue v) {\n"
+      "    uint64_t tag = v >> 48;\n"
+      "    if (tag == 0xFFF2ULL) return (int)(v & 1);\n"
+      "    if (tag == 0xFFF1ULL) return (((int64_t)(v << 16)) >> 16) != 0;\n"
+      "    if (tag == 0xFFF3ULL) return 0;\n"
+      "    return aks_rt_valistruthy(v);\n"
+      "}\n"
+      "#define AKS_FAST_CMP(fn_b, fn_v, op, rt_fn) \\\n"
+      "static inline int fn_b(AKSValue a, AKSValue b) { \\\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) \\\n"
+      "        return (((int64_t)(a << 16)) >> 16) op (((int64_t)(b << 16)) >> 16); \\\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) { \\\n"
+      "        union { uint64_t u; double d; } ua, ub; ua.u = a; ub.u = b; \\\n"
+      "        return ua.d op ub.d; \\\n"
+      "    } \\\n"
+      "    AKSValue _r = rt_fn(a, b); int _b = aks_fast_valistruthy(_r); valfree(&_r); return _b; \\\n"
+      "} \\\n"
+      "static inline AKSValue fn_v(AKSValue a, AKSValue b) { \\\n"
+      "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) \\\n"
+      "        return (0xFFF2ULL << 48) | ((((int64_t)(a << 16)) >> 16) op (((int64_t)(b << 16)) >> 16)); \\\n"
+      "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) { \\\n"
+      "        union { uint64_t u; double d; } ua, ub; ua.u = a; ub.u = b; \\\n"
+      "        return (0xFFF2ULL << 48) | (ua.d op ub.d); \\\n"
+      "    } \\\n"
+      "    return rt_fn(a, b); \\\n"
+      "}\n"
+      "AKS_FAST_CMP(aks_fast_lt_b, aks_fast_vallt, <, aks_rt_vallt)\n"
+      "AKS_FAST_CMP(aks_fast_gt_b, aks_fast_valgt, >, aks_rt_valgt)\n"
+      "AKS_FAST_CMP(aks_fast_lte_b, aks_fast_vallte, <=, aks_rt_vallte)\n"
+      "AKS_FAST_CMP(aks_fast_gte_b, aks_fast_valgte, >=, aks_rt_valgte)\n"
+      "AKS_FAST_CMP(aks_fast_eq_b, aks_fast_valeq, ==, aks_rt_valeq)\n"
+      "AKS_FAST_CMP(aks_fast_neq_b, aks_fast_valneq, !=, aks_rt_valneq)\n"
+      "#undef AKS_FAST_CMP\n"
+      "static inline AKSValue aks_fast_valnot(AKSValue a) {\n"
+      "    return (0xFFF2ULL << 48) | (aks_fast_valistruthy(a) ? 0 : 1);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valarrget2d_borrow(AKSValue arr, AKSValue row, AKSValue stride, AKSValue col) {\n"
+      "    if (AKS_LIKELY(((arr >> 48) == 0xFFF5ULL) & ((row >> 48) == 0xFFF1ULL) &\n"
+      "                   ((stride >> 48) == 0xFFF1ULL) & ((col >> 48) == 0xFFF1ULL))) {\n"
+      "        int64_t r = ((int64_t)(row << 16)) >> 16;\n"
+      "        int64_t s = ((int64_t)(stride << 16)) >> 16;\n"
+      "        int64_t c = ((int64_t)(col << 16)) >> 16;\n"
+      "        if (AKS_LIKELY((uint64_t)r < 65536ULL && (uint64_t)s < 65536ULL && (uint64_t)c < 65536ULL)) {\n"
+      "            AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "            int64_t i = r * s + c;\n"
+      "            if (AKS_LIKELY(a && !a->invalidated && (uint64_t)i < (uint64_t)a->count)) {\n"
+      "                AKSValue ret = a->items[i];\n"
+      "                if (AKS_UNLIKELY(ret >= 0xFFF4000000000000ULL)) ret = aks_fast_valcopy(ret);\n"
+      "                return ret;\n"
+      "            }\n"
+      "        }\n"
+      "    }\n"
+      "    AKSValue _p = aks_fast_valmul(row, stride);\n"
+      "    AKSValue _idx = aks_fast_valadd(_p, col);\n"
+      "    aks_fast_drop(_p);\n"
+      "    return aks_rt_valarrget(valcopy(arr), _idx);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valarrget_borrow(AKSValue arr, AKSValue idx) {\n"
+      "    if (AKS_LIKELY(((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL))) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n"
+      "        if (AKS_LIKELY(a && !a->invalidated && (uint64_t)i < (uint64_t)a->count)) {\n"
+      "            AKSValue ret = a->items[i];\n"
+      "            if (AKS_UNLIKELY(ret >= 0xFFF4000000000000ULL)) ret = aks_fast_valcopy(ret);\n"
+      "            return ret;\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_rt_valarrget(valcopy(arr), valcopy(idx));\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valarrget(AKSValue arr, AKSValue idx) {\n"
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n"
+      "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n"
+      "            AKSValue ret = a->items[i];\n"
+      "            if (ret >= 0xFFF4000000000000ULL) ret = aks_fast_valcopy(ret);\n"
+      "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n"
+      "            return ret;\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_rt_valarrget(arr, idx);\n"
+      "}\n"
+      "static inline void aks_fast_valarrset_borrow_void(AKSValue val, AKSValue arr, AKSValue idx) {\n"
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n"
+      "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n"
+      "            AKSValue old = a->items[i];\n"
+      "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n"
+      "            a->items[i] = val; a->homog_kind = 0;\n"
+      "            return;\n"
+      "        }\n"
+      "    }\n"
+      "    AKSValue _t = aks_rt_valarrset(val, valcopy(arr), valcopy(idx));\n"
+      "    valfree(&_t);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_valarrset(AKSValue val, AKSValue arr, AKSValue idx) {\n"
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n"
+      "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n"
+      "            AKSValue old = a->items[i];\n"
+      "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n"
+      "            a->items[i] = val; a->homog_kind = 0;\n"
+      "            if (val >= 0xFFF4000000000000ULL) val = aks_fast_valcopy(val);\n"
+      "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n"
+      "            return val;\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_rt_valarrset(val, arr, idx);\n"
+      "}\n"
+      "ALWAYS_INLINE uint64_t aks_fast_map_hash_int(AKSValue u) {\n"
+      "    uint64_t h = (uint64_t)(((int64_t)(u << 16)) >> 16) * 11400714819323198485ULL;\n"
+      "    return h ^ (h >> 32);\n"
+      "}\n"
+      "ALWAYS_INLINE int aks_fast_ctz32(uint32_t x) {\n"
+      "#if defined(_MSC_VER)\n"
+      "    unsigned long r = 0; _BitScanForward(&r, x); return (int)r;\n"
+      "#else\n"
+      "    return __builtin_ctz(x);\n"
+      "#endif\n"
+      "}\n"
+      "ALWAYS_INLINE int aks_fast_map_find_raw(const AOTMapEntry *ent, const uint8_t *st, uint32_t mask, AKSValue k, uint64_t h, int *ft) {\n"
+      "    uint32_t idx = (uint32_t)h & mask;\n"
+      "    uint8_t tag = (uint8_t)(0x80U | (h >> 57));\n"
+      "    int tomb = -1;\n"
+      "#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)\n"
+      "    __m128i vtag = _mm_set1_epi8((char)tag);\n"
+      "    __m128i vzero = _mm_setzero_si128();\n"
+      "    __m128i vtomb = _mm_set1_epi8(1);\n"
+      "    for (;;) {\n"
+      "        __m128i g = _mm_loadu_si128((const __m128i *)(st + idx));\n"
+      "        uint32_t mm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtag));\n"
+      "        while (mm) { int b = aks_fast_ctz32(mm); uint32_t sidx = (idx + (uint32_t)b) & mask; if (ent[sidx].key == k) return (int)sidx; mm &= mm - 1U; }\n"
+      "        uint32_t em = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vzero));\n"
+      "        if (em) {\n"
+      "            if (ft) {\n"
+      "                if (tomb >= 0) *ft = tomb;\n"
+      "                else { uint32_t e0 = em & (0U - em); uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)) & (e0 - 1U); *ft = (int)((idx + (uint32_t)aks_fast_ctz32(tm ? tm : em)) & mask); }\n"
+      "            }\n"
+      "            return -1;\n"
+      "        }\n"
+      "        if (ft && tomb < 0) { uint32_t tm = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, vtomb)); if (tm) tomb = (int)((idx + (uint32_t)aks_fast_ctz32(tm)) & mask); }\n"
+      "        idx = (idx + 16U) & mask;\n"
+      "    }\n"
+      "#else\n"
+      "    for (;;) {\n"
+      "        uint8_t s = st[idx];\n"
+      "        if (s == 0) { if (ft) *ft = (tomb >= 0) ? tomb : (int)idx; return -1; }\n"
+      "        if (s == tag && ent[idx].key == k) return (int)idx;\n"
+      "        if (s == 1 && tomb < 0) tomb = (int)idx;\n"
+      "        idx = (idx + 1U) & mask;\n"
+      "    }\n"
+      "#endif\n"
+      "}\n"
+      "ALWAYS_INLINE int aks_fast_map_find_int(AOTNativeHashMap *m, AKSValue k, uint64_t h, int *ft) {\n"
+      "    return aks_fast_map_find_raw(m->entries, m->states, (uint32_t)(m->cap - 1), k, h, ft);\n"
+      "}\n"
+      "ALWAYS_INLINE void aks_fast_map_set_state(AOTNativeHashMap *m, int idx, uint8_t tg) {\n"
+      "    m->states[idx] = tg; if (idx < 16) m->states[m->cap + idx] = tg;\n"
+      "}\n"
+      "AKS_NOINLINE static AKSValue aks_call_method_2_slow(AKSValue recv, int gsid, AKSValue a0, AKSValue a1) {\n"
+      "    AKSValue args[2] = { a0, a1 }; return aot_call_method(recv, gsid, args, 2);\n"
+      "}\n"
+      "AKS_NOINLINE static AKSValue aks_call_method_1_slow(AKSValue recv, int gsid, AKSValue a0) {\n"
+      "    AKSValue args[1] = { a0 }; return aot_call_method(recv, gsid, args, 1);\n"
+      "}\n"
+      "ALWAYS_INLINE AKSValue aks_fast_hm_put(AKSValue recv, int gsid, AKSValue k, AKSValue v) {\n"
+      "    if (AKS_LIKELY((recv >> 48) == 0xFFF6ULL)) {\n"
+      "        AKSStruct *s = valtoobj(recv);\n"
+      "        if (AKS_LIKELY(s && !s->invalidated && s->native_free == aot_map_free && s->native_data)) {\n"
+      "            AOTNativeHashMap *hm = (AOTNativeHashMap *)s->native_data;\n"
+      "            if (AKS_UNLIKELY((hm->tombed + 1) * 4 >= hm->cap * 3))\n"
+      "                aot_map_rehash(hm, (hm->count * 2 >= hm->cap) ? (hm->cap * 2) : hm->cap);\n"
+      "            if (AKS_LIKELY((k >> 48) == 0xFFF1ULL)) {\n"
+      "                uint64_t h = aks_fast_map_hash_int(k); int ins = -1;\n"
+      "                int fi = aks_fast_map_find_int(hm, k, h, &ins);\n"
+      "                if (fi >= 0) { aks_fast_drop(hm->entries[fi].val); hm->entries[fi].val = aks_fast_valcopy(v); }\n"
+      "                else { if (hm->states[ins] == 0) hm->tombed++; hm->entries[ins].key = k; hm->entries[ins].val = aks_fast_valcopy(v); aks_fast_map_set_state(hm, ins, (uint8_t)(0x80U | (h >> 57))); hm->count++; }\n"
+      "                return valnull();\n"
+      "            }\n"
+      "            uint64_t h = aot_map_hash(k, 0); int ins = -1;\n"
+      "            int fi = aot_map_find(hm, k, h, &ins);\n"
+      "            if (fi >= 0) { aks_fast_drop(hm->entries[fi].val); hm->entries[fi].val = aks_fast_valcopy(v); }\n"
+      "            else { if (hm->states[ins] == 0) hm->tombed++; hm->entries[ins].key = aks_fast_valcopy(k); hm->entries[ins].val = aks_fast_valcopy(v); aks_fast_map_set_state(hm, ins, (uint8_t)(0x80U | (h >> 57))); hm->count++; }\n"
+      "            return valnull();\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_call_method_2_slow(recv, gsid, k, v);\n"
+      "}\n"
+      "ALWAYS_INLINE AKSValue aks_fast_hm_get(AKSValue recv, int gsid, AKSValue k) {\n"
+      "    if (AKS_LIKELY((recv >> 48) == 0xFFF6ULL)) {\n"
+      "        AKSStruct *s = valtoobj(recv);\n"
+      "        if (AKS_LIKELY(s && !s->invalidated && s->native_free == aot_map_free && s->native_data)) {\n"
+      "            AOTNativeHashMap *hm = (AOTNativeHashMap *)s->native_data;\n"
+      "            int fi = ((k >> 48) == 0xFFF1ULL) ? aks_fast_map_find_int(hm, k, aks_fast_map_hash_int(k), NULL) : aot_map_find(hm, k, aot_map_hash(k, 0), NULL);\n"
+      "            return (fi >= 0) ? aks_fast_valcopy(hm->entries[fi].val) : valnull();\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_call_method_1_slow(recv, gsid, k);\n"
+      "}\n"
+      "ALWAYS_INLINE AKSValue aks_fast_hm_remove(AKSValue recv, int gsid, AKSValue k) {\n"
+      "    if (AKS_LIKELY((recv >> 48) == 0xFFF6ULL)) {\n"
+      "        AKSStruct *s = valtoobj(recv);\n"
+      "        if (AKS_LIKELY(s && !s->invalidated && s->native_free == aot_map_free && s->native_data)) {\n"
+      "            AOTNativeHashMap *hm = (AOTNativeHashMap *)s->native_data;\n"
+      "            int fi = ((k >> 48) == 0xFFF1ULL) ? aks_fast_map_find_int(hm, k, aks_fast_map_hash_int(k), NULL) : aot_map_find(hm, k, aot_map_hash(k, 0), NULL);\n"
+      "            if (fi >= 0) { AKSValue r = hm->entries[fi].val; aks_fast_drop(hm->entries[fi].key); hm->entries[fi].key = valnull(); hm->entries[fi].val = valnull(); aks_fast_map_set_state(hm, fi, 1); hm->count--; return r; }\n"
+      "            return valnull();\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_call_method_1_slow(recv, gsid, k);\n"
+      "}\n"
+      "ALWAYS_INLINE AKSValue aks_fast_hm_has(AKSValue recv, int gsid, AKSValue k) {\n"
+      "    if (AKS_LIKELY((recv >> 48) == 0xFFF6ULL)) {\n"
+      "        AKSStruct *s = valtoobj(recv);\n"
+      "        if (AKS_LIKELY(s && !s->invalidated && s->native_free == aot_map_free && s->native_data)) {\n"
+      "            AOTNativeHashMap *hm = (AOTNativeHashMap *)s->native_data;\n"
+      "            int fi = ((k >> 48) == 0xFFF1ULL) ? aks_fast_map_find_int(hm, k, aks_fast_map_hash_int(k), NULL) : aot_map_find(hm, k, aot_map_hash(k, 0), NULL);\n"
+      "            return valbool(fi >= 0);\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_call_method_1_slow(recv, gsid, k);\n"
+      "}\n"
+      "static inline AKSValue aks_fast_call_method(AKSValue recv, int gsid, const char *m, AKSValue *args, int argc) {\n"
+      "    if (m[0] == 'P' && m[1] == 'u' && m[2] == 't' && m[3] == 0 && argc == 2) return aks_fast_hm_put(recv, gsid, args[0], args[1]);\n"
+      "    if (m[0] == 'G' && m[1] == 'e' && m[2] == 't' && m[3] == 0 && argc == 1) return aks_fast_hm_get(recv, gsid, args[0]);\n"
+      "    if (m[0] == 'R' && m[1] == 'e' && m[2] == 'm' && m[3] == 'o' && m[4] == 'v' && m[5] == 'e' && m[6] == 0 && argc == 1) return aks_fast_hm_remove(recv, gsid, args[0]);\n"
+      "    return aot_call_method(recv, gsid, args, argc);\n"
+      "}\n"
+      "extern AKSValue callstdlib(const char *name, AKSValue *args, int argc);\n"
+      "AKS_NOINLINE static AKSValue aks_fast_append_slow(AKSValue arr, AKSValue val) {\n"
+      "    AKSValue _args[2] = { arr, val };\n"
+      "    AKSValue _r = callstdlib(\"append\", _args, 2);\n"
+      "    aks_fast_drop(arr); aks_fast_drop(val);\n"
+      "    return _r;\n"
+      "}\n"
+      "AKS_NOINLINE static int aks_arr_grow_slow(AKSArray *a) {\n"
+      "    int nc = a->capacity ? a->capacity * 2 : 8;\n"
+      "    AKSValue *ni = (AKSValue *)realloc(a->items, (size_t)nc * sizeof(AKSValue));\n"
+      "    if (!ni) return 0;\n"
+      "    a->items = ni; a->capacity = nc; return 1;\n"
+      "}\n"
+      "ALWAYS_INLINE AKSValue aks_fast_append(AKSValue arr, AKSValue val) {\n"
+      "    if (AKS_LIKELY((arr >> 48) == 0xFFF5ULL)) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        if (AKS_LIKELY(a && !a->invalidated && (a->count < a->capacity || aks_arr_grow_slow(a)))) {\n"
+      "            a->items[a->count++] = val; a->homog_kind = 0;\n"
+      "            return arr;\n"
+      "        }\n"
+      "    }\n"
+      "    return aks_fast_append_slow(arr, val);\n"
+      "}\n"
+      "ALWAYS_INLINE void aks_fast_append_void(AKSValue arr, AKSValue val) {\n"
+      "    if (AKS_LIKELY((arr >> 48) == 0xFFF5ULL)) {\n"
+      "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n"
+      "        if (AKS_LIKELY(a && !a->invalidated && (a->count < a->capacity || aks_arr_grow_slow(a)))) {\n"
+      "            a->items[a->count++] = val; a->homog_kind = 0;\n"
+      "            aks_fast_drop(arr);\n"
+      "            return;\n"
+      "        }\n"
+      "    }\n"
+      "    AKSValue _r = aks_fast_append_slow(arr, val); aks_fast_drop(_r);\n"
+      "}\n"
+      "#define valadd aks_fast_valadd\n"
+      "#define valsub aks_fast_valsub\n"
+      "#define valmul aks_fast_valmul\n"
+      "#define valdiv aks_fast_valdiv\n"
+      "#define valmod aks_fast_valmod\n"
+      "#define valneg aks_fast_valneg\n"
+      "#define vallt aks_fast_vallt\n"
+      "#define valgt aks_fast_valgt\n"
+      "#define vallte aks_fast_vallte\n"
+      "#define valgte aks_fast_valgte\n"
+      "#define valeq aks_fast_valeq\n"
+      "#define valneq aks_fast_valneq\n"
       "#define valand aks_rt_valand\n"
       "#define valor aks_rt_valor\n"
-      "#define valnot aks_rt_valnot\n"
-      "#define valinc aks_rt_valinc\n"
-      "#define valdec aks_rt_valdec\n"
-      "#define valarrget aks_rt_valarrget\n"
-      "#define valarrset aks_rt_valarrset\n"
-      "#define valistruthy aks_rt_valistruthy\n"
+      "#define valnot aks_fast_valnot\n"
+      "#define valinc aks_fast_valinc\n"
+      "#define valdec aks_fast_valdec\n"
+      "#define valarrget aks_fast_valarrget\n"
+      "#define valarrset aks_fast_valarrset\n"
+      "#define valistruthy aks_fast_valistruthy\n"
       "#define aot_ensure_try aks_rt_ensure_try\n\n",
       f);
   AotEmitCastHelpers(f);
@@ -1366,6 +2372,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
   fprintf(uf, "    }\n}\n\n");
 
   fprintf(uf, "// Function: %s (user slice)\n", c->fns[0]->name);
+  g_aot_cur_comp = c;
   AotEmitFnBody(uf, c->fns[0], c->prelude_fn0_end, c->fns[0]->chunk.count, "fn_0", 1, 2);
   for (int i = c->prelude_fncount; i < c->fncount; i++) {
     FnProto *fn = c->fns[i];
@@ -1380,6 +2387,7 @@ int CompAotSplit(Compiler *c, const char *rt_c_path, const char *user_c_path,
       AotEmitFnBody(uf, fn, 0, fn->chunk.count, fname, 1, 0);
     }
   }
+  g_aot_cur_comp = NULL;
 
   AotEmitEntryPoint(uf, c, outputpath);
 

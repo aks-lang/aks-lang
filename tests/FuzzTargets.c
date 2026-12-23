@@ -115,6 +115,10 @@ static const char *kSeedSources[] = {
     "@secret let k = \"s\"; let d = SecretDeclassify(k, \"\");\n",
     "@secret let k = \"s\"; let d = SecretDeclassify(k, \"ok\"); println(d);\n",
     "fn r(x, n) { if (n <= 0) { return x; } return r(x, n - 1); } @secret let k = \"s\"; r(k, 1);\n",
+    "@secret let k = \"s\"; let m = HashMap(); m.Put(\"t\", k); println(m.Get(\"t\"));\n",
+    "@secret let k = \"s\"; let m = { \"t\": k }; println(m);\n",
+    "@secret let k = \"s\"; panic(k);\n",
+    "@secret let k = \"s\"; let f = fn(x) { println(x); }; f(k);\n",
     NULL
 };
 
@@ -265,6 +269,27 @@ int main(void) {
         }
     }
     AksCapResetRules();
+    {
+        int he = 0;
+        const char *leak_cases[] = {
+            "@secret let k = \"s\"; let m = HashMap(); m.Put(\"t\", k); println(m.Get(\"t\"));\n",
+            "@secret let k = \"s\"; let m = { \"t\": k }; println(m);\n",
+            "@secret let k = \"s\"; panic(k);\n",
+            "@secret let k = \"s\"; TcpWrite(0, k);\n",
+            "@secret let k = \"s\"; HttpPut(\"https://example.com\", k);\n",
+            NULL
+        };
+        for (int i = 0; leak_cases[i] != NULL; i++) {
+            Node *nast = Parse(leak_cases[i], &he);
+            AksSecretVerifyReport srep;
+            if (!nast || he || AksSecretVerifyAst(nast, 1, &srep)) {
+                fprintf(stderr, "FAIL: SecretFlow failed to block bypass case %d: %s\n", i, leak_cases[i]);
+                if (nast) NodeFree(nast);
+                return 1;
+            }
+            NodeFree(nast);
+        }
+    }
     printf("PASS: [Compiler + Parser + MIR Fuzz Corpus: %d inputs cleanly processed]\n",
            source_cases);
     printf("PASS: [Bytecode Deserializer (.aksb) Fuzz Corpus: %d malformed payloads rejected safely]\n",

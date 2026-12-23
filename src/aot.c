@@ -6,7 +6,8 @@
 
 extern const char *gcompiletarget;
 
-int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_limit) {
+int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode,
+                                   int fn_limit) {
   int has_channels = 0;
   int has_threads = 0;
   if (split_mode) {
@@ -51,17 +52,21 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "#include <android/log.h>\n");
     fprintf(f, "#define printf(...) __android_log_print(ANDROID_LOG_INFO, "
                "\"AKSAOT\", __VA_ARGS__)\n\n");
-  } else if (!split_mode && gcompiletarget && strcmp(gcompiletarget, "ios") == 0) {
+  } else if (!split_mode && gcompiletarget &&
+             strcmp(gcompiletarget, "ios") == 0) {
     fprintf(f, "// Target Mobile: iOS\n");
     fprintf(f, "#define printf(...) NSLog(@\"%%s\", __VA_ARGS__)\n\n");
   }
 
   AotEmitCoreValueDefs(f);
   fprintf(f, "static void aot_secure_zero(void *p, size_t n);\n");
-  fprintf(f, "static int aot_lookup_method_fnid(const char *t, const char *m);\n\n");
+  fprintf(
+      f,
+      "static int aot_lookup_method_fnid(const char *t, const char *m);\n\n");
 
   fprintf(f, "THREAD_LOCAL AOTTask *g_current_task = NULL;\n");
-  fprintf(f, "%svoid aot_raise_cancelled(void);\n\n", split_mode ? "" : "static ");
+  fprintf(f, "%svoid aot_raise_cancelled(void);\n\n",
+          split_mode ? "" : "static ");
 
   fprintf(f, "int gActiveStrs = 0;\n");
   fprintf(f, "int gactivearrs = 0;\n");
@@ -78,7 +83,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "extern const int g_aks_baked_net_restricted;\n\n");
   } else {
     extern int gLockdownMode, gSandboxEnabled;
-    fprintf(f, "int gNoBoundsCheck = %d;\n", (gLockdownMode || gSandboxEnabled) ? 0 : gNoBoundsCheck);
+    fprintf(f, "int gNoBoundsCheck = %d;\n",
+            (gLockdownMode || gSandboxEnabled) ? 0 : gNoBoundsCheck);
     fprintf(f, "int gStrictOvf = %d;\n", gStrictOvf);
     fprintf(f, "int gTypeCheckingEnabled = %d;\n", gTypeCheckingEnabled);
     fprintf(f, "int gBorrowCheckerEnabled = %d;\n", gBorrowCheckerEnabled);
@@ -139,7 +145,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    str->len = (int)strlen(str->data);\n");
   fprintf(f, "    str->refcount = 1;\n");
   fprintf(f, "    str->is_secret = 0;\n");
-  fprintf(f, "    gActiveStrs++;\n");
+  fprintf(f, "    InterlockedIncrement(&gActiveStrs);\n");
   fprintf(f, "    return ((uint64_t)0xFFF4 << 48) | ((uintptr_t)str & "
              "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "}\n\n");
@@ -148,7 +154,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(
       f, "    arr->items = cap > 0 ? malloc(cap * sizeof(AKSValue)) : NULL;\n");
   fprintf(f, "    arr->count = 0; arr->capacity = cap; arr->refcount = 1; "
-             "arr->invalidated = 0;\n");
+             "arr->invalidated = 0; arr->homog_kind = 0;\n");
   fprintf(f, "    arr->arena = NULL;\n");
   fprintf(f, "    InterlockedIncrement(&gactivearrs);\n");
   fprintf(f, "    return ((uint64_t)0xFFF5 << 48) | ((uintptr_t)arr & "
@@ -159,11 +165,18 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    valtoarr(res)->arena = arena;\n");
   fprintf(f, "    return res;\n");
   fprintf(f, "}\n\n");
-  fprintf(f, "static THREAD_LOCAL AKSStruct *gstruct_fl[32]; static THREAD_LOCAL int gstruct_fl_n = 0;\n");
+  fprintf(f, "static THREAD_LOCAL AKSStruct *gstruct_fl[32]; static "
+             "THREAD_LOCAL int gstruct_fl_n = 0;\n");
   fprintf(f, "AKSValue valstruct(const char *typename) {\n");
-  fprintf(f, "    AKSStruct *obj = gstruct_fl_n > 0 ? gstruct_fl[--gstruct_fl_n] : malloc(sizeof(AKSStruct));\n");
-  fprintf(f, "    if (typename) { size_t tl = strlen(typename); if (tl < 32) { memcpy(obj->tn_in, typename, tl + 1); obj->typename = obj->tn_in; } else obj->typename = strdup(typename); } else obj->typename = NULL;\n");
-  fprintf(f, "    obj->fieldcount = 0; obj->fieldcap = 8; obj->fieldnames = obj->in_names; obj->fieldvals = obj->in_vals;\n");
+  fprintf(f, "    AKSStruct *obj = gstruct_fl_n > 0 ? "
+             "gstruct_fl[--gstruct_fl_n] : malloc(sizeof(AKSStruct));\n");
+  fprintf(
+      f,
+      "    if (typename) { size_t tl = strlen(typename); if (tl < 32) { "
+      "memcpy(obj->tn_in, typename, tl + 1); obj->typename = obj->tn_in; } "
+      "else obj->typename = strdup(typename); } else obj->typename = NULL;\n");
+  fprintf(f, "    obj->fieldcount = 0; obj->fieldcap = 8; obj->fieldnames = "
+             "obj->in_names; obj->fieldvals = obj->in_vals;\n");
   fprintf(f, "    obj->refcount = 1; obj->invalidated = 0;\n");
   fprintf(f, "    obj->arena = NULL;\n");
   fprintf(f, "    obj->native_data = NULL; obj->native_free = NULL;\n");
@@ -181,7 +194,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    AKSStruct *src = valtoobj(srcval);\n");
   fprintf(f, "    AKSValue cloneval = valstruct(src->typename);\n");
   fprintf(f, "    AKSStruct *dst = valtoobj(cloneval);\n");
-  fprintf(f, "    dst->fieldcount = src->fieldcount; dst->fieldcap = src->fieldcount;\n");
+  fprintf(f, "    dst->fieldcount = src->fieldcount; dst->fieldcap = "
+             "src->fieldcount;\n");
   fprintf(f, "    if (src->fieldcount > 0) {\n");
   fprintf(
       f,
@@ -202,8 +216,11 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f,
           "AKSValue valboundmethod(AKSValue receiver, const char *name) {\n");
   fprintf(f, "    AKSBoundMethod *bm = malloc(sizeof(AKSBoundMethod));\n");
-  fprintf(f, "    bm->recv_in = valcopy(receiver); bm->receiver = &bm->recv_in;\n");
-  fprintf(f, "    if (name) { size_t nl = strlen(name); if (nl < 64) { memcpy(bm->name_in, name, nl + 1); bm->name = bm->name_in; } else bm->name = strdup(name); } else bm->name = NULL;\n");
+  fprintf(
+      f, "    bm->recv_in = valcopy(receiver); bm->receiver = &bm->recv_in;\n");
+  fprintf(f, "    if (name) { size_t nl = strlen(name); if (nl < 64) { "
+             "memcpy(bm->name_in, name, nl + 1); bm->name = bm->name_in; } "
+             "else bm->name = strdup(name); } else bm->name = NULL;\n");
   fprintf(f, "    bm->refcount = 1;\n");
   fprintf(f, "    return ((uint64_t)0xFFFC << 48) | ((uintptr_t)bm & "
              "0x0000FFFFFFFFFFFFULL);\n");
@@ -446,9 +463,11 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "    if (count <= 0) return -1;\n");
     fprintf(f, "    HANDLE hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);\n");
     fprintf(f, "    AOTChannel *sorted_buf[32];\n");
-    fprintf(f, "    AOTChannel **sorted_chans = (count <= 32) ? sorted_buf : malloc((size_t)count * sizeof(AOTChannel*));\n");
+    fprintf(f, "    AOTChannel **sorted_chans = (count <= 32) ? sorted_buf : "
+               "malloc((size_t)count * sizeof(AOTChannel*));\n");
     fprintf(f, "    if (!sorted_chans) { CloseHandle(hEvent); return -1; }\n");
-    fprintf(f, "    memcpy(sorted_chans, chans, (size_t)count * sizeof(AOTChannel*));\n");
+    fprintf(f, "    memcpy(sorted_chans, chans, (size_t)count * "
+               "sizeof(AOTChannel*));\n");
     fprintf(f, "    for (int i = 0; i < count - 1; i++) {\n");
     fprintf(f, "        for (int j = i + 1; j < count; j++) {\n");
     fprintf(f, "            if ((uintptr_t)sorted_chans[i] > "
@@ -482,7 +501,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "                    }\n");
     fprintf(f, "                    for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
-    fprintf(f, "                    if (sorted_chans != sorted_buf) free(sorted_chans);\n");
+    fprintf(f, "                    if (sorted_chans != sorted_buf) "
+               "free(sorted_chans);\n");
     fprintf(f, "                    CloseHandle(hEvent);\n");
     fprintf(f, "                    return i;\n");
     fprintf(f, "                }\n");
@@ -503,7 +523,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "                    }\n");
     fprintf(f, "                    for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
-    fprintf(f, "                    if (sorted_chans != sorted_buf) free(sorted_chans);\n");
+    fprintf(f, "                    if (sorted_chans != sorted_buf) "
+               "free(sorted_chans);\n");
     fprintf(f, "                    CloseHandle(hEvent);\n");
     fprintf(f, "                    return i;\n");
     fprintf(f, "                }\n");
@@ -524,7 +545,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "            }\n");
     fprintf(f, "            for (int j = 0; j < count; j++) "
                "LeaveCriticalSection(&sorted_chans[j]->lock);\n");
-    fprintf(f, "            if (sorted_chans != sorted_buf) free(sorted_chans);\n");
+    fprintf(
+        f, "            if (sorted_chans != sorted_buf) free(sorted_chans);\n");
     fprintf(f, "            CloseHandle(hEvent);\n");
     fprintf(f, "            return -1;\n");
     fprintf(f, "        }\n");
@@ -602,7 +624,12 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    if(!v) return;\n");
   fprintf(f, "    switch(valtype(*v)) {\n");
   fprintf(f, "        case VALSTR:\n");
-  fprintf(f, "            { AKSString *sp = valtostrptr(*v); if(sp && InterlockedDecrement(&sp->refcount) <= 0) { if(sp->data) { if(sp->is_secret) aot_secure_zero(sp->data, (size_t)sp->len); free(sp->data); } free(sp); InterlockedDecrement(&gActiveStrs); } }\n");
+  fprintf(
+      f,
+      "            { AKSString *sp = valtostrptr(*v); if(sp && "
+      "InterlockedDecrement(&sp->refcount) <= 0) { if(sp->data) { "
+      "if(sp->is_secret) aot_secure_zero(sp->data, (size_t)sp->len); "
+      "free(sp->data); } free(sp); InterlockedDecrement(&gActiveStrs); } }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALARR:\n");
   fprintf(f, "            if(valtoarr(*v) && --valtoarr(*v)->refcount<=0) {\n");
@@ -614,17 +641,28 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALSTRUCT: {\n");
   fprintf(f, "            if(valtoobj(*v) && --valtoobj(*v)->refcount<=0) {\n");
-  fprintf(f, "                { AKSStruct *o = valtoobj(*v); int is_in = (o->fieldnames == o->in_names);\n");
-  fprintf(f, "                for(int i=0;i<o->fieldcount;i++){ if (!is_in) free(o->fieldnames[i]); valfree(&o->fieldvals[i]); }\n");
-  fprintf(f, "                if (o->native_data && o->native_free) { o->native_free(o->native_data); o->native_data = NULL; }\n");
-  fprintf(f, "                if (!is_in) { free(o->fieldnames); free(o->fieldvals); } if (o->typename && o->typename != o->tn_in) free(o->typename); if (gstruct_fl_n < 32) gstruct_fl[gstruct_fl_n++] = o; else free(o); InterlockedDecrement(&gactivestructs); }\n");
+  fprintf(f, "                { AKSStruct *o = valtoobj(*v); int is_in = "
+             "(o->fieldnames == o->in_names);\n");
+  fprintf(f, "                for(int i=0;i<o->fieldcount;i++){ if (!is_in) "
+             "free(o->fieldnames[i]); valfree(&o->fieldvals[i]); }\n");
+  fprintf(f, "                if (o->native_data && o->native_free) { "
+             "o->native_free(o->native_data); o->native_data = NULL; }\n");
+  fprintf(
+      f, "                if (!is_in) { free(o->fieldnames); "
+         "free(o->fieldvals); } if (o->typename && o->typename != o->tn_in) "
+         "free(o->typename); if (gstruct_fl_n < 32) gstruct_fl[gstruct_fl_n++] "
+         "= o; else free(o); InterlockedDecrement(&gactivestructs); }\n");
   fprintf(f, "            }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        case VALBOUNDMETHOD:\n");
-  fprintf(f, "            if (valtoboundmethod(*v) && InterlockedDecrement(&valtoboundmethod(*v)->refcount) <= 0) {\n");
-  fprintf(f, "                { AKSBoundMethod *b = valtoboundmethod(*v); if (b->receiver) { valfree(b->receiver); if (b->receiver != &b->recv_in) free(b->receiver); }\n");
-  fprintf(f, "                  if (b->name && b->name != b->name_in) free(b->name); free(b); }\n");
+  fprintf(f, "            if (valtoboundmethod(*v) && "
+             "InterlockedDecrement(&valtoboundmethod(*v)->refcount) <= 0) {\n");
+  fprintf(f, "                { AKSBoundMethod *b = valtoboundmethod(*v); if "
+             "(b->receiver) { valfree(b->receiver); if (b->receiver != "
+             "&b->recv_in) free(b->receiver); }\n");
+  fprintf(f, "                  if (b->name && b->name != b->name_in) "
+             "free(b->name); free(b); }\n");
   fprintf(f, "            }\n");
   fprintf(f, "            break;\n");
   fprintf(f, "        case VALCHANNEL:\n");
@@ -670,8 +708,14 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "                        } else if (type == 2) {\n");
   fprintf(f, "                            AKSStruct *obj = (AKSStruct*)ptr;\n");
   fprintf(f, "                            if (!obj->invalidated) {\n");
-  fprintf(f, "                                { int is_in = (obj->fieldnames == obj->in_names); for (int j = 0; j < obj->fieldcount; j++) { if (!is_in) free(obj->fieldnames[j]); valfree(&obj->fieldvals[j]); }\n");
-  fprintf(f, "                                if (!is_in) { free(obj->fieldnames); free(obj->fieldvals); } if (obj->typename && obj->typename != obj->tn_in) free(obj->typename); free(obj); }\n");
+  fprintf(
+      f, "                                { int is_in = (obj->fieldnames == "
+         "obj->in_names); for (int j = 0; j < obj->fieldcount; j++) { if "
+         "(!is_in) free(obj->fieldnames[j]); valfree(&obj->fieldvals[j]); }\n");
+  fprintf(f,
+          "                                if (!is_in) { "
+          "free(obj->fieldnames); free(obj->fieldvals); } if (obj->typename && "
+          "obj->typename != obj->tn_in) free(obj->typename); free(obj); }\n");
   fprintf(f, "                                "
              "InterlockedDecrement(&gactivestructs);\n");
   fprintf(f, "                            }\n");
@@ -730,8 +774,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
 
   // copy implementation
   fprintf(f, "AKSValue valcopy_heap(AKSValue v) {\n");
-  fprintf(f,
-          "    if(valtype(v)==VALSTR) return valstr(valtostrptr(v)->data);\n");
+  fprintf(f, "    if(valtype(v)==VALSTR) { AKSString *sp = valtostrptr(v); if (sp) InterlockedIncrement(&sp->refcount); return v; }\n");
   fprintf(
       f,
       "    if(valtype(v)==VALARR)  { valtoarr(v)->refcount++; return v; }\n");
@@ -816,7 +859,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    if (chkopoverload(a, b, \"opadd\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALSTR || valtype(b)==VALSTR) {\n");
   fprintf(f, "        AKSValue as=valtostr(a), bs=valtostr(b);\n");
-  fprintf(f, "        int is_sec=(valtostrptr(as)->is_secret || valtostrptr(bs)->is_secret);\n");
+  fprintf(f, "        int is_sec=(valtostrptr(as)->is_secret || "
+             "valtostrptr(bs)->is_secret);\n");
   fprintf(f, "        int len=valtostrptr(as)->len+valtostrptr(bs)->len;\n");
   fprintf(f, "        char *buf=malloc(len+1);\n");
   fprintf(f,
@@ -825,13 +869,16 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
              "memcpy(buf+valtostrptr(as)->len,valtostrptr(bs)->data,"
              "valtostrptr(bs)->len);\n");
   fprintf(f, "        buf[len]=0;\n");
-  fprintf(f, "        AKSValue r=valstr(buf); if(is_sec && valtostrptr(r)){ valtostrptr(r)->is_secret=1; aot_secure_zero(buf,(size_t)len); } free(buf);\n");
+  fprintf(f, "        AKSValue r=valstr(buf); if(is_sec && valtostrptr(r)){ "
+             "valtostrptr(r)->is_secret=1; aot_secure_zero(buf,(size_t)len); } "
+             "free(buf);\n");
   fprintf(f, "        valfree(&as); valfree(&bs);\n");
   fprintf(f, "        return r;\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
   fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
-  fprintf(f, "        if (chkaddovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+  fprintf(f, "        if (chkaddovf(ia, ib, &res) || res < -140737488355328LL "
+             "|| res > 140737488355327LL) return "
              "valfloat((double)ia + (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
@@ -867,7 +914,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    if (chkopoverload(a, b, \"opsub\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
   fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
-  fprintf(f, "        if (chksubovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+  fprintf(f, "        if (chksubovf(ia, ib, &res) || res < -140737488355328LL "
+             "|| res > 140737488355327LL) return "
              "valfloat((double)ia - (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
@@ -885,12 +933,15 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        int64_t ib = ((int64_t)(b << 16)) >> 16;\n");
   fprintf(f, "        int64_t res = 0;\n");
   fprintf(f, "#if defined(__GNUC__) || defined(__clang__)\n");
-  fprintf(f, "        if (!__builtin_mul_overflow(ia, ib, &res) && res >= -140737488355328LL && res <= 140737488355327LL) {\n");
+  fprintf(f, "        if (!__builtin_mul_overflow(ia, ib, &res) && res >= "
+             "-140737488355328LL && res <= 140737488355327LL) {\n");
   fprintf(f, "#else\n");
   fprintf(f, "        res = ia * ib;\n");
-  fprintf(f, "        if (ia == 0 || (res / ia == ib && res >= -140737488355328LL && res <= 140737488355327LL)) {\n");
+  fprintf(f, "        if (ia == 0 || (res / ia == ib && res >= "
+             "-140737488355328LL && res <= 140737488355327LL)) {\n");
   fprintf(f, "#endif\n");
-  fprintf(f, "            return (0xFFF1ULL << 48) | ((uint64_t)res & 0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "            return (0xFFF1ULL << 48) | ((uint64_t)res & "
+             "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");
   fprintf(f, "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) {\n");
@@ -902,7 +953,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    if (chkopoverload(a, b, \"opmul\", &ovres)) return ovres;\n");
   fprintf(f, "    if(valtype(a)==VALINT && valtype(b)==VALINT) {\n");
   fprintf(f, "        int64_t ia = valtoint(a), ib = valtoint(b), res;\n");
-  fprintf(f, "        if (chkmulovf(ia, ib, &res) || res < -140737488355328LL || res > 140737488355327LL) return "
+  fprintf(f, "        if (chkmulovf(ia, ib, &res) || res < -140737488355328LL "
+             "|| res > 140737488355327LL) return "
              "valfloat((double)ia * (double)ib);\n");
   fprintf(f, "        return valint(res);\n");
   fprintf(f, "    }\n");
@@ -1093,8 +1145,9 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        case VALBOOL:   "
              "printf(\"%%s\",valtobool(v)?\"true\":\"false\"); break;\n");
   fprintf(f, "        case VALNULL:   printf(\"null\"); break;\n");
-  fprintf(
-      f, "        case VALSTR: printf(\"%%s\",valtostrptr(v)->is_secret?\"[REDACTED]\":valtostrptr(v)->data); break;\n");
+  fprintf(f, "        case VALSTR: "
+             "printf(\"%%s\",valtostrptr(v)->is_secret?\"[REDACTED]\":"
+             "valtostrptr(v)->data); break;\n");
   fprintf(f, "        case VALFN:     printf(\"<function>\"); break;\n");
   fprintf(f, "        case VALCHANNEL: printf(\"<channel>\"); break;\n");
   fprintf(f, "        case VALTASK:    printf(\"<task>\"); break;\n");
@@ -1191,6 +1244,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        slicearr->isslice = 1;\n");
   fprintf(f, "        slicearr->has_slices = 0;\n");
   fprintf(f, "        slicearr->detached = NULL;\n");
+  fprintf(f, "        slicearr->homog_kind = 0; valtoarr(arr)->homog_kind = 0;\n");
   fprintf(f, "        valtoarr(arr)->has_slices = 1;\n");
   fprintf(f, "        slicearr->parent = valcopy(arr);\n");
   fprintf(f, "        slicearr->items = valtoarr(arr)->items + start;\n");
@@ -1259,13 +1313,18 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    valfree(&arr); valfree(&idx);\n");
   fprintf(f, "    return valnull();\n");
   fprintf(f, "}\n\n");
-  fprintf(f, "ALWAYS_INLINE AKSValue valarrget(AKSValue arr, AKSValue idx) {\n");
-  fprintf(f, "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
-  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f,
+          "ALWAYS_INLINE AKSValue valarrget(AKSValue arr, AKSValue idx) {\n");
+  fprintf(
+      f,
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & "
+             "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
-  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < "
+             "(uint64_t)a->count) {\n");
   fprintf(f, "            AKSValue ret = a->items[i];\n");
-  fprintf(f, "            if (ret >= 0xFFF4000000000000ULL) valcopy_heap(ret);\n");
+  fprintf(f, "            if (ret >= 0xFFF4000000000000ULL) ret = valcopy_heap(ret);\n");
   fprintf(f, "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n");
   fprintf(f, "            return ret;\n");
   fprintf(f, "        }\n");
@@ -1273,7 +1332,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    return valarrget_slow(arr, idx);\n");
   fprintf(f, "}\n\n");
 
-  fprintf(f, "static AKSValue valarrset_slow(AKSValue val, AKSValue arr, AKSValue idx) {\n");
+  fprintf(f, "static AKSValue valarrset_slow(AKSValue val, AKSValue arr, "
+             "AKSValue idx) {\n");
   fprintf(f, "    if (valtype(arr) == VALNULL) {\n");
   fprintf(f, "        valfree(&val); valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        fprintf(stderr, \"NullPointerException: attempt to "
@@ -1297,7 +1357,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            }\n");
   fprintf(f, "        }\n");
   fprintf(f, "        valfree(&valtoarr(arr)->items[i]);\n");
-  fprintf(f, "        valtoarr(arr)->items[i] = val;\n");
+  fprintf(f, "        valtoarr(arr)->items[i] = val; valtoarr(arr)->homog_kind = 0;\n");
   fprintf(f, "        AKSValue ret = valcopy(val);\n");
   fprintf(f, "        valfree(&arr); valfree(&idx);\n");
   fprintf(f, "        return ret;\n");
@@ -1314,11 +1374,18 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            valfree(&s->fieldvals[found]);\n");
   fprintf(f, "            s->fieldvals[found] = val;\n");
   fprintf(f, "        } else {\n");
-  fprintf(f, "            if (s->fieldnames == s->in_names || s->fieldcount >= s->fieldcap) { int nc = (s->fieldcap ? s->fieldcap * 2 : 8); if (nc <= s->fieldcount) nc = s->fieldcount + 8;\n");
-  fprintf(f, "                if (s->fieldnames == s->in_names) { char **nn = malloc(nc * sizeof(char*)); AKSValue *nv = malloc(nc * sizeof(AKSValue));\n");
-  fprintf(f, "                    for (int k = 0; k < s->fieldcount; k++) { nn[k] = strdup(s->fieldnames[k]); nv[k] = s->fieldvals[k]; }\n");
+  fprintf(f, "            if (s->fieldnames == s->in_names || s->fieldcount >= "
+             "s->fieldcap) { int nc = (s->fieldcap ? s->fieldcap * 2 : 8); if "
+             "(nc <= s->fieldcount) nc = s->fieldcount + 8;\n");
+  fprintf(f, "                if (s->fieldnames == s->in_names) { char **nn = "
+             "malloc(nc * sizeof(char*)); AKSValue *nv = malloc(nc * "
+             "sizeof(AKSValue));\n");
+  fprintf(f, "                    for (int k = 0; k < s->fieldcount; k++) { "
+             "nn[k] = strdup(s->fieldnames[k]); nv[k] = s->fieldvals[k]; }\n");
   fprintf(f, "                    s->fieldnames = nn; s->fieldvals = nv;\n");
-  fprintf(f, "                } else { s->fieldnames = realloc(s->fieldnames, nc * sizeof(char*)); s->fieldvals = realloc(s->fieldvals, nc * sizeof(AKSValue)); }\n");
+  fprintf(f, "                } else { s->fieldnames = realloc(s->fieldnames, "
+             "nc * sizeof(char*)); s->fieldvals = realloc(s->fieldvals, nc * "
+             "sizeof(AKSValue)); }\n");
   fprintf(f, "                s->fieldcap = nc; }\n");
   fprintf(f, "            s->fieldnames[s->fieldcount] = strdup(fieldname);\n");
   fprintf(f, "            s->fieldvals[s->fieldcount++] = val;\n");
@@ -1330,21 +1397,127 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "    valfree(&val); valfree(&arr); valfree(&idx);\n");
   fprintf(f, "    return valnull();\n");
   fprintf(f, "}\n\n");
-  fprintf(f, "ALWAYS_INLINE AKSValue valarrset(AKSValue val, AKSValue arr, AKSValue idx) {\n");
-  fprintf(f, "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
-  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & 0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "ALWAYS_INLINE AKSValue valarrset(AKSValue val, AKSValue arr, "
+             "AKSValue idx) {\n");
+  fprintf(
+      f,
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & "
+             "0x0000FFFFFFFFFFFFULL);\n");
   fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
-  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < (uint64_t)a->count) {\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < "
+             "(uint64_t)a->count) {\n");
   fprintf(f, "            AKSValue old = a->items[i];\n");
-  fprintf(f, "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n");
-  fprintf(f, "            a->items[i] = val;\n");
-  fprintf(f, "            if (val >= 0xFFF4000000000000ULL) valcopy_heap(val);\n");
+  fprintf(f,
+          "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n");
+  fprintf(f, "            a->items[i] = val; a->homog_kind = 0;\n");
+  fprintf(f, "            if (val >= 0xFFF4000000000000ULL) val = valcopy_heap(val);\n");
   fprintf(f, "            if (a->refcount > 1) a->refcount--; else { AKSValue tmp = arr; valfreefunc(&tmp); }\n");
   fprintf(f, "            return val;\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");
   fprintf(f, "    return valarrset_slow(val, arr, idx);\n");
   fprintf(f, "}\n\n");
+  fprintf(f, "#if defined(__GNUC__) || defined(__clang__)\n");
+  fprintf(f, "#define AKS_LIKELY(x) __builtin_expect(!!(x), 1)\n");
+  fprintf(f, "#define AKS_UNLIKELY(x) __builtin_expect(!!(x), 0)\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "#define AKS_LIKELY(x) (x)\n");
+  fprintf(f, "#define AKS_UNLIKELY(x) (x)\n");
+  fprintf(f, "#endif\n\n");
+  fprintf(f, "ALWAYS_INLINE void aks_fast_drop(AKSValue v) {\n");
+  fprintf(f, "#if defined(__GNUC__) || defined(__clang__)\n");
+  fprintf(f, "    if (__builtin_expect(v >= 0xFFF4000000000000ULL, 0)) { "
+             "AKSValue _t = v; valfreefunc(&_t); }\n");
+  fprintf(f, "#else\n");
+  fprintf(f, "    if (v >= 0xFFF4000000000000ULL) { AKSValue _t = v; "
+             "valfreefunc(&_t); }\n");
+  fprintf(f, "#endif\n");
+  fprintf(f, "}\n\n");
+  fprintf(f, "ALWAYS_INLINE AKSValue aks_fast_valarrget2d_borrow(AKSValue arr, "
+             "AKSValue row, AKSValue stride, AKSValue col) {\n");
+  fprintf(f,
+          "    if (((arr >> 48) == 0xFFF5ULL) & ((row >> 48) == 0xFFF1ULL) & "
+          "((stride >> 48) == 0xFFF1ULL) & ((col >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(
+      f,
+      "        int64_t r = ((int64_t)(row << 16)) >> 16, s = ((int64_t)(stride "
+      "<< 16)) >> 16, c = ((int64_t)(col << 16)) >> 16;\n");
+  fprintf(f, "        if ((uint64_t)r < 65536ULL && (uint64_t)s < 65536ULL && "
+             "(uint64_t)c < 65536ULL) {\n");
+  fprintf(f, "            AKSArray *a = (AKSArray *)(uintptr_t)(arr & "
+             "0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "            int64_t i = r * s + c;\n");
+  fprintf(f, "            if (a && !a->invalidated && (uint64_t)i < "
+             "(uint64_t)a->count) {\n");
+  fprintf(f, "                AKSValue ret = a->items[i];\n");
+  fprintf(f, "                if (ret >= 0xFFF4000000000000ULL) ret = valcopy_heap(ret);\n");
+  fprintf(f, "                return ret;\n");
+  fprintf(f, "            }\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    AKSValue _p = valmul(row, stride);\n");
+  fprintf(f, "    AKSValue _idx = valadd(_p, col);\n");
+  fprintf(f, "    aks_fast_drop(_p);\n");
+  fprintf(f, "    return valarrget(valcopy(arr), _idx);\n");
+  fprintf(f, "}\n\n");
+  fprintf(f, "ALWAYS_INLINE AKSValue aks_fast_valarrget_borrow(AKSValue arr, "
+             "AKSValue idx) {\n");
+  fprintf(
+      f,
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & "
+             "0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < "
+             "(uint64_t)a->count) {\n");
+  fprintf(f, "            AKSValue ret = a->items[i];\n");
+  fprintf(f, "            if (ret >= 0xFFF4000000000000ULL) ret = valcopy_heap(ret);\n");
+  fprintf(f, "            return ret;\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    return valarrget(valcopy(arr), valcopy(idx));\n");
+  fprintf(f, "}\n\n");
+  fprintf(f, "ALWAYS_INLINE void aks_fast_valarrset_borrow_void(AKSValue val, "
+             "AKSValue arr, AKSValue idx) {\n");
+  fprintf(
+      f,
+      "    if (((arr >> 48) == 0xFFF5ULL) & ((idx >> 48) == 0xFFF1ULL)) {\n");
+  fprintf(f, "        AKSArray *a = (AKSArray *)(uintptr_t)(arr & "
+             "0x0000FFFFFFFFFFFFULL);\n");
+  fprintf(f, "        int64_t i = ((int64_t)(idx << 16)) >> 16;\n");
+  fprintf(f, "        if (a && !a->invalidated && (uint64_t)i < "
+             "(uint64_t)a->count) {\n");
+  fprintf(f, "            AKSValue old = a->items[i];\n");
+  fprintf(f,
+          "            if (old >= 0xFFF4000000000000ULL) valfreefunc(&old);\n");
+  fprintf(f, "            a->items[i] = val; a->homog_kind = 0;\n");
+  fprintf(f, "            return;\n");
+  fprintf(f, "        }\n");
+  fprintf(f, "    }\n");
+  fprintf(f, "    AKSValue _t = valarrset(val, valcopy(arr), valcopy(idx));\n");
+  fprintf(f, "    valfree(&_t);\n");
+  fprintf(f, "}\n\n");
+  fprintf(f, "#define AKS_FAST_CMP_B(fn_b, op, rt_fn) \\\n");
+  fprintf(f, "ALWAYS_INLINE int fn_b(AKSValue a, AKSValue b) { \\\n");
+  fprintf(f,
+          "    if (((a >> 48) == 0xFFF1ULL) & ((b >> 48) == 0xFFF1ULL)) \\\n");
+  fprintf(f, "        return (((int64_t)(a << 16)) >> 16) op (((int64_t)(b << "
+             "16)) >> 16); \\\n");
+  fprintf(f, "    if (a < VALFLOATLIMIT && b < VALFLOATLIMIT) { \\\n");
+  fprintf(f, "        union { uint64_t u; double d; } ua, ub; ua.u = a; ub.u = "
+             "b; \\\n");
+  fprintf(f, "        return ua.d op ub.d; \\\n");
+  fprintf(f, "    } \\\n");
+  fprintf(f, "    AKSValue _r = rt_fn(a, b); int _b = valistruthy(_r); "
+             "valfree(&_r); return _b; }\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_lt_b, <, vallt)\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_gt_b, >, valgt)\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_lte_b, <=, vallte)\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_gte_b, >=, valgte)\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_eq_b, ==, valeq)\n");
+  fprintf(f, "AKS_FAST_CMP_B(aks_fast_neq_b, !=, valneq)\n");
+  fprintf(f, "#undef AKS_FAST_CMP_B\n\n");
 
   fprintf(f, "GlobalVar *globals = NULL;\n");
   fprintf(f, "int globalcount = 0, globalcap = 0;\n\n");
@@ -1355,7 +1528,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "extern const char *gfnnames[];\n");
     fprintf(f, "extern const int gfncount;\n");
     fprintf(f, "extern int aks_user_fn_expects_self(int fnid);\n");
-    fprintf(f, "extern AKSValue aks_user_callfn(int fnid, AKSValue *args, int argc);\n\n");
+    fprintf(f, "extern AKSValue aks_user_callfn(int fnid, AKSValue *args, int "
+               "argc);\n\n");
   } else {
     fprintf(f, "static const char *strpool[%d];\n",
             c->strcount > 0 ? c->strcount : 1);
@@ -1380,7 +1554,11 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            return;\n");
   fprintf(f, "        }\n");
   fprintf(f, "    }\n");
-  fprintf(f, "    if (globalcount >= globalcap) { int nc = globalcap ? globalcap * 2 : 64; GlobalVar *ng = realloc(globals, (size_t)nc * sizeof(GlobalVar)); if (!ng) abort(); globals = ng; globalcap = nc; }\n");
+  fprintf(
+      f,
+      "    if (globalcount >= globalcap) { int nc = globalcap ? globalcap * 2 "
+      ": 64; GlobalVar *ng = realloc(globals, (size_t)nc * sizeof(GlobalVar)); "
+      "if (!ng) abort(); globals = ng; globalcap = nc; }\n");
   fprintf(f, "    globals[globalcount].name = strdup(name);\n");
   fprintf(f, "    globals[globalcount].val = val;\n");
   fprintf(f, "    globalcount++;\n");
@@ -1468,9 +1646,13 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "                mmfound = i; break;\n");
   fprintf(f, "            }\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        if (mmfound >= 0) { AKSValue bm = valboundmethod(obj, fieldname); valfree(&obj); return bm; }\n");
-  fprintf(f, "        int mid = aot_lookup_method_fnid(s->typename, fieldname);\n");
-  fprintf(f, "        if (mid >= 0) { if (fn_expects_self(mid)) { AKSValue bm = valboundmethod(obj, fieldname); valfree(&obj); return bm; } valfree(&obj); return valfn(mid); }\n");
+  fprintf(f, "        if (mmfound >= 0) { AKSValue bm = valboundmethod(obj, "
+             "fieldname); valfree(&obj); return bm; }\n");
+  fprintf(
+      f, "        int mid = aot_lookup_method_fnid(s->typename, fieldname);\n");
+  fprintf(f, "        if (mid >= 0) { if (fn_expects_self(mid)) { AKSValue bm "
+             "= valboundmethod(obj, fieldname); valfree(&obj); return bm; } "
+             "valfree(&obj); return valfn(mid); }\n");
   fprintf(f, "    }\n");
   fprintf(f, "    valfree(&obj);\n");
   fprintf(f, "    return valnull();\n");
@@ -1501,13 +1683,20 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            valfree(&s->fieldvals[found]);\n");
   fprintf(f, "            s->fieldvals[found] = val;\n");
   fprintf(f, "        } else {\n");
-  fprintf(f, "            if (s->fieldcount >= s->fieldcap) { int nc = s->fieldcap ? s->fieldcap * 2 : 8;\n");
-  fprintf(f, "                if (s->fieldnames == s->in_names) { char **nn = malloc(nc * sizeof(char*)); AKSValue *nv = malloc(nc * sizeof(AKSValue));\n");
-  fprintf(f, "                    for (int k = 0; k < s->fieldcount; k++) { nn[k] = strdup(s->fieldnames[k]); nv[k] = s->fieldvals[k]; }\n");
+  fprintf(f, "            if (s->fieldcount >= s->fieldcap) { int nc = "
+             "s->fieldcap ? s->fieldcap * 2 : 8;\n");
+  fprintf(f, "                if (s->fieldnames == s->in_names) { char **nn = "
+             "malloc(nc * sizeof(char*)); AKSValue *nv = malloc(nc * "
+             "sizeof(AKSValue));\n");
+  fprintf(f, "                    for (int k = 0; k < s->fieldcount; k++) { "
+             "nn[k] = strdup(s->fieldnames[k]); nv[k] = s->fieldvals[k]; }\n");
   fprintf(f, "                    s->fieldnames = nn; s->fieldvals = nv;\n");
-  fprintf(f, "                } else { s->fieldnames = realloc(s->fieldnames, nc * sizeof(char*)); s->fieldvals = realloc(s->fieldvals, nc * sizeof(AKSValue)); }\n");
+  fprintf(f, "                } else { s->fieldnames = realloc(s->fieldnames, "
+             "nc * sizeof(char*)); s->fieldvals = realloc(s->fieldvals, nc * "
+             "sizeof(AKSValue)); }\n");
   fprintf(f, "                s->fieldcap = nc; }\n");
-  fprintf(f, "            s->fieldnames[s->fieldcount] = (s->fieldnames == s->in_names) ? (char*)fieldname : strdup(fieldname);\n");
+  fprintf(f, "            s->fieldnames[s->fieldcount] = (s->fieldnames == "
+             "s->in_names) ? (char*)fieldname : strdup(fieldname);\n");
   fprintf(f, "            s->fieldvals[s->fieldcount++] = val;\n");
   fprintf(f, "        }\n");
   fprintf(f, "        AKSValue ret = valcopy(val);\n");
@@ -1585,26 +1774,41 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
     fprintf(f, "};\n");
     fprintf(f, "static const int gfncount = %d;\n", c->fncount);
   }
-  fprintf(f, "static int aot_lookup_method_fnid(const char *t, const char *m) {\n");
+  fprintf(
+      f, "static int aot_lookup_method_fnid(const char *t, const char *m) {\n");
   fprintf(f, "    if (!t || !m) return -1;\n");
   fprintf(f, "    static int *ht = NULL; static int hcap = 0;\n");
-  fprintf(f, "    if (!ht) { int mc = 0; for (int i = 0; i < gfncount; i++) if (strchr(gfnnames[i], '.')) mc++;\n");
+  fprintf(f, "    if (!ht) { int mc = 0; for (int i = 0; i < gfncount; i++) if "
+             "(strchr(gfnnames[i], '.')) mc++;\n");
   fprintf(f, "        hcap = 16; while (hcap < mc * 2 + 8) hcap <<= 1;\n");
-  fprintf(f, "        ht = malloc((size_t)hcap * sizeof(int)); for (int i = 0; i < hcap; i++) ht[i] = -1;\n");
-  fprintf(f, "        for (int i = 0; i < gfncount; i++) { const char *nm = gfnnames[i]; if (!strchr(nm, '.')) continue;\n");
-  fprintf(f, "            uint32_t h = 2166136261u; for (const char *p = nm; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;\n");
-  fprintf(f, "            int idx = (int)(h & (uint32_t)(hcap - 1)); while (ht[idx] >= 0) idx = (idx + 1) & (hcap - 1); ht[idx] = i; } }\n");
-  fprintf(f, "    uint32_t h = 2166136261u; size_t tl = 0; for (const char *p = t; *p; p++, tl++) h = (h ^ (uint8_t)*p) * 16777619u;\n");
-  fprintf(f, "    h = (h ^ '.') * 16777619u; for (const char *p = m; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;\n");
+  fprintf(f, "        ht = malloc((size_t)hcap * sizeof(int)); for (int i = 0; "
+             "i < hcap; i++) ht[i] = -1;\n");
+  fprintf(f, "        for (int i = 0; i < gfncount; i++) { const char *nm = "
+             "gfnnames[i]; if (!strchr(nm, '.')) continue;\n");
+  fprintf(f, "            uint32_t h = 2166136261u; for (const char *p = nm; "
+             "*p; p++) h = (h ^ (uint8_t)*p) * 16777619u;\n");
+  fprintf(f, "            int idx = (int)(h & (uint32_t)(hcap - 1)); while "
+             "(ht[idx] >= 0) idx = (idx + 1) & (hcap - 1); ht[idx] = i; } }\n");
+  fprintf(f, "    uint32_t h = 2166136261u; size_t tl = 0; for (const char *p "
+             "= t; *p; p++, tl++) h = (h ^ (uint8_t)*p) * 16777619u;\n");
+  fprintf(f, "    h = (h ^ '.') * 16777619u; for (const char *p = m; *p; p++) "
+             "h = (h ^ (uint8_t)*p) * 16777619u;\n");
   fprintf(f, "    int idx = (int)(h & (uint32_t)(hcap - 1));\n");
-  fprintf(f, "    while (ht[idx] >= 0) { const char *nm = gfnnames[ht[idx]]; if (strncmp(nm, t, tl) == 0 && nm[tl] == '.' && strcmp(nm + tl + 1, m) == 0) return ht[idx]; idx = (idx + 1) & (hcap - 1); }\n");
+  fprintf(f, "    while (ht[idx] >= 0) { const char *nm = gfnnames[ht[idx]]; "
+             "if (strncmp(nm, t, tl) == 0 && nm[tl] == '.' && strcmp(nm + tl + "
+             "1, m) == 0) return ht[idx]; idx = (idx + 1) & (hcap - 1); }\n");
   fprintf(f, "    return -1; }\n\n");
 
   fprintf(f, "THREAD_LOCAL TryHandler *tryhandlers = NULL;\n");
   fprintf(f, "THREAD_LOCAL int tryhandlercount = 0, tryhandlercap = 0;\n");
   fprintf(f, "THREAD_LOCAL AKSValue gexception;\n");
-  fprintf(f, "static inline int aot_ensure_try(void) { if (tryhandlercount >= tryhandlercap) { int nc = tryhandlercap ? tryhandlercap * 2 : 32; TryHandler *nt = realloc(tryhandlers, (size_t)nc * sizeof(TryHandler)); if (!nt) abort(); tryhandlers = nt; tryhandlercap = nc; } return 1; }\n\n");
-  fprintf(f, "%svoid aot_raise_cancelled(void) {\n", split_mode ? "" : "static ");
+  fprintf(f, "static inline int aot_ensure_try(void) { if (tryhandlercount >= "
+             "tryhandlercap) { int nc = tryhandlercap ? tryhandlercap * 2 : "
+             "32; TryHandler *nt = realloc(tryhandlers, (size_t)nc * "
+             "sizeof(TryHandler)); if (!nt) abort(); tryhandlers = nt; "
+             "tryhandlercap = nc; } return 1; }\n\n");
+  fprintf(f, "%svoid aot_raise_cancelled(void) {\n",
+          split_mode ? "" : "static ");
   fprintf(f,
           "    gexception = valstr(\"CancelledError: task was cancelled\");\n");
   fprintf(f, "    if (tryhandlercount > 0) {\n");
@@ -1742,7 +1946,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        exit(code);\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"sqrt\") == 0 || strcmp(name, \"SquareRoot\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"sqrt\") == 0 || strcmp(name, "
+             "\"SquareRoot\") == 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); double vald = valtype(arg) == "
              "VALFLOAT ? valtofloat(arg) : (double)valtoint(arg);\n");
@@ -1750,7 +1955,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
              "= stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"abs\") == 0 || strcmp(name, \"Absolute\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"abs\") == 0 || strcmp(name, \"Absolute\") "
+             "== 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP();\n");
   fprintf(f, "        if (valtype(arg) == VALINT) PUSH(valint(valtoint(arg) < "
@@ -1762,7 +1968,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        valfree(&arg); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"str\") == 0 || strcmp(name, \"String\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"str\") == 0 || strcmp(name, \"String\") "
+             "== 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); PUSH(valtostr(arg)); "
              "valfree(&arg); *stacktopptr = stacktop; return 1;\n");
@@ -1780,12 +1987,13 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "            a->items = realloc(a->items, a->capacity * "
              "sizeof(AKSValue));\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        a->items[a->count++] = valcopy(val);\n");
+  fprintf(f, "        a->items[a->count++] = valcopy(val); a->homog_kind = 0;\n");
   fprintf(f, "        PUSH(valnull()); valfree(&val); valfree(&arr); "
              "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"pow\") == 0 || strcmp(name, \"Power\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"pow\") == 0 || strcmp(name, \"Power\") == "
+             "0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue y = POP(); AKSValue x = POP();\n");
   fprintf(f, "        double dx = valtype(x) == VALFLOAT ? valtofloat(x) : "
@@ -1828,7 +2036,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
              "stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"ceil\") == 0 || strcmp(name, \"Ceiling\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"ceil\") == 0 || strcmp(name, \"Ceiling\") "
+             "== 0) {\n");
   fprintf(f, "        if (argc != 1) return -1;\n");
   fprintf(f, "        AKSValue arg = POP(); double vald = valtype(arg) == "
              "VALFLOAT ? valtofloat(arg) : (double)valtoint(arg);\n");
@@ -1844,7 +2053,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
              "*stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"min\") == 0 || strcmp(name, \"Minimum\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"min\") == 0 || strcmp(name, \"Minimum\") "
+             "== 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue b = POP(); AKSValue a = POP();\n");
   fprintf(
@@ -1863,7 +2073,8 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
       "        valfree(&a); valfree(&b); *stacktopptr = stacktop; return 1;\n");
   fprintf(f, "    }\n");
 
-  fprintf(f, "    if (strcmp(name, \"max\") == 0 || strcmp(name, \"Maximum\") == 0) {\n");
+  fprintf(f, "    if (strcmp(name, \"max\") == 0 || strcmp(name, \"Maximum\") "
+             "== 0) {\n");
   fprintf(f, "        if (argc != 2) return -1;\n");
   fprintf(f, "        AKSValue b = POP(); AKSValue a = POP();\n");
   fprintf(
@@ -1920,7 +2131,7 @@ int AotEmitRuntimeAndPreludePublic(Compiler *c, FILE *f, int split_mode, int fn_
   fprintf(f, "        for (int i = a->count; i > idx; i--) {\n");
   fprintf(f, "            a->items[i] = a->items[i - 1];\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        a->items[idx] = valcopy(val);\n");
+  fprintf(f, "        a->items[idx] = valcopy(val); a->homog_kind = 0;\n");
   fprintf(f, "        a->count++;\n");
   fprintf(f, "        PUSH(valnull());\n");
   fprintf(f, "        valfree(&val); valfree(&idxval); valfree(&arr);\n");
@@ -2229,7 +2440,8 @@ void AotEmitCallDynamicPublic(FILE *f, int split_mode, int fn_limit) {
     fprintf(f, "            case %d: return fn_%d(args, argc);\n", i, i);
   }
   if (split_mode) {
-    fprintf(f, "            default: return aks_user_callfn(valtofn(callee), args, argc);\n");
+    fprintf(f, "            default: return aks_user_callfn(valtofn(callee), "
+               "args, argc);\n");
   } else {
     fprintf(f, "            default: break;\n");
   }
@@ -2240,7 +2452,8 @@ void AotEmitCallDynamicPublic(FILE *f, int split_mode, int fn_limit) {
   fprintf(f, "    } else if (valtype(callee) == VALBOUNDMETHOD) {\n");
   fprintf(f, "        AKSValue receiver = "
              "valcopy(*valtoboundmethod(callee)->receiver);\n");
-  fprintf(f, "        const char *methodname = valtoboundmethod(callee)->name;\n");
+  fprintf(f,
+          "        const char *methodname = valtoboundmethod(callee)->name;\n");
   fprintf(f, "        AKSStruct *s = valtoobj(receiver);\n");
   fprintf(f, "        AKSValue targetfn = valnull(); int has_target = 0;\n");
   fprintf(f, "        for (int i = 0; i < s->fieldcount; i++) {\n");
@@ -2266,12 +2479,20 @@ void AotEmitCallDynamicPublic(FILE *f, int split_mode, int fn_limit) {
   fprintf(f, "                }\n");
   fprintf(f, "            }\n");
   fprintf(f, "        }\n");
-  fprintf(f, "        if (!has_target) { int mid = aot_lookup_method_fnid(s->typename, methodname); if (mid >= 0) { targetfn = valfn(mid); has_target = 1; } }\n");
+  fprintf(f, "        if (!has_target) { int mid = "
+             "aot_lookup_method_fnid(s->typename, methodname); if (mid >= 0) { "
+             "targetfn = valfn(mid); has_target = 1; } }\n");
   fprintf(f, "        if (has_target) {\n");
-  fprintf(f, "            AKSValue sargs[8]; AKSValue *newargs = (argc + 1 <= 8) ? sargs : malloc((argc + 1) * sizeof(AKSValue));\n");
-  fprintf(f, "            newargs[0] = valcopy(receiver); for (int i = 0; i < argc; i++) newargs[i + 1] = valcopy(args[i]);\n");
-  fprintf(f, "            AKSValue ret = calldynamic(targetfn, newargs, argc + 1);\n");
-  fprintf(f, "            for (int i = 0; i < argc + 1; i++) valfree(&newargs[i]);\n");
+  fprintf(f, "            AKSValue sargs[8]; AKSValue *newargs = (argc + 1 <= "
+             "8) ? sargs : malloc((argc + 1) * sizeof(AKSValue));\n");
+  fprintf(f, "            newargs[0] = valcopy(receiver); for (int i = 0; i < "
+             "argc; i++) newargs[i + 1] = valcopy(args[i]);\n");
+  fprintf(
+      f,
+      "            AKSValue ret = calldynamic(targetfn, newargs, argc + 1);\n");
+  fprintf(
+      f,
+      "            for (int i = 0; i < argc + 1; i++) valfree(&newargs[i]);\n");
   fprintf(f, "            if (newargs != sargs) free(newargs);\n");
   /* methodname borrowed from boundmethod */
   fprintf(f, "            valfree(&receiver);\n");
