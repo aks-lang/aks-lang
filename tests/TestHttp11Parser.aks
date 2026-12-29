@@ -54,6 +54,14 @@ fn Main() {
         return 1;
     }
 
+    // Regression: dynamically constructed HTTP request (no trailing CRLF on last header)
+    let dyn_req = "GET /health HTTP/1.1\r\n" + "X-Test: ok";
+    let dreq = Http11Parser.ParseRequest(dyn_req);
+    if (dreq == null || dreq.headers == null || dreq.body != "") {
+        print("Dynamic HTTP request without trailing CRLF failed");
+        return 1;
+    }
+
     print("TestHttp11Parser passed");
     return 0;
 }

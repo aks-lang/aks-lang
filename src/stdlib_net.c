@@ -11,6 +11,81 @@
 #include <arpa/inet.h>
 #endif
 
+static void ParseHttp11Headers(const char *p, const char *end, AKSStruct *hdr,
+                               const char **out_body, int *out_body_len) {
+  int cap = 16;
+  int count = 0;
+  hdr->fieldnames = malloc((size_t)cap * sizeof(char *));
+  hdr->fieldvals = malloc((size_t)cap * sizeof(AKSValue));
+  hdr->fieldcount = 0;
+  *out_body = end;
+  *out_body_len = 0;
+  if (!hdr->fieldnames || !hdr->fieldvals) {
+    free(hdr->fieldnames);
+    free(hdr->fieldvals);
+    hdr->fieldnames = NULL;
+    hdr->fieldvals = NULL;
+    return;
+  }
+
+  while (p < end && *p) {
+    if (*p == '\r' && p + 1 < end && *(p + 1) == '\n') {
+      *out_body = p + 2;
+      *out_body_len = (int)(end - *out_body);
+      break;
+    }
+    if (*p == '\n') {
+      *out_body = p + 1;
+      *out_body_len = (int)(end - *out_body);
+      break;
+    }
+    const char *hdr_end = strstr(p, "\r\n");
+    if (!hdr_end || hdr_end > end)
+      hdr_end = memchr(p, '\n', (size_t)(end - p));
+    if (!hdr_end)
+      hdr_end = end;
+
+    const char *colon = memchr(p, ':', (size_t)(hdr_end - p));
+    if (colon) {
+      size_t klen = (size_t)(colon - p);
+      char *key = malloc(klen + 1);
+      if (key) {
+        memcpy(key, p, klen);
+        key[klen] = '\0';
+
+        const char *vstart = colon + 1;
+        while (vstart < hdr_end && (*vstart == ' ' || *vstart == '\t'))
+          vstart++;
+        size_t vlen = (size_t)(hdr_end - vstart);
+
+        if (count >= cap) {
+          int new_cap = cap * 2;
+          char **nf = realloc(hdr->fieldnames, (size_t)new_cap * sizeof(char *));
+          AKSValue *nv = realloc(hdr->fieldvals, (size_t)new_cap * sizeof(AKSValue));
+          if (!nf || !nv) {
+            if (nf) hdr->fieldnames = nf;
+            if (nv) hdr->fieldvals = nv;
+            free(key);
+            break;
+          }
+          hdr->fieldnames = nf;
+          hdr->fieldvals = nv;
+          cap = new_cap;
+        }
+        hdr->fieldnames[count] = key;
+        hdr->fieldvals[count] = ValStrLen(vstart, (int)vlen);
+        count++;
+        hdr->fieldcount = count;
+      }
+    }
+    if (hdr_end >= end)
+      break;
+    p = (*hdr_end == '\r' && hdr_end + 1 < end && *(hdr_end + 1) == '\n')
+            ? hdr_end + 2
+            : hdr_end + 1;
+  }
+}
+
 static int NetParseDigitsRange(const char *s, const char *end, long lo, long hi, long *out) {
   if (!s || s >= end) return 0;
   long v = 0;
@@ -183,26 +258,29 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     }
     AKSValue port_val = POP();
     int port = (int)ValToInt(port_val);
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET) {
-      int opt = 1;
-      setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
-      struct sockaddr_in sin;
-      sin.sin_family = AF_INET;
-      sin.sin_addr.s_addr = INADDR_ANY;
-      sin.sin_port = htons((u_short)port);
-      if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-        listen(s, 16);
-      } else {
+    ValFree(&port_val);
+    SOCKET s = INVALID_SOCKET;
+    if (port >= 0 && port <= 65535) {
+      s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      if (s != INVALID_SOCKET) {
+        int opt = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = INADDR_ANY;
+        sin.sin_port = htons((uint16_t)port);
+        if (bind(s, (struct sockaddr *)&sin, sizeof(sin)) != 0 ||
+            listen(s, 128) != 0) {
 #ifdef _WIN32
-        closesocket(s);
+          closesocket(s);
 #else
-        close((int)s);
+          close((int)s);
 #endif
-        s = INVALID_SOCKET;
+          s = INVALID_SOCKET;
+        }
       }
     }
-    ValFree(&port_val);
     PUSH(ValInt((int64_t)s));
     *stacktopptr = stacktop;
     return 1;
@@ -230,19 +308,47 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue port_val = POP();
     AKSValue host_val = POP();
     int port = (int)ValToInt(port_val);
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET && ValKind(host_val) == VALSTR) {
+    SOCKET s = INVALID_SOCKET;
+    if (ValKind(host_val) == VALSTR && port > 0 && port <= 65535) {
+      const char *host = ValToStrPtr(host_val)->data;
       struct sockaddr_in sin;
+      memset(&sin, 0, sizeof(sin));
       sin.sin_family = AF_INET;
-      sin.sin_port = htons((u_short)port);
-      sin.sin_addr.s_addr = inet_addr(ValToStrPtr(host_val)->data);
-      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+      sin.sin_port = htons((uint16_t)port);
+      if (inet_pton(AF_INET, host, &sin.sin_addr) == 1) {
+        s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s != INVALID_SOCKET &&
+            connect(s, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
 #ifdef _WIN32
-        closesocket(s);
+          closesocket(s);
 #else
-        close((int)s);
+          close((int)s);
 #endif
-        s = INVALID_SOCKET;
+          s = INVALID_SOCKET;
+        }
+      } else {
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%d", port);
+        struct addrinfo hints, *res = NULL, *p = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(host, port_str, &hints, &res) == 0 && res) {
+          for (p = res; p != NULL; p = p->ai_next) {
+            s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (s == INVALID_SOCKET)
+              continue;
+            if (connect(s, p->ai_addr, (int)p->ai_addrlen) == 0)
+              break;
+#ifdef _WIN32
+            closesocket(s);
+#else
+            close((int)s);
+#endif
+            s = INVALID_SOCKET;
+          }
+          freeaddrinfo(res);
+        }
       }
     }
     ValFree(&host_val);
@@ -288,7 +394,20 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     if (max_bytes > 1048576)
       max_bytes = 1048576;
 
-    char *buf = malloc((size_t)max_bytes + 1);
+    char stack_buf[4096];
+    char *heap_buf = NULL;
+    char *buf = stack_buf;
+    if (max_bytes >= (int)sizeof(stack_buf)) {
+      heap_buf = malloc((size_t)max_bytes + 1);
+      if (!heap_buf) {
+        ValFree(&max_val);
+        ValFree(&s_val);
+        PUSH(ValStr(""));
+        *stacktopptr = stacktop;
+        return 1;
+      }
+      buf = heap_buf;
+    }
     int recvd = 0;
     if (s != INVALID_SOCKET) {
       recvd = recv(s, buf, max_bytes, 0);
@@ -297,7 +416,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     }
     buf[recvd] = '\0';
     AKSValue str_res = ValStrLen(buf, recvd);
-    free(buf);
+    free(heap_buf);
     ValFree(&max_val);
     ValFree(&s_val);
     PUSH(str_res);
@@ -727,57 +846,64 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
       size_t frame_len = H->len / 2;
       if (frame_len >= 2) {
         uint8_t *frame = malloc(frame_len);
-        for (size_t i = 0; i < frame_len; i++) {
-          char c1 = H->data[i * 2], c2 = H->data[i * 2 + 1];
-          uint8_t b1 =
-              (c1 >= '0' && c1 <= '9')
-                  ? (c1 - '0')
-                  : ((c1 >= 'a' && c1 <= 'f')
-                         ? (c1 - 'a' + 10)
-                         : ((c1 >= 'A' && c1 <= 'F') ? (c1 - 'A' + 10) : 0));
-          uint8_t b2 =
-              (c2 >= '0' && c2 <= '9')
-                  ? (c2 - '0')
-                  : ((c2 >= 'a' && c2 <= 'f')
-                         ? (c2 - 'a' + 10)
-                         : ((c2 >= 'A' && c2 <= 'F') ? (c2 - 'A' + 10) : 0));
-          frame[i] = (b1 << 4) | b2;
-        }
-
-        fin = (frame[0] & 0x80) ? 1 : 0;
-        opcode = frame[0] & 0x0F;
-        is_masked = (frame[1] & 0x80) ? 1 : 0;
-        uint64_t len_field = frame[1] & 0x7F;
-        size_t idx = 2;
-
-        if (len_field == 126 && frame_len >= idx + 2) {
-          len_field = (((uint64_t)frame[idx]) << 8) | frame[idx + 1];
-          idx += 2;
-        } else if (len_field == 127 && frame_len >= idx + 8) {
-          len_field = 0;
-          for (int i = 0; i < 8; i++)
-            len_field = (len_field << 8) | frame[idx + i];
-          idx += 8;
-        }
-
-        uint8_t mask_bytes[4] = {0};
-        if (is_masked && frame_len >= idx + 4) {
-          memcpy(mask_bytes, frame + idx, 4);
-          idx += 4;
-        }
-
-        payload_len = (int)len_field;
-        if (frame_len >= idx + len_field) {
-          PayloadStr = malloc((size_t)len_field + 1);
-          for (size_t i = 0; i < len_field; i++) {
-            uint8_t b = frame[idx + i];
-            if (is_masked)
-              b ^= mask_bytes[i % 4];
-            PayloadStr[i] = (char)b;
+        if (frame) {
+          for (size_t i = 0; i < frame_len; i++) {
+            char c1 = H->data[i * 2], c2 = H->data[i * 2 + 1];
+            uint8_t b1 =
+                (c1 >= '0' && c1 <= '9')
+                    ? (c1 - '0')
+                    : ((c1 >= 'a' && c1 <= 'f')
+                           ? (c1 - 'a' + 10)
+                           : ((c1 >= 'A' && c1 <= 'F') ? (c1 - 'A' + 10) : 0));
+            uint8_t b2 =
+                (c2 >= '0' && c2 <= '9')
+                    ? (c2 - '0')
+                    : ((c2 >= 'a' && c2 <= 'f')
+                           ? (c2 - 'a' + 10)
+                           : ((c2 >= 'A' && c2 <= 'F') ? (c2 - 'A' + 10) : 0));
+            frame[i] = (b1 << 4) | b2;
           }
-          PayloadStr[len_field] = '\0';
+
+          fin = (frame[0] & 0x80) ? 1 : 0;
+          opcode = frame[0] & 0x0F;
+          is_masked = (frame[1] & 0x80) ? 1 : 0;
+          uint64_t len_field = frame[1] & 0x7F;
+          size_t idx = 2;
+
+          if (len_field == 126 && frame_len >= idx + 2) {
+            len_field = (((uint64_t)frame[idx]) << 8) | frame[idx + 1];
+            idx += 2;
+          } else if (len_field == 127 && frame_len >= idx + 8) {
+            len_field = 0;
+            for (int i = 0; i < 8; i++)
+              len_field = (len_field << 8) | frame[idx + i];
+            idx += 8;
+          }
+
+          uint8_t mask_bytes[4] = {0};
+          if (is_masked && frame_len >= idx + 4) {
+            memcpy(mask_bytes, frame + idx, 4);
+            idx += 4;
+          }
+
+          if (idx <= frame_len && len_field <= (uint64_t)(frame_len - idx) &&
+              len_field <= (uint64_t)INT_MAX) {
+            payload_len = (int)len_field;
+            PayloadStr = malloc((size_t)len_field + 1);
+            if (PayloadStr) {
+              for (size_t i = 0; i < len_field; i++) {
+                uint8_t b = frame[idx + i];
+                if (is_masked)
+                  b ^= mask_bytes[i % 4];
+                PayloadStr[i] = (char)b;
+              }
+              PayloadStr[len_field] = '\0';
+            } else {
+              payload_len = 0;
+            }
+          }
+          free(frame);
         }
-        free(frame);
       }
     }
     ValFree(&HexVal);
@@ -794,7 +920,8 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     S->fieldnames[2] = strdup("masked");
     S->fieldvals[2] = ValBool(is_masked);
     S->fieldnames[3] = strdup("payload");
-    S->fieldvals[3] = ValStr(PayloadStr ? PayloadStr : "");
+    S->fieldvals[3] =
+        PayloadStr ? ValStrLen(PayloadStr, payload_len) : ValStr("");
     S->fieldnames[4] = strdup("payload_len");
     S->fieldvals[4] = ValInt(payload_len);
     if (PayloadStr)
@@ -884,69 +1011,32 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     }
     AKSValue ReqVal = POP();
     char method[32] = {0}, path[1024] = {0}, version[32] = {0};
-    const char *body_start = "";
 
     AKSValue HeadersStruct = ValStruct("HttpHeaders");
     AKSStruct *Hdr = ValToObj(HeadersStruct);
-    int hdr_cap = 16, hdr_count = 0;
-    Hdr->fieldnames = malloc(hdr_cap * sizeof(char *));
-    Hdr->fieldvals = malloc(hdr_cap * sizeof(AKSValue));
+    Hdr->fieldnames = NULL;
+    Hdr->fieldvals = NULL;
     Hdr->fieldcount = 0;
 
+    AKSValue BodyVal = ValStr("");
     if (ValKind(ReqVal) == VALSTR) {
       AKSString *R = ValToStrPtr(ReqVal);
       const char *p = R->data;
+      const char *end = R->data + R->len;
       const char *line_end = strstr(p, "\r\n");
       if (!line_end)
-        line_end = strchr(p, '\n');
-      if (line_end) {
+        line_end = memchr(p, '\n', (size_t)(end - p));
+      if (line_end && line_end <= end) {
         sscanf(p, "%31s %1023s %31s", method, path, version);
-        p = (*line_end == '\r') ? line_end + 2 : line_end + 1;
-
-        while (p && *p) {
-          if (*p == '\r' && *(p + 1) == '\n') {
-            body_start = p + 2;
-            break;
-          }
-          if (*p == '\n') {
-            body_start = p + 1;
-            break;
-          }
-          const char *hdr_end = strstr(p, "\r\n");
-          if (!hdr_end)
-            hdr_end = strchr(p, '\n');
-          if (!hdr_end)
-            hdr_end = p + strlen(p);
-
-          const char *colon = memchr(p, ':', hdr_end - p);
-          if (colon) {
-            size_t klen = colon - p;
-            char *key = malloc(klen + 1);
-            memcpy(key, p, klen);
-            key[klen] = '\0';
-
-            const char *vstart = colon + 1;
-            while (vstart < hdr_end && (*vstart == ' ' || *vstart == '\t'))
-              vstart++;
-            size_t vlen = hdr_end - vstart;
-            char *val = malloc(vlen + 1);
-            memcpy(val, vstart, vlen);
-            val[vlen] = '\0';
-
-            if (hdr_count >= hdr_cap) {
-              hdr_cap *= 2;
-              Hdr->fieldnames =
-                  realloc(Hdr->fieldnames, hdr_cap * sizeof(char *));
-              Hdr->fieldvals =
-                  realloc(Hdr->fieldvals, hdr_cap * sizeof(AKSValue));
-            }
-            Hdr->fieldnames[hdr_count] = key;
-            Hdr->fieldvals[hdr_count] = ValStr(val);
-            hdr_count++;
-            Hdr->fieldcount = hdr_count;
-            free(val);
-          }
-          p = (*hdr_end == '\r') ? hdr_end + 2 : hdr_end + 1;
+        p = (*line_end == '\r' && line_end + 1 < end && *(line_end + 1) == '\n')
+                ? line_end + 2
+                : line_end + 1;
+        const char *body_start = end;
+        int body_len = 0;
+        ParseHttp11Headers(p, end, Hdr, &body_start, &body_len);
+        if (body_len > 0) {
+          ValFree(&BodyVal);
+          BodyVal = ValStrLen(body_start, body_len);
         }
       }
     }
@@ -966,7 +1056,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     S->fieldnames[3] = strdup("headers");
     S->fieldvals[3] = HeadersStruct;
     S->fieldnames[4] = strdup("body");
-    S->fieldvals[4] = ValStr(body_start ? body_start : "");
+    S->fieldvals[4] = BodyVal;
 
     PUSH(Res);
     *stacktopptr = stacktop;
@@ -981,69 +1071,32 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     AKSValue RespVal = POP();
     char version[32] = {0}, status_text[128] = {0};
     int status_code = 0;
-    const char *body_start = "";
 
     AKSValue HeadersStruct = ValStruct("HttpHeaders");
     AKSStruct *Hdr = ValToObj(HeadersStruct);
-    int hdr_cap = 16, hdr_count = 0;
-    Hdr->fieldnames = malloc(hdr_cap * sizeof(char *));
-    Hdr->fieldvals = malloc(hdr_cap * sizeof(AKSValue));
+    Hdr->fieldnames = NULL;
+    Hdr->fieldvals = NULL;
     Hdr->fieldcount = 0;
 
+    AKSValue BodyVal = ValStr("");
     if (ValKind(RespVal) == VALSTR) {
       AKSString *R = ValToStrPtr(RespVal);
       const char *p = R->data;
+      const char *end = R->data + R->len;
       const char *line_end = strstr(p, "\r\n");
       if (!line_end)
-        line_end = strchr(p, '\n');
-      if (line_end) {
+        line_end = memchr(p, '\n', (size_t)(end - p));
+      if (line_end && line_end <= end) {
         sscanf(p, "%31s %d %127[^\r\n]", version, &status_code, status_text);
-        p = (*line_end == '\r') ? line_end + 2 : line_end + 1;
-
-        while (p && *p) {
-          if (*p == '\r' && *(p + 1) == '\n') {
-            body_start = p + 2;
-            break;
-          }
-          if (*p == '\n') {
-            body_start = p + 1;
-            break;
-          }
-          const char *hdr_end = strstr(p, "\r\n");
-          if (!hdr_end)
-            hdr_end = strchr(p, '\n');
-          if (!hdr_end)
-            hdr_end = p + strlen(p);
-
-          const char *colon = memchr(p, ':', hdr_end - p);
-          if (colon) {
-            size_t klen = colon - p;
-            char *key = malloc(klen + 1);
-            memcpy(key, p, klen);
-            key[klen] = '\0';
-
-            const char *vstart = colon + 1;
-            while (vstart < hdr_end && (*vstart == ' ' || *vstart == '\t'))
-              vstart++;
-            size_t vlen = hdr_end - vstart;
-            char *val = malloc(vlen + 1);
-            memcpy(val, vstart, vlen);
-            val[vlen] = '\0';
-
-            if (hdr_count >= hdr_cap) {
-              hdr_cap *= 2;
-              Hdr->fieldnames =
-                  realloc(Hdr->fieldnames, hdr_cap * sizeof(char *));
-              Hdr->fieldvals =
-                  realloc(Hdr->fieldvals, hdr_cap * sizeof(AKSValue));
-            }
-            Hdr->fieldnames[hdr_count] = key;
-            Hdr->fieldvals[hdr_count] = ValStr(val);
-            hdr_count++;
-            Hdr->fieldcount = hdr_count;
-            free(val);
-          }
-          p = (*hdr_end == '\r') ? hdr_end + 2 : hdr_end + 1;
+        p = (*line_end == '\r' && line_end + 1 < end && *(line_end + 1) == '\n')
+                ? line_end + 2
+                : line_end + 1;
+        const char *body_start = end;
+        int body_len = 0;
+        ParseHttp11Headers(p, end, Hdr, &body_start, &body_len);
+        if (body_len > 0) {
+          ValFree(&BodyVal);
+          BodyVal = ValStrLen(body_start, body_len);
         }
       }
     }
@@ -1063,7 +1116,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     S->fieldnames[3] = strdup("headers");
     S->fieldvals[3] = HeadersStruct;
     S->fieldnames[4] = strdup("body");
-    S->fieldvals[4] = ValStr(body_start ? body_start : "");
+    S->fieldvals[4] = BodyVal;
 
     PUSH(Res);
     *stacktopptr = stacktop;
@@ -1131,45 +1184,63 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     wh_uc.dwHostNameLength = 511;
     wh_uc.lpszUrlPath = wh_path2;
     wh_uc.dwUrlPathLength = 1023;
-    WinHttpCrackUrl(wh_wurl, 0, 0, &wh_uc);
-    HINTERNET wh_sess =
-        WinHttpOpen(L"AksVM/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (wh_sess) {
-      BOOL wh_https = wh_uc.nScheme == INTERNET_SCHEME_HTTPS;
-      HINTERNET wh_conn =
-          WinHttpConnect(wh_sess, wh_host,
-                         wh_uc.nPort ? wh_uc.nPort : (wh_https ? 443 : 80), 0);
-      if (wh_conn) {
-        HINTERNET wh_req = WinHttpOpenRequest(
-            wh_conn, L"GET", wh_path2[0] ? wh_path2 : L"/", NULL,
-            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-            wh_https ? WINHTTP_FLAG_SECURE : 0);
-        if (wh_req) {
-          if (WinHttpSendRequest(wh_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-            WinHttpReceiveResponse(wh_req, NULL);
-            char *wh_body = NULL;
-            size_t wh_blen = 0;
-            DWORD wh_avail = 0, wh_rd = 0;
-            while (WinHttpQueryDataAvailable(wh_req, &wh_avail) &&
-                   wh_avail > 0) {
-              wh_body = realloc(wh_body, wh_blen + wh_avail + 1);
-              WinHttpReadData(wh_req, wh_body + wh_blen, wh_avail, &wh_rd);
-              wh_blen += wh_rd;
+    if (WinHttpCrackUrl(wh_wurl, 0, 0, &wh_uc)) {
+      HINTERNET wh_sess =
+          WinHttpOpen(L"AksVM/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+      if (wh_sess) {
+        BOOL wh_https = wh_uc.nScheme == INTERNET_SCHEME_HTTPS;
+        HINTERNET wh_conn =
+            WinHttpConnect(wh_sess, wh_host,
+                           wh_uc.nPort ? wh_uc.nPort : (wh_https ? 443 : 80), 0);
+        if (wh_conn) {
+          HINTERNET wh_req = WinHttpOpenRequest(
+              wh_conn, L"GET", wh_path2[0] ? wh_path2 : L"/", NULL,
+              WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+              wh_https ? WINHTTP_FLAG_SECURE : 0);
+          if (wh_req) {
+            if (WinHttpSendRequest(wh_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                WinHttpReceiveResponse(wh_req, NULL)) {
+              size_t wh_cap = 4096;
+              char *wh_body = malloc(wh_cap);
+              size_t wh_blen = 0;
+              DWORD wh_avail = 0, wh_rd = 0;
+              if (wh_body) {
+                while (WinHttpQueryDataAvailable(wh_req, &wh_avail) &&
+                       wh_avail > 0) {
+                  if (wh_blen + wh_avail + 1 > wh_cap) {
+                    size_t new_cap = wh_cap * 2;
+                    while (new_cap < wh_blen + wh_avail + 1)
+                      new_cap *= 2;
+                    char *nb = realloc(wh_body, new_cap);
+                    if (!nb)
+                      break;
+                    wh_body = nb;
+                    wh_cap = new_cap;
+                  }
+                  if (!WinHttpReadData(wh_req, wh_body + wh_blen, wh_avail,
+                                       &wh_rd) ||
+                      wh_rd == 0)
+                    break;
+                  wh_blen += wh_rd;
+                }
+                if (wh_blen > 0) {
+                  wh_body[wh_blen] = 0;
+                  wh_res = ValStrLen(wh_body, (int)wh_blen);
+                  if (task)
+                    AksTaskRecordStr(task->active_capsule, task->capsule_mode,
+                                     AKS_EVT_IO, "WinHttpGetC", wh_body);
+                }
+                free(wh_body);
+              }
             }
-            if (wh_body) {
-              wh_body[wh_blen] = 0;
-              wh_res = ValStrLen(wh_body, (int)wh_blen);
-              if (task) AksTaskRecordStr(task->active_capsule, task->capsule_mode, AKS_EVT_IO, "WinHttpGetC", wh_body);
-              free(wh_body);
-            }
+            WinHttpCloseHandle(wh_req);
           }
-          WinHttpCloseHandle(wh_req);
+          WinHttpCloseHandle(wh_conn);
         }
-        WinHttpCloseHandle(wh_conn);
+        WinHttpCloseHandle(wh_sess);
       }
-      WinHttpCloseHandle(wh_sess);
     }
 #endif
     if (task && ValKind(wh_res) == VALNULL) {
@@ -1378,9 +1449,7 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
       if (recvd > max_len)
         recvd = max_len;
       buf[recvd] = '\0';
-      AKSValue strval = ValStr(buf);
-      ValToStrPtr(strval)->len = recvd;
-      PUSH(strval);
+      PUSH(ValStrLen(buf, recvd));
     }
     free(buf);
     ValFree(&maxval);
@@ -1743,101 +1812,6 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
     *stacktopptr = stacktop;
     return 1;
   }
-  if (strcmp(name, "SocketAcceptSync") == 0) {
-    if (argc != 1) {
-      fprintf(stderr, "Runtime error: SocketAcceptSync() expects 1 argument\n");
-      return -1;
-    }
-    AKSValue sockval = POP();
-    int64_t listen_s = ValToInt(sockval);
-    ValFree(&sockval);
-    if (listen_s < 0) {
-      PUSH(ValInt(-1));
-      *stacktopptr = stacktop;
-      return 1;
-    }
-#ifdef _WIN32
-    SOCKET client_s = accept((SOCKET)listen_s, NULL, NULL);
-    PUSH(ValInt((client_s != INVALID_SOCKET) ? (int64_t)client_s : -1));
-#else
-    int client_s = accept((int)listen_s, NULL, NULL);
-    PUSH(ValInt(client_s));
-#endif
-    *stacktopptr = stacktop;
-    return 1;
-  }
-  if (strcmp(name, "SocketConnectSync") == 0) {
-    if (argc != 2) {
-      fprintf(stderr,
-              "Runtime error: SocketConnectSync() expects 2 arguments\n");
-      return -1;
-    }
-    AKSValue portval = POP();
-    AKSValue hostval = POP();
-    const char *host =
-        (ValKind(hostval) == VALSTR) ? ValToStrPtr(hostval)->data : "127.0.0.1";
-    int port = (int)ValToInt(portval);
-#ifdef _WIN32
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s != INVALID_SOCKET) {
-      struct sockaddr_in sin;
-      sin.sin_family = AF_INET;
-      sin.sin_port = htons((u_short)port);
-      sin.sin_addr.s_addr = inet_addr(host);
-      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-        PUSH(ValInt((int64_t)s));
-      } else {
-        closesocket(s);
-        PUSH(ValInt(-1));
-      }
-    } else {
-      PUSH(ValInt(-1));
-    }
-#else
-    int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s >= 0) {
-      struct sockaddr_in sin;
-      sin.sin_family = AF_INET;
-      sin.sin_port = htons((u_short)port);
-      sin.sin_addr.s_addr = inet_addr(host);
-      if (connect(s, (struct sockaddr *)&sin, sizeof(sin)) == 0) {
-        PUSH(ValInt(s));
-      } else {
-        close(s);
-        PUSH(ValInt(-1));
-      }
-    } else {
-      PUSH(ValInt(-1));
-    }
-#endif
-    ValFree(&hostval);
-    ValFree(&portval);
-    *stacktopptr = stacktop;
-    return 1;
-  }
-  if (strcmp(name, "SocketSendSync") == 0) {
-    if (argc != 2) {
-      fprintf(stderr, "Runtime error: SocketSendSync() expects 2 arguments\n");
-      return -1;
-    }
-    AKSValue strval = POP();
-    AKSValue sockval = POP();
-    int64_t sock = ValToInt(sockval);
-    const char *str =
-        (ValKind(strval) == VALSTR) ? ValToStrPtr(strval)->data : "";
-    int len = (ValKind(strval) == VALSTR) ? ValToStrPtr(strval)->len : 0;
-#ifdef _WIN32
-    int res = send((SOCKET)sock, str, len, 0);
-    PUSH(ValInt(res >= 0 ? res : 0));
-#else
-    int res = send((int)sock, str, len, 0);
-    PUSH(ValInt(res >= 0 ? res : 0));
-#endif
-    ValFree(&strval);
-    ValFree(&sockval);
-    *stacktopptr = stacktop;
-    return 1;
-  }
   if (strcmp(name, "SocketReceiveSync") == 0) {
     if (argc != 2) {
       fprintf(stderr,
@@ -1865,26 +1839,6 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
       PUSH(ValStr(""));
     }
     free(buf);
-    *stacktopptr = stacktop;
-    return 1;
-  }
-  if (strcmp(name, "SocketClose") == 0) {
-    if (argc != 1) {
-      fprintf(stderr,
-              "Runtime error: SocketClose() expects 1 argument, got %d\n",
-              argc);
-      return -1;
-    }
-    AKSValue sockval = POP();
-    int64_t sock = ValToInt(sockval);
-    ValFree(&sockval);
-
-#ifdef _WIN32
-    closesocket((SOCKET)sock);
-#else
-    close((int)sock);
-#endif
-    PUSH(ValNull());
     *stacktopptr = stacktop;
     return 1;
   }
@@ -2202,30 +2156,33 @@ int ExecuteStdlibNet(VM *vm, VMTask *task, const char *name, int argc,
                   }
                   DWORD dwSize = 0;
                   DWORD dwDownloaded = 0;
-                  resp_body = (char *)malloc(1);
+                  size_t resp_cap = 4096;
+                  resp_body = (char *)malloc(resp_cap);
                   if (resp_body) {
                     resp_body[0] = '\0';
                     resp_len = 0;
                     do {
                       dwSize = 0;
-                      if (!WinHttpQueryDataAvailable(hRequest, &dwSize))
+                      if (!WinHttpQueryDataAvailable(hRequest, &dwSize) ||
+                          dwSize == 0)
                         break;
-                      if (dwSize == 0)
+                      if ((size_t)resp_len + (size_t)dwSize + 1 > resp_cap) {
+                        size_t new_cap = resp_cap * 2;
+                        while (new_cap < (size_t)resp_len + (size_t)dwSize + 1)
+                          new_cap *= 2;
+                        char *new_body = (char *)realloc(resp_body, new_cap);
+                        if (!new_body)
+                          break;
+                        resp_body = new_body;
+                        resp_cap = new_cap;
+                      }
+                      if (WinHttpReadData(hRequest, resp_body + resp_len,
+                                          dwSize, &dwDownloaded) &&
+                          dwDownloaded > 0) {
+                        resp_len += (int)dwDownloaded;
+                        resp_body[resp_len] = '\0';
+                      } else {
                         break;
-                      char *buf = (char *)malloc(dwSize);
-                      if (buf) {
-                        if (WinHttpReadData(hRequest, buf, dwSize,
-                                            &dwDownloaded)) {
-                          char *new_body = (char *)realloc(
-                              resp_body, resp_len + dwDownloaded + 1);
-                          if (new_body) {
-                            resp_body = new_body;
-                            memcpy(resp_body + resp_len, buf, dwDownloaded);
-                            resp_len += dwDownloaded;
-                            resp_body[resp_len] = '\0';
-                          }
-                        }
-                        free(buf);
                       }
                     } while (dwSize > 0);
                   }
