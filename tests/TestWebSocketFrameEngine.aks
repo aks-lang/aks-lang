@@ -73,6 +73,13 @@ fn Main() {
         return 1;
     }
 
+    // Regression: crafted 64-bit payload length overflow must not crash or read OOB
+    let bad_frame = WebSocketFrameEngine.Decode("817ffffffffffffffffe");
+    if (bad_frame == null || bad_frame.payload != "") {
+        print("Overflow frame guard failed");
+        return 1;
+    }
+
     print("TestWebSocketFrameEngine passed");
     return 0;
 }
